@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from core.config import is_bg_motion_static, is_high_quality_mode
+from core.config import is_bg_motion_static, is_high_quality_mode, normalize_subtitle_effect_key
 from core.logging_utils import get_logger
 
 logger = get_logger("lyrics_aligner")
@@ -644,6 +644,7 @@ Style: Preview,{font_name},{max(24, int(font_size * 0.72))},{_rgb_to_ass_bgr((22
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     blur_tag = r"\blur2.5" if enable_glow else r"\blur0.6"
+    eff_key = normalize_subtitle_effect_key(subtitle_effect)
     events = []
 
     for idx, item in enumerate(aligned_lines):
@@ -655,7 +656,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         # 卡拉OK 逐字掃光模式
         words = item.get("words") or []
-        if "卡拉OK" in subtitle_effect and words:
+        if eff_key == "karaoke_sweep" and words:
             k_parts = []
             prev_end = s_t
             acc_chars = 0.0
@@ -692,7 +693,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             )
 
         # 上下句滾動預告：把下一句半透明顯示在下方
-        if "預告" in subtitle_effect and idx + 1 < len(aligned_lines):
+        if eff_key == "rolling_preview" and idx + 1 < len(aligned_lines):
             next_main, _ = split_bilingual(aligned_lines[idx + 1]["text"])
             next_y = min(height - 15, (main_y + int(font_size * 1.15)) if not sub_t else (main_y + int(font_size * 1.75)))
             events.append(

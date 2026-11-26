@@ -19,6 +19,13 @@ except Exception:
     sd = None
     HAS_SD = False
 
+from core.config import (
+    key_to_label,
+    normalize_bg_motion_key,
+    normalize_sub_backdrop_key,
+    normalize_subtitle_effect_key,
+    normalize_wave_style_key,
+)
 from lyrics_aligner import get_ffmpeg_exe, split_bilingual
 
 
@@ -182,11 +189,13 @@ BUILT_IN_PRESETS: Dict[str, Dict] = {
 
 
 def get_canvas_size(aspect_label: str) -> Tuple[int, int]:
-    return ASPECT_PRESETS.get(aspect_label, (1920, 1080))
+    resolved = key_to_label("aspect_ratio", aspect_label, "16:9 橫式 (1920x1080)")
+    return ASPECT_PRESETS.get(resolved, (1920, 1080))
 
 
 def get_theme_colors(color_label: str) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]:
-    theme = COLOR_THEMES.get(color_label, COLOR_THEMES["純淨亮白"])
+    resolved = key_to_label("wave_color", color_label, "純淨亮白")
+    theme = COLOR_THEMES.get(resolved, COLOR_THEMES["純淨亮白"])
     return theme["primary"], theme["secondary"], theme["glow"]
 
 
@@ -228,7 +237,7 @@ def create_default_studio_backdrop(W: int, H: int) -> Image.Image:
     arr[:, :, 1] = np.clip(g, 0, 255).astype(np.uint8)
     arr[:, :, 2] = np.clip(b, 0, 255).astype(np.uint8)
     arr[:, :, 3] = 255
-    return Image.fromarray(arr, mode="RGBA")
+    return Image.fromarray(arr)
 
 
 def build_atmosphere_overlay(
@@ -268,7 +277,7 @@ def build_atmosphere_overlay(
     rgba_small[:, :, 1] = 8
     rgba_small[:, :, 2] = 16
     rgba_small[:, :, 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
-    return Image.fromarray(rgba_small, mode="RGBA").resize((W, H), Image.BILINEAR)
+    return Image.fromarray(rgba_small).resize((W, H), Image.BILINEAR)
 
 
 def apply_background_treatment(
@@ -343,8 +352,9 @@ def render_animated_bg_frame(
     """
     ow, oh = overscan_bg.size
     max_zoom = min(ow / max(1, W), oh / max(1, H))
+    motion_key = normalize_bg_motion_key(motion_style)
 
-    if not motion_style or "靜止" in motion_style or motion_style == "static" or max_zoom <= 1.005:
+    if motion_key == "static" or max_zoom <= 1.005:
         if (ow, oh) == (W, H):
             out = overscan_bg.copy()
         else:
@@ -357,7 +367,7 @@ def render_animated_bg_frame(
         pan_x_ratio = 0.24 * math.sin(t * 0.34)
         pan_y_ratio = 0.22 * math.cos(t * 0.27)
 
-        if "節拍" in motion_style or motion_style == "beat_pulse":
+        if motion_key == "beat_pulse":
             # 依低頻能量 (0~100) 加上爆發式微縮放與重拍微震
             beat_n = max(0.0, min(1.0, (float(bass_energy) - 24.0) / 56.0))
             beat_punch = (beat_n ** 1.45) * 0.052
@@ -365,12 +375,12 @@ def render_animated_bg_frame(
             shake = (beat_n ** 2.0) * 0.30
             pan_x_ratio = 0.18 * math.sin(t * 0.40) + shake * math.sin(t * 23.0)
             pan_y_ratio = 0.16 * math.cos(t * 0.33) + shake * math.cos(t * 19.0)
-        elif "慢搖" in motion_style or motion_style == "cinema_pan":
+        elif motion_key == "cinema_pan":
             # 電影感 8 字循環運鏡（範圍更大、節奏舒緩）
             zoom = 1.055 + 0.028 * math.sin(t * 0.36)
             pan_x_ratio = 0.72 * math.sin(t * 0.26)
             pan_y_ratio = 0.62 * math.sin(t * 0.52) * 0.65 + 0.25 * math.cos(t * 0.22)
-        elif "星塵" in motion_style or motion_style == "stardust":
+        elif motion_key == "stardust":
             zoom = 1.036 + 0.030 * math.sin(t * 0.48)
             pan_x_ratio = 0.22 * math.sin(t * 0.30)
             pan_y_ratio = 0.20 * math.cos(t * 0.25)
@@ -402,7 +412,7 @@ def render_animated_bg_frame(
         out = Image.alpha_composite(out, atmosphere_overlay)
 
     # 微光星塵漂浮：在低解析度發光層疊加柔焦光點＋亮白星芯（<1.5ms，氛圍感爆棚！）
-    if motion_style and ("星塵" in motion_style or motion_style == "stardust"):
+    if motion_key == "stardust":
         scale_k = min(W, H) / 1080.0
         sw = max(160, W // 3)
         sh = max(160, H // 3)
@@ -731,8 +741,9 @@ def draw_waveform_on_overlay(
     draw = ImageDraw.Draw(core_layer)
     white_tint = (255, 255, 255)
     bass_energy = float(np.mean(h_arr[: max(3, num_bars // 8)]))
+    wave_key = normalize_wave_style_key(wave_style)
 
-    if wave_style == "圍繞 CD 環形聲浪":
+    if wave_key == "circular_cd":
         base_r = (cd_diameter // 2 + max(5, int(round(14 * scale_k)))) if enable_cd else max(40, int(round(92 * scale_k)))
         max_h = max(30, int(round(108 * scale_k)))
         lw = max(2, int(round(4.0 * scale_k)))
@@ -792,7 +803,7 @@ def draw_waveform_on_overlay(
                 gdraw.ellipse((int((tx - pr * 2) * sx), int((ty - pr * 2) * sy), int((tx + pr * 2) * sx), int((ty + pr * 2) * sy)), fill=(255, 255, 255, 190))
                 draw.ellipse((tx - pr, ty - pr, tx + pr, ty + pr), fill=(255, 255, 255, 245))
 
-    elif wave_style == "絲綢霓虹雙波":
+    elif wave_key == "silk_dual":
         margin = max(24, int(W * 0.045))
         ctrl_n = 40
         half = num_bars // 2
@@ -861,7 +872,7 @@ def draw_waveform_on_overlay(
                 gdraw.ellipse((int((kx - pr * 2) * sx), int((ky - pr * 2) * sy), int((kx + pr * 2) * sx), int((ky + pr * 2) * sy)), fill=(255, 255, 255, 210))
                 draw.ellipse((kx - pr, ky - pr, kx + pr, ky + pr), fill=(255, 255, 255, 245))
 
-    elif wave_style == "底部頻譜柱形圖":
+    elif wave_key == "bottom_spectrum":
         margin = max(24, int(W * 0.05))
         usable_w = W - 2 * margin
         bar_pitch = usable_w / num_bars
@@ -908,7 +919,7 @@ def draw_waveform_on_overlay(
             gdraw.rectangle([int(x * sx), int((py_cap - cap_h) * sy), max(int(x * sx) + 1, int((x + bar_w) * sx)), int(py_cap * sy)], fill=(255, 255, 255, 190))
             draw.rounded_rectangle([x, py_cap - cap_h, x + bar_w, py_cap], radius=max(1, cap_h // 2), fill=(255, 255, 255, 245))
 
-    elif wave_style == "對稱霓虹光柱":
+    elif wave_key == "symmetric_neon":
         margin = max(24, int(W * 0.055))
         usable_w = W - 2 * margin
         half = num_bars // 2
@@ -985,7 +996,7 @@ def draw_waveform_on_overlay(
     # 廣域光暈降透明避免過曝，同時讓霓虹氛圍感大增！
     gw_arr = np.array(glow_wide, dtype=np.uint8)
     gw_arr[:, :, 3] = (gw_arr[:, :, 3].astype(np.float32) * 0.55).astype(np.uint8)
-    overlay.alpha_composite(Image.fromarray(gw_arr, mode="RGBA"))
+    overlay.alpha_composite(Image.fromarray(gw_arr))
     overlay.alpha_composite(glow_tight)
     overlay.alpha_composite(core_layer)
 
@@ -1251,7 +1262,7 @@ def _apply_alpha_scale(img_rgba: Image.Image, alpha_scale: float) -> Image.Image
         return Image.new("RGBA", img_rgba.size, (0, 0, 0, 0))
     arr = np.array(img_rgba, dtype=np.uint8)
     arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * alpha_scale).astype(np.uint8)
-    return Image.fromarray(arr, mode="RGBA")
+    return Image.fromarray(arr)
 
 
 def _safe_alpha_paste(canvas: Image.Image, patch: Image.Image, x: int, y: int) -> None:
@@ -1355,8 +1366,11 @@ def draw_subtitle_on_overlay(
     glow_rgb = glow_rgb_override if glow_rgb_override else (accent_rgb if accent_rgb != (255, 255, 255) else (129, 140, 248))
     ai_words = word_timing_map.get((round(float(sub_start), 2), raw_text.strip())) if word_timing_map else None
 
+    eff_key = normalize_subtitle_effect_key(subtitle_effect)
+    bd_key = normalize_sub_backdrop_key(sub_backdrop)
+
     # 1. 建構主歌詞圖層（支援單行與多行卡拉OK逐字掃光！）
-    if "卡拉OK" in subtitle_effect:
+    if eff_key == "karaoke_sweep":
         base_key = ("kara_base", tuple(wrapped_main), getattr(font_main, "size", 42), enable_glow)
         lit_key = ("kara_lit", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow)
         base_item = cache.get(base_key) if cache else None
@@ -1408,7 +1422,7 @@ def draw_subtitle_on_overlay(
 
         main_patch, pad_x, pad_y = _apply_alpha_scale(combined, fade_alpha), lpx, lpy
 
-    elif "逐字打擊跳出" in subtitle_effect:
+    elif eff_key == "word_pop":
         prog_chars = len(main_text) if (is_live_preview and active_idx == 0 and t < sub_start) else _compute_karaoke_progress(t, sub_start, sub_end, main_text, ai_words)
         vis_cnt = max(1, min(len(main_text), int(prog_chars) + 1))
         vis_lines = wrap_text_lines(draw_tmp, main_text[:vis_cnt], font_main, max_text_w)
@@ -1458,12 +1472,12 @@ def draw_subtitle_on_overlay(
         content_y2 = max(content_y2, sy + spatch.height - spy)
 
     # 繪製可選字幕底框（微霧膠囊 / 電影漸層底條）
-    if sub_backdrop and "無底框" not in sub_backdrop:
+    if bd_key != "none":
         bd_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         bd_draw = ImageDraw.Draw(bd_layer)
         a_pill = int(148 * fade_alpha)
         a_border = int(95 * fade_alpha)
-        if "膠囊" in sub_backdrop:
+        if bd_key == "frosted_pill":
             rx1 = max(16, content_x1 - 30)
             ry1 = max(12, content_y1 - 14)
             rx2 = min(W - 16, content_x2 + 30)
@@ -1475,7 +1489,7 @@ def draw_subtitle_on_overlay(
                 outline=(glow_rgb[0], glow_rgb[1], glow_rgb[2], a_border),
                 width=2,
             )
-        elif "電影" in sub_backdrop:
+        elif bd_key == "cinema_bar":
             ry1 = max(0, content_y1 - 18)
             ry2 = min(H, content_y2 + 18)
             bd_draw.rectangle([0, ry1, W, ry2], fill=(6, 8, 16, int(135 * fade_alpha)))
@@ -1494,7 +1508,7 @@ def draw_subtitle_on_overlay(
     bbox_y2 = content_y2 + 10
 
     # 3. 上下句滾動預告
-    if "預告" in subtitle_effect and active_idx >= 0 and active_idx + 1 < len(subtitles):
+    if eff_key == "rolling_preview" and active_idx >= 0 and active_idx + 1 < len(subtitles):
         next_main, _ = split_bilingual(subtitles[active_idx + 1][2])
         wrapped_next = wrap_text_lines(draw_tmp, next_main, font_preview, max_text_w)
         if wrapped_next:

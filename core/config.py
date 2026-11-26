@@ -217,6 +217,30 @@ def is_bg_motion_static(value: Any) -> bool:
     return label_to_key("bg_motion", value, BgMotionKey.BREATHE.value) == BgMotionKey.STATIC.value
 
 
+def normalize_bg_motion_key(value: Any) -> str:
+    return label_to_key("bg_motion", value, BgMotionKey.BREATHE.value)
+
+
+def normalize_wave_style_key(value: Any) -> str:
+    return label_to_key("wave_style", value, WaveStyleKey.SYMMETRIC_NEON.value)
+
+
+def normalize_subtitle_effect_key(value: Any) -> str:
+    return label_to_key("subtitle_effect", value, "soft_fade")
+
+
+def normalize_sub_backdrop_key(value: Any) -> str:
+    return label_to_key("sub_backdrop", value, "none")
+
+
+def normalize_aspect_key(value: Any) -> str:
+    return label_to_key("aspect_ratio", value, AspectKey.LANDSCAPE_16_9.value)
+
+
+def normalize_color_key(value: Any) -> str:
+    return label_to_key("wave_color", value, "pure_white")
+
+
 def is_high_quality_mode(value: Any) -> bool:
     """以標準英文 key 判斷是否為高畫質模式（相容英文 key 與中文標籤）。"""
     return label_to_key("quality_mode", value, QualityKey.HQ.value) == QualityKey.HQ.value

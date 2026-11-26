@@ -120,6 +120,45 @@ def choose_parallel_worker_count(duration: float, enable_parallel: bool = True) 
     return workers if workers >= 2 else 1
 
 
+def _terminate_process_tree(proc) -> None:
+    """
+    安全終止子處理序與其啟動的所有孫子程序（特別是 Windows 上 MoviePy 內部開啟的 ffmpeg.exe），
+    避免按取消後背景殘留 ffmpeg 鎖住暫存檔。
+    """
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    if pid and os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=0x08000000,
+            )
+            return
+        except Exception:
+            logger.warning("taskkill /T /F 終止程序樹失敗 (pid=%s)，改用 terminate()", pid, exc_info=True)
+    try:
+        if proc.is_alive():
+            proc.terminate()
+    except Exception:
+        pass
+
+
+def _drain_result_queue(result_q, results: Dict[int, Tuple[str, str]], chunk_done: Dict[int, int], chunk_totals: Dict[int, int]) -> None:
+    """持續清空 result_q，防止子程序剛好在檢查 is_alive 前後結束而漏收成功結果。"""
+    while True:
+        try:
+            status, c_idx, info = result_q.get_nowait()
+            results[c_idx] = (status, info)
+            if status == "ok":
+                chunk_done[c_idx] = chunk_totals.get(c_idx, chunk_done.get(c_idx, 1))
+        except Exception:
+            break
+
+
 def _check_nvenc_available() -> bool:
     global _NVENC_CACHE
     if _NVENC_CACHE is not None:
@@ -586,9 +625,10 @@ def render_mv_video(
                     if _is_cancelled():
                         mp_cancel.set()
                         for p in procs:
-                            p.join(timeout=1.5)
+                            p.join(timeout=2.0)
                             if p.is_alive():
-                                p.terminate()
+                                _terminate_process_tree(p)
+                                p.join(timeout=1.0)
                         raise InterruptedError("使用者已取消合成。")
 
                     while not prog_q.empty():
@@ -599,14 +639,7 @@ def render_mv_video(
                         except Exception:
                             break
 
-                    while not result_q.empty():
-                        try:
-                            status, c_idx, info = result_q.get_nowait()
-                            results[c_idx] = (status, info)
-                            if status == "ok":
-                                chunk_done[c_idx] = chunk_totals.get(c_idx, chunk_done.get(c_idx, 1))
-                        except Exception:
-                            break
+                    _drain_result_queue(result_q, results, chunk_done, chunk_totals)
 
                     done_sum = sum(chunk_done.values())
                     tot_sum = max(1, sum(chunk_totals.values()))
@@ -616,15 +649,20 @@ def render_mv_video(
                         f"⚡ {stage_label} {len(procs)} 核心平行合成中... {pct:.1f}% ({done_sum}/{tot_sum} 幀)",
                     )
 
-                    # 偵測異常崩潰的子處理序
-                    if all(not p.is_alive() for p in procs) and len(results) < len(procs):
+                    # 若所有子程序皆已結束，再給佇列短暫同步時間並完整 drain 一次，避免漏收最後一筆結果而白重跑！
+                    if all(not p.is_alive() for p in procs):
+                        time.sleep(0.05)
+                        _drain_result_queue(result_q, results, chunk_done, chunk_totals)
                         break
                     time.sleep(0.15)
             finally:
                 for p in procs:
                     p.join(timeout=2.0)
                     if p.is_alive():
-                        p.terminate()
+                        _terminate_process_tree(p)
+                        p.join(timeout=1.0)
+                # 全部子程序收尾後再補收一次殘留結果
+                _drain_result_queue(result_q, results, chunk_done, chunk_totals)
 
             failed = [(k, info) for k, (st, info) in results.items() if st != "ok"]
             if _is_cancelled():

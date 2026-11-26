@@ -8,6 +8,7 @@ Dreamer Studio Pro — PyQt6 現代影音剪輯工作室主程式
 - 底部全寬多軌剪輯時間軸（時間尺規 + 漸層音訊波形 + 逐句可點擊試聽歌詞色塊 + 9:16 綠框區間拉桿）
 """
 
+from datetime import datetime
 import json
 import multiprocessing
 import os
@@ -104,6 +105,7 @@ from ui_widgets import (
     DropLineEdit,
     InsertLyricDialog,
     LyricsCodeEditor,
+    SessionChoiceDialog,
     StudioTimelineWidget,
     ToggleSwitch,
     make_card,
@@ -115,10 +117,17 @@ from core.config import (
     format_offset_px,
     get_config_paths,
     is_bg_motion_static,
+    label_to_key,
     load_json_safe,
     match_font_size_label,
     migrate_config_for_ui,
+    normalize_aspect_key,
+    normalize_bg_motion_key,
+    normalize_color_key,
     normalize_config_for_save,
+    normalize_sub_backdrop_key,
+    normalize_subtitle_effect_key,
+    normalize_wave_style_key,
     parse_font_size_int,
     parse_fps_value,
     parse_offset_px,
@@ -167,7 +176,7 @@ class _WorkerSignals(QObject):
 
 
 class DreamerStudioWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, prompt_session: Optional[bool] = None):
         super().__init__()
         self.setWindowTitle("Dreamer Studio Pro — AI 音樂歌詞 MV 工作室")
         self.setWindowFlags(
@@ -270,6 +279,15 @@ class DreamerStudioWindow(QMainWindow):
         self.cancel_align_event = threading.Event()
         self._scrub_was_playing = False
         self._suppress_ui_events = False
+        self.session_rendered: bool = False
+        self.session_rendered_at: str = ""
+        self._last_preview_error_sig: Optional[str] = None
+        self._pending_startup_session: Optional[dict] = None
+        self._prompt_session_enabled: bool = (
+            bool(prompt_session)
+            if prompt_session is not None
+            else (os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen")
+        )
 
         # 25fps 播放定時器 & 預覽節流計時器
         self._play_timer = QTimer(self)
@@ -284,10 +302,12 @@ class DreamerStudioWindow(QMainWindow):
         self._build_ui()
         self._setup_shortcuts()
         self.load_last_config()
-        self.load_session_state()
+        self._prepare_startup_session()
         self._refresh_color_swatch()
         self._refresh_dual_short_ui()
         QTimer.singleShot(60, self.update_live_preview)
+        if self._pending_startup_session is not None:
+            QTimer.singleShot(90, self._prompt_startup_session_dialog)
 
     # ==================== 建構整體三區現代剪輯檯 UI ====================
     def _build_ui(self):
@@ -381,6 +401,14 @@ class DreamerStudioWindow(QMainWindow):
         lay.addWidget(audio_pill)
 
         lay.addStretch()
+
+        # 一鍵開啟全新工作區（保留風格、清空歌曲與歌詞）
+        btn_new_ws = QPushButton("✨ 新專案")
+        btn_new_ws.setProperty("variant", "ghost")
+        btn_new_ws.setToolTip("清空目前素材與歌詞，開啟全新工作區（保留你的視覺風格與排版設定）")
+        btn_new_ws.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_new_ws.clicked.connect(lambda: self.start_new_workspace(confirm=True, keep_style=True, persist=True))
+        lay.addWidget(btn_new_ws)
 
         # 風格設定存取
         btn_save_p = QPushButton("💾 儲存風格")
@@ -1642,6 +1670,8 @@ class DreamerStudioWindow(QMainWindow):
 
     # ==================== 歌詞編輯、高亮與紅字未匹配校對 ====================
     def _on_debounced_lyrics_change(self):
+        if not self._suppress_ui_events:
+            self.session_rendered = False
         self._sync_timeline()
         self._refresh_dual_short_ui(sync_tl=False)
         self.update_live_preview()
@@ -2051,6 +2081,7 @@ class DreamerStudioWindow(QMainWindow):
             on_pick(path)
 
     def _on_audio_selected(self, path: str):
+        self.session_rendered = False
         self.ent_audio.setText(path)
         if not self.ent_song_title.text().strip():
             self.ent_song_title.setText(os.path.splitext(os.path.basename(path))[0])
@@ -2688,6 +2719,234 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_cd_key = key
         return self.cached_cd_assets
 
+    def _compute_preview_spectrum(self, t: float, num_bars: int = 72):
+        """計算即時預覽的音訊頻譜與峰值（未載入音訊時回傳動態示範波形）。"""
+        if self.cached_audio_data is not None and len(self.cached_audio_data) > 2048:
+            f_idx = int(t * self.cached_sr)
+            chunk = self.cached_audio_data[f_idx : f_idx + 2048]
+            target_h = compute_log_spectrum(chunk, self.cached_sr, num_bars, scale=1.0)
+            if self.audio_player.is_playing:
+                return self.preview_peak_tracker.update(target_h, gravity=0.95)
+            return target_h, np.clip(target_h + 6.0, 0.0, 100.0)
+
+        xs = np.linspace(0.0, np.pi * 4.0, num_bars)
+        env_demo = np.sin(np.linspace(0.08, np.pi - 0.08, num_bars)) ** 0.7
+        wave_demo = (
+            38.0
+            + 28.0 * np.abs(np.sin(xs * 1.15 + t * 2.2))
+            + 22.0 * np.abs(np.cos(xs * 2.7 - t * 1.4))
+        ) * env_demo
+        cur_h = np.clip(wave_demo, 6.0, 96.0).astype(np.float32)
+        cur_p = np.clip(cur_h + 10.0, 0.0, 102.0).astype(np.float32)
+        return cur_h, cur_p
+
+    def _render_preview_background(
+        self,
+        is_short_prev: bool,
+        t: float,
+        PW: int,
+        PH: int,
+        r_scale: float,
+        blur_val: int,
+        bass_energy: float,
+        c_primary: Tuple[int, int, int],
+    ) -> Image.Image:
+        """取得即時預覽背景幀（影片自動略過圖片動態，靜態圖片套用英文 key 循環運鏡）。"""
+        active_vid_path = None
+        if is_short_prev:
+            sv = self.ent_short_visual.text().strip()
+            if sv and os.path.exists(sv) and sv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                active_vid_path = sv
+        if active_vid_path is None:
+            mv = self.ent_visual.text().strip()
+            if mv and os.path.exists(mv) and mv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                if not (is_short_prev and self.cached_short_bg_raw is not None):
+                    active_vid_path = mv
+
+        vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if active_vid_path else None
+        if vid_rgba is not None:
+            blur_scaled = max(0, int(round(blur_val * r_scale)))
+            return apply_background_treatment(vid_rgba, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
+
+        bg_source = None
+        bg_id = "default"
+        if is_short_prev and self.cached_short_bg_raw is not None:
+            bg_source = self.cached_short_bg_raw
+            bg_id = f"short_{id(self.cached_short_bg_raw)}"
+        elif self.cached_bg_raw is not None:
+            bg_source = self.cached_bg_raw
+            bg_id = f"main_{id(self.cached_bg_raw)}"
+
+        bg_motion_key = normalize_bg_motion_key(self.cb_bg_motion.currentText())
+        is_static_only = is_bg_motion_static(bg_motion_key)
+        treated_key = (PW, PH, bg_id, blur_val, is_static_only)
+        if self.cached_bg_treated_key != treated_key or self.cached_bg_treated_prev is None:
+            blur_scaled = max(0, int(round(blur_val * r_scale)))
+            if bg_source is not None:
+                raw_src = bg_source
+            else:
+                if self.cached_default_bg is None or self.cached_default_bg_size != (PW, PH):
+                    self.cached_default_bg = create_default_studio_backdrop(PW, PH)
+                    self.cached_default_bg_size = (PW, PH)
+                raw_src = self.cached_default_bg
+            if is_static_only:
+                base_fit = cover_resize(raw_src, PW, PH, resample=Image.BILINEAR)
+                self.cached_bg_treated_prev = apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None)
+            else:
+                self.cached_bg_treated_prev = prepare_animated_bg_base(raw_src, PW, PH, blur_radius=blur_scaled, overscan=1.14)
+            self.cached_bg_treated_key = treated_key
+
+        return render_animated_bg_frame(
+            overscan_bg=self.cached_bg_treated_prev,
+            W=PW,
+            H=PH,
+            t=t,
+            motion_style=bg_motion_key,
+            atmosphere_overlay=self.cached_atmo_overlay,
+            bass_energy=bass_energy,
+            accent_rgb=c_primary,
+        )
+
+    def _draw_preview_overlays(
+        self,
+        overlay: Image.Image,
+        W: int,
+        H: int,
+        PW: int,
+        PH: int,
+        r_scale: float,
+        t: float,
+        is_short_prev: bool,
+        color_key: str,
+        c_primary: Tuple[int, int, int],
+        c_glow: Tuple[int, int, int],
+        current_heights: np.ndarray,
+        current_peaks: np.ndarray,
+        offsets: Tuple[int, int, int, int, int, int, int],
+        flags: Tuple[bool, bool, bool],
+    ) -> None:
+        """在透明圖層繪製聲浪、旋轉 CD、進度條與即時字幕，並更新拖曳命中框。"""
+        off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_sub_x, off_sub_y, off_wave_y = offsets
+        use_cd, use_wave, use_pb = flags
+
+        cd_diam_full = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
+        cd_diam_s = max(48, int(round(cd_diam_full * r_scale)))
+        cd_x_f, cd_y_f, pb_x1_f, pb_y_f, pb_w_f, wave_cy_f, wave_bot_y_f = get_default_layout_positions(
+            W, H, off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_wave_y, cd_diameter=cd_diam_full
+        )
+        cd_x = int(round(cd_x_f * r_scale))
+        cd_y = int(round(cd_y_f * r_scale))
+        pb_x1 = int(round(pb_x1_f * r_scale))
+        pb_y = int(round(pb_y_f * r_scale))
+        pb_w = max(60, int(round(pb_w_f * r_scale)))
+        wave_cy = int(round(wave_cy_f * r_scale))
+        wave_bot_y = int(round(wave_bot_y_f * r_scale))
+
+        if use_wave:
+            w_key = normalize_wave_style_key(self.cb_wave_style.currentText())
+            draw_waveform_on_overlay(
+                overlay=overlay,
+                W=PW,
+                H=PH,
+                heights=current_heights,
+                wave_style=w_key,
+                color_label=color_key,
+                cd_center_x=cd_x + cd_diam_s // 2,
+                cd_center_y=cd_y + cd_diam_s // 2,
+                cd_diameter=cd_diam_s,
+                enable_cd=use_cd,
+                wave_cy=wave_cy,
+                wave_bot_y=wave_bot_y,
+                peaks=current_peaks,
+            )
+            if w_key == "circular_cd":
+                self.last_wave_bbox = None
+            elif w_key == "bottom_spectrum":
+                self.last_wave_bbox = (int(W * 0.05), max(0, wave_bot_y_f - 150), int(W * 0.95), min(H, wave_bot_y_f + 26))
+            else:
+                self.last_wave_bbox = (int(W * 0.05), max(0, wave_cy_f - 90), int(W * 0.95), min(H, wave_cy_f + 90))
+        else:
+            self.last_wave_bbox = None
+
+        if use_cd:
+            cd_assets = self._get_preview_cd_assets(cd_diam_s, c_primary)
+            s_title = self.ent_song_title.text().strip() or "Dreamer Studio"
+            f_title = self._get_cached_font(self.ent_font.text().strip(), max(11, int(round(26 * r_scale))))
+            cd_bbox_s = draw_cd_on_overlay(
+                overlay=overlay,
+                cd_x=cd_x,
+                cd_y=cd_y,
+                disc_diameter=cd_diam_s,
+                t=t,
+                disc_assets=cd_assets,
+                song_title=s_title,
+                font_title=f_title,
+                accent_rgb=c_primary,
+            )
+            self.last_cd_bbox = tuple(int(round(v / r_scale)) for v in cd_bbox_s)
+        else:
+            self.last_cd_bbox = None
+
+        if use_pb:
+            font_time = self._get_cached_font("arialbd.ttf", max(11, int(round(30 * r_scale))))
+            if is_short_prev:
+                s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+                pb_t_show = max(0.0, t - s_rng)
+                pb_dur_show = max(1.0, e_rng - s_rng)
+            else:
+                pb_t_show = t if self.audio_duration > 0 else 74.0
+                pb_dur_show = self.audio_duration if self.audio_duration > 0 else 210.0
+            pb_bbox_s = draw_progress_bar_on_overlay(
+                overlay=overlay,
+                pb_x1=pb_x1,
+                pb_y=pb_y,
+                pb_w=pb_w,
+                t=pb_t_show,
+                duration=pb_dur_show,
+                color_label=color_key,
+                font_time=font_time,
+            )
+            self.last_pb_bbox = tuple(int(round(v / r_scale)) for v in pb_bbox_s)
+        else:
+            self.last_pb_bbox = None
+
+        subtitles, word_map = self._get_cached_subtitles()
+        f_sz_txt = self.cb_short_fsize.currentText() if is_short_prev else self.cb_font_size.currentText()
+        f_size_full = parse_font_size_int(f_sz_txt, 50)
+        f_size_s = max(13, int(round(f_size_full * r_scale)))
+        font_main = self._get_cached_font(self.ent_font.text().strip(), f_size_s)
+        font_sub = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.62))))
+        font_prev = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.72))))
+        bd_key = normalize_sub_backdrop_key(
+            self.cb_short_backdrop.currentText() if is_short_prev else self.cb_sub_backdrop.currentText()
+        )
+        eff_key = normalize_subtitle_effect_key(self.cb_sub_effect.currentText())
+
+        # 播放中、或已有字幕且時間已離開 0 秒起點時，100% 依真實時間軸顯示（零幽靈字幕！）
+        show_sub_fallback = (not self.audio_player.is_playing) and (not subtitles or t < 0.05)
+
+        sub_bbox_s = draw_subtitle_on_overlay(
+            overlay=overlay,
+            W=PW,
+            H=PH,
+            t=t,
+            subtitles=subtitles,
+            word_timing_map=word_map,
+            font_main=font_main,
+            font_sub=font_sub,
+            font_preview=font_prev,
+            subtitle_effect=eff_key,
+            enable_glow=self.sw_glow.isChecked(),
+            accent_rgb=c_primary,
+            sub_offset_x=int(round(off_sub_x * r_scale)),
+            sub_offset_y=int(round(off_sub_y * r_scale)),
+            cache=self.preview_sub_cache,
+            is_live_preview=show_sub_fallback,
+            sub_backdrop=bd_key,
+            glow_rgb_override=c_glow,
+        )
+        self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
+
     def update_live_preview(self):
         try:
             (
@@ -2704,14 +2963,11 @@ class DreamerStudioWindow(QMainWindow):
                 use_pb,
             ) = self._get_active_aspect_and_offsets()
             is_short_prev = self.preview_mode == "short"
-            W, H = get_canvas_size(aspect_str)
+            W, H = get_canvas_size(normalize_aspect_key(aspect_str))
 
-            # 根據實際監看視窗大小決定高畫質預覽渲染解析度（兼顧 25fps 流暢與銳利）
             box_w = max(460, self.canvas.width() - 20)
             box_h = max(270, self.canvas.height() - 20)
-            disp_scale = min(box_w / W, box_h / H)
-            r_scale = max(disp_scale, 0.36)
-            r_scale = min(r_scale, 0.55)
+            r_scale = min(0.55, max(min(box_w / W, box_h / H), 0.36))
             PW = max(160, int(round(W * r_scale)))
             PH = max(160, int(round(H * r_scale)))
 
@@ -2720,214 +2976,46 @@ class DreamerStudioWindow(QMainWindow):
             blur_val = self.sl_blur.value()
             vig_on = self.sw_vignette.isChecked()
             scrim_on = self.sw_scrim.isChecked()
-            color_label = self.cb_color.currentText()
-            c_primary, _, c_glow = get_theme_colors(color_label)
+            color_key = normalize_color_key(self.cb_color.currentText())
+            c_primary, _, c_glow = get_theme_colors(color_key)
 
             atmo_key = (PW, PH, dim_val, vig_on, scrim_on)
             if self.cached_atmo_key != atmo_key or self.cached_atmo_overlay is None:
                 self.cached_atmo_overlay = build_atmosphere_overlay(PW, PH, bg_dim_pct=dim_val, enable_vignette=vig_on, enable_scrim=scrim_on)
                 self.cached_atmo_key = atmo_key
 
-            # 先計算即時音訊頻譜（讓「節拍低音律動」背景也能同步跟著鼓點呼吸！）
-            num_bars = 72
-            if self.cached_audio_data is not None and len(self.cached_audio_data) > 2048:
-                f_idx = int(t * self.cached_sr)
-                chunk = self.cached_audio_data[f_idx : f_idx + 2048]
-                target_h = compute_log_spectrum(chunk, self.cached_sr, num_bars, scale=1.0)
-                if self.audio_player.is_playing:
-                    current_heights, current_peaks = self.preview_peak_tracker.update(target_h, gravity=0.95)
-                else:
-                    current_heights = target_h
-                    current_peaks = np.clip(target_h + 6.0, 0.0, 100.0)
-            else:
-                xs = np.linspace(0.0, np.pi * 4.0, num_bars)
-                env_demo = np.sin(np.linspace(0.08, np.pi - 0.08, num_bars)) ** 0.7
-                wave_demo = (
-                    38.0
-                    + 28.0 * np.abs(np.sin(xs * 1.15 + t * 2.2))
-                    + 22.0 * np.abs(np.cos(xs * 2.7 - t * 1.4))
-                ) * env_demo
-                current_heights = np.clip(wave_demo, 6.0, 96.0).astype(np.float32)
-                current_peaks = np.clip(current_heights + 10.0, 0.0, 102.0).astype(np.float32)
-            bass_energy = float(np.mean(current_heights[: max(3, num_bars // 8)]))
+            current_heights, current_peaks = self._compute_preview_spectrum(t, num_bars=72)
+            bass_energy = float(np.mean(current_heights[:9]))
 
-            # 取得背景來源（支援 .mp4 動態背景 與 靜態圖無縫循環呼吸／節拍／慢搖／星塵！）
-            active_vid_path = None
-            if is_short_prev:
-                sv = self.ent_short_visual.text().strip()
-                if sv and os.path.exists(sv) and sv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
-                    active_vid_path = sv
-            if active_vid_path is None:
-                mv = self.ent_visual.text().strip()
-                if mv and os.path.exists(mv) and mv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
-                    if not (is_short_prev and self.cached_short_bg_raw is not None):
-                        active_vid_path = mv
-
-            vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if active_vid_path else None
-            if vid_rgba is not None:
-                blur_scaled = max(0, int(round(blur_val * r_scale)))
-                img = apply_background_treatment(vid_rgba, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
-            else:
-                bg_source = None
-                bg_id = "default"
-                if is_short_prev and self.cached_short_bg_raw is not None:
-                    bg_source = self.cached_short_bg_raw
-                    bg_id = f"short_{id(self.cached_short_bg_raw)}"
-                elif self.cached_bg_raw is not None:
-                    bg_source = self.cached_bg_raw
-                    bg_id = f"main_{id(self.cached_bg_raw)}"
-
-                bg_motion = self.cb_bg_motion.currentText()
-                is_static_only = "靜止" in bg_motion
-                treated_key = (PW, PH, bg_id, blur_val, is_static_only)
-                if self.cached_bg_treated_key != treated_key or self.cached_bg_treated_prev is None:
-                    blur_scaled = max(0, int(round(blur_val * r_scale)))
-                    if bg_source is not None:
-                        raw_src = bg_source
-                    else:
-                        if self.cached_default_bg is None or self.cached_default_bg_size != (PW, PH):
-                            self.cached_default_bg = create_default_studio_backdrop(PW, PH)
-                            self.cached_default_bg_size = (PW, PH)
-                        raw_src = self.cached_default_bg
-                    if is_static_only:
-                        base_fit = cover_resize(raw_src, PW, PH, resample=Image.BILINEAR)
-                        self.cached_bg_treated_prev = apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None)
-                    else:
-                        self.cached_bg_treated_prev = prepare_animated_bg_base(raw_src, PW, PH, blur_radius=blur_scaled, overscan=1.14)
-                    self.cached_bg_treated_key = treated_key
-
-                img = render_animated_bg_frame(
-                    overscan_bg=self.cached_bg_treated_prev,
-                    W=PW,
-                    H=PH,
-                    t=t,
-                    motion_style=bg_motion,
-                    atmosphere_overlay=self.cached_atmo_overlay,
-                    bass_energy=bass_energy,
-                    accent_rgb=c_primary,
-                )
-
+            img = self._render_preview_background(is_short_prev, t, PW, PH, r_scale, blur_val, bass_energy, c_primary)
             overlay = Image.new("RGBA", (PW, PH), (0, 0, 0, 0))
-
-            cd_diam_full = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
-            cd_diam_s = max(48, int(round(cd_diam_full * r_scale)))
-            cd_x_f, cd_y_f, pb_x1_f, pb_y_f, pb_w_f, wave_cy_f, wave_bot_y_f = get_default_layout_positions(
-                W, H, off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_wave_y, cd_diameter=cd_diam_full
-            )
-            cd_x = int(round(cd_x_f * r_scale))
-            cd_y = int(round(cd_y_f * r_scale))
-            pb_x1 = int(round(pb_x1_f * r_scale))
-            pb_y = int(round(pb_y_f * r_scale))
-            pb_w = max(60, int(round(pb_w_f * r_scale)))
-            wave_cy = int(round(wave_cy_f * r_scale))
-            wave_bot_y = int(round(wave_bot_y_f * r_scale))
-
-            if use_wave:
-                w_style = self.cb_wave_style.currentText()
-                draw_waveform_on_overlay(
-                    overlay=overlay,
-                    W=PW,
-                    H=PH,
-                    heights=current_heights,
-                    wave_style=w_style,
-                    color_label=color_label,
-                    cd_center_x=cd_x + cd_diam_s // 2,
-                    cd_center_y=cd_y + cd_diam_s // 2,
-                    cd_diameter=cd_diam_s,
-                    enable_cd=use_cd,
-                    wave_cy=wave_cy,
-                    wave_bot_y=wave_bot_y,
-                    peaks=current_peaks,
-                )
-                if w_style == "圍繞 CD 環形聲浪":
-                    self.last_wave_bbox = None
-                elif w_style == "底部頻譜柱形圖":
-                    self.last_wave_bbox = (int(W * 0.05), max(0, wave_bot_y_f - 150), int(W * 0.95), min(H, wave_bot_y_f + 26))
-                else:
-                    self.last_wave_bbox = (int(W * 0.05), max(0, wave_cy_f - 90), int(W * 0.95), min(H, wave_cy_f + 90))
-            else:
-                self.last_wave_bbox = None
-
-            if use_cd:
-                cd_assets = self._get_preview_cd_assets(cd_diam_s, c_primary)
-                s_title = self.ent_song_title.text().strip() or "Dreamer Studio"
-                f_title = self._get_cached_font(self.ent_font.text().strip(), max(11, int(round(26 * r_scale))))
-                cd_bbox_s = draw_cd_on_overlay(
-                    overlay=overlay,
-                    cd_x=cd_x,
-                    cd_y=cd_y,
-                    disc_diameter=cd_diam_s,
-                    t=t,
-                    disc_assets=cd_assets,
-                    song_title=s_title,
-                    font_title=f_title,
-                    accent_rgb=c_primary,
-                )
-                self.last_cd_bbox = tuple(int(round(v / r_scale)) for v in cd_bbox_s)
-            else:
-                self.last_cd_bbox = None
-
-            if use_pb:
-                font_time = self._get_cached_font("arialbd.ttf", max(11, int(round(30 * r_scale))))
-                if is_short_prev:
-                    s_rng, e_rng = self._get_short_time_range(self.audio_duration)
-                    pb_t_show = max(0.0, t - s_rng)
-                    pb_dur_show = max(1.0, e_rng - s_rng)
-                else:
-                    pb_t_show = t if self.audio_duration > 0 else 74.0
-                    pb_dur_show = self.audio_duration if self.audio_duration > 0 else 210.0
-                pb_bbox_s = draw_progress_bar_on_overlay(
-                    overlay=overlay,
-                    pb_x1=pb_x1,
-                    pb_y=pb_y,
-                    pb_w=pb_w,
-                    t=pb_t_show,
-                    duration=pb_dur_show,
-                    color_label=color_label,
-                    font_time=font_time,
-                )
-                self.last_pb_bbox = tuple(int(round(v / r_scale)) for v in pb_bbox_s)
-            else:
-                self.last_pb_bbox = None
-
-            subtitles, word_map = self._get_cached_subtitles()
-            f_sz_txt = self.cb_short_fsize.currentText() if is_short_prev else self.cb_font_size.currentText()
-            f_size_full = int(f_sz_txt.split()[0])
-            f_size_s = max(13, int(round(f_size_full * r_scale)))
-            font_main = self._get_cached_font(self.ent_font.text().strip(), f_size_s)
-            font_sub = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.62))))
-            font_prev = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.72))))
-            use_backdrop = self.cb_short_backdrop.currentText() if is_short_prev else self.cb_sub_backdrop.currentText()
-
-            # 播放中、或已有字幕且時間已離開 0 秒起點時，100% 依真實時間軸顯示（零幽靈字幕！）
-            show_sub_fallback = (not self.audio_player.is_playing) and (not subtitles or t < 0.05)
-
-            sub_bbox_s = draw_subtitle_on_overlay(
+            self._draw_preview_overlays(
                 overlay=overlay,
-                W=PW,
-                H=PH,
+                W=W,
+                H=H,
+                PW=PW,
+                PH=PH,
+                r_scale=r_scale,
                 t=t,
-                subtitles=subtitles,
-                word_timing_map=word_map,
-                font_main=font_main,
-                font_sub=font_sub,
-                font_preview=font_prev,
-                subtitle_effect=self.cb_sub_effect.currentText(),
-                enable_glow=self.sw_glow.isChecked(),
-                accent_rgb=c_primary,
-                sub_offset_x=int(round(off_sub_x * r_scale)),
-                sub_offset_y=int(round(off_sub_y * r_scale)),
-                cache=self.preview_sub_cache,
-                is_live_preview=show_sub_fallback,
-                sub_backdrop=use_backdrop,
-                glow_rgb_override=c_glow,
+                is_short_prev=is_short_prev,
+                color_key=color_key,
+                c_primary=c_primary,
+                c_glow=c_glow,
+                current_heights=current_heights,
+                current_peaks=current_peaks,
+                offsets=(off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_sub_x, off_sub_y, off_wave_y),
+                flags=(use_cd, use_wave, use_pb),
             )
-            self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
 
             composed = Image.alpha_composite(img, overlay).convert("RGB")
             self.canvas.set_frame_pil(composed, (W, H), is_short_mode=is_short_prev)
-        except Exception:
-            pass
+            self._last_preview_error_sig = None
+        except Exception as exc:
+            # 同一種錯誤在 25fps 預覽下只記錄一次完整 traceback，防止洗爆 dreamer.log
+            sig = f"{type(exc).__name__}:{exc}"
+            if self._last_preview_error_sig != sig:
+                self._last_preview_error_sig = sig
+                logger.exception("即時預覽畫面渲染失敗（相同錯誤僅記錄一次）")
 
     # ==================== 字幕解析 & 匯出 ====================
     def parse_lyrics_text(self, text: str) -> List[Tuple[float, float, str]]:
@@ -2982,7 +3070,7 @@ class DreamerStudioWindow(QMainWindow):
                 font_size=int(self.cb_font_size.currentText().split()[0]),
                 accent_rgb=c_glow,
                 enable_glow=self.sw_glow.isChecked(),
-                subtitle_effect=self.cb_sub_effect.currentText(),
+                subtitle_effect=normalize_subtitle_effect_key(self.cb_sub_effect.currentText()),
                 sub_offset_x=self.sub_offset_x_val,
                 sub_offset_y=self.sub_offset_y_val,
             )
@@ -3138,15 +3226,15 @@ class DreamerStudioWindow(QMainWindow):
         }
 
     def _collect_render_style_cfg(self) -> dict:
-        fps = int(self.cb_fps.currentText().replace("fps", "").split()[0])
+        fps = parse_fps_value(self.cb_fps.currentText(), 30)
         return {
-            "aspect_ratio": self.cb_aspect.currentText(),
-            "wave_style": self.cb_wave_style.currentText(),
-            "wave_color": self.cb_color.currentText(),
-            "font_size": int(self.cb_font_size.currentText().split()[0]),
+            "aspect_ratio": normalize_aspect_key(self.cb_aspect.currentText()),
+            "wave_style": normalize_wave_style_key(self.cb_wave_style.currentText()),
+            "wave_color": normalize_color_key(self.cb_color.currentText()),
+            "font_size": parse_font_size_int(self.cb_font_size.currentText(), 50),
             "custom_font": self.ent_font.text().strip(),
-            "subtitle_effect": self.cb_sub_effect.currentText(),
-            "sub_backdrop": self.cb_sub_backdrop.currentText(),
+            "subtitle_effect": normalize_subtitle_effect_key(self.cb_sub_effect.currentText()),
+            "sub_backdrop": normalize_sub_backdrop_key(self.cb_sub_backdrop.currentText()),
             "enable_glow": self.sw_glow.isChecked(),
             "enable_gpu": self.sw_gpu.isChecked(),
             "enable_cd": self.sw_cd.isChecked(),
@@ -3155,7 +3243,7 @@ class DreamerStudioWindow(QMainWindow):
             "enable_pb": self.sw_pb.isChecked(),
             "bg_dim": self.sl_dim.value(),
             "bg_blur": self.sl_blur.value(),
-            "bg_motion": self.cb_bg_motion.currentText(),
+            "bg_motion": normalize_bg_motion_key(self.cb_bg_motion.currentText()),
             "enable_vignette": self.sw_vignette.isChecked(),
             "enable_scrim": self.sw_scrim.isChecked(),
             "cd_offset_x": self.cd_offset_x_val,
@@ -3166,15 +3254,15 @@ class DreamerStudioWindow(QMainWindow):
             "sub_offset_x": self.sub_offset_x_val,
             "sub_offset_y": self.sub_offset_y_val,
             "fps": fps,
-            "quality_mode": self.cb_quality.currentText(),
+            "quality_mode": label_to_key("quality_mode", self.cb_quality.currentText(), "hq"),
             "aligned_lines_cache": list(self.aligned_lines_cache),
         }
 
     def _build_short_style_cfg(self, base_cfg: dict, spec: dict) -> dict:
         sc = dict(base_cfg)
-        sc["aspect_ratio"] = "9:16 直式 (1080x1920)"
+        sc["aspect_ratio"] = "9:16"
         sc["font_size"] = spec["font_size"]
-        sc["sub_backdrop"] = spec["sub_backdrop"]
+        sc["sub_backdrop"] = normalize_sub_backdrop_key(spec["sub_backdrop"])
         sc["enable_cd"] = spec["enable_cd"]
         sc["enable_wave"] = spec["enable_wave"]
         sc["enable_pb"] = spec["enable_pb"]
@@ -3238,7 +3326,7 @@ class DreamerStudioWindow(QMainWindow):
                 font_size=spec["font_size"],
                 accent_rgb=c_glow,
                 enable_glow=self.sw_glow.isChecked(),
-                subtitle_effect=self.cb_sub_effect.currentText(),
+                subtitle_effect=normalize_subtitle_effect_key(self.cb_sub_effect.currentText()),
                 sub_offset_x=spec["sub_offset_x"],
                 sub_offset_y=spec["sub_offset_y"],
             )
@@ -3259,7 +3347,20 @@ class DreamerStudioWindow(QMainWindow):
 
         threading.Thread(
             target=self._run_fast_burn,
-            args=(a_path, v_path, output_path, ass_content, W, H, fps, self.cb_quality.currentText(), self.sw_gpu.isChecked(), self.sl_dim.value(), self.cb_bg_motion.currentText(), short_fast_job),
+            args=(
+                a_path,
+                v_path,
+                output_path,
+                ass_content,
+                W,
+                H,
+                fps,
+                label_to_key("quality_mode", self.cb_quality.currentText(), "hq"),
+                self.sw_gpu.isChecked(),
+                self.sl_dim.value(),
+                normalize_bg_motion_key(self.cb_bg_motion.currentText()),
+                short_fast_job,
+            ),
             daemon=True,
         ).start()
 
@@ -3456,6 +3557,9 @@ class DreamerStudioWindow(QMainWindow):
 
     def _on_render_done(self, title: str, outputs: list):
         self.progress_bar.setValue(1000)
+        self.session_rendered = True
+        self.session_rendered_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.save_session_state()
         self._set_status(f"✨ {title}（共 {len(outputs)} 支影片）！", "#34D399")
         summary = "\n".join(outputs)
         QMessageBox.information(self, title, f"✨ {title}！\n已儲存至：\n{summary}")
@@ -3657,16 +3761,37 @@ class DreamerStudioWindow(QMainWindow):
         finally:
             self._suppress_ui_events = False
 
-        self.cd_offset_x_val = self._parse_offset(self.cb_cd_x.currentText())
-        self.cd_offset_y_val = self._parse_offset(self.cb_cd_y.currentText())
-        self.sub_offset_x_val = self._parse_offset(self.cb_sub_x.currentText())
-        self.sub_offset_y_val = self._parse_offset(self.cb_sub_y.currentText())
-        self.pb_offset_x_val = self._parse_offset(self.cb_pb_x.currentText())
-        self.pb_offset_y_val = self._parse_offset(self.cb_pb_y.currentText())
-        self.wave_offset_y_val = self._parse_offset(self.cb_wave_y.currentText())
+        W_main, H_main = get_canvas_size(normalize_aspect_key(self.cb_aspect.currentText()))
+        cd_diam = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
+
+        self.cd_offset_x_val, self.cd_offset_y_val = clamp_element_offset(
+            "cd", W_main, H_main, self._parse_offset(self.cb_cd_x.currentText()), self._parse_offset(self.cb_cd_y.currentText()), cd_diam
+        )
+        self.sub_offset_x_val, self.sub_offset_y_val = clamp_element_offset(
+            "sub", W_main, H_main, self._parse_offset(self.cb_sub_x.currentText()), self._parse_offset(self.cb_sub_y.currentText()), cd_diam
+        )
+        self.pb_offset_x_val, self.pb_offset_y_val = clamp_element_offset(
+            "pb", W_main, H_main, self._parse_offset(self.cb_pb_x.currentText()), self._parse_offset(self.cb_pb_y.currentText()), cd_diam
+        )
+        _, raw_wy = clamp_element_offset("wave", W_main, H_main, 0, self._parse_offset(self.cb_wave_y.currentText()), cd_diam)
+        self.wave_offset_y_val = max(-450, min(450, raw_wy))
+        self._sync_offset_combos()
+
+        self.short_cd_offset_x_val, self.short_cd_offset_y_val = clamp_element_offset(
+            "cd", 1080, 1920, self.short_cd_offset_x_val, self.short_cd_offset_y_val, cd_diam
+        )
+        self.short_sub_offset_x_val, self.short_sub_offset_y_val = clamp_element_offset(
+            "sub", 1080, 1920, self.short_sub_offset_x_val, self.short_sub_offset_y_val, cd_diam
+        )
+        self.short_pb_offset_x_val, self.short_pb_offset_y_val = clamp_element_offset(
+            "pb", 1080, 1920, self.short_pb_offset_x_val, self.short_pb_offset_y_val, cd_diam
+        )
+        _, raw_swy = clamp_element_offset("wave", 1080, 1920, 0, self.short_wave_offset_y_val, cd_diam)
+        self.short_wave_offset_y_val = max(-650, min(550, raw_swy))
+
         self.lbl_dim_val.setText(f"{self.sl_dim.value()}%")
         self.lbl_blur_val.setText(f"{self.sl_blur.value()} px")
-        swy = max(-650, min(550, int(self.short_wave_offset_y_val)))
+        swy = self.short_wave_offset_y_val
         self.sl_short_wave_y.setValue(swy)
         self.lbl_short_wave_y.setText(f"{swy:+d} px" if swy != 0 else "0 px")
         self._update_res_pill()
@@ -3683,6 +3808,129 @@ class DreamerStudioWindow(QMainWindow):
             except Exception:
                 logger.exception("套用設定檔失敗：%s", CONFIG_FILE)
 
+    def _has_meaningful_session(self, data: Optional[dict]) -> bool:
+        if not isinstance(data, dict):
+            return False
+        return bool(
+            str(data.get("audio_path") or "").strip()
+            or str(data.get("lyrics_text") or "").strip()
+            or str(data.get("song_title") or "").strip()
+        )
+
+    def _prepare_startup_session(self):
+        """啟動時檢查上次工作區：若有內容且在互動模式下，改由啟動對話框詢問是否開全新工作區。"""
+        data = load_json_safe(SESSION_FILE)
+        if not self._has_meaningful_session(data):
+            return
+        if self._prompt_session_enabled:
+            self._pending_startup_session = data
+        else:
+            self.load_session_state(preloaded=data)
+
+    def _prompt_startup_session_dialog(self):
+        data = self._pending_startup_session
+        self._pending_startup_session = None
+        if not data:
+            return
+        audio_path = str(data.get("audio_path") or "").strip()
+        audio_name = os.path.basename(audio_path) if audio_path else ""
+        song_title = str(data.get("song_title") or "").strip()
+        raw_lrc = str(data.get("lyrics_text") or "").strip()
+        lyric_count = len([ln for ln in raw_lrc.splitlines() if ln.strip()]) if raw_lrc else 0
+        last_rendered = bool(data.get("last_rendered", False))
+        last_rendered_at = str(data.get("last_rendered_at") or "").strip()
+
+        dlg = SessionChoiceDialog(
+            song_title=song_title,
+            lyric_count=lyric_count,
+            audio_name=audio_name,
+            last_rendered=last_rendered,
+            last_rendered_at=last_rendered_at,
+            parent=self,
+        )
+        res = dlg.exec()
+        if res == dlg.DialogCode.Accepted and dlg.result_action == "new":
+            self.start_new_workspace(confirm=False, keep_style=dlg.keep_style, persist=True)
+        else:
+            self.load_session_state(preloaded=data)
+
+    def start_new_workspace(self, confirm: bool = True, keep_style: bool = True, persist: bool = True):
+        """清空目前歌曲素材、歌詞、對齊快取與時間軸，開啟乾淨的全新工作區。"""
+        if self.is_aligning or self.is_rendering:
+            QMessageBox.warning(self, "任務進行中", "請先等待或取消目前的對齊／渲染任務，再開啟新工作區。")
+            return
+
+        has_unsaved = bool(
+            (self.ent_audio.text().strip() or self.txt_lyrics.toPlainText().strip())
+            and not self.session_rendered
+        )
+        if confirm and has_unsaved:
+            reply = QMessageBox.question(
+                self,
+                "開啟全新工作區",
+                "目前工作區尚未輸出影片，確定要清空素材與歌詞並開啟全新工作區嗎？\n（你的字體、色系與排版風格設定都會保留）",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self.stop_preview_playback()
+        self._close_preview_video()
+
+        self._suppress_ui_events = True
+        try:
+            self.ent_audio.clear()
+            self.ent_visual.clear()
+            self.ent_short_visual.clear()
+            self.ent_cd_cover.clear()
+            self.ent_song_title.clear()
+            self.txt_lyrics.clear()
+            self.ent_short_start.setText("00:00.0")
+            self.ent_short_end.setText("00:30.0")
+        finally:
+            self._suppress_ui_events = False
+
+        self.audio_duration = 0.0
+        self.preview_time = 0.0
+        self.cached_audio_data = None
+        self.cached_wave_envelope = None
+        self.cached_bg_raw = None
+        self.cached_bg_size = None
+        self.cached_short_bg_raw = None
+        self.cached_short_bg_size = None
+        self.cached_bg_treated_key = None
+        self.cached_bg_treated_prev = None
+        self.cached_cd_key = None
+        self.cached_cd_assets = None
+
+        self.aligned_lines_cache = []
+        self._cached_subs_text = None
+        self._cached_subs_cache_id = None
+        self._cached_subs = []
+        self._cached_subs_with_ln = []
+        self._cached_word_map = {}
+        self.unmatched_lines = set()
+        self.last_highlighted_line = None
+        self.session_rendered = False
+        self.session_rendered_at = ""
+        self._apply_unmatched_marks([])
+        self.audio_player.set_audio_data("", None, self.cached_sr, 0.0)
+
+        if not keep_style:
+            self.apply_builtin_preset(next(iter(BUILT_IN_PRESETS.keys())))
+            self.reset_all_positions()
+            self.reset_short_positions()
+
+        self.set_preview_mode("main")
+        self._update_timecode(0.0)
+        self._sync_timeline()
+        self._refresh_dual_short_ui()
+        self.update_live_preview()
+        if persist:
+            self.save_session_state()
+        self._set_status("✨ 已開啟全新工作區（視覺風格設定已保留）" if keep_style else "✨ 已開啟全新工作區（已重設預設風格）", "#34D399")
+
     def save_session_state(self):
         payload = {
             "audio_path": self.ent_audio.text().strip(),
@@ -3692,34 +3940,44 @@ class DreamerStudioWindow(QMainWindow):
             "lyrics_text": self.txt_lyrics.toPlainText().strip(),
             "aligned_lines_cache": self.aligned_lines_cache,
             "unmatched_lines": sorted(self.unmatched_lines),
+            "last_rendered": bool(self.session_rendered),
+            "last_rendered_at": self.session_rendered_at,
         }
         save_json_atomic(SESSION_FILE, payload, compact=True)
 
-    def load_session_state(self):
-        data = load_json_safe(SESSION_FILE)
+    def load_session_state(self, preloaded: Optional[dict] = None):
+        data = preloaded if preloaded is not None else load_json_safe(SESSION_FILE)
         if not data:
             return
         try:
-            if data.get("song_title"):
-                self.ent_song_title.setText(data["song_title"])
-            if data.get("cd_cover_path") and os.path.exists(data["cd_cover_path"]):
-                self.ent_cd_cover.setText(data["cd_cover_path"])
-            if data.get("visual_path") and os.path.exists(data["visual_path"]):
-                self.ent_visual.setText(data["visual_path"])
-                self.load_visual_cache(data["visual_path"])
-            if data.get("audio_path") and os.path.exists(data["audio_path"]):
-                self.ent_audio.setText(data["audio_path"])
-                self.load_audio_cache(data["audio_path"])
-            if data.get("aligned_lines_cache"):
-                self.aligned_lines_cache = data["aligned_lines_cache"]
-            if data.get("lyrics_text"):
-                self.txt_lyrics.setPlainText(data["lyrics_text"])
-                if data.get("unmatched_lines"):
-                    self._apply_unmatched_marks(data["unmatched_lines"])
-            sv = self.ent_short_visual.text().strip()
-            if sv and os.path.exists(sv):
-                self.load_short_visual_cache(sv)
+            self._suppress_ui_events = True
+            try:
+                self.session_rendered = bool(data.get("last_rendered", False))
+                self.session_rendered_at = str(data.get("last_rendered_at") or "").strip()
+                if data.get("song_title"):
+                    self.ent_song_title.setText(data["song_title"])
+                if data.get("cd_cover_path") and os.path.exists(data["cd_cover_path"]):
+                    self.ent_cd_cover.setText(data["cd_cover_path"])
+                if data.get("visual_path") and os.path.exists(data["visual_path"]):
+                    self.ent_visual.setText(data["visual_path"])
+                    self.load_visual_cache(data["visual_path"])
+                if data.get("audio_path") and os.path.exists(data["audio_path"]):
+                    self.ent_audio.setText(data["audio_path"])
+                    self.load_audio_cache(data["audio_path"])
+                if data.get("aligned_lines_cache"):
+                    self.aligned_lines_cache = data["aligned_lines_cache"]
+                if data.get("lyrics_text"):
+                    self.txt_lyrics.setPlainText(data["lyrics_text"])
+                    if data.get("unmatched_lines"):
+                        self._apply_unmatched_marks(data["unmatched_lines"])
+                sv = self.ent_short_visual.text().strip()
+                if sv and os.path.exists(sv):
+                    self.load_short_visual_cache(sv)
+            finally:
+                self._suppress_ui_events = False
             self._sync_timeline()
+            self._refresh_dual_short_ui()
+            self.update_live_preview()
         except Exception:
             logger.exception("載入工作進度檔失敗：%s", SESSION_FILE)
 

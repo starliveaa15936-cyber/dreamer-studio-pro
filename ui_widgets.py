@@ -1948,3 +1948,134 @@ class InsertLyricDialog(QDialog):
         self.result_time_str = self.ent_time.text().strip()
         self.result_line_no = int(ln_no)
         self.accept()
+
+
+class SessionChoiceDialog(QDialog):
+    """
+    啟動時工作區選擇對話框：
+    - 上次專案「已完成輸出」時，預設高亮推薦「✨ 開啟全新工作區」
+    - 上次專案「尚未輸出（編輯中）」時，預設高亮推薦「📂 繼續上次編輯」
+    - 預設勾選保留個人視覺風格與排版設定（只清空歌曲素材與歌詞）
+    """
+
+    def __init__(
+        self,
+        song_title: str,
+        lyric_count: int,
+        audio_name: str,
+        last_rendered: bool,
+        last_rendered_at: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("工作區啟動選項 — Dreamer Studio Pro")
+        self.setModal(True)
+        self.setMinimumWidth(470)
+        self.result_action: str = "new" if last_rendered else "resume"
+        self.keep_style: bool = True
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QLabel("✦ 歡迎回到 Dreamer Studio Pro")
+        hdr.setStyleSheet("color: #F8FAFC; font-size: 16px; font-weight: 700;")
+        lay.addWidget(hdr)
+
+        # 上次專案摘要卡
+        card = QFrame()
+        card.setObjectName("StudioCardAlt")
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(14, 12, 14, 12)
+        c_lay.setSpacing(6)
+
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        display_name = song_title or audio_name or "未命名專案"
+        lbl_name = QLabel(f"上次工作區：《{display_name}》")
+        lbl_name.setStyleSheet("color: #F1F5F9; font-size: 13px; font-weight: 700;")
+        title_row.addWidget(lbl_name)
+        title_row.addStretch()
+
+        badge = QLabel("✅ 已完成輸出" if last_rendered else "📝 編輯中（尚未輸出）")
+        if last_rendered:
+            badge.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 0.18); color: #34D399; "
+                "border: 1px solid rgba(52, 211, 153, 0.45); border-radius: 10px; "
+                "padding: 2px 10px; font-size: 11px; font-weight: 700;"
+            )
+        else:
+            badge.setStyleSheet(
+                "background-color: rgba(245, 158, 11, 0.18); color: #FBBF24; "
+                "border: 1px solid rgba(251, 191, 36, 0.45); border-radius: 10px; "
+                "padding: 2px 10px; font-size: 11px; font-weight: 700;"
+            )
+        title_row.addWidget(badge)
+        c_lay.addLayout(title_row)
+
+        meta_parts = []
+        if audio_name:
+            meta_parts.append(f"音訊：{audio_name}")
+        if lyric_count > 0:
+            meta_parts.append(f"歌詞：{lyric_count} 句")
+        if last_rendered and last_rendered_at:
+            meta_parts.append(f"輸出時間：{last_rendered_at}")
+        lbl_meta = QLabel("  ·  ".join(meta_parts) if meta_parts else "包含上次編輯內容")
+        lbl_meta.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lbl_meta.setWordWrap(True)
+        c_lay.addWidget(lbl_meta)
+
+        tip_text = (
+            "這首作品已完成輸出，建議直接開啟全新工作區製作下一首歌。"
+            if last_rendered
+            else "偵測到上次尚未輸出完成的草稿，你可以直接接著編輯，或開啟全新工作區。"
+        )
+        lbl_tip = QLabel(tip_text)
+        lbl_tip.setStyleSheet("color: #CBD5E1; font-size: 12px;")
+        lbl_tip.setWordWrap(True)
+        c_lay.addWidget(lbl_tip)
+        lay.addWidget(card)
+
+        self.chk_keep_style = QCheckBox("開啟全新工作區時保留我的視覺風格與排版設定（字體、色系、CD 與字幕位置）")
+        self.chk_keep_style.setChecked(True)
+        self.chk_keep_style.setStyleSheet("color: #CBD5E1; font-size: 11.5px;")
+        lay.addWidget(self.chk_keep_style)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        btns.addStretch()
+
+        btn_resume = QPushButton("📂 繼續上次編輯" + ("（推薦）" if not last_rendered else ""))
+        btn_resume.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_resume.setMinimumHeight(34)
+        btn_resume.clicked.connect(self._choose_resume)
+
+        btn_new = QPushButton("✨ 開啟全新工作區" + ("（推薦）" if last_rendered else ""))
+        btn_new.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_new.setMinimumHeight(34)
+        btn_new.clicked.connect(self._choose_new)
+
+        if last_rendered:
+            btn_resume.setProperty("variant", "ghost")
+            btn_new.setProperty("variant", "cyan")
+            btn_new.setDefault(True)
+            btns.addWidget(btn_resume)
+            btns.addWidget(btn_new)
+        else:
+            btn_new.setProperty("variant", "ghost")
+            btn_resume.setProperty("variant", "indigo")
+            btn_resume.setDefault(True)
+            btns.addWidget(btn_new)
+            btns.addWidget(btn_resume)
+
+        lay.addLayout(btns)
+
+    def _choose_resume(self):
+        self.result_action = "resume"
+        self.keep_style = True
+        self.accept()
+
+    def _choose_new(self):
+        self.result_action = "new"
+        self.keep_style = self.chk_keep_style.isChecked()
+        self.accept()

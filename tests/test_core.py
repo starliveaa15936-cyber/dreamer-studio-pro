@@ -1,23 +1,36 @@
 # -*- coding: utf-8 -*-
 """
-Dreamer Studio Pro — 核心邏輯與渲染管線單元測試（純 stdlib unittest，零破壞使用者設定檔）。
+Dreamer Studio Pro — 核心邏輯、渲染管線與工作室 UI 單元測試（純 stdlib unittest）。
+所有測試日誌皆強制隔離至獨立暫存目錄，絕不污染專案資料夾內的真實 dreamer.log 或使用者設定檔。
 執行方式：python -m unittest discover -s tests -v
 """
 
 import os
+import shutil
 import tempfile
 import unittest
+import warnings
 import wave
 from unittest import mock
+
+# 在匯入任何專案模組之前先指定獨立暫存日誌目錄，確保測試假錯誤絕不寫進專案 dreamer.log！
+_TEST_LOG_DIR = tempfile.mkdtemp(prefix="dreamer_test_logs_")
+os.environ["DREAMER_LOG_DIR"] = _TEST_LOG_DIR
 
 import numpy as np
 from PIL import Image
 
 import lyrics_aligner
+import mv_renderer
 from core import config as cfg_mod
 from core import lyrics_ops
 from core import render_engine
-from core.logging_utils import get_logger, setup_logging
+from core.logging_utils import get_log_file_path, get_logger, reset_logging, setup_logging
+
+
+def tearDownModule():
+    reset_logging()
+    shutil.rmtree(_TEST_LOG_DIR, ignore_errors=True)
 
 
 class TestLyricsAlignerPureFunctions(unittest.TestCase):
@@ -70,7 +83,7 @@ class TestLyricsAlignerPureFunctions(unittest.TestCase):
         self.assertAlmostEqual(s, 3.25, places=2)
         self.assertAlmostEqual(e, 6.75, places=2)
 
-    def test_balanced_ass_wrap(self):
+    def test_balanced_ass_wrap_and_english_effect_keys(self):
         short = lyrics_aligner._balanced_ass_wrap("短句測試", max_chars=16)
         self.assertNotIn(r"\N", short)
 
@@ -81,14 +94,29 @@ class TestLyricsAlignerPureFunctions(unittest.TestCase):
         self.assertEqual(len(parts), 2)
         self.assertLessEqual(abs(len(parts[0]) - len(parts[1])), 2)
 
+        lines = [
+            {
+                "start": 1.0,
+                "end": 3.0,
+                "text": "測試掃光",
+                "words": [
+                    {"word": "測試", "start": 1.0, "end": 2.0},
+                    {"word": "掃光", "start": 2.0, "end": 3.0},
+                ],
+            },
+            {"start": 4.0, "end": 6.0, "text": "下一句預告", "words": []},
+        ]
+        ass_kara = lyrics_aligner.format_ass(lines, subtitle_effect="karaoke_sweep")
+        self.assertIn(r"\kf", ass_kara)
+        ass_prev = lyrics_aligner.format_ass(lines, subtitle_effect="rolling_preview")
+        self.assertIn("Preview", ass_prev)
+
     def test_t2s_normalization_and_clean_fallback_table(self):
-        # 1. 內建備援表不得有重複鍵值、不可有滿→滿錯字
         raw_tokens = lyrics_aligner._T2S_PAIRS.split()
         keys = [p[0] for p in raw_tokens if len(p) == 2]
         self.assertEqual(len(keys), len(set(keys)), "備援表包含重複繁體鍵值")
         self.assertEqual("滿滿的愛著你乾燥樹幹".translate(lyrics_aligner._T2S_TABLE), "满满的爱着你干燥树干")
 
-        # 2. OpenCC tw2s 正常運作
         self.assertIsNotNone(lyrics_aligner._OPENCC_T2S)
         norm = lyrics_aligner._normalize_for_match("滿滿的愛著你！乾燥樹幹，嚴格寫作交換。")
         self.assertEqual(norm, "满满的爱着你干燥树干严格写作交换")
@@ -142,7 +170,7 @@ class TestCoreLyricsOps(unittest.TestCase):
         self.assertEqual(new_unmatched, {3})
 
 
-class TestCoreConfigAndMigration(unittest.TestCase):
+class TestCoreConfigAndRendererKeys(unittest.TestCase):
     def test_legacy_chinese_config_migration_and_v2_roundtrip(self):
         legacy_v1 = {
             "aspect_ratio": "16:9 橫式 (1920x1080)",
@@ -179,28 +207,50 @@ class TestCoreConfigAndMigration(unittest.TestCase):
         self.assertEqual(ui_restored["sub_offset_x"], "0 (預設)")
         self.assertEqual(ui_restored["sub_offset_y"], "+84px")
 
-    def test_enum_predicates_accept_both_english_and_chinese(self):
-        self.assertTrue(cfg_mod.is_bg_motion_static("static"))
-        self.assertTrue(cfg_mod.is_bg_motion_static("靜止 (無動態)"))
-        self.assertFalse(cfg_mod.is_bg_motion_static("breathe"))
-        self.assertFalse(cfg_mod.is_bg_motion_static("呼吸微縮放 (推薦)"))
-        self.assertTrue(cfg_mod.is_high_quality_mode("hq"))
-        self.assertTrue(cfg_mod.is_high_quality_mode("高畫質 (小檔清晰)"))
-        self.assertFalse(cfg_mod.is_high_quality_mode("fast"))
-        self.assertEqual(cfg_mod.parse_fps_value("30fps (推薦)"), 30)
-        self.assertEqual(cfg_mod.parse_fps_value(24), 24)
+    def test_renderer_accepts_english_keys_with_zero_pillow_deprecation(self):
+        self.assertEqual(mv_renderer.get_canvas_size("9:16"), (1080, 1920))
+        self.assertEqual(mv_renderer.get_theme_colors("cyber_blue_pink")[0], (34, 211, 238))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            bg = mv_renderer.create_default_studio_backdrop(320, 180)
+            atmo = mv_renderer.build_atmosphere_overlay(320, 180, bg_dim_pct=20, enable_vignette=True, enable_scrim=True)
+            over = mv_renderer.prepare_animated_bg_base(bg, 320, 180, blur_radius=0, overscan=1.12)
+            for mk in ("breathe", "beat_pulse", "cinema_pan", "stardust", "static"):
+                fr = mv_renderer.render_animated_bg_frame(over, 320, 180, t=1.2, motion_style=mk, atmosphere_overlay=atmo)
+                self.assertEqual(fr.size, (320, 180))
+
+            heights = np.full(40, 42.0, dtype=np.float32)
+            for wk in ("symmetric_neon", "silk_dual", "circular_cd", "bottom_spectrum", "classic_horizontal"):
+                ov = Image.new("RGBA", (320, 180), (0, 0, 0, 0))
+                mv_renderer.draw_waveform_on_overlay(
+                    ov, 320, 180, heights, wave_style=wk, color_label="cyber_blue_pink",
+                    cd_center_x=260, cd_center_y=120, cd_diameter=60, enable_cd=True, wave_cy=120, wave_bot_y=165,
+                )
+
+            font = mv_renderer.load_font("", 22)
+            for ek in ("soft_fade", "karaoke_sweep", "rolling_preview", "word_pop"):
+                for bk in ("none", "frosted_pill", "cinema_bar"):
+                    ov = Image.new("RGBA", (320, 180), (0, 0, 0, 0))
+                    mv_renderer.draw_subtitle_on_overlay(
+                        ov, 320, 180, t=1.0, subtitles=[(0.5, 2.5, "英文鍵值測試"), (3.0, 5.0, "下一句")],
+                        word_timing_map={}, font_main=font, font_sub=font, font_preview=font,
+                        subtitle_effect=ek, enable_glow=True, accent_rgb=(34, 211, 238),
+                        sub_offset_x=0, sub_offset_y=0, is_live_preview=False, sub_backdrop=bk,
+                    )
+
+            pillow_deprecations = [w for w in caught if "mode" in str(w.message) and "Pillow" in str(w.message)]
+            self.assertEqual(pillow_deprecations, [], f"仍出現 Pillow mode 棄用警告：{pillow_deprecations}")
 
     def test_clamp_element_offset_keeps_elements_on_screen(self):
-        # 1920x1080 下左上角 (43, 46) 對應 cd_ox=-1617, cd_oy=-764 應完整保留不被誤截
         cx, cy = cfg_mod.clamp_element_offset("cd", 1920, 1080, -1617, -764, cd_diameter=200)
         self.assertEqual((cx, cy), (-1617, -764))
 
-        # 極端拖出畫面 (-9999, +9999) 必須被拉回畫布邊界內
         cx2, cy2 = cfg_mod.clamp_element_offset("cd", 1920, 1080, -9999, 9999, cd_diameter=200)
         self.assertGreater(cx2, -1900)
         self.assertLess(cy2, 500)
 
-    def test_atomic_compact_json_and_logging(self):
+    def test_atomic_compact_json_and_isolated_test_log_dir(self):
         with tempfile.TemporaryDirectory() as td:
             p = os.path.join(td, "session.json")
             payload = {"song_title": "測試歌", "aligned_lines_cache": [{"start": 1.0, "end": 2.0, "text": "Hi"}]}
@@ -210,14 +260,16 @@ class TestCoreConfigAndMigration(unittest.TestCase):
             self.assertNotIn("\n", raw)
             self.assertEqual(cfg_mod.load_json_safe(p), payload)
 
-            log_path = setup_logging(td)
-            get_logger("test").info("unit test logging ok")
+            # 確認測試日誌確實寫入暫存隔離資料夾，而非專案根目錄
+            log_path = get_log_file_path()
+            self.assertTrue(os.path.abspath(log_path).startswith(os.path.abspath(_TEST_LOG_DIR)))
+            get_logger("test").info("isolated test log check")
             self.assertTrue(os.path.exists(log_path))
 
 
 class TestRenderEngineEndToEnd(unittest.TestCase):
     @staticmethod
-    def _make_test_assets(td: str, dur_sec: float = 1.6):
+    def _make_test_assets(td: str, dur_sec: float = 1.5):
         wav_path = os.path.join(td, "tone.wav")
         sr = 22050
         n = int(sr * dur_sec)
@@ -236,13 +288,13 @@ class TestRenderEngineEndToEnd(unittest.TestCase):
     @staticmethod
     def _make_style_cfg():
         return {
-            "aspect_ratio": "16:9 橫式 (1920x1080)",
-            "wave_style": "對稱霓虹光柱",
-            "wave_color": "賽博藍粉",
+            "aspect_ratio": "16:9",
+            "wave_style": "symmetric_neon",
+            "wave_color": "cyber_blue_pink",
             "font_size": 42,
             "custom_font": "",
-            "subtitle_effect": "柔光淡入淡出 (整句)",
-            "sub_backdrop": "無底框 (純淨柔光)",
+            "subtitle_effect": "soft_fade",
+            "sub_backdrop": "none",
             "enable_glow": False,
             "enable_gpu": False,
             "enable_cd": True,
@@ -251,7 +303,7 @@ class TestRenderEngineEndToEnd(unittest.TestCase):
             "enable_pb": True,
             "bg_dim": 15,
             "bg_blur": 0,
-            "bg_motion": "呼吸微縮放 (推薦)",
+            "bg_motion": "breathe",
             "enable_vignette": False,
             "enable_scrim": False,
             "cd_offset_x": 0,
@@ -266,13 +318,25 @@ class TestRenderEngineEndToEnd(unittest.TestCase):
             "aligned_lines_cache": [],
         }
 
+    def test_drain_result_queue_collects_late_results(self):
+        import queue
+        q = queue.Queue()
+        q.put(("ok", 0, "c0.mp4"))
+        q.put(("ok", 1, "c1.mp4"))
+        results = {}
+        done = {0: 0, 1: 0}
+        totals = {0: 50, 1: 50}
+        render_engine._drain_result_queue(q, results, done, totals)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(done[0], 50)
+        self.assertEqual(done[1], 50)
+
     def test_single_and_parallel_render_no_temp_mpy_leftover(self):
         with tempfile.TemporaryDirectory() as td:
             wav_path, img_path = self._make_test_assets(td, dur_sec=1.5)
             subs = [(0.1, 1.3, "測試渲染字幕")]
             cfg = self._make_style_cfg()
 
-            # 1. 單處理序渲染 + 確認目標資料夾零 TEMP_MPY 殘留
             out_single = os.path.join(td, "out_single.mp4")
             render_engine.render_mv_video(
                 audio_path=wav_path,
@@ -286,10 +350,8 @@ class TestRenderEngineEndToEnd(unittest.TestCase):
             )
             self.assertTrue(os.path.isfile(out_single))
             self.assertGreater(os.path.getsize(out_single), 5000)
-            leftovers = [fn for fn in os.listdir(td) if "TEMP_MPY" in fn]
-            self.assertEqual(leftovers, [])
+            self.assertEqual([fn for fn in os.listdir(td) if "TEMP_MPY" in fn], [])
 
-            # 2. 強制 2 核心 Windows spawn 平行分段渲染 + FFmpeg 無損合併混音
             out_par = os.path.join(td, "out_parallel.mp4")
             with mock.patch.object(render_engine, "choose_parallel_worker_count", return_value=2):
                 render_engine.render_mv_video(
@@ -304,8 +366,58 @@ class TestRenderEngineEndToEnd(unittest.TestCase):
                 )
             self.assertTrue(os.path.isfile(out_par))
             self.assertGreater(os.path.getsize(out_par), 5000)
-            leftovers_after = [fn for fn in os.listdir(td) if "TEMP_MPY" in fn]
-            self.assertEqual(leftovers_after, [])
+            self.assertEqual([fn for fn in os.listdir(td) if "TEMP_MPY" in fn], [])
+
+
+class TestStudioWorkspaceUI(unittest.TestCase):
+    def test_session_dialog_defaults_and_workspace_reset_and_load_clamp(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        import studio_app
+        from ui_widgets import SessionChoiceDialog
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. 已輸出專案預設推薦「開啟全新工作區」，未輸出預設推薦「繼續上次編輯」
+        dlg_done = SessionChoiceDialog("Find Me Here", 39, "song.mp3", last_rendered=True, last_rendered_at="2026-11-27 01:00")
+        self.assertEqual(dlg_done.result_action, "new")
+        self.assertTrue(dlg_done.chk_keep_style.isChecked())
+
+        dlg_wip = SessionChoiceDialog("Draft Song", 12, "draft.mp3", last_rendered=False)
+        self.assertEqual(dlg_wip.result_action, "resume")
+
+        # 2. 載入極端手改偏移設定必須自動 clamp 到畫布邊界內；開新專案清空歌曲但保留風格
+        win = studio_app.DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            win._apply_settings_dict({
+                "aspect_ratio": "16:9",
+                "wave_color": "solar_gold",
+                "cd_offset_x": -99999,
+                "cd_offset_y": 99999,
+                "short_cd_offset_x_val": 99999,
+            })
+            self.assertGreater(win.cd_offset_x_val, -1900)
+            self.assertLess(win.cd_offset_y_val, 500)
+            self.assertLess(win.short_cd_offset_x_val, 1080)
+
+            win.ent_song_title.setText("舊歌曲")
+            win.txt_lyrics.setPlainText("00:01.00, 舊歌詞")
+            win.start_new_workspace(confirm=False, keep_style=True, persist=False)
+            self.assertEqual(win.ent_song_title.text(), "")
+            self.assertEqual(win.txt_lyrics.toPlainText(), "")
+            self.assertEqual(win.aligned_lines_cache, [])
+            # 視覺色系仍保留為剛套用的烈陽璀璨金
+            self.assertEqual(win.cb_color.currentText(), "烈陽璀璨金")
+
+            # _collect_render_style_cfg 應產出純英文 key
+            rcfg = win._collect_render_style_cfg()
+            self.assertEqual(rcfg["aspect_ratio"], "16:9")
+            self.assertEqual(rcfg["wave_color"], "solar_gold")
+            self.assertIn(rcfg["bg_motion"], ("breathe", "beat_pulse", "cinema_pan", "stardust", "static"))
+        finally:
+            win.close()
 
 
 if __name__ == "__main__":

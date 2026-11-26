@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 統一日誌工具：將所有警告、異常與完整 traceback 寫入自動輪替的 dreamer.log，
-避免 except Exception 靜默吞掉錯誤，並支援唯讀安裝目錄自動切換到 %LOCALAPPDATA%。
+避免 except Exception 靜默吞掉錯誤，並支援唯讀安裝目錄自動切換到 %LOCALAPPDATA%
+以及測試環境透過 force=True 重導向至獨立暫存資料夾。
 """
 
 import logging
@@ -35,14 +36,37 @@ def get_writable_app_dir(base_dir: Optional[str] = None) -> str:
         return fallback
 
 
-def setup_logging(base_dir: Optional[str] = None, level: int = logging.INFO) -> str:
-    """初始化 Dreamer Studio 全域檔案日誌（單檔最大 2MB，保留 2 份輪替檔）。"""
+def reset_logging() -> None:
+    """關閉並移除既有日誌 handler，供測試隔離切換日誌目錄。"""
     global _LOG_INITIALIZED, _LOG_FILE_PATH
     root = logging.getLogger("dreamer")
-    if _LOG_INITIALIZED and _LOG_FILE_PATH:
+    for h in list(root.handlers):
+        try:
+            h.flush()
+            h.close()
+        except Exception:
+            pass
+        root.removeHandler(h)
+    _LOG_INITIALIZED = False
+    _LOG_FILE_PATH = None
+
+
+def setup_logging(
+    base_dir: Optional[str] = None,
+    level: int = logging.INFO,
+    force: bool = False,
+) -> str:
+    """初始化 Dreamer Studio 全域檔案日誌（單檔最大 2MB，保留 2 份輪替檔）。"""
+    global _LOG_INITIALIZED, _LOG_FILE_PATH
+    if force:
+        reset_logging()
+    elif _LOG_INITIALIZED and _LOG_FILE_PATH:
         return _LOG_FILE_PATH
 
-    log_dir = get_writable_app_dir(base_dir)
+    root = logging.getLogger("dreamer")
+    env_dir = os.environ.get("DREAMER_LOG_DIR", "").strip()
+    target_base = base_dir if base_dir is not None else (env_dir or None)
+    log_dir = get_writable_app_dir(target_base)
     log_path = os.path.join(log_dir, "dreamer.log")
 
     root.setLevel(level)
@@ -63,7 +87,6 @@ def setup_logging(base_dir: Optional[str] = None, level: int = logging.INFO) -> 
             handler.setFormatter(formatter)
             root.addHandler(handler)
         except Exception:
-            # 極端情況下若連備援資料夾也無法建立日誌檔，退回 stderr
             sh = logging.StreamHandler(sys.stderr)
             root.addHandler(sh)
 
