@@ -993,6 +993,38 @@ class TestV22NewFeatures(unittest.TestCase):
             self.assertEqual(dlg.jump_spec, ("lyric_line", 2))
             dlg.close()
 
+            # 驗證單獨輸出 9:16 短片（區間 30~60s）時：
+            # 區間外的紅字/重疊/超時歌詞、以及主片 16:9 的無底框亮背景設定皆不應誤報！
+            short_clean_cfg = dict(short_cfg)
+            short_clean_cfg["sub_backdrop"] = "frosted_pill"
+            short_clean_cfg["sub_offset_y"] = 0
+            subs_mixed = [
+                (2.0, 6.0, "區間外紅字", 1),
+                (5.0, 9.0, "區間外重疊", 2),
+                (35.0, 40.0, "短片內正常句", 3),
+                (41.0, 46.0, "短片內正常句2", 4),
+                (125.0, 130.0, "區間外超時", 5),
+            ]
+            rep_short_only = run_export_preflight(
+                audio_path=aud,
+                visual_path=vis,
+                audio_duration=120.0,
+                subtitles_with_ln=subs_mixed,
+                unmatched_lines={1, 2},
+                style_cfg=style_cfg,
+                include_main=False,
+                include_short=True,
+                short_range=(30.0, 60.0),
+                short_cfg=short_clean_cfg,
+                bg_preview_image=bright_bg,
+            )
+            short_codes = {it.code for it in rep_short_only.issues}
+            self.assertNotIn("unmatched_lyrics", short_codes)
+            self.assertNotIn("lyrics_overlap", short_codes)
+            self.assertNotIn("lyrics_over_duration", short_codes)
+            self.assertNotIn("bright_subtitle_bg", short_codes)
+            self.assertNotIn("shorts_sub_unsafe", short_codes)
+
 
 if __name__ == "__main__":
     unittest.main()

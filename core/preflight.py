@@ -268,6 +268,8 @@ def run_export_preflight(
     執行完整輸出前健檢並計算預估輸出時間與檔案大小。
     """
     issues: List[PreflightIssue] = []
+    short_only = bool(include_short and not include_main)
+    sh_s, sh_e = float(short_range[0]), float(short_range[1])
 
     # 1. 素材檔案完整性檢查
     if not audio_path or not os.path.exists(audio_path):
@@ -284,11 +286,11 @@ def run_export_preflight(
         issues.append(PreflightIssue(
             severity="error",
             code="missing_visual",
-            title="找不到主背景素材檔案",
+            title="找不到 9:16 背景素材檔案" if short_only else "找不到主背景素材檔案",
             detail=f"指定背景圖片或影片不存在或已被移動：{visual_path or '(未選擇)'}",
-            jump_label="🎵 去素材頁選擇",
+            jump_label="📱 去短片頁選擇" if short_only else "🎵 去素材頁選擇",
             jump_action="tab",
-            jump_payload="studio",
+            jump_payload="shorts" if short_only else "studio",
         ))
 
     optional_files = [
@@ -311,31 +313,43 @@ def run_export_preflight(
                 jump_payload=ftab,
             ))
 
-    missing_sb = [
-        os.path.basename(str(it.get("path") or ""))
-        for it in (storyboard_items or [])
-        if isinstance(it, dict) and it.get("path") and not os.path.exists(str(it.get("path")))
-    ]
-    if missing_sb:
-        issues.append(PreflightIssue(
-            severity="warning",
-            code="missing_storyboard",
-            title=f"分鏡故事板有 {len(missing_sb)} 個素材遺失",
-            detail=f"找不到：{'、'.join(missing_sb[:4])}（輸出時將略過遺失鏡位）。",
-            jump_label="🎞️ 開分鏡編輯器",
-            jump_action="storyboard_editor",
-        ))
+    if include_main:
+        missing_sb = [
+            os.path.basename(str(it.get("path") or ""))
+            for it in (storyboard_items or [])
+            if isinstance(it, dict) and it.get("path") and not os.path.exists(str(it.get("path")))
+        ]
+        if missing_sb:
+            issues.append(PreflightIssue(
+                severity="warning",
+                code="missing_storyboard",
+                title=f"分鏡故事板有 {len(missing_sb)} 個素材遺失",
+                detail=f"找不到：{'、'.join(missing_sb[:4])}（輸出時將略過遺失鏡位）。",
+                jump_label="🎞️ 開分鏡編輯器",
+                jump_action="storyboard_editor",
+            ))
+
+    # 單獨輸出 9:16 短片時，僅檢查落於切片區間 [sh_s, sh_e] 內的歌詞與紅字，不拿整首歌其他段落誤報！
+    all_subs = sorted(list(subtitles_with_ln or []), key=lambda x: (float(x[0]), int(x[3])))
+    if short_only:
+        scoped_subs = [it for it in all_subs if float(it[1]) > sh_s and float(it[0]) < sh_e]
+        in_range_lns = {int(it[3]) for it in scoped_subs}
+        scoped_unmatched = {int(n) for n in (unmatched_lines or set()) if int(n) in in_range_lns}
+    else:
+        scoped_subs = all_subs
+        scoped_unmatched = {int(n) for n in (unmatched_lines or set())}
 
     # 2. 紅字未匹配歌詞
-    if unmatched_lines:
-        sorted_u = sorted(int(n) for n in unmatched_lines)
+    if scoped_unmatched:
+        sorted_u = sorted(scoped_unmatched)
         preview = "、".join(f"第 {n} 行" for n in sorted_u[:5])
         if len(sorted_u) > 5:
             preview += f" 等共 {len(sorted_u)} 句"
+        scope_prefix = "短片區間內還有" if short_only else "還有"
         issues.append(PreflightIssue(
             severity="warning",
             code="unmatched_lyrics",
-            title=f"還有 {len(sorted_u)} 句歌詞是紅字（疑似未對上）",
+            title=f"{scope_prefix} {len(sorted_u)} 句歌詞是紅字（疑似未對上）",
             detail=f"{preview} 尚未確認對軸，建議先聽音微調或刪除多餘行，避免字幕跑偏。",
             jump_label=f"🔴 跳到第 {sorted_u[0]} 行",
             jump_action="lyric_line",
@@ -345,12 +359,11 @@ def run_export_preflight(
     # 3. 歌詞時間超時或重疊
     over_lines: List[Tuple[int, float]] = []
     overlap_lines: List[Tuple[int, float, float]] = []
-    sorted_subs = sorted(list(subtitles_with_ln or []), key=lambda x: (float(x[0]), int(x[3])))
-    for idx, (s_t, e_t, _, ln_no) in enumerate(sorted_subs):
+    for idx, (s_t, e_t, _, ln_no) in enumerate(scoped_subs):
         if audio_duration > 0.5 and (s_t >= audio_duration - 0.05 or e_t > audio_duration + 0.8):
             over_lines.append((int(ln_no), float(s_t)))
         if idx > 0:
-            prev_s, prev_e, _, prev_ln = sorted_subs[idx - 1]
+            prev_s, prev_e, _, prev_ln = scoped_subs[idx - 1]
             if s_t < prev_e - 0.05:
                 overlap_lines.append((int(ln_no), float(prev_e), float(s_t)))
 
@@ -378,16 +391,17 @@ def run_export_preflight(
             jump_payload=ln0,
         ))
 
-    # 4. 字幕區域背景過亮檢查
+    # 4. 字幕區域背景過亮檢查（單獨短片時嚴格以 9:16 比例、直式底框與直式偏移計算，不套用原本 16:9 設定！）
     if not fast_burn and bg_preview_image is not None:
-        bd_key = normalize_sub_backdrop_key(style_cfg.get("sub_backdrop", "none"))
+        bright_cfg = (short_cfg or style_cfg) if short_only else style_cfg
+        bd_key = normalize_sub_backdrop_key(bright_cfg.get("sub_backdrop", "none"))
         if bd_key == "none":
             luma = estimate_subtitle_region_brightness(
                 bg_preview_image,
-                aspect_ratio=str(style_cfg.get("aspect_ratio", "16:9")),
-                bg_dim_pct=int(style_cfg.get("bg_dim", 20)),
-                enable_scrim=bool(style_cfg.get("enable_scrim", True)),
-                sub_offset_y=int(style_cfg.get("sub_offset_y", 0)),
+                aspect_ratio="9:16" if short_only else str(bright_cfg.get("aspect_ratio", "16:9")),
+                bg_dim_pct=int(bright_cfg.get("bg_dim", 20)),
+                enable_scrim=bool(bright_cfg.get("enable_scrim", True)),
+                sub_offset_y=int(bright_cfg.get("sub_offset_y", 0)),
             )
             if luma is not None and luma > 158.0:
                 issues.append(PreflightIssue(
@@ -395,9 +409,9 @@ def run_export_preflight(
                     code="bright_subtitle_bg",
                     title=f"字幕區背景偏亮（亮度 {luma:.0f}/255），白字可能看不清楚",
                     detail="目前設定為「無底框」，建議調高背景壓暗、開啟底部護眼暗幕，或改用「微霧膠囊底框」。",
-                    jump_label="🎨 前往調暗／加底框",
+                    jump_label="📱 前往加直式底框" if short_only else "🎨 前往調暗／加底框",
                     jump_action="tab",
-                    jump_payload="visual",
+                    jump_payload="shorts" if short_only else "visual",
                 ))
 
     # 5. 9:16 Shorts 介面安全區檢查
