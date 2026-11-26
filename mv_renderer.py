@@ -344,7 +344,7 @@ def render_animated_bg_frame(
     ow, oh = overscan_bg.size
     max_zoom = min(ow / max(1, W), oh / max(1, H))
 
-    if not motion_style or "靜止" in motion_style or max_zoom <= 1.005:
+    if not motion_style or "靜止" in motion_style or motion_style == "static" or max_zoom <= 1.005:
         if (ow, oh) == (W, H):
             out = overscan_bg.copy()
         else:
@@ -357,7 +357,7 @@ def render_animated_bg_frame(
         pan_x_ratio = 0.24 * math.sin(t * 0.34)
         pan_y_ratio = 0.22 * math.cos(t * 0.27)
 
-        if "節拍" in motion_style:
+        if "節拍" in motion_style or motion_style == "beat_pulse":
             # 依低頻能量 (0~100) 加上爆發式微縮放與重拍微震
             beat_n = max(0.0, min(1.0, (float(bass_energy) - 24.0) / 56.0))
             beat_punch = (beat_n ** 1.45) * 0.052
@@ -365,12 +365,12 @@ def render_animated_bg_frame(
             shake = (beat_n ** 2.0) * 0.30
             pan_x_ratio = 0.18 * math.sin(t * 0.40) + shake * math.sin(t * 23.0)
             pan_y_ratio = 0.16 * math.cos(t * 0.33) + shake * math.cos(t * 19.0)
-        elif "慢搖" in motion_style:
+        elif "慢搖" in motion_style or motion_style == "cinema_pan":
             # 電影感 8 字循環運鏡（範圍更大、節奏舒緩）
             zoom = 1.055 + 0.028 * math.sin(t * 0.36)
             pan_x_ratio = 0.72 * math.sin(t * 0.26)
             pan_y_ratio = 0.62 * math.sin(t * 0.52) * 0.65 + 0.25 * math.cos(t * 0.22)
-        elif "星塵" in motion_style:
+        elif "星塵" in motion_style or motion_style == "stardust":
             zoom = 1.036 + 0.030 * math.sin(t * 0.48)
             pan_x_ratio = 0.22 * math.sin(t * 0.30)
             pan_y_ratio = 0.20 * math.cos(t * 0.25)
@@ -402,7 +402,7 @@ def render_animated_bg_frame(
         out = Image.alpha_composite(out, atmosphere_overlay)
 
     # 微光星塵漂浮：在低解析度發光層疊加柔焦光點＋亮白星芯（<1.5ms，氛圍感爆棚！）
-    if motion_style and "星塵" in motion_style:
+    if motion_style and ("星塵" in motion_style or motion_style == "stardust"):
         scale_k = min(W, H) / 1080.0
         sw = max(160, W // 3)
         sh = max(160, H // 3)

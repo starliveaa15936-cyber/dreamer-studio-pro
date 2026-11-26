@@ -110,8 +110,36 @@ from ui_widgets import (
 )
 
 
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dreamer_config.json")
-SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dreamer_session.json")
+from core.config import (
+    clamp_element_offset,
+    format_offset_px,
+    get_config_paths,
+    is_bg_motion_static,
+    load_json_safe,
+    match_font_size_label,
+    migrate_config_for_ui,
+    normalize_config_for_save,
+    parse_font_size_int,
+    parse_fps_value,
+    parse_offset_px,
+    save_json_atomic,
+)
+from core.logging_utils import get_logger, setup_logging
+from core.lyrics_ops import (
+    build_word_timing_map,
+    clean_filename,
+    format_mmss_short,
+    parse_lyrics_with_cache,
+    parse_time_str,
+    slice_export_lines_for_range,
+    slice_subtitles_and_words,
+    strip_line_timestamp,
+)
+from core.render_engine import render_mv_video
+
+logger = get_logger("studio_app")
+
+CONFIG_FILE, SESSION_FILE = get_config_paths(os.path.dirname(os.path.abspath(__file__)))
 
 
 class _GuiLogger(BASE_LOGGER):
@@ -1731,14 +1759,7 @@ class DreamerStudioWindow(QMainWindow):
         self._set_status(f"🗑 已一次刪除 {cnt} 句未匹配歌詞", "#34D399")
 
     def _strip_line_timestamp(self, line: str) -> str:
-        s = line.strip()
-        if not s:
-            return ""
-        import re as _re
-        s = _re.sub(r"^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*", "", s)
-        s = _re.sub(r"^\d{1,2}:\d{2}(?:\.\d{1,3})?\s*[-~]\s*\d{1,2}:\d{2}(?:\.\d{1,3})?\s*[,，]\s*", "", s)
-        s = _re.sub(r"^\d{1,2}:\d{2}(?:\.\d{1,3})?\s*[,，]\s*", "", s)
-        return s.strip()
+        return strip_line_timestamp(line)
 
     def _sort_lyrics_chronologically(
         self,
@@ -2239,16 +2260,10 @@ class DreamerStudioWindow(QMainWindow):
         self._set_status(f"✨ 已套用風格模板：{preset_name}", "#22D3EE")
 
     def _parse_offset(self, text: str) -> int:
-        try:
-            cleaned = text.replace("px", "").replace("(預設)", "").replace("+", "").strip()
-            return int(cleaned)
-        except Exception:
-            return 0
+        return parse_offset_px(text)
 
     def _format_offset(self, val: int) -> str:
-        if val == 0:
-            return "0 (預設)"
-        return f"+{val}px" if val > 0 else f"{val}px"
+        return format_offset_px(val)
 
     def _on_offset_ui_changed(self):
         if self._suppress_ui_events:
@@ -2306,22 +2321,10 @@ class DreamerStudioWindow(QMainWindow):
 
     # ==================== 9:16 短片區間與雙重模式切換 ====================
     def _parse_time_str(self, val_str: str) -> float:
-        s = str(val_str or "").strip()
-        if not s:
-            return 0.0
-        try:
-            parts = s.split(":")
-            if len(parts) == 2:
-                return max(0.0, int(parts[0]) * 60 + float(parts[1]))
-            if len(parts) == 3:
-                return max(0.0, int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]))
-            return max(0.0, float(s))
-        except Exception:
-            return 0.0
+        return parse_time_str(val_str)
 
     def _format_mmss_short(self, sec: float) -> str:
-        sec = max(0.0, float(sec))
-        return f"{int(sec // 60):02d}:{sec % 60:04.1f}"
+        return format_mmss_short(sec)
 
     def _get_short_time_range(self, total_dur: float = 0.0) -> Tuple[float, float]:
         s_t = self._parse_time_str(self.ent_short_start.text())
@@ -2527,39 +2530,44 @@ class DreamerStudioWindow(QMainWindow):
         self.snap_guide_v = False
         self.snap_guide_h = False
 
+        canvas_aspect = "9:16 直式 (1080x1920)" if is_short else self.cb_aspect.currentText()
+        W, H = get_canvas_size(canvas_aspect)
+        cd_diam = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
+
         if self.dragging_target == "sub":
             if is_short:
-                self.short_sub_offset_x_val += dx
-                self.short_sub_offset_y_val += dy
+                nx, ny = clamp_element_offset("sub", W, H, self.short_sub_offset_x_val + dx, self.short_sub_offset_y_val + dy, cd_diam)
+                self.short_sub_offset_x_val, self.short_sub_offset_y_val = nx, ny
                 if snap_on and abs(self.short_sub_offset_x_val) <= 14:
                     self.short_sub_offset_x_val = 0
                     self.snap_guide_v = True
             else:
-                self.sub_offset_x_val += dx
-                self.sub_offset_y_val += dy
+                nx, ny = clamp_element_offset("sub", W, H, self.sub_offset_x_val + dx, self.sub_offset_y_val + dy, cd_diam)
+                self.sub_offset_x_val, self.sub_offset_y_val = nx, ny
                 if snap_on and abs(self.sub_offset_x_val) <= 14:
                     self.sub_offset_x_val = 0
                     self.snap_guide_v = True
                 self._sync_offset_combos()
         elif self.dragging_target == "cd":
             if is_short:
-                self.short_cd_offset_x_val += dx
-                self.short_cd_offset_y_val += dy
+                nx, ny = clamp_element_offset("cd", W, H, self.short_cd_offset_x_val + dx, self.short_cd_offset_y_val + dy, cd_diam)
+                self.short_cd_offset_x_val, self.short_cd_offset_y_val = nx, ny
             else:
-                self.cd_offset_x_val += dx
-                self.cd_offset_y_val += dy
+                nx, ny = clamp_element_offset("cd", W, H, self.cd_offset_x_val + dx, self.cd_offset_y_val + dy, cd_diam)
+                self.cd_offset_x_val, self.cd_offset_y_val = nx, ny
                 self._sync_offset_combos()
         elif self.dragging_target == "pb":
             if is_short:
-                self.short_pb_offset_x_val += dx
-                self.short_pb_offset_y_val += dy
+                nx, ny = clamp_element_offset("pb", W, H, self.short_pb_offset_x_val + dx, self.short_pb_offset_y_val + dy, cd_diam)
+                self.short_pb_offset_x_val, self.short_pb_offset_y_val = nx, ny
             else:
-                self.pb_offset_x_val += dx
-                self.pb_offset_y_val += dy
+                nx, ny = clamp_element_offset("pb", W, H, self.pb_offset_x_val + dx, self.pb_offset_y_val + dy, cd_diam)
+                self.pb_offset_x_val, self.pb_offset_y_val = nx, ny
                 self._sync_offset_combos()
         elif self.dragging_target == "wave":
             if is_short:
-                self.short_wave_offset_y_val = max(-650, min(550, self.short_wave_offset_y_val + dy))
+                _, ny = clamp_element_offset("wave", W, H, 0, self.short_wave_offset_y_val + dy, cd_diam)
+                self.short_wave_offset_y_val = max(-650, min(550, ny))
                 if snap_on and abs(self.short_wave_offset_y_val) <= 14:
                     self.short_wave_offset_y_val = 0
                     self.snap_guide_h = True
@@ -2571,7 +2579,8 @@ class DreamerStudioWindow(QMainWindow):
                 finally:
                     self._suppress_ui_events = False
             else:
-                self.wave_offset_y_val = max(-450, min(450, self.wave_offset_y_val + dy))
+                _, ny = clamp_element_offset("wave", W, H, 0, self.wave_offset_y_val + dy, cd_diam)
+                self.wave_offset_y_val = max(-450, min(450, ny))
                 if snap_on and abs(self.wave_offset_y_val) <= 14:
                     self.wave_offset_y_val = 0
                     self.snap_guide_h = True
@@ -2589,12 +2598,7 @@ class DreamerStudioWindow(QMainWindow):
 
     # ==================== 即時影音預覽渲染引擎 (25fps 零幽靈字幕) ====================
     def _build_word_timing_map(self, cache_list) -> Dict:
-        wmap = {}
-        for item in cache_list or []:
-            key = (round(float(item.get("start", 0.0)), 2), str(item.get("text", "")).strip())
-            if item.get("words"):
-                wmap[key] = item["words"]
-        return wmap
+        return build_word_timing_map(cache_list)
 
     def _get_cached_font(self, font_path: str, size: int):
         size = max(10, int(size))
@@ -2928,29 +2932,7 @@ class DreamerStudioWindow(QMainWindow):
     # ==================== 字幕解析 & 匯出 ====================
     def parse_lyrics_text(self, text: str) -> List[Tuple[float, float, str]]:
         if HAS_ALIGNER:
-            parsed = lyrics_aligner.parse_any_subtitles(text)
-            if parsed and self.aligned_lines_cache:
-                # 若使用者已在文字框明確指定了 起-終 區間（例如拖曳縮短／拉長色塊），優先尊重手動長度！
-                explicit_starts = set()
-                for ln in text.splitlines():
-                    s_r, e_r = lyrics_aligner.extract_line_range(ln)
-                    if s_r is not None and e_r is not None:
-                        explicit_starts.add(round(s_r, 2))
-                end_map = {
-                    (round(float(item["start"]), 2), item["text"].strip()): float(item["end"])
-                    for item in self.aligned_lines_cache
-                }
-                refined = []
-                for idx, (s_sec, e_sec, ly_text) in enumerate(parsed):
-                    if round(float(s_sec), 2) not in explicit_starts:
-                        ai_end = end_map.get((round(float(s_sec), 2), ly_text.strip()))
-                        if ai_end is not None:
-                            next_start = parsed[idx + 1][0] if idx + 1 < len(parsed) else ai_end + 0.3
-                            target_end = max(s_sec + 0.2, ai_end + 0.15)
-                            e_sec = min(next_start, target_end) if next_start > s_sec + 0.15 else target_end
-                    refined.append((s_sec, max(s_sec + 0.15, e_sec), ly_text))
-                return refined
-            return parsed
+            return parse_lyrics_with_cache(text, self.aligned_lines_cache)
         return []
 
     def _build_export_lines(self) -> List[dict]:
@@ -3070,6 +3052,7 @@ class DreamerStudioWindow(QMainWindow):
         except InterruptedError:
             self._signals.alignCancelled.emit()
         except Exception as e:
+            logger.exception("AI 強制對齊執行緒發生錯誤")
             self._signals.alignError.emit(str(e))
         finally:
             self._signals.workerFinished.emit("align")
@@ -3121,54 +3104,13 @@ class DreamerStudioWindow(QMainWindow):
 
     # ==================== 雙重輸出：FFmpeg 極速燒錄 & MoviePy 完整高畫質合成 ====================
     def _clean_filename(self, name: str) -> str:
-        for ch in ['\\', '/', ':', '*', '?', '"', '<', '>', '|']:
-            name = name.replace(ch, "")
-        return name.strip() or "MV_Rendered"
+        return clean_filename(name)
 
     def _slice_subtitles_and_words(self, subtitles, word_map, start_t: float, end_t: float):
-        clip_dur = max(0.5, end_t - start_t)
-        sliced_subs = []
-        sliced_wmap = {}
-        for s_sec, e_sec, ly_text in subtitles:
-            if e_sec <= start_t or s_sec >= end_t:
-                continue
-            ns = round(max(0.0, s_sec - start_t), 2)
-            ne = round(min(clip_dur, e_sec - start_t), 2)
-            if ne <= ns + 0.08:
-                continue
-            sliced_subs.append((ns, ne, ly_text))
-            orig_words = word_map.get((round(float(s_sec), 2), ly_text.strip()))
-            if orig_words:
-                nw = []
-                for w in orig_words:
-                    ws = max(0.0, float(w["start"]) - start_t)
-                    we = min(clip_dur, float(w["end"]) - start_t)
-                    if we > ws + 0.01:
-                        nw.append({"word": w["word"], "start": round(ws, 3), "end": round(we, 3)})
-                if nw:
-                    sliced_wmap[(round(ns, 2), ly_text.strip())] = nw
-        return sliced_subs, sliced_wmap
+        return slice_subtitles_and_words(subtitles, word_map, start_t, end_t)
 
     def _slice_export_lines_for_range(self, export_lines, start_t: float, end_t: float):
-        clip_dur = max(0.5, end_t - start_t)
-        out = []
-        for item in export_lines:
-            s_t = float(item["start"])
-            e_t = float(item["end"])
-            if e_t <= start_t or s_t >= end_t:
-                continue
-            ns = max(0.0, s_t - start_t)
-            ne = min(clip_dur, e_t - start_t)
-            if ne <= ns + 0.08:
-                continue
-            nw = []
-            for w in item.get("words") or []:
-                ws = max(0.0, float(w["start"]) - start_t)
-                we = min(clip_dur, float(w["end"]) - start_t)
-                if we > ws + 0.01:
-                    nw.append({"word": w["word"], "start": ws, "end": we})
-            out.append({"start": ns, "end": max(ns + 0.15, ne), "text": item["text"], "words": nw})
-        return out
+        return slice_export_lines_for_range(export_lines, start_t, end_t)
 
     def _build_short_job_spec(self, main_v_path: str, out_dir: str, clean_title: str, suffix: str = "short") -> dict:
         sv = self.ent_short_visual.text().strip()
@@ -3374,6 +3316,7 @@ class DreamerStudioWindow(QMainWindow):
         except InterruptedError:
             self._signals.renderCancelled.emit("⏹ 已取消極速壓製")
         except Exception as e:
+            logger.exception("FFmpeg 極速燒錄失敗")
             self._signals.renderError.emit("壓製失敗", str(e))
         finally:
             self._signals.workerFinished.emit("render")
@@ -3506,6 +3449,7 @@ class DreamerStudioWindow(QMainWindow):
         except InterruptedError:
             self._signals.renderCancelled.emit("⏹ 已取消高畫質合成")
         except Exception as e:
+            logger.exception("高畫質 MV 渲染任務失敗")
             self._signals.renderError.emit("合成失敗", str(e))
         finally:
             self._signals.workerFinished.emit("render")
@@ -3538,229 +3482,22 @@ class DreamerStudioWindow(QMainWindow):
         stage_label="高畫質 MV",
         prog_range=(0.0, 100.0),
     ):
-        raw_audio_clip = None
-        audio_clip = None
-        bg_video_clip = None
-        try:
-            clean_title = self._clean_filename(song_title if song_title else "MV_Rendered")
-            try:
-                raw_audio_clip = AudioFileClip(audio_path)
-            except Exception:
-                temp_v = VideoFileClip(audio_path)
-                raw_audio_clip = temp_v.audio
-
-            full_dur = float(raw_audio_clip.duration)
-            full_word_map = self._build_word_timing_map(style_cfg.get("aligned_lines_cache", []))
-
-            if end_sec is not None:
-                s_t = max(0.0, min(float(start_sec), max(0.0, full_dur - 0.5)))
-                e_t = min(full_dur, max(s_t + 0.5, float(end_sec)))
-                audio_clip = raw_audio_clip.subclipped(s_t, e_t) if hasattr(raw_audio_clip, "subclipped") else raw_audio_clip.subclip(s_t, e_t)
-                subtitles, word_timing_map = self._slice_subtitles_and_words(full_subtitles, full_word_map, s_t, e_t)
-                duration = float(e_t - s_t)
-            else:
-                audio_clip = raw_audio_clip
-                subtitles = full_subtitles
-                word_timing_map = full_word_map
-                duration = full_dur
-
-            fade_sec = float(style_cfg.get("fade_sec", 0.0) or 0.0)
-            if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
-                fd = min(fade_sec, duration * 0.25)
-                try:
-                    from moviepy.audio.fx import AudioFadeIn, AudioFadeOut
-                    if hasattr(audio_clip, "with_effects"):
-                        audio_clip = audio_clip.with_effects([AudioFadeIn(fd), AudioFadeOut(fd)])
-                    else:
-                        audio_clip = audio_clip.audio_fadein(fd).audio_fadeout(fd)
-                except Exception:
-                    try:
-                        if hasattr(audio_clip, "audio_fadein"):
-                            audio_clip = audio_clip.audio_fadein(fd).audio_fadeout(fd)
-                    except Exception:
-                        pass
-            else:
-                fd = 0.0
-
-            W, H = get_canvas_size(style_cfg["aspect_ratio"])
-            atmo_overlay = build_atmosphere_overlay(
-                W, H,
-                bg_dim_pct=style_cfg["bg_dim"],
-                enable_vignette=style_cfg["enable_vignette"],
-                enable_scrim=style_cfg["enable_scrim"],
-            )
-
-            is_bg_video = visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
-            bg_motion = style_cfg.get("bg_motion", "呼吸微縮放 (推薦)")
-            bg_static_treated = None
-            bg_overscan_base = None
-            bg_duration = 1.0
-            if is_bg_video:
-                bg_video_clip = VideoFileClip(visual_path).without_audio()
-                bg_duration = max(0.1, float(bg_video_clip.duration))
-            else:
-                img_raw = Image.open(visual_path).convert("RGBA")
-                if "靜止" in bg_motion:
-                    bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
-                    bg_static_treated = apply_background_treatment(bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
-                else:
-                    bg_overscan_base = prepare_animated_bg_base(img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14)
-
-            enable_cd = style_cfg["enable_cd"]
-            enable_wave = style_cfg["enable_wave"]
-            enable_pb = style_cfg["enable_pb"]
-            cd_diam = style_cfg["cd_diameter"]
-
-            cd_x, cd_y, pb_x1, pb_y, pb_w, wave_cy, wave_bot_y = get_default_layout_positions(
-                W, H,
-                style_cfg["cd_offset_x"],
-                style_cfg["cd_offset_y"],
-                style_cfg["pb_offset_x"],
-                style_cfg["pb_offset_y"],
-                style_cfg["wave_offset_y"],
-                cd_diameter=cd_diam,
-            )
-
-            color_label = style_cfg["wave_color"]
-            c_primary, _, c_glow = get_theme_colors(color_label)
-
-            cd_assets = None
-            if enable_cd:
-                if cd_cover_path and os.path.exists(cd_cover_path):
-                    cover_img = Image.open(cd_cover_path).convert("RGBA")
-                elif is_bg_video:
-                    cover_img = Image.fromarray(bg_video_clip.get_frame(0)).convert("RGBA")
-                else:
-                    cover_img = Image.open(visual_path).convert("RGBA")
-                cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=cd_diam, accent_rgb=c_primary)
-
-            sr_vis = 22050
-            num_bars = 84 if W >= H else 60
-            raw_sound_vis = audio_clip.to_soundarray(fps=sr_vis)
-            y_vis = raw_sound_vis.mean(axis=1) if raw_sound_vis.ndim > 1 else raw_sound_vis
-
-            f_size = style_cfg["font_size"]
-            font_main = load_font(style_cfg["custom_font"], f_size)
-            font_sub = load_font(style_cfg["custom_font"], max(22, int(f_size * 0.62)))
-            font_prev = load_font(style_cfg["custom_font"], max(22, int(f_size * 0.72)))
-            font_title = load_font(style_cfg["custom_font"], 26)
-            font_time = load_font("arialbd.ttf", 30)
-
-            render_sub_cache = SubtitleLayerCache(max_items=32)
-            peak_tracker = PeakHoldTracker(num_bars)
-            display_title = song_title if song_title else clean_title
-
-            def make_frame(t):
-                if self.cancel_render_event.is_set():
-                    raise InterruptedError("使用者已取消合成。")
-
-                frame_idx = int(t * sr_vis)
-                chunk = y_vis[frame_idx : frame_idx + 2048]
-                target_heights = compute_log_spectrum(chunk, sr_vis, num_bars, scale=1.0)
-                current_heights, current_peaks = peak_tracker.update(target_heights, gravity=0.95)
-
-                if is_bg_video:
-                    t_bg = t % bg_duration
-                    frame = bg_video_clip.get_frame(t_bg)
-                    raw_bg = Image.fromarray(frame).convert("RGBA")
-                    bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
-                    img = apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
-                elif bg_overscan_base is not None:
-                    bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
-                    img = render_animated_bg_frame(
-                        overscan_bg=bg_overscan_base,
-                        W=W,
-                        H=H,
-                        t=t,
-                        motion_style=bg_motion,
-                        atmosphere_overlay=atmo_overlay,
-                        bass_energy=bass_e,
-                        accent_rgb=c_primary,
-                    )
-                else:
-                    img = bg_static_treated.copy()
-
-                overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-                if enable_wave:
-                    draw_waveform_on_overlay(
-                        overlay=overlay, W=W, H=H, heights=current_heights,
-                        wave_style=style_cfg["wave_style"], color_label=color_label,
-                        cd_center_x=cd_x + cd_diam // 2, cd_center_y=cd_y + cd_diam // 2,
-                        cd_diameter=cd_diam, enable_cd=enable_cd,
-                        wave_cy=wave_cy, wave_bot_y=wave_bot_y, peaks=current_peaks,
-                    )
-                if enable_cd and cd_assets:
-                    draw_cd_on_overlay(
-                        overlay=overlay, cd_x=cd_x, cd_y=cd_y, disc_diameter=cd_diam, t=t,
-                        disc_assets=cd_assets, song_title=display_title, font_title=font_title, accent_rgb=c_primary,
-                    )
-                if enable_pb:
-                    draw_progress_bar_on_overlay(
-                        overlay=overlay, pb_x1=pb_x1, pb_y=pb_y, pb_w=pb_w, t=t,
-                        duration=duration, color_label=color_label, font_time=font_time,
-                    )
-                draw_subtitle_on_overlay(
-                    overlay=overlay, W=W, H=H, t=t, subtitles=subtitles, word_timing_map=word_timing_map,
-                    font_main=font_main, font_sub=font_sub, font_preview=font_prev,
-                    subtitle_effect=style_cfg["subtitle_effect"], enable_glow=style_cfg["enable_glow"],
-                    accent_rgb=c_primary, sub_offset_x=style_cfg["sub_offset_x"], sub_offset_y=style_cfg["sub_offset_y"],
-                    cache=render_sub_cache, is_live_preview=False,
-                    sub_backdrop=style_cfg["sub_backdrop"], glow_rgb_override=c_glow,
-                )
-
-                frame_rgb = np.array(Image.alpha_composite(img, overlay).convert("RGB"))
-                if fd > 0.05:
-                    if t < fd:
-                        frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, t / fd))).astype(np.uint8)
-                    elif t > duration - fd:
-                        frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, (duration - t) / fd))).astype(np.uint8)
-                return frame_rgb
-
-            visualizer_clip = VideoClip(make_frame, duration=duration)
-            final_clip = visualizer_clip.with_audio(audio_clip) if hasattr(visualizer_clip, "with_audio") else visualizer_clip.set_audio(audio_clip)
-
-            p0, p1 = prog_range
-            def _stage_prog(idx_f, tot_f, pct):
-                mapped = p0 + (pct / 100.0) * (p1 - p0)
-                self._signals.progress.emit(mapped, f"⚡ {stage_label} 合成中... {pct:.1f}% (第 {idx_f}/{tot_f} 幀)", "#34D399")
-
-            logger = _GuiLogger(_stage_prog)
-            cpu_threads = max(2, multiprocessing.cpu_count() - 1)
-            selected_codec = "h264_nvenc" if style_cfg["enable_gpu"] else "libx264"
-            is_hq = "高畫質" in style_cfg.get("quality_mode", "高畫質")
-            x264_preset = "veryfast" if is_hq else "ultrafast"
-            x264_params = ["-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] if is_hq else ["-crf", "23", "-pix_fmt", "yuv420p"]
-            nvenc_params = ["-cq", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] if is_hq else ["-cq", "25", "-pix_fmt", "yuv420p"]
-
-            try:
-                final_clip.write_videofile(
-                    output_path, fps=style_cfg["fps"], codec=selected_codec,
-                    audio_codec="aac", audio_bitrate="192k",
-                    preset="p4" if selected_codec == "h264_nvenc" else x264_preset,
-                    ffmpeg_params=nvenc_params if selected_codec == "h264_nvenc" else x264_params,
-                    threads=cpu_threads, logger=logger,
-                )
-            except InterruptedError:
-                raise
-            except Exception:
-                if self.cancel_render_event.is_set():
-                    raise InterruptedError("使用者已取消合成。")
-                final_clip.write_videofile(
-                    output_path, fps=style_cfg["fps"], codec="libx264",
-                    audio_codec="aac", audio_bitrate="192k",
-                    preset=x264_preset, ffmpeg_params=x264_params,
-                    threads=cpu_threads, logger=logger,
-                )
-        finally:
-            try:
-                if audio_clip and audio_clip is not raw_audio_clip:
-                    audio_clip.close()
-                if raw_audio_clip:
-                    raw_audio_clip.close()
-                if bg_video_clip:
-                    bg_video_clip.close()
-            except Exception:
-                pass
+        return render_mv_video(
+            audio_path=audio_path,
+            visual_path=visual_path,
+            cd_cover_path=cd_cover_path,
+            song_title=song_title,
+            output_path=output_path,
+            full_subtitles=full_subtitles,
+            style_cfg=style_cfg,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            stage_label=stage_label,
+            prog_range=prog_range,
+            cancel_event=self.cancel_render_event,
+            progress_callback=lambda pct, msg, color: self._signals.progress.emit(pct, msg, color),
+            enable_parallel=True,
+        )
 
     # ==================== 設定與工作進度自動記憶（100% 相容舊檔） ====================
     def _collect_settings_dict(self) -> dict:
@@ -3819,23 +3556,37 @@ class DreamerStudioWindow(QMainWindow):
         }
 
     def _apply_settings_dict(self, data: dict):
+        data = migrate_config_for_ui(data)
         self._suppress_ui_events = True
         try:
             def _set_cb(cb: QComboBox, key: str):
                 if key in data and cb.findText(str(data[key])) >= 0:
                     cb.setCurrentText(str(data[key]))
 
+            def _set_font_cb(cb: QComboBox, key: str):
+                if key not in data:
+                    return
+                val = data[key]
+                if cb.findText(str(val)) >= 0:
+                    cb.setCurrentText(str(val))
+                    return
+                f_int = parse_font_size_int(val, 50)
+                labels = [cb.itemText(i) for i in range(cb.count())]
+                matched = match_font_size_label(f_int, labels)
+                if cb.findText(matched) >= 0:
+                    cb.setCurrentText(matched)
+
             _set_cb(self.cb_aspect, "aspect_ratio")
             _set_cb(self.cb_wave_style, "wave_style")
             _set_cb(self.cb_color, "wave_color")
-            _set_cb(self.cb_font_size, "font_size")
+            _set_font_cb(self.cb_font_size, "font_size")
             _set_cb(self.cb_sub_effect, "subtitle_effect")
             _set_cb(self.cb_sub_backdrop, "sub_backdrop")
             _set_cb(self.cb_cd_size, "cd_size_label")
             _set_cb(self.cb_fps, "output_fps")
             _set_cb(self.cb_quality, "quality_mode")
             _set_cb(self.cb_align_lang, "align_lang")
-            _set_cb(self.cb_short_fsize, "short_font_size")
+            _set_font_cb(self.cb_short_fsize, "short_font_size")
             _set_cb(self.cb_short_backdrop, "short_sub_backdrop")
             _set_cb(self.cb_bg_motion, "bg_motion")
 
@@ -3921,42 +3672,34 @@ class DreamerStudioWindow(QMainWindow):
         self._update_res_pill()
 
     def save_last_config(self):
-        try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(self._collect_settings_dict(), f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        cfg_v2 = normalize_config_for_save(self._collect_settings_dict())
+        save_json_atomic(CONFIG_FILE, cfg_v2, compact=False)
 
     def load_last_config(self):
-        if os.path.exists(CONFIG_FILE):
+        data = load_json_safe(CONFIG_FILE)
+        if data:
             try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    self._apply_settings_dict(json.load(f))
+                self._apply_settings_dict(data)
             except Exception:
-                pass
+                logger.exception("套用設定檔失敗：%s", CONFIG_FILE)
 
     def save_session_state(self):
-        try:
-            payload = {
-                "audio_path": self.ent_audio.text().strip(),
-                "visual_path": self.ent_visual.text().strip(),
-                "cd_cover_path": self.ent_cd_cover.text().strip(),
-                "song_title": self.ent_song_title.text().strip(),
-                "lyrics_text": self.txt_lyrics.toPlainText().strip(),
-                "aligned_lines_cache": self.aligned_lines_cache,
-                "unmatched_lines": sorted(self.unmatched_lines),
-            }
-            with open(SESSION_FILE, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        payload = {
+            "audio_path": self.ent_audio.text().strip(),
+            "visual_path": self.ent_visual.text().strip(),
+            "cd_cover_path": self.ent_cd_cover.text().strip(),
+            "song_title": self.ent_song_title.text().strip(),
+            "lyrics_text": self.txt_lyrics.toPlainText().strip(),
+            "aligned_lines_cache": self.aligned_lines_cache,
+            "unmatched_lines": sorted(self.unmatched_lines),
+        }
+        save_json_atomic(SESSION_FILE, payload, compact=True)
 
     def load_session_state(self):
-        if not os.path.exists(SESSION_FILE):
+        data = load_json_safe(SESSION_FILE)
+        if not data:
             return
         try:
-            with open(SESSION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
             if data.get("song_title"):
                 self.ent_song_title.setText(data["song_title"])
             if data.get("cd_cover_path") and os.path.exists(data["cd_cover_path"]):
@@ -3978,26 +3721,31 @@ class DreamerStudioWindow(QMainWindow):
                 self.load_short_visual_cache(sv)
             self._sync_timeline()
         except Exception:
-            pass
+            logger.exception("載入工作進度檔失敗：%s", SESSION_FILE)
 
     def save_preset(self):
         path, _ = QFileDialog.getSaveFileName(self, "儲存風格設定檔", "dreamer_preset.json", "JSON 風格設定檔 (*.json)")
         if path:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self._collect_settings_dict(), f, ensure_ascii=False, indent=4)
-            QMessageBox.information(self, "成功", "風格預設集已成功儲存！")
+            cfg_v2 = normalize_config_for_save(self._collect_settings_dict())
+            if save_json_atomic(path, cfg_v2, compact=False):
+                QMessageBox.information(self, "成功", "風格預設集已成功儲存！")
+            else:
+                QMessageBox.critical(self, "錯誤", "風格預設集寫入失敗，詳見 dreamer.log。")
 
     def load_preset(self):
         path, _ = QFileDialog.getOpenFileName(self, "載入風格設定檔", "", "JSON 風格設定檔 (*.json)")
         if path and os.path.exists(path):
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    self._apply_settings_dict(json.load(f))
+                data = load_json_safe(path)
+                if not data:
+                    raise ValueError("無法解析 JSON 設定檔內容")
+                self._apply_settings_dict(data)
                 self._refresh_color_swatch()
                 self._on_aspect_changed()
                 self._refresh_dual_short_ui()
                 QMessageBox.information(self, "成功", "風格預設集載入完成！")
             except Exception as e:
+                logger.exception("載入風格預設集失敗：%s", path)
                 QMessageBox.critical(self, "錯誤", f"設定檔載入失敗：{str(e)}")
 
     def closeEvent(self, event):
@@ -4012,6 +3760,8 @@ class DreamerStudioWindow(QMainWindow):
 
 
 def launch_studio_app():
+    multiprocessing.freeze_support()
+    setup_logging()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STUDIO_QSS)

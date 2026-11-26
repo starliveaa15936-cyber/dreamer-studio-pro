@@ -1,0 +1,731 @@
+# -*- coding: utf-8 -*-
+"""
+Dreamer Studio Pro — 高畫質 MV 渲染引擎（單處理序 + 多核心分段平行渲染）。
+
+重點改進：
+1. 徹底解決 MoviePy TEMP_MPY 桌面殘留：暫存音軌強制導向系統 tempdir，並於 finally 清理。
+2. 支援長片（>= 20s）多處理序平行渲染：動態依可用記憶體決定 worker 數（上限 4），
+   每個分段於邊界做 10 幀 PeakHoldTracker 暖機，最後以 FFmpeg 無損串接並一次混音，
+   零音訊接縫且顯著縮短 1080p 高畫質合成時間。
+3. 隨時回應 cancel_event 立即終止所有子處理序，所有錯誤完整記錄至 dreamer.log。
+"""
+
+import ctypes
+import multiprocessing
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image
+
+try:
+    from moviepy import AudioFileClip, VideoClip, VideoFileClip
+except ImportError:
+    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+
+try:
+    from proglog import ProgressBarLogger as BASE_LOGGER
+except Exception:
+    class BASE_LOGGER:
+        def __init__(self):
+            self.state = {}
+
+        def callback(self, **changes):
+            pass
+
+from core.config import is_bg_motion_static, is_high_quality_mode
+from core.logging_utils import get_logger
+from core.lyrics_ops import build_word_timing_map, clean_filename, slice_subtitles_and_words
+from lyrics_aligner import get_ffmpeg_exe
+from mv_renderer import (
+    PeakHoldTracker,
+    SubtitleLayerCache,
+    apply_background_treatment,
+    build_atmosphere_overlay,
+    build_vinyl_cd_assets,
+    compute_log_spectrum,
+    cover_resize,
+    draw_cd_on_overlay,
+    draw_progress_bar_on_overlay,
+    draw_subtitle_on_overlay,
+    draw_waveform_on_overlay,
+    get_canvas_size,
+    get_default_layout_positions,
+    get_theme_colors,
+    load_font,
+    prepare_animated_bg_base,
+    render_animated_bg_frame,
+)
+
+logger = get_logger("render_engine")
+
+_NVENC_CACHE: Optional[bool] = None
+
+
+class _CallbackLogger(BASE_LOGGER):
+    def __init__(self, callback: Callable[[int, int, float], None]):
+        super().__init__()
+        self._cb = callback
+
+    def callback(self, **changes):
+        for _, v in self.state.get("bars", {}).items():
+            total = v.get("total", 0)
+            index = v.get("index", 0)
+            if total > 0:
+                self._cb(index, total, (index / total) * 100.0)
+
+
+def get_available_ram_gb() -> float:
+    """查詢目前可用實體記憶體（GB），用於安全限制平行 worker 數量避免 OOM。"""
+    if os.name == "nt":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return stat.ullAvailPhys / (1024.0 ** 3)
+        except Exception:
+            logger.exception("查詢 Windows 可用記憶體失敗")
+    return 4.0
+
+
+def choose_parallel_worker_count(duration: float, enable_parallel: bool = True) -> int:
+    """依影片長度、CPU 核心數與可用記憶體，回傳安全的平行 worker 數（1 表示單處理序）。"""
+    if not enable_parallel or duration < 20.0:
+        return 1
+    cpu_cnt = multiprocessing.cpu_count() or 2
+    if cpu_cnt < 4:
+        return 1
+    avail_gb = get_available_ram_gb()
+    ram_cap = max(1, int(avail_gb // 1.1))
+    workers = min(4, max(1, cpu_cnt // 2), ram_cap)
+    return workers if workers >= 2 else 1
+
+
+def _check_nvenc_available() -> bool:
+    global _NVENC_CACHE
+    if _NVENC_CACHE is not None:
+        return _NVENC_CACHE
+    try:
+        ffmpeg = get_ffmpeg_exe()
+        creationflags = 0x08000000 if os.name == "nt" else 0
+        proc = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+                "-c:v", "h264_nvenc", "-f", "null", "-",
+            ],
+            capture_output=True,
+            timeout=6,
+            creationflags=creationflags,
+        )
+        _NVENC_CACHE = (proc.returncode == 0)
+    except Exception:
+        _NVENC_CACHE = False
+    return _NVENC_CACHE
+
+
+def _open_audio_clip(audio_path: str):
+    """開啟音訊檔（若傳入影片檔則抽取音軌），回傳 (audio_clip, optional_parent_video)。"""
+    try:
+        return AudioFileClip(audio_path), None
+    except Exception:
+        parent_v = VideoFileClip(audio_path)
+        return parent_v.audio, parent_v
+
+
+def _build_frame_renderer(
+    y_vis: np.ndarray,
+    sr_vis: int,
+    duration: float,
+    visual_path: str,
+    cd_cover_path: str,
+    display_title: str,
+    subtitles: List[Tuple[float, float, str]],
+    word_timing_map: Dict,
+    style_cfg: dict,
+    fd: float,
+    cancel_check: Callable[[], bool],
+    warmup_start_t: float = 0.0,
+    fps: int = 30,
+):
+    """建立高畫質單幀繪製函式 make_frame(t_global) 與需要關閉的資源清單。"""
+    W, H = get_canvas_size(style_cfg["aspect_ratio"])
+    atmo_overlay = build_atmosphere_overlay(
+        W, H,
+        bg_dim_pct=style_cfg["bg_dim"],
+        enable_vignette=style_cfg["enable_vignette"],
+        enable_scrim=style_cfg["enable_scrim"],
+    )
+
+    is_bg_video = visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
+    bg_motion = style_cfg.get("bg_motion", "呼吸微縮放 (推薦)")
+    bg_video_clip = None
+    bg_static_treated = None
+    bg_overscan_base = None
+    bg_duration = 1.0
+
+    if is_bg_video:
+        bg_video_clip = VideoFileClip(visual_path).without_audio()
+        bg_duration = max(0.1, float(bg_video_clip.duration))
+    else:
+        img_raw = Image.open(visual_path).convert("RGBA")
+        if is_bg_motion_static(bg_motion):
+            bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
+            bg_static_treated = apply_background_treatment(
+                bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay
+            )
+        else:
+            bg_overscan_base = prepare_animated_bg_base(
+                img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14
+            )
+
+    enable_cd = bool(style_cfg["enable_cd"])
+    enable_wave = bool(style_cfg["enable_wave"])
+    enable_pb = bool(style_cfg["enable_pb"])
+    cd_diam = int(style_cfg["cd_diameter"])
+
+    cd_x, cd_y, pb_x1, pb_y, pb_w, wave_cy, wave_bot_y = get_default_layout_positions(
+        W, H,
+        style_cfg["cd_offset_x"],
+        style_cfg["cd_offset_y"],
+        style_cfg["pb_offset_x"],
+        style_cfg["pb_offset_y"],
+        style_cfg["wave_offset_y"],
+        cd_diameter=cd_diam,
+    )
+
+    color_label = style_cfg["wave_color"]
+    c_primary, _, c_glow = get_theme_colors(color_label)
+
+    cd_assets = None
+    if enable_cd:
+        if cd_cover_path and os.path.exists(cd_cover_path):
+            cover_img = Image.open(cd_cover_path).convert("RGBA")
+        elif is_bg_video and bg_video_clip is not None:
+            cover_img = Image.fromarray(bg_video_clip.get_frame(0)).convert("RGBA")
+        else:
+            cover_img = Image.open(visual_path).convert("RGBA")
+        cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=cd_diam, accent_rgb=c_primary)
+
+    num_bars = 84 if W >= H else 60
+    f_size = int(style_cfg["font_size"])
+    font_main = load_font(style_cfg["custom_font"], f_size)
+    font_sub = load_font(style_cfg["custom_font"], max(22, int(f_size * 0.62)))
+    font_prev = load_font(style_cfg["custom_font"], max(22, int(f_size * 0.72)))
+    font_title = load_font(style_cfg["custom_font"], 26)
+    font_time = load_font("arialbd.ttf", 30)
+
+    render_sub_cache = SubtitleLayerCache(max_items=32)
+    peak_tracker = PeakHoldTracker(num_bars)
+
+    # 分段渲染暖機：從分段起點前 10 幀預跑 PeakHoldTracker，消除跨段波形跳變
+    if warmup_start_t > 0.0 and fps > 0:
+        dt = 1.0 / float(fps)
+        for k in range(10, 0, -1):
+            wt = max(0.0, warmup_start_t - k * dt)
+            w_idx = int(wt * sr_vis)
+            w_chunk = y_vis[w_idx : w_idx + 2048]
+            w_heights = compute_log_spectrum(w_chunk, sr_vis, num_bars, scale=1.0)
+            peak_tracker.update(w_heights, gravity=0.95)
+
+    def make_frame(t: float):
+        if cancel_check():
+            raise InterruptedError("使用者已取消合成。")
+
+        frame_idx = int(t * sr_vis)
+        chunk = y_vis[frame_idx : frame_idx + 2048]
+        target_heights = compute_log_spectrum(chunk, sr_vis, num_bars, scale=1.0)
+        current_heights, current_peaks = peak_tracker.update(target_heights, gravity=0.95)
+
+        if is_bg_video and bg_video_clip is not None:
+            t_bg = t % bg_duration
+            frame = bg_video_clip.get_frame(t_bg)
+            raw_bg = Image.fromarray(frame).convert("RGBA")
+            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
+            img = apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
+        elif bg_overscan_base is not None:
+            bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
+            img = render_animated_bg_frame(
+                overscan_bg=bg_overscan_base,
+                W=W,
+                H=H,
+                t=t,
+                motion_style=bg_motion,
+                atmosphere_overlay=atmo_overlay,
+                bass_energy=bass_e,
+                accent_rgb=c_primary,
+            )
+        else:
+            img = bg_static_treated.copy()
+
+        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        if enable_wave:
+            draw_waveform_on_overlay(
+                overlay=overlay, W=W, H=H, heights=current_heights,
+                wave_style=style_cfg["wave_style"], color_label=color_label,
+                cd_center_x=cd_x + cd_diam // 2, cd_center_y=cd_y + cd_diam // 2,
+                cd_diameter=cd_diam, enable_cd=enable_cd,
+                wave_cy=wave_cy, wave_bot_y=wave_bot_y, peaks=current_peaks,
+            )
+        if enable_cd and cd_assets:
+            draw_cd_on_overlay(
+                overlay=overlay, cd_x=cd_x, cd_y=cd_y, disc_diameter=cd_diam, t=t,
+                disc_assets=cd_assets, song_title=display_title, font_title=font_title, accent_rgb=c_primary,
+            )
+        if enable_pb:
+            draw_progress_bar_on_overlay(
+                overlay=overlay, pb_x1=pb_x1, pb_y=pb_y, pb_w=pb_w, t=t,
+                duration=duration, color_label=color_label, font_time=font_time,
+            )
+        draw_subtitle_on_overlay(
+            overlay=overlay, W=W, H=H, t=t, subtitles=subtitles, word_timing_map=word_timing_map,
+            font_main=font_main, font_sub=font_sub, font_preview=font_prev,
+            subtitle_effect=style_cfg["subtitle_effect"], enable_glow=style_cfg["enable_glow"],
+            accent_rgb=c_primary, sub_offset_x=style_cfg["sub_offset_x"], sub_offset_y=style_cfg["sub_offset_y"],
+            cache=render_sub_cache, is_live_preview=False,
+            sub_backdrop=style_cfg["sub_backdrop"], glow_rgb_override=c_glow,
+        )
+
+        frame_rgb = np.array(Image.alpha_composite(img, overlay).convert("RGB"))
+        if fd > 0.05:
+            if t < fd:
+                frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, t / fd))).astype(np.uint8)
+            elif t > duration - fd:
+                frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, (duration - t) / fd))).astype(np.uint8)
+        return frame_rgb
+
+    return make_frame, bg_video_clip
+
+
+def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
+    """子處理序頂層進入點（支援 Windows spawn）：渲染單一無聲影片分段。"""
+    chunk_idx = job["chunk_idx"]
+    bg_video_clip = None
+    try:
+        y_vis = np.load(job["y_vis_path"], mmap_mode="r")
+        chunk_start = float(job["chunk_start"])
+        chunk_dur = float(job["chunk_dur"])
+        fps = int(job["fps"])
+
+        make_global_frame, bg_video_clip = _build_frame_renderer(
+            y_vis=y_vis,
+            sr_vis=int(job["sr_vis"]),
+            duration=float(job["duration"]),
+            visual_path=job["visual_path"],
+            cd_cover_path=job["cd_cover_path"],
+            display_title=job["display_title"],
+            subtitles=job["subtitles"],
+            word_timing_map=job["word_timing_map"],
+            style_cfg=job["style_cfg"],
+            fd=float(job["fd"]),
+            cancel_check=mp_cancel_event.is_set,
+            warmup_start_t=chunk_start,
+            fps=fps,
+        )
+
+        def make_local_frame(t_local: float):
+            return make_global_frame(chunk_start + t_local)
+
+        last_sent = [0]
+
+        def _on_prog(idx_f, tot_f, _pct):
+            if idx_f - last_sent[0] >= 8 or idx_f >= tot_f:
+                last_sent[0] = idx_f
+                try:
+                    prog_q.put_nowait((chunk_idx, idx_f, tot_f))
+                except Exception:
+                    pass
+
+        clip = VideoClip(make_local_frame, duration=chunk_dur)
+        clip.write_videofile(
+            job["chunk_out_path"],
+            fps=fps,
+            codec=job["codec"],
+            audio=False,
+            preset=job["preset"],
+            ffmpeg_params=job["ffmpeg_params"],
+            threads=int(job["threads_per_worker"]),
+            logger=_CallbackLogger(_on_prog),
+        )
+        result_q.put(("ok", chunk_idx, job["chunk_out_path"]))
+    except InterruptedError:
+        result_q.put(("cancelled", chunk_idx, ""))
+    except Exception as e:
+        import traceback
+        result_q.put(("err", chunk_idx, f"{e}\n{traceback.format_exc()}"))
+    finally:
+        try:
+            if bg_video_clip is not None:
+                bg_video_clip.close()
+        except Exception:
+            pass
+
+
+def _mux_chunks_with_audio(
+    chunk_paths: List[str],
+    audio_path: str,
+    output_path: str,
+    start_sec: float,
+    duration: float,
+    fade_sec: float,
+    work_dir: str,
+):
+    """以 FFmpeg 無損串接平行渲染出的影片分段，並一次混入音軌（零接縫、支援淡入淡出）。"""
+    ffmpeg = get_ffmpeg_exe()
+    concat_txt = os.path.join(work_dir, "concat_list.txt")
+    with open(concat_txt, "w", encoding="utf-8") as f:
+        for p in chunk_paths:
+            esc = p.replace("\\", "/").replace("'", "'\\''")
+            f.write(f"file '{esc}'\n")
+
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", concat_txt,
+    ]
+    if start_sec > 0.0:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    cmd.extend(["-t", f"{duration:.3f}", "-i", audio_path])
+    cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+
+    if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
+        fd = min(fade_sec, duration * 0.25)
+        st_out = max(0.0, duration - fd)
+        cmd.extend(["-af", f"afade=t=in:st=0:d={fd:.3f},afade=t=out:st={st_out:.3f}:d={fd:.3f}"])
+
+    cmd.extend([
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k",
+        "-shortest",
+        "-movflags", "+faststart",
+        output_path,
+    ])
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=creationflags)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg 分段合併失敗：{proc.stderr.strip()}")
+
+
+def render_mv_video(
+    audio_path: str,
+    visual_path: str,
+    cd_cover_path: str,
+    song_title: str,
+    output_path: str,
+    full_subtitles: List[Tuple[float, float, str]],
+    style_cfg: dict,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    stage_label: str = "高畫質 MV",
+    prog_range: Tuple[float, float] = (0.0, 100.0),
+    cancel_event: Optional[threading.Event] = None,
+    progress_callback: Optional[Callable[[float, str, str], None]] = None,
+    enable_parallel: bool = True,
+) -> str:
+    """
+    核心高畫質 MV 合成函式（純後端，無 Qt 依賴）：
+    - 短片 (<20s) 或低記憶體自動走單處理序；長片自動啟用 2~4 核心平行渲染。
+    - MoviePy TEMP_MPY 暫存音軌強制寫入系統暫存資料夾並在 finally 清除。
+    """
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    def _emit_prog(pct_local: float, msg: str, color: str = "#34D399"):
+        if progress_callback:
+            p0, p1 = prog_range
+            mapped = p0 + (max(0.0, min(100.0, pct_local)) / 100.0) * (p1 - p0)
+            progress_callback(mapped, msg, color)
+
+    raw_audio_clip = None
+    parent_video_clip = None
+    audio_clip = None
+    bg_video_clip = None
+    temp_audio_path = os.path.join(tempfile.gettempdir(), f"dreamer_mpy_{uuid.uuid4().hex}.m4a")
+    work_dir = None
+
+    try:
+        clean_title = clean_filename(song_title if song_title else "MV_Rendered")
+        display_title = song_title if song_title else clean_title
+
+        raw_audio_clip, parent_video_clip = _open_audio_clip(audio_path)
+        full_dur = float(raw_audio_clip.duration)
+        full_word_map = build_word_timing_map(style_cfg.get("aligned_lines_cache", []))
+
+        if end_sec is not None:
+            s_t = max(0.0, min(float(start_sec), max(0.0, full_dur - 0.5)))
+            e_t = min(full_dur, max(s_t + 0.5, float(end_sec)))
+            audio_clip = (
+                raw_audio_clip.subclipped(s_t, e_t)
+                if hasattr(raw_audio_clip, "subclipped")
+                else raw_audio_clip.subclip(s_t, e_t)
+            )
+            subtitles, word_timing_map = slice_subtitles_and_words(full_subtitles, full_word_map, s_t, e_t)
+            duration = float(e_t - s_t)
+        else:
+            s_t = 0.0
+            audio_clip = raw_audio_clip
+            subtitles = full_subtitles
+            word_timing_map = full_word_map
+            duration = full_dur
+
+        fade_sec = float(style_cfg.get("fade_sec", 0.0) or 0.0)
+        if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
+            fd = min(fade_sec, duration * 0.25)
+            try:
+                from moviepy.audio.fx import AudioFadeIn, AudioFadeOut
+                if hasattr(audio_clip, "with_effects"):
+                    audio_clip = audio_clip.with_effects([AudioFadeIn(fd), AudioFadeOut(fd)])
+                else:
+                    audio_clip = audio_clip.audio_fadein(fd).audio_fadeout(fd)
+            except Exception:
+                logger.warning("套用音訊淡入淡出時發生相容性警告，改用備援介面", exc_info=True)
+                if hasattr(audio_clip, "audio_fadein"):
+                    audio_clip = audio_clip.audio_fadein(fd).audio_fadeout(fd)
+        else:
+            fd = 0.0
+
+        sr_vis = 22050
+        raw_sound_vis = audio_clip.to_soundarray(fps=sr_vis)
+        y_vis = (raw_sound_vis.mean(axis=1) if raw_sound_vis.ndim > 1 else raw_sound_vis).astype(np.float32)
+
+        fps = int(style_cfg.get("fps", 30))
+        use_gpu = bool(style_cfg.get("enable_gpu", True)) and _check_nvenc_available()
+        selected_codec = "h264_nvenc" if use_gpu else "libx264"
+        is_hq = is_high_quality_mode(style_cfg.get("quality_mode", "hq"))
+        x264_preset = "veryfast" if is_hq else "ultrafast"
+        x264_params = ["-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] if is_hq else ["-crf", "23", "-pix_fmt", "yuv420p"]
+        nvenc_params = ["-cq", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] if is_hq else ["-cq", "25", "-pix_fmt", "yuv420p"]
+
+        workers = choose_parallel_worker_count(duration, enable_parallel=enable_parallel)
+
+        # ==================== 路徑 A：多核心分段平行渲染 ====================
+        if workers >= 2:
+            logger.info("啟動 %d 核心平行高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", workers, output_path, duration, fps, selected_codec)
+            work_dir = tempfile.mkdtemp(prefix="dreamer_par_")
+            y_vis_path = os.path.join(work_dir, "y_vis.npy")
+            np.save(y_vis_path, y_vis)
+
+            total_frames = max(1, int(round(duration * fps)))
+            frame_bounds = [int(round(k * total_frames / workers)) for k in range(workers + 1)]
+            chunk_preset = "p4" if selected_codec == "h264_nvenc" else x264_preset
+            chunk_params = (
+                ["-cq", "20" if is_hq else "25", "-pix_fmt", "yuv420p"]
+                if selected_codec == "h264_nvenc"
+                else ["-crf", "19" if is_hq else "23", "-pix_fmt", "yuv420p"]
+            )
+            threads_per_worker = max(2, (multiprocessing.cpu_count() or 4) // workers)
+
+            ctx = multiprocessing.get_context("spawn")
+            prog_q = ctx.Queue()
+            result_q = ctx.Queue()
+            mp_cancel = ctx.Event()
+
+            procs = []
+            chunk_totals: Dict[int, int] = {}
+            chunk_done: Dict[int, int] = {}
+            expected_chunks: List[str] = []
+
+            for k in range(workers):
+                f0, f1 = frame_bounds[k], frame_bounds[k + 1]
+                if f1 <= f0:
+                    continue
+                c_start = f0 / float(fps)
+                c_dur = (f1 - f0) / float(fps)
+                c_out = os.path.join(work_dir, f"chunk_{k:02d}.mp4")
+                expected_chunks.append(c_out)
+                chunk_totals[k] = max(1, f1 - f0)
+                chunk_done[k] = 0
+                job = {
+                    "chunk_idx": k,
+                    "chunk_start": c_start,
+                    "chunk_dur": c_dur,
+                    "chunk_out_path": c_out,
+                    "y_vis_path": y_vis_path,
+                    "sr_vis": sr_vis,
+                    "duration": duration,
+                    "visual_path": visual_path,
+                    "cd_cover_path": cd_cover_path,
+                    "display_title": display_title,
+                    "subtitles": subtitles,
+                    "word_timing_map": word_timing_map,
+                    "style_cfg": style_cfg,
+                    "fd": fd,
+                    "fps": fps,
+                    "codec": selected_codec,
+                    "preset": chunk_preset,
+                    "ffmpeg_params": chunk_params,
+                    "threads_per_worker": threads_per_worker,
+                }
+                p = ctx.Process(target=_render_chunk_worker, args=(job, prog_q, result_q, mp_cancel), daemon=True)
+                p.start()
+                procs.append(p)
+
+            results: Dict[int, Tuple[str, str]] = {}
+            total_expected_frames = sum(chunk_totals.values()) or 1
+
+            try:
+                while len(results) < len(procs):
+                    if _is_cancelled():
+                        mp_cancel.set()
+                        for p in procs:
+                            p.join(timeout=1.5)
+                            if p.is_alive():
+                                p.terminate()
+                        raise InterruptedError("使用者已取消合成。")
+
+                    while not prog_q.empty():
+                        try:
+                            c_idx, done_f, tot_f = prog_q.get_nowait()
+                            chunk_done[c_idx] = min(done_f, tot_f)
+                            chunk_totals[c_idx] = max(1, tot_f)
+                        except Exception:
+                            break
+
+                    while not result_q.empty():
+                        try:
+                            status, c_idx, info = result_q.get_nowait()
+                            results[c_idx] = (status, info)
+                            if status == "ok":
+                                chunk_done[c_idx] = chunk_totals.get(c_idx, chunk_done.get(c_idx, 1))
+                        except Exception:
+                            break
+
+                    done_sum = sum(chunk_done.values())
+                    tot_sum = max(1, sum(chunk_totals.values()))
+                    pct = min(96.0, (done_sum / tot_sum) * 96.0)
+                    _emit_prog(
+                        pct,
+                        f"⚡ {stage_label} {len(procs)} 核心平行合成中... {pct:.1f}% ({done_sum}/{tot_sum} 幀)",
+                    )
+
+                    # 偵測異常崩潰的子處理序
+                    if all(not p.is_alive() for p in procs) and len(results) < len(procs):
+                        break
+                    time.sleep(0.15)
+            finally:
+                for p in procs:
+                    p.join(timeout=2.0)
+                    if p.is_alive():
+                        p.terminate()
+
+            failed = [(k, info) for k, (st, info) in results.items() if st != "ok"]
+            if _is_cancelled():
+                raise InterruptedError("使用者已取消合成。")
+
+            if not failed and len(results) == len(procs):
+                _emit_prog(97.0, f"⚡ {stage_label} 正在無損合併分段與混音...", "#38BDF8")
+                _mux_chunks_with_audio(
+                    chunk_paths=expected_chunks,
+                    audio_path=audio_path,
+                    output_path=output_path,
+                    start_sec=s_t,
+                    duration=duration,
+                    fade_sec=fade_sec,
+                    work_dir=work_dir,
+                )
+                _emit_prog(100.0, f"✅ {stage_label} 平行合成完成！")
+                return output_path
+
+            logger.warning("平行渲染部分分段失敗，自動改以單處理序重試：%s", failed)
+
+        # ==================== 路徑 B：單處理序高畫質渲染 ====================
+        logger.info("啟動單處理序高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", output_path, duration, fps, selected_codec)
+        make_frame, bg_video_clip = _build_frame_renderer(
+            y_vis=y_vis,
+            sr_vis=sr_vis,
+            duration=duration,
+            visual_path=visual_path,
+            cd_cover_path=cd_cover_path,
+            display_title=display_title,
+            subtitles=subtitles,
+            word_timing_map=word_timing_map,
+            style_cfg=style_cfg,
+            fd=fd,
+            cancel_check=_is_cancelled,
+            warmup_start_t=0.0,
+            fps=fps,
+        )
+
+        visualizer_clip = VideoClip(make_frame, duration=duration)
+        final_clip = (
+            visualizer_clip.with_audio(audio_clip)
+            if hasattr(visualizer_clip, "with_audio")
+            else visualizer_clip.set_audio(audio_clip)
+        )
+
+        def _stage_prog(idx_f, tot_f, pct):
+            _emit_prog(pct, f"⚡ {stage_label} 合成中... {pct:.1f}% (第 {idx_f}/{tot_f} 幀)")
+
+        prog_logger = _CallbackLogger(_stage_prog)
+        cpu_threads = max(2, (multiprocessing.cpu_count() or 4) - 1)
+
+        try:
+            final_clip.write_videofile(
+                output_path,
+                fps=fps,
+                codec=selected_codec,
+                audio_codec="aac",
+                audio_bitrate="192k",
+                preset="p4" if selected_codec == "h264_nvenc" else x264_preset,
+                ffmpeg_params=nvenc_params if selected_codec == "h264_nvenc" else x264_params,
+                threads=cpu_threads,
+                temp_audiofile=temp_audio_path,
+                remove_temp=True,
+                logger=prog_logger,
+            )
+        except InterruptedError:
+            raise
+        except Exception:
+            if _is_cancelled():
+                raise InterruptedError("使用者已取消合成。")
+            if selected_codec != "libx264":
+                logger.warning("GPU 編碼器 (%s) 寫入失敗，自動改用 CPU libx264 重試", selected_codec, exc_info=True)
+                final_clip.write_videofile(
+                    output_path,
+                    fps=fps,
+                    codec="libx264",
+                    audio_codec="aac",
+                    audio_bitrate="192k",
+                    preset=x264_preset,
+                    ffmpeg_params=x264_params,
+                    threads=cpu_threads,
+                    temp_audiofile=temp_audio_path,
+                    remove_temp=True,
+                    logger=prog_logger,
+                )
+            else:
+                raise
+
+        return output_path
+    finally:
+        for res in (audio_clip, raw_audio_clip, parent_video_clip, bg_video_clip):
+            if res is not None:
+                try:
+                    res.close()
+                except Exception:
+                    pass
+        if os.path.exists(temp_audio_path):
+            try:
+                os.remove(temp_audio_path)
+            except OSError:
+                pass
+        if work_dir and os.path.isdir(work_dir):
+            shutil.rmtree(work_dir, ignore_errors=True)
