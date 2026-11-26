@@ -43,7 +43,7 @@ from core.beat_analyzer import (
     analyze_audio_rhythm,
     plan_storyboard_schedule,
     sample_rhythm_at,
-    sample_storyboard_blend,
+    sample_storyboard_blend_ex,
 )
 from core.config import is_bg_motion_static, is_high_quality_mode
 from core.logging_utils import get_logger
@@ -231,18 +231,17 @@ def _build_frame_renderer(
     bg_video_clip = None
     open_video_clips: List = []
 
-    # 支援「圖片＋短片混剪」分鏡清單（優先 storyboard_items，向下相容 storyboard_paths）
+    # 支援「圖片＋短片混剪」分鏡清單（影片採按需延遲開啟，避免平行多核一次開 32 支 ffmpeg 讀取器！）
     VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
     raw_sb_items = style_cfg.get("storyboard_items") or []
-    media_entries: List[dict] = []  # [{"type": "video"|"static"|"overscan", "asset": ..., "dur": float}]
+    media_entries: List[dict] = []  # [{"type": "video"|"static"|"overscan", "asset": ..., "dur": float, "path": str}]
 
-    def _load_media_entry(path: str) -> Optional[dict]:
+    def _register_media_entry(path: str) -> Optional[dict]:
         if not path or not os.path.exists(path):
             return None
         if path.lower().endswith(VIDEO_EXTS):
-            vc = VideoFileClip(path).without_audio()
-            open_video_clips.append(vc)
-            return {"type": "video", "asset": vc, "dur": max(0.1, float(vc.duration or 1.0)), "path": path}
+            # 影片分鏡不預先開啟 VideoFileClip，等到本分段真正播到該鏡位時才按需開啟！
+            return {"type": "video", "asset": None, "dur": 1.0, "path": path}
         img_raw = Image.open(path).convert("RGBA")
         if is_static:
             bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
@@ -255,24 +254,29 @@ def _build_frame_renderer(
         )
         return {"type": "overscan", "asset": over, "dur": 1.0, "path": path}
 
+    def _ensure_video_open(ent: dict):
+        if ent["asset"] is None:
+            vc = VideoFileClip(ent["path"]).without_audio()
+            ent["asset"] = vc
+            ent["dur"] = max(0.1, float(vc.duration or 1.0))
+            open_video_clips.append(vc)
+        return ent["asset"]
+
     if raw_sb_items:
         for it in raw_sb_items[:8]:
             p = it.get("path") if isinstance(it, dict) else str(it)
-            ent = _load_media_entry(p)
+            ent = _register_media_entry(p)
             if ent is not None:
                 media_entries.append(ent)
     if not media_entries:
-        first_ent = _load_media_entry(visual_path)
+        first_ent = _register_media_entry(visual_path)
         if first_ent is not None:
             media_entries.append(first_ent)
         for sp in (style_cfg.get("storyboard_paths") or [])[:6]:
             if sp and os.path.exists(sp) and os.path.abspath(sp) != os.path.abspath(visual_path):
-                ent = _load_media_entry(sp)
+                ent = _register_media_entry(sp)
                 if ent is not None:
                     media_entries.append(ent)
-
-    if media_entries and media_entries[0]["type"] == "video":
-        bg_video_clip = media_entries[0]["asset"]
 
     active_schedule = storyboard_schedule if (storyboard_schedule and len(media_entries) > 1) else None
     enable_letterbox = bool(style_cfg.get("enable_letterbox", False))
@@ -301,8 +305,9 @@ def _build_frame_renderer(
     if enable_cd:
         if cd_cover_path and os.path.exists(cd_cover_path):
             cover_img = Image.open(cd_cover_path).convert("RGBA")
-        elif is_bg_video and bg_video_clip is not None:
-            cover_img = Image.fromarray(bg_video_clip.get_frame(0)).convert("RGBA")
+        elif is_bg_video and media_entries and media_entries[0]["type"] == "video":
+            vc0 = _ensure_video_open(media_entries[0])
+            cover_img = Image.fromarray(vc0.get_frame(0)).convert("RGBA")
         else:
             cover_img = Image.open(visual_path).convert("RGBA")
         cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=cd_diam, accent_rgb=c_primary)
@@ -327,11 +332,13 @@ def _build_frame_renderer(
             w_heights = compute_log_spectrum(w_chunk, sr_vis, num_bars, scale=1.0)
             peak_tracker.update(w_heights, gravity=0.95)
 
-    def _render_bg_index(idx: int, t: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
+    def _render_bg_index(idx: int, t: float, seg_start: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
         ent = media_entries[idx % len(media_entries)]
         if ent["type"] == "video":
-            t_bg = t % ent["dur"]
-            frame = ent["asset"].get_frame(t_bg)
+            vc = _ensure_video_open(ent)
+            # 分鏡影片從該鏡位切入點 (0.0s) 從頭起播，而非取整首歌時間的餘數！
+            t_bg = max(0.0, t - seg_start) % ent["dur"]
+            frame = vc.get_frame(t_bg)
             raw_bg = Image.fromarray(frame).convert("RGBA")
             bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
             return apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
@@ -365,13 +372,13 @@ def _build_frame_renderer(
         bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
 
         if active_schedule is not None:
-            idx_a, idx_b, blend_a = sample_storyboard_blend(active_schedule, t, crossfade_sec=0.95)
-            img = _render_bg_index(idx_a, t, bass_e, beat_pulse, is_chorus)
+            idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t, crossfade_sec=0.95)
+            img = _render_bg_index(idx_a, t, start_a, bass_e, beat_pulse, is_chorus)
             if idx_b is not None and blend_a > 0.01:
-                img_b = _render_bg_index(idx_b, t, bass_e, beat_pulse, is_chorus)
+                img_b = _render_bg_index(idx_b, t, start_b, bass_e, beat_pulse, is_chorus)
                 img = Image.blend(img, img_b, blend_a)
         else:
-            img = _render_bg_index(0, t, bass_e, beat_pulse, is_chorus)
+            img = _render_bg_index(0, t, 0.0, bass_e, beat_pulse, is_chorus)
 
         # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（不刺眼、有律動感）
         if is_chorus and beat_pulse > 0.65 and not is_static:

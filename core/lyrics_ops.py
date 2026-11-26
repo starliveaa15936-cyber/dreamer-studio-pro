@@ -49,6 +49,19 @@ def strip_line_timestamp(line: str) -> str:
     return s.strip()
 
 
+def strip_climax_marker(text: str) -> Tuple[str, bool]:
+    """
+    解析並剝離高潮動態歌詞前綴標記（[!]、【!】、★、🔥）。
+    統一供 AI 對齊、SRT/LRC/ASS 字幕匯出與畫面渲染共用，確保標記絕不外洩到對齊或匯出檔。
+    """
+    s = str(text or "")
+    stripped = s.lstrip()
+    for prefix in ("[!]", "【!】", "★", "🔥"):
+        if stripped.startswith(prefix):
+            return stripped[len(prefix):].lstrip(), True
+    return s, False
+
+
 def build_word_timing_map(cache_list: Optional[List[dict]]) -> Dict[Tuple[float, str], List[dict]]:
     """將 aligned_lines_cache 轉為 (round_start, stripped_text) -> words 查詢表。"""
     wmap: Dict[Tuple[float, str], List[dict]] = {}

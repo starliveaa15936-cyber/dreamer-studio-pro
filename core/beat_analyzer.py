@@ -304,13 +304,54 @@ def plan_storyboard_schedule(
         else:
             cuts.append(round((g_s + g_e) * 0.5, 2))
 
-    # 若切點過多，保留間隔最均衡的 target_cuts 個
+    # 若切點過多，保留最接近理想均分位置的 target_cuts 個切點，確保各鏡長度均衡
     cuts = sorted(cuts)
+    if len(cuts) > target_cuts:
+        ideals = [dur * (k + 1) / float(target_cuts + 1) for k in range(target_cuts)]
+        picked: List[float] = []
+        pool = list(cuts)
+        for target_t in ideals:
+            if not pool:
+                break
+            best_c = min(pool, key=lambda c: abs(c - target_t))
+            picked.append(best_c)
+            pool.remove(best_c)
+        cuts = sorted(picked)
     bounds = [0.0] + cuts + [dur]
     schedule: List[Tuple[float, float, int]] = []
     for seg_i in range(len(bounds) - 1):
         schedule.append((round(bounds[seg_i], 2), round(bounds[seg_i + 1], 2), seg_i % n))
     return schedule
+
+
+def sample_storyboard_blend_ex(
+    schedule: List[Tuple[float, float, int]],
+    t: float,
+    crossfade_sec: float = 0.95,
+) -> Tuple[int, float, Optional[int], float, float]:
+    """
+    擴充版分鏡查詢：額外回傳每一鏡的起始時間，讓分鏡裡的影片片段從頭 (0.0s) 起播！
+    回傳 (img_idx_a, start_a, img_idx_b_or_None, start_b, blend_alpha_0_to_1)。
+    """
+    if not schedule:
+        return 0, 0.0, None, 0.0, 0.0
+    if len(schedule) == 1:
+        return schedule[0][2], float(schedule[0][0]), None, 0.0, 0.0
+
+    t = max(0.0, float(t))
+    for i, (s_t, e_t, idx_a) in enumerate(schedule):
+        if t < e_t or i == len(schedule) - 1:
+            if i + 1 < len(schedule):
+                s_next, _, idx_b = schedule[i + 1]
+                seg_dur = max(0.5, e_t - s_t)
+                cf = min(float(crossfade_sec), seg_dur * 0.35)
+                if cf > 0.05 and idx_b != idx_a and t >= e_t - cf:
+                    ratio = max(0.0, min(1.0, (t - (e_t - cf)) / cf))
+                    alpha = ratio * ratio * (3.0 - 2.0 * ratio)
+                    # 轉場期間下一鏡從 t - (e_t - cf) 起算（由 0.0s 順暢進場）
+                    return idx_a, float(s_t), idx_b, float(e_t - cf), alpha
+            return idx_a, float(s_t), None, 0.0, 0.0
+    return schedule[-1][2], float(schedule[-1][0]), None, 0.0, 0.0
 
 
 def sample_storyboard_blend(
@@ -319,25 +360,8 @@ def sample_storyboard_blend(
     crossfade_sec: float = 1.15,
 ) -> Tuple[int, Optional[int], float]:
     """
-    查詢時間點 t 應顯示的主圖索引與轉場淡化資訊：
+    查詢時間點 t 應顯示的主圖索引與轉場淡化資訊（向後相容舊介面）：
     回傳 (img_idx_a, img_idx_b_or_None, blend_alpha_0_to_1)。
     """
-    if not schedule:
-        return 0, None, 0.0
-    if len(schedule) == 1:
-        return schedule[0][2], None, 0.0
-
-    t = max(0.0, float(t))
-    for i, (s_t, e_t, idx_a) in enumerate(schedule):
-        if t < e_t or i == len(schedule) - 1:
-            if i + 1 < len(schedule):
-                idx_b = schedule[i + 1][2]
-                seg_dur = max(0.5, e_t - s_t)
-                cf = min(float(crossfade_sec), seg_dur * 0.35)
-                if cf > 0.05 and idx_b != idx_a and t >= e_t - cf:
-                    ratio = max(0.0, min(1.0, (t - (e_t - cf)) / cf))
-                    # smoothstep 曲線讓疊化手感如電影般柔順
-                    alpha = ratio * ratio * (3.0 - 2.0 * ratio)
-                    return idx_a, idx_b, alpha
-            return idx_a, None, 0.0
-    return schedule[-1][2], None, 0.0
+    idx_a, _, idx_b, _, alpha = sample_storyboard_blend_ex(schedule, t, crossfade_sec=crossfade_sec)
+    return idx_a, idx_b, alpha

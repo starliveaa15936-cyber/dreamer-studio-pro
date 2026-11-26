@@ -26,6 +26,7 @@ from core.config import (
     normalize_subtitle_effect_key,
     normalize_wave_style_key,
 )
+from core.lyrics_ops import strip_climax_marker as _strip_climax_marker
 from lyrics_aligner import get_ffmpeg_exe, split_bilingual
 
 
@@ -1489,16 +1490,6 @@ def draw_intro_title_card_on_overlay(
         )
 
     overlay.alpha_composite(card)
-
-
-def _strip_climax_marker(text: str) -> Tuple[str, bool]:
-    """支援在歌詞句首手動加 [!] 或 ★ 強制觸發高潮動態字效（渲染時自動隱藏標記本身）。"""
-    s = str(text or "")
-    stripped = s.lstrip()
-    for prefix in ("[!]", "【!】", "★", "🔥"):
-        if stripped.startswith(prefix):
-            return stripped[len(prefix):].lstrip(), True
-    return s, False
 
 
 def _apply_kinetic_transform(

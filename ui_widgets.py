@@ -2122,9 +2122,11 @@ class SessionChoiceDialog(QDialog):
 
 class LrclibSearchDialog(QDialog):
     """
-    LRCLIB 免費線上歌詞搜尋對話框（免 API Key）：
+    LRCLIB 免費線上歌詞搜尋對話框（免 API Key，背景執行緒非阻塞搜尋不凍結介面）：
     支援輸入歌名／歌手搜尋，檢視結果與歌詞預覽，並選擇「匯入同步 LRC」或「只匯入純歌詞重跑 AI 對齊」。
     """
+
+    _searchFinished = pyqtSignal(int, list, str)  # seq_id, items, err_msg
 
     def __init__(self, initial_query: str = "", parent=None):
         super().__init__(parent)
@@ -2158,6 +2160,8 @@ class LrclibSearchDialog(QDialog):
         self.selected_lyrics: str = ""
         self.selected_title: str = ""
         self._items_data: List[dict] = []
+        self._search_seq: int = 0
+        self._searchFinished.connect(self._on_search_finished)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
@@ -2226,24 +2230,36 @@ class LrclibSearchDialog(QDialog):
             self.ent_query.selectAll()
 
     def _do_search(self):
+        import threading
         from core.lrclib import search_lrclib
+
         q = self.ent_query.text().strip()
         if not q:
             return
-        self.lbl_info.setText(f"⏳ 正在向 LRCLIB 搜尋「{q}」...")
+        self._search_seq += 1
+        seq = self._search_seq
+        self.lbl_info.setText(f"⏳ 正在背景搜尋 LRCLIB「{q}」...")
         self.lbl_info.setStyleSheet("color: #F59E0B; font-size: 11px;")
         self.btn_search.setEnabled(False)
-        from PyQt6.QtWidgets import QApplication
-        QApplication.processEvents()
-        try:
-            items = search_lrclib(q, timeout=6.0, limit=15)
-        except Exception as e:
-            self.lbl_info.setText(f"❌ 連線 LRCLIB 失敗：{e}")
-            self.lbl_info.setStyleSheet("color: #F43F5E; font-size: 11px;")
-            self.btn_search.setEnabled(True)
+
+        def _worker():
+            try:
+                items = search_lrclib(q, timeout=6.0, limit=15)
+                self._searchFinished.emit(seq, items, "")
+            except Exception as e:
+                self._searchFinished.emit(seq, [], str(e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_search_finished(self, seq: int, items: list, err_msg: str):
+        if seq != self._search_seq:
             return
-        finally:
-            self.btn_search.setEnabled(True)
+        self.btn_search.setEnabled(True)
+        q = self.ent_query.text().strip()
+        if err_msg:
+            self.lbl_info.setText(f"❌ 連線 LRCLIB 失敗：{err_msg}")
+            self.lbl_info.setStyleSheet("color: #F43F5E; font-size: 11px;")
+            return
 
         self._items_data = items
         self.list_results.clear()

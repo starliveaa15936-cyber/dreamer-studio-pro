@@ -14,6 +14,7 @@ import numpy as np
 
 from core.config import is_bg_motion_static, is_high_quality_mode, normalize_subtitle_effect_key
 from core.logging_utils import get_logger
+from core.lyrics_ops import strip_climax_marker
 
 logger = get_logger("lyrics_aligner")
 
@@ -334,8 +335,8 @@ def parse_any_subtitles(text: str) -> List[Tuple[float, float, str]]:
                 txt_start = m.end()
                 txt_end = lrc_matches[idx + 1].start() if idx + 1 < len(lrc_matches) else len(line)
                 ly = _SECTION_TAG_RE.sub("", line[txt_start:txt_end]).strip()
-                if ly:
-                    raw_entries.append((sec, None, ly))
+                # 保留空白時間戳（如 [00:19.00]）作為上一句的間奏結束界線，避免間奏全程掛著上一句！
+                raw_entries.append((sec, None, ly))
             continue
 
         m_app = _APP_TS_LINE_RE.match(line)
@@ -351,6 +352,8 @@ def parse_any_subtitles(text: str) -> List[Tuple[float, float, str]]:
     raw_entries.sort(key=lambda x: x[0])
     subtitles: List[Tuple[float, float, str]] = []
     for i, (start_sec, exp_end, ly_text) in enumerate(raw_entries):
+        if not ly_text:
+            continue
         next_start = raw_entries[i + 1][0] if (i + 1 < len(raw_entries)) else None
         if exp_end is not None:
             end_sec = max(start_sec + 0.15, exp_end)
@@ -554,20 +557,21 @@ def format_for_app(aligned_lines: List[Dict]) -> str:
 
 
 def format_lrc(aligned_lines: List[Dict]) -> str:
-    """輸出成標準 `.lrc` 檔案內容"""
+    """輸出成標準 `.lrc` 檔案內容（自動剝離高潮標記 [!] / ★）"""
     return "\n".join(
-        f"[{format_timestamp_mmss(item['start'], with_ms=True)}]{item['text']}"
+        f"[{format_timestamp_mmss(item['start'], with_ms=True)}]{strip_climax_marker(item['text'])[0]}"
         for item in aligned_lines
     )
 
 
 def format_srt(aligned_lines: List[Dict]) -> str:
-    """輸出成標準 `.srt` 字幕檔內容（支援雙語自動換兩行）"""
+    """輸出成標準 `.srt` 字幕檔內容（支援雙語自動換兩行，自動剝離高潮標記）"""
     blocks = []
     for idx, item in enumerate(aligned_lines, start=1):
         start_str = format_timestamp_srt(item["start"])
         end_str = format_timestamp_srt(max(item["end"], item["start"] + 0.3))
-        main_t, sub_t = split_bilingual(item["text"])
+        clean_text, _ = strip_climax_marker(item["text"])
+        main_t, sub_t = split_bilingual(clean_text)
         body = f"{main_t}\n{sub_t}" if sub_t else main_t
         blocks.append(f"{idx}\n{start_str} --> {end_str}\n{body}")
     return "\n\n".join(blocks)
@@ -660,7 +664,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     for idx, item in enumerate(aligned_lines):
         s_t = float(item["start"])
         e_t = max(s_t + 0.25, float(item["end"]))
-        main_t, sub_t = split_bilingual(item["text"])
+        clean_text, _ = strip_climax_marker(item["text"])
+        main_t, sub_t = split_bilingual(clean_text)
         s_ass = format_timestamp_ass(s_t)
         e_ass = format_timestamp_ass(e_t)
 
@@ -704,7 +709,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         # 上下句滾動預告：把下一句半透明顯示在下方
         if eff_key == "rolling_preview" and idx + 1 < len(aligned_lines):
-            next_main, _ = split_bilingual(aligned_lines[idx + 1]["text"])
+            next_clean, _ = strip_climax_marker(aligned_lines[idx + 1]["text"])
+            next_main, _ = split_bilingual(next_clean)
             next_y = min(height - 15, (main_y + int(font_size * 1.15)) if not sub_t else (main_y + int(font_size * 1.75)))
             events.append(
                 f"Dialogue: 1,{s_ass},{e_ass},Preview,,0,0,0,,{{\\an2\\pos({pos_x},{next_y})\\fad(180,180)\\blur0.8}}{_escape_ass_text(next_main)}"
@@ -993,30 +999,54 @@ def fast_preview_clip_ffmpeg(
 # 模型快取，避免重複載入浪費時間
 _MODEL_CACHE: Dict[Tuple[str, str, str], object] = {}
 _LAST_ALIGN_DEVICE: str = "cpu (int8)"
+_CUDA_DISABLED: bool = False
+
+
+def _is_cuda_runtime_error(exc: Exception) -> bool:
+    """判斷是否為 CUDA / cuBLAS / cuDNN 動態庫缺失或顯存不足等推論期 GPU 錯誤。"""
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in ("cublas", "cudnn", "cuda", "out of memory", "curand", "cufft", "nvrtc"))
+
+
+def _probe_cuda_model_inference(model) -> None:
+    """
+    載入 CUDA 模型後立刻用 0.5 秒靜音執行一次極短推論測試：
+    確保 cublas64_12.dll / cuDNN 在真實推論階段不會延遲崩潰；若失敗立刻拋出異常退回 CPU。
+    """
+    silent = np.zeros(8000, dtype=np.float32)
+    model.transcribe(silent, language="en", verbose=None, beam_size=1, vad_filter=False)
 
 
 def _load_alignment_model(
     model_size: str = "small",
     backend: str = "faster-whisper",
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    force_cpu: bool = False,
 ):
-    global _LAST_ALIGN_DEVICE
+    global _LAST_ALIGN_DEVICE, _CUDA_DISABLED
     import stable_whisper
     from core.hardware import choose_align_device_and_compute
 
-    device, compute_type, dev_badge = choose_align_device_and_compute(model_size)
+    if force_cpu or _CUDA_DISABLED:
+        device, compute_type, dev_badge = "cpu", "int8", "⚙️ CPU int8"
+    else:
+        device, compute_type, dev_badge = choose_align_device_and_compute(model_size)
+
     key = (backend, model_size, device)
     if key in _MODEL_CACHE:
         _LAST_ALIGN_DEVICE = f"{device} ({compute_type})"
         return _MODEL_CACHE[key]
 
     def _try_load_fw(dev: str, ctype: str, local_only: bool):
-        return stable_whisper.load_faster_whisper(
+        m = stable_whisper.load_faster_whisper(
             model_size,
             device=dev,
             compute_type=ctype,
             local_files_only=local_only,
         )
+        if dev == "cuda":
+            _probe_cuda_model_inference(m)
+        return m
 
     if backend == "faster-whisper":
         cached = is_whisper_model_cached(model_size)
@@ -1028,9 +1058,11 @@ def _load_alignment_model(
                 _MODEL_CACHE[key] = model
                 _LAST_ALIGN_DEVICE = f"{device} ({compute_type})"
                 return model
-            except Exception:
+            except Exception as exc:
                 if device == "cuda":
-                    logger.warning("CUDA 載入模型 (%s) 失敗，自動無縫退回 CPU int8", model_size, exc_info=True)
+                    _CUDA_DISABLED = True
+                    _MODEL_CACHE.pop((backend, model_size, "cuda"), None)
+                    logger.warning("CUDA 載入或推論探針失敗 (%s)，已停用 CUDA 並改用 CPU int8：%s", model_size, exc, exc_info=True)
                     try:
                         model = _try_load_fw("cpu", "int8", local_only=True)
                         _MODEL_CACHE[(backend, model_size, "cpu")] = model
@@ -1048,9 +1080,11 @@ def _load_alignment_model(
             _MODEL_CACHE[key] = model
             _LAST_ALIGN_DEVICE = f"{device} ({compute_type})"
             return model
-        except Exception:
+        except Exception as exc:
             if device == "cuda":
-                logger.warning("CUDA 線上載入模型 (%s) 失敗，自動退回 CPU int8", model_size, exc_info=True)
+                _CUDA_DISABLED = True
+                _MODEL_CACHE.pop((backend, model_size, "cuda"), None)
+                logger.warning("CUDA 線上載入或探針失敗 (%s)，已停用 CUDA 並退回 CPU int8：%s", model_size, exc, exc_info=True)
                 model = _try_load_fw("cpu", "int8", local_only=False)
                 _MODEL_CACHE[(backend, model_size, "cpu")] = model
                 _LAST_ALIGN_DEVICE = "cpu (int8)"
@@ -1580,6 +1614,7 @@ def align_lyrics(
     """
     使用 stable-ts 進行 AI 強制對齊（離線秒載快取 + 極速串流防斷鏈語音錨點續接 + 隨時取消）：
     """
+    global _CUDA_DISABLED
     def _report(pct: float, msg: str):
         if progress_callback:
             try:
@@ -1591,7 +1626,7 @@ def align_lyrics(
     if not full_lines:
         raise ValueError("沒有偵測到有效歌詞！請先在歌詞欄貼上純文字歌詞（每行一句）。")
 
-    primary_lines = [split_bilingual(ln)[0] or ln for ln in full_lines]
+    primary_lines = [strip_climax_marker(split_bilingual(ln)[0] or ln)[0] or ln for ln in full_lines]
     lang = detect_lyrics_language(primary_lines) if language in ("auto", "自動偵測", "", None) else language
 
     if vocal_separation:
@@ -1630,11 +1665,8 @@ def align_lyrics(
         pct = 22.0 + ratio * 50.0
         _report(pct, f"AI 強制對齊中... {int(ratio * 100)}%")
 
-    _report(22.0, "AI 正在聆聽人聲並強制對齊歌詞...")
-    result = None
-    first_pass_error: Optional[str] = None
-    try:
-        result = model.align(
+    def _run_align_call(mdl):
+        return mdl.align(
             audio_16k,
             joined_text,
             language=lang,
@@ -1647,12 +1679,33 @@ def align_lyrics(
             verbose=None,
             progress_callback=_stable_progress,
         )
+
+    _report(22.0, "AI 正在聆聽人聲並強制對齊歌詞...")
+    result = None
+    first_pass_error: Optional[str] = None
+    try:
+        result = _run_align_call(model)
     except InterruptedError:
         raise
     except Exception as exc:
-        first_pass_error = f"{type(exc).__name__}: {exc}"
-        logger.exception("第一階段 model.align() 失敗，將啟動 ASR 錨點恢復（model=%s, lang=%s）", model_size, lang)
-        result = None
+        if _is_cuda_runtime_error(exc) and not _CUDA_DISABLED:
+            _CUDA_DISABLED = True
+            _MODEL_CACHE.pop((backend, model_size, "cuda"), None)
+            logger.warning("推論期偵測到 CUDA/cuBLAS 錯誤 (%s)，清除 GPU 快取並立即改用 CPU 重試！", exc, exc_info=True)
+            _report(22.0, "⚠️ GPU CUDA 執行庫不可用，自動切換 CPU int8 重新對齊...")
+            try:
+                model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report, force_cpu=True)
+                result = _run_align_call(model)
+            except InterruptedError:
+                raise
+            except Exception as cpu_exc:
+                first_pass_error = f"{type(cpu_exc).__name__}: {cpu_exc}"
+                logger.exception("CPU 退回重試 model.align() 仍失敗（model=%s, lang=%s）", model_size, lang)
+                result = None
+        else:
+            first_pass_error = f"{type(exc).__name__}: {exc}"
+            logger.exception("第一階段 model.align() 失敗，將啟動 ASR 錨點恢復（model=%s, lang=%s）", model_size, lang)
+            result = None
 
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("使用者已取消對齊。")
@@ -1756,7 +1809,7 @@ def align_lyrics(
         for idx, item in enumerate(aligned_lines):
             if item.get("_unmatched"):
                 continue
-            main_only = split_bilingual(item["text"])[0]
+            main_only = strip_climax_marker(split_bilingual(item["text"])[0])[0]
             n_chars = max(2, len(re.sub(r"\s+", "", main_only)))
             expected_dur = max(2.0, n_chars * med_char_dur)
             actual_dur = item["end"] - item["start"]

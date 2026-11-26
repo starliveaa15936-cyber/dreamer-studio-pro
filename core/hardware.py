@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Dreamer Studio Pro — 硬體與 CUDA / VRAM 自動偵測模組。
-確保高顯存 NVIDIA 顯卡自動滿血啟用 cuda + float16 + large-v3-turbo，
-而低顯存顯卡（如 2GB MX550）自動防呆避免 OOM，缺 CUDA runtime 時無縫退回 CPU。
+Dreamer Studio Pro — 硬體與 CUDA / VRAM / cuBLAS 執行庫自動偵測模組。
+確保：
+1. 若使用者有安裝 nvidia-cublas-cu12 / nvidia-cudnn-cu12，自動加入 Windows DLL 搜尋路徑。
+2. 啟動前即實際探測 cublas64_12.dll 是否可載入：若缺少執行庫則直接回報 has_cuda=False，
+   絕不誤把模型送到會於辨識階段崩潰的 CUDA 裝置。
+3. 高顯存 NVIDIA 顯卡自動啟用 cuda + float16 + large-v3-turbo；低顯存顯卡防呆避免 OOM。
 """
 
+import ctypes
+import importlib.util
 import os
 import subprocess
 from typing import Dict, Optional, Tuple
@@ -14,10 +19,43 @@ from core.logging_utils import get_logger
 logger = get_logger("hardware")
 
 _GPU_INFO_CACHE: Optional[Dict] = None
+_DLL_DIRS_ADDED = False
+
+
+def _register_nvidia_pip_dll_dirs() -> None:
+    """若環境中有透過 pip 安裝 nvidia-cublas-cu12 / nvidia-cudnn-cu12，將其 bin 目錄加入 DLL 路徑。"""
+    global _DLL_DIRS_ADDED
+    if _DLL_DIRS_ADDED or os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    _DLL_DIRS_ADDED = True
+    for mod_name in ("nvidia.cublas", "nvidia.cudnn", "nvidia.cuda_runtime"):
+        try:
+            spec = importlib.util.find_spec(mod_name)
+            if spec and spec.submodule_search_locations:
+                for base in spec.submodule_search_locations:
+                    bin_dir = os.path.join(base, "bin")
+                    if os.path.isdir(bin_dir):
+                        os.add_dll_directory(bin_dir)
+        except Exception:
+            pass
+
+
+def _probe_cuda_runtime_dlls() -> bool:
+    """驗證 CUDA 推論所需的 cuBLAS 動態函式庫是否真的可被作業系統載入。"""
+    if os.name != "nt":
+        return True
+    _register_nvidia_pip_dll_dirs()
+    for dll_name in ("cublas64_12.dll", "cublas64_11.dll"):
+        try:
+            ctypes.WinDLL(dll_name)
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def detect_gpu_info(force_refresh: bool = False) -> Dict:
-    """偵測本機 NVIDIA GPU 名稱、VRAM（GB）與 ctranslate2 CUDA 可用狀態。"""
+    """偵測本機 NVIDIA GPU 名稱、VRAM（GB）、ctranslate2 CUDA 裝置數與 CUDA DLL 可用性。"""
     global _GPU_INFO_CACHE
     if _GPU_INFO_CACHE is not None and not force_refresh:
         return dict(_GPU_INFO_CACHE)
@@ -27,6 +65,7 @@ def detect_gpu_info(force_refresh: bool = False) -> Dict:
         "gpu_name": "",
         "vram_gb": 0.0,
         "ct2_cuda_count": 0,
+        "cuda_runtime_ok": False,
     }
 
     try:
@@ -53,16 +92,20 @@ def detect_gpu_info(force_refresh: bool = False) -> Dict:
     except Exception:
         pass
 
-    info["has_cuda"] = info["ct2_cuda_count"] > 0 and info["vram_gb"] > 0.0
+    if info["ct2_cuda_count"] > 0 and info["vram_gb"] > 0.0:
+        info["cuda_runtime_ok"] = _probe_cuda_runtime_dlls()
+
+    info["has_cuda"] = info["ct2_cuda_count"] > 0 and info["vram_gb"] > 0.0 and info["cuda_runtime_ok"]
     _GPU_INFO_CACHE = dict(info)
     return info
 
 
 def choose_align_device_and_compute(model_size: str, gpu_info: Optional[Dict] = None) -> Tuple[str, str, str]:
     """
-    依所選模型與實體 VRAM 決定最安全且最快的推論裝置：
-      - VRAM >= 5.5 GB：全部模型（含 large-v3-turbo / large-v3）皆啟用 cuda + float16
-      - 2.0 <= VRAM < 5.5 GB：base / small 嘗試 cuda + int8；medium / large-* 防呆走 cpu + int8（避免 OOM）
+    依所選模型、實體 VRAM 與 CUDA DLL 可用性決定最安全且最快的推論裝置：
+      - 無可用 CUDA 執行庫（例如未裝 cuBLAS 12 DLL）：直接走 cpu + int8 並誠實標示
+      - VRAM >= 5.5 GB：全部模型（含 large-v3-turbo / large-v3）啟用 cuda + float16
+      - 2.0 <= VRAM < 5.5 GB：base / small 嘗試 cuda + int8；medium / large-* 防呆走 cpu + int8
       - 無 CUDA 或 VRAM < 2 GB：一律 cpu + int8
     回傳 (device, compute_type, ui_badge_text)。
     """
@@ -73,6 +116,8 @@ def choose_align_device_and_compute(model_size: str, gpu_info: Optional[Dict] = 
     gpu_name = str(info.get("gpu_name") or "NVIDIA GPU").replace("NVIDIA GeForce ", "")
 
     if not has_cuda:
+        if info.get("ct2_cuda_count", 0) > 0 and vram_gb > 0.0 and not info.get("cuda_runtime_ok", True):
+            return "cpu", "int8", f"⚙️ CPU int8（偵測到 {gpu_name}，缺 CUDA 執行庫已自動改用 CPU）"
         return "cpu", "int8", "⚙️ CPU int8"
 
     if vram_gb >= 5.5:

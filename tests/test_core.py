@@ -590,6 +590,103 @@ class TestV22NewFeatures(unittest.TestCase):
         finally:
             win.close()
 
+    def test_cuda_load_ok_but_cublas_runtime_fail_falls_back_to_cpu_and_succeeds(self):
+        # 模擬「顯卡載入模型成功，但推論時爆 Library cublas64_12.dll is not found」情境
+        class _FakeWord:
+            def __init__(self, w, s, e):
+                self.word = w
+                self.start = s
+                self.end = e
+                self.probability = 0.9
+
+        class _FakeSeg:
+            def __init__(self, s, e, txt):
+                self.start = s
+                self.end = e
+                self.words = [_FakeWord(txt, s, e)]
+
+        class _FakeResult:
+            def __init__(self, segs):
+                self.segments = segs
+
+        class _BrokenCudaModel:
+            def align(self, *args, **kwargs):
+                raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+
+        class _GoodCpuModel:
+            def __init__(self):
+                self.seen_text = None
+
+            def align(self, audio, text, *args, **kwargs):
+                self.seen_text = text
+                return _FakeResult([_FakeSeg(0.5, 2.0, "Find me here"), _FakeSeg(2.2, 3.8, "Call me")])
+
+        cpu_mdl = _GoodCpuModel()
+        calls = []
+
+        def _fake_load(model_size="small", backend="faster-whisper", progress_callback=None, force_cpu=False):
+            calls.append(force_cpu)
+            return cpu_mdl if force_cpu else _BrokenCudaModel()
+
+        dummy_audio = np.zeros(16000 * 5, dtype=np.float32)
+        orig_disabled = lyrics_aligner._CUDA_DISABLED
+        try:
+            lyrics_aligner._CUDA_DISABLED = False
+            with mock.patch.object(lyrics_aligner, "load_audio_16k", return_value=dummy_audio), \
+                 mock.patch.object(lyrics_aligner, "_load_alignment_model", side_effect=_fake_load):
+                res = lyrics_aligner.align_lyrics("fake.mp3", "[!] Find me here\n★ Call me", model_size="small")
+            self.assertEqual(calls, [False, True])
+            self.assertTrue(lyrics_aligner._CUDA_DISABLED)
+            self.assertEqual(len(res["lines"]), 2)
+            # 確認送進 Whisper 對齊的文字已剝離 [!] 與 ★，同時輸出行仍保留使用者原標記供高潮渲染用
+            self.assertEqual(cpu_mdl.seen_text, "Find me here\nCall me")
+            self.assertEqual(res["lines"][0]["text"], "[!] Find me here")
+        finally:
+            lyrics_aligner._CUDA_DISABLED = orig_disabled
+
+    def test_climax_markers_stripped_from_srt_lrc_ass_and_blank_lrc_ends_prev_line(self):
+        # 1. 高潮標記絕不外洩到 SRT / LRC / ASS 匯出檔
+        items = [
+            {"start": 1.0, "end": 3.0, "text": "[!] Find me here || 在這找到我", "words": []},
+            {"start": 4.0, "end": 6.0, "text": "★ Call me", "words": []},
+        ]
+        srt = lyrics_aligner.format_srt(items)
+        lrc = lyrics_aligner.format_lrc(items)
+        ass = lyrics_aligner.format_ass(items)
+        for out in (srt, lrc, ass):
+            self.assertNotIn("[!]", out)
+            self.assertNotIn("★", out)
+            self.assertIn("Find me here", out)
+            self.assertIn("Call me", out)
+
+        # 2. LRC 空白時間戳（如 [00:19.00]）必須結束上一句，不讓間奏一直掛著上一句！
+        lrc_with_gap = (
+            "[00:15.80] 上一句歌詞\n"
+            "[00:19.00]\n"
+            "[00:22.10] 下一句歌詞\n"
+        )
+        parsed = lyrics_aligner.parse_any_subtitles(lrc_with_gap)
+        self.assertEqual(len(parsed), 2)
+        self.assertAlmostEqual(parsed[0][0], 15.80, places=2)
+        self.assertAlmostEqual(parsed[0][1], 19.00, places=2)
+        self.assertAlmostEqual(parsed[1][0], 22.10, places=2)
+
+    def test_storyboard_video_local_start_and_cut_pruning(self):
+        from core.beat_analyzer import plan_storyboard_schedule, sample_storyboard_blend_ex
+
+        # 1. 45 秒切入的第 2 鏡，在 t=45.0 時 start_a 必須是 45.0 -> 影片相對時間 (t - start_a) == 0.0s（從頭播！）
+        sched = [(0.0, 45.0, 0), (45.0, 90.0, 1)]
+        idx_a, start_a, idx_b, start_b, alpha = sample_storyboard_blend_ex(sched, 45.0, crossfade_sec=0.95)
+        self.assertEqual(idx_a, 1)
+        self.assertAlmostEqual(start_a, 45.0, places=2)
+        self.assertAlmostEqual(45.0 - start_a, 0.0, places=2)
+
+        # 2. 過多切點時必須裁剪至 target_cuts（與註解一致）
+        fake_rhythm = {"beats": [], "section_cuts": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0]}
+        pruned = plan_storyboard_schedule(2, 100.0, fake_rhythm)
+        # 100s / 24s ≈ 4 段 (target_cuts = 3)
+        self.assertLessEqual(len(pruned), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
