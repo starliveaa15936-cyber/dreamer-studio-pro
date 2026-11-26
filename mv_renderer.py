@@ -2011,8 +2011,9 @@ def draw_subtitle_on_overlay(
     return (bbox_x1, bbox_y1, bbox_x2, bbox_y2)
 
 
-# ==================== 片尾收束特效引擎（CRT 電視關機 0.45s / 中心漩渦坍縮 0.60s） ====================
+# ==================== 片尾收束特效引擎（電影級 CRT 電視關機 0.45s / 絲滑中心漩渦坍縮 0.60s） ====================
 _VORTEX_GRID_CACHE: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
+_CRT_SCANLINE_CACHE: Dict[int, np.ndarray] = {}
 
 
 def get_ending_effect_duration(ending_effect: str) -> float:
@@ -2044,6 +2045,52 @@ def _get_vortex_polar_grid(W: int, H: int) -> Tuple[np.ndarray, np.ndarray]:
     return r, theta
 
 
+def _get_crt_scanlines(H: int) -> np.ndarray:
+    cached = _CRT_SCANLINE_CACHE.get(H)
+    if cached is not None:
+        return cached
+    ys = np.arange(H, dtype=np.float32)
+    # 細膩 CRT 掃描線週期紋理 (0..1)
+    pat = (0.5 + 0.5 * np.cos(ys * (math.pi * 0.85)))[:, None, None]
+    if len(_CRT_SCANLINE_CACHE) >= 8:
+        _CRT_SCANLINE_CACHE.clear()
+    _CRT_SCANLINE_CACHE[H] = pat
+    return pat
+
+
+def _bilinear_sample_rgb(
+    src: np.ndarray,
+    fx: np.ndarray,
+    fy: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    純 NumPy 向量化 4-tap 雙線性內插取樣：徹底消除最近鄰取樣造成的旋轉鋸齒與像素跳動感！
+    回傳 (sampled_float32_rgb, in_bounds_float32_mask)。
+    """
+    H, W = src.shape[:2]
+    valid = (fx >= 0.0) & (fx <= (W - 1.001)) & (fy >= 0.0) & (fy <= (H - 1.001))
+    fx_c = np.clip(fx, 0.0, float(W - 1))
+    fy_c = np.clip(fy, 0.0, float(H - 1))
+
+    x0 = np.floor(fx_c).astype(np.int32)
+    y0 = np.floor(fy_c).astype(np.int32)
+    x1 = np.minimum(x0 + 1, W - 1)
+    y1 = np.minimum(y0 + 1, H - 1)
+
+    wx = (fx_c - x0)[:, :, None]
+    wy = (fy_c - y0)[:, :, None]
+
+    c00 = src[y0, x0].astype(np.float32)
+    c10 = src[y0, x1].astype(np.float32)
+    c01 = src[y1, x0].astype(np.float32)
+    c11 = src[y1, x1].astype(np.float32)
+
+    top = c00 * (1.0 - wx) + c10 * wx
+    bot = c01 * (1.0 - wx) + c11 * wx
+    sampled = top * (1.0 - wy) + bot * wy
+    return sampled, valid.astype(np.float32)
+
+
 def apply_ending_effect_to_frame(
     frame_rgb: np.ndarray,
     t: float,
@@ -2051,12 +2098,13 @@ def apply_ending_effect_to_frame(
     ending_effect: str,
 ) -> np.ndarray:
     """
-    對 RGB 影格陣列 (H, W, 3) 套用片尾收束特效：
+    對 RGB 影格陣列 (H, W, 3) 套用電影級絲滑片尾收束特效：
       - crt_off (0.45s)：
-          0.00~0.25s Ease-In 垂直壓扁至 2px + 電子束過曝白線
-          0.25~0.45s 水平收縮至中心光點消失為純黑 #000000
+          0.00~0.23s 磁偏轉失鎖垂直壓扁 + RGB 色差分離 + 掃描線 + 磷光輝光過曝
+          0.23~0.39s 保留原畫面色帶的柔邊高壓電子束水平極速收縮 + 十字星芒輝光
+          0.39~0.45s 中心磷光餘暉微光點柔順消散至純黑 #000000
       - vortex_collapse (0.60s)：
-          0.00~0.60s 像素級漩渦扭曲 (0°->540° 平方加速) + 向心縮放 1.0x->0.0x + 純黑徑向遮罩吞噬
+          0.00~0.60s 雙線性抗鋸齒流體差速漩渦 (0°->540°) + 輕微 RGB 色散 + 能量吸積光環 + 中心奇點星光吞噬
     """
     key = normalize_ending_effect_key(ending_effect)
     if key == "none":
@@ -2072,125 +2120,244 @@ def apply_ending_effect_to_frame(
         if dt >= 0.45:
             return np.zeros((H, W, 3), dtype=np.uint8)
 
-        out = np.zeros((H, W, 3), dtype=np.uint8)
-        cy = H // 2
+        out = np.zeros((H, W, 3), dtype=np.float32)
+        cy = (H - 1) * 0.5
+        cx = (W - 1) * 0.5
 
-        if dt <= 0.25:
-            # 階段一：0.00~0.25s 垂直急速壓縮至 2px + 電子束高亮過曝
-            u = max(0.0, min(1.0, dt / 0.25))
-            ease = u ** 2.2
-            cur_h = max(2, int(round(H * (1.0 - ease))))
+        if dt <= 0.23:
+            # 階段一：0.00~0.23s 絲滑 S-curve 垂直壓扁 + 磁偏轉水平微撐 + RGB 色差分離 + 掃描線
+            u = max(0.0, min(1.0, dt / 0.23))
+            # 平滑起步再急加速，避免第 1 幀突兀跳動
+            s_curve = 0.5 * (1.0 - math.cos(math.pi * u))
+            ease = 0.45 * s_curve + 0.55 * (u ** 2.6)
+
+            cur_h = max(3, int(round(H * (1.0 - ease * 0.992))))
+            # 模擬真實 CRT 垂直磁偏轉失效時水平略微撐寬 (1.00x -> 1.05x)
+            stretch_w = max(W, int(round(W * (1.0 + 0.055 * math.sin(math.pi * u)))))
             img_src = Image.fromarray(frame_rgb)
-            squashed = np.asarray(img_src.resize((W, cur_h), Image.Resampling.BILINEAR), dtype=np.float32)
+            squashed = np.asarray(img_src.resize((stretch_w, cur_h), Image.Resampling.BILINEAR), dtype=np.float32)
+            if stretch_w > W:
+                sx0 = (stretch_w - W) // 2
+                squashed = squashed[:, sx0 : sx0 + W, :]
 
-            # 電子束聚焦過曝：亮度與白色核心隨壓縮程度飆升
-            gain = 1.0 + 1.45 * (u ** 1.5)
-            white_add = 255.0 * 0.72 * (u ** 2.0)
-            squashed = np.clip(squashed * gain + white_add, 0.0, 255.0).astype(np.uint8)
+            # 類比失鎖 RGB 色差分離（隨壓縮速度峰值出現）
+            vel = math.sin(math.pi * u)
+            chroma_px = int(round(max(1.0, W * 0.0075) * vel))
+            if chroma_px > 0 and W > chroma_px * 2:
+                r_ch = np.roll(squashed[:, :, 0], -chroma_px, axis=1)
+                b_ch = np.roll(squashed[:, :, 2], chroma_px, axis=1)
+                squashed[:, :, 0] = squashed[:, :, 0] * 0.45 + r_ch * 0.55
+                squashed[:, :, 2] = squashed[:, :, 2] * 0.45 + b_ch * 0.55
 
-            y0 = max(0, cy - cur_h // 2)
+            # 掃描線與電子束聚焦過曝（保留畫面原色與聲浪層次直到最後一刻才匯聚成白熱電子束）
+            scan_pat = _get_crt_scanlines(cur_h)
+            scan_strength = 0.28 * math.sin(math.pi * min(1.0, u * 1.05))
+            squashed *= (1.0 - scan_strength + scan_strength * scan_pat)
+
+            gain = 1.0 + 1.10 * (u ** 1.8)
+            white_add = 255.0 * 0.48 * (u ** 3.2)
+            # 上下邊緣 1~2px 柔和抗鋸齒羽化，消除硬截斷感
+            if cur_h >= 6:
+                edge_a = np.ones((cur_h, 1, 1), dtype=np.float32)
+                edge_a[0] = 0.45
+                edge_a[-1] = 0.45
+                edge_a[1] = 0.82
+                edge_a[-2] = 0.82
+                squashed = np.clip(squashed * gain + white_add, 0.0, 255.0) * edge_a
+            else:
+                squashed = np.clip(squashed * gain + white_add, 0.0, 255.0)
+
+            y0 = max(0, int(round(cy)) - cur_h // 2)
             y1 = min(H, y0 + cur_h)
             out[y0:y1, :, :] = squashed[: (y1 - y0), :, :]
 
-            # 壓縮後半段在電子束上下補上微青白輝光
-            if u > 0.45:
-                halo_h = max(4, int(round(H * 0.032 * u)))
+            # 多層青白磷光輝光（越接近水平電子束越璀璨，無縫銜接階段二）
+            if u > 0.25:
+                halo_u = (u - 0.25) / 0.75
+                halo_h = max(8, int(round(H * (0.045 * halo_u + 0.012))))
                 hy0 = max(0, y0 - halo_h)
                 hy1 = min(H, y1 + halo_h)
-                if hy1 > hy0:
-                    ys = np.arange(hy0, hy1, dtype=np.float32)
-                    dist = np.abs(ys - cy) / max(1.0, halo_h + cur_h * 0.5)
-                    glow = np.exp(-dist * 3.8) * (155.0 * u)
-                    glow_rgb = np.stack([glow * 0.85, glow * 0.96, glow], axis=1)[:, None, :]
-                    out[hy0:hy1, :, :] = np.clip(out[hy0:hy1, :, :].astype(np.float32) + glow_rgb, 0.0, 255.0).astype(np.uint8)
-            return out
+                ys = np.arange(hy0, hy1, dtype=np.float32)
+                dist_y = np.maximum(0.0, np.abs(ys - cy) - cur_h * 0.42) / max(1.0, float(halo_h))
+                glow_inner = np.exp(-(dist_y ** 1.35) * 4.5) * (150.0 * halo_u)
+                glow_outer = np.exp(-dist_y * 2.1) * (58.0 * halo_u)
+                glow_rgb = np.stack([
+                    glow_inner * 0.80 + glow_outer * 0.45,
+                    glow_inner * 0.96 + glow_outer * 0.78,
+                    glow_inner * 1.00 + glow_outer * 1.00,
+                ], axis=1)[:, None, :]
+                out[hy0:hy1, :, :] += glow_rgb
 
-        # 階段二：0.25~0.45s 2px 高亮白線水平急速收縮至中心 0px 消失
-        u = max(0.0, min(1.0, (dt - 0.25) / 0.20))
-        ease = u ** 2.0
-        cur_w = max(0, int(round(W * (1.0 - ease))))
-        if cur_w <= 0:
-            return out
+            return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
-        x0 = max(0, (W - cur_w) // 2)
-        x1 = min(W, x0 + cur_w)
-        fade = max(0.0, 1.0 - (u ** 3.2))
-        beam_val = int(round(255 * min(1.0, fade * 1.15)))
+        if dt <= 0.39:
+            # 階段二：0.23~0.39s 柔邊高壓電子束水平極速收縮 + 原畫面水平色彩殘影 + 中心十字星芒
+            u = max(0.0, min(1.0, (dt - 0.23) / 0.16))
+            ease = 0.35 * (0.5 * (1.0 - math.cos(math.pi * u))) + 0.65 * (u ** 2.3)
+            half_w = max(2.0, (W * 0.5) * (1.0 - ease * 0.985))
 
-        # 上下柔和水平電光暈 + 中央 2px 純白高壓電子束
-        halo_h = max(3, int(round(H * 0.018 * (1.0 - u * 0.65))))
-        hy0 = max(0, cy - halo_h)
-        hy1 = min(H, cy + halo_h + 1)
-        ys = np.arange(hy0, hy1, dtype=np.float32)
-        dist_y = np.abs(ys - cy) / max(1.0, float(halo_h))
-        glow_y = np.exp(-dist_y * 3.4) * (175.0 * fade)
-        glow_strip = np.stack([glow_y * 0.82, glow_y * 0.96, glow_y], axis=1)[:, None, :]
-        out[hy0:hy1, x0:x1, :] = np.clip(glow_strip, 0.0, 255.0).astype(np.uint8)
+            # 取出原畫面水平平均色彩帶，與高亮青白核心融合（比死白矩形有質感得多）
+            mid_band = frame_rgb[max(0, H // 2 - max(2, H // 14)) : min(H, H // 2 + max(2, H // 14)), :, :]
+            row_col = mid_band.mean(axis=0).astype(np.float32)  # (W, 3)
+            beam_tint = np.clip(row_col * 0.35 + np.array([218.0, 244.0, 255.0], dtype=np.float32) * 0.78, 0.0, 255.0)
 
-        by0 = max(0, cy - 1)
-        by1 = min(H, by0 + 2)
-        out[by0:by1, x0:x1, :] = beam_val
+            xs = np.arange(W, dtype=np.float32)
+            # Super-Gaussian 柔邊水平輪廓（零硬邊、收縮絲滑）
+            dx_n = np.abs(xs - cx) / max(1.5, half_w)
+            horiz_prof = np.exp(-(dx_n ** 6.0) * 1.35)
+            energy_boost = 1.0 + 0.35 * math.sin(math.pi * u)
 
-        # 中心極亮電弧收束光點
-        cx = W // 2
-        dot_r = max(1, int(round(max(W, H) * 0.0085 * (1.0 - u * 0.72))))
-        dy0, dy1 = max(0, cy - dot_r * 2), min(H, cy + dot_r * 2 + 1)
-        dx0, dx1 = max(0, cx - dot_r * 2), min(W, cx + dot_r * 2 + 1)
-        gy, gx = np.mgrid[dy0:dy1, dx0:dx1].astype(np.float32)
-        d_dot = np.sqrt((gx - cx) ** 2 + (gy - cy) ** 2) / max(1.0, float(dot_r))
-        spark = np.exp(-(d_dot ** 1.8) * 1.6) * (255.0 * fade)
-        out[dy0:dy1, dx0:dx1, :] = np.clip(
-            out[dy0:dy1, dx0:dx1, :].astype(np.float32) + spark[:, :, None], 0.0, 255.0
-        ).astype(np.uint8)
-        return out
+            halo_h = max(10, int(round(H * (0.042 * (1.0 - u * 0.55) + 0.012))))
+            hy0 = max(0, int(round(cy)) - halo_h)
+            hy1 = min(H, int(round(cy)) + halo_h + 1)
+            ys = np.arange(hy0, hy1, dtype=np.float32)
+            dy_px = np.abs(ys - cy)
+
+            core_y = np.exp(-((dy_px / max(1.1, H * 0.0024)) ** 2.0))  # 細緻抗鋸齒亮白核心
+            inner_y = np.exp(-(dy_px / max(2.5, halo_h * 0.28)) ** 1.3)
+            outer_y = np.exp(-(dy_px / max(4.0, halo_h * 0.72)))
+
+            strip = (
+                core_y[:, None, None] * (beam_tint[None, :, :] * (1.18 * energy_boost))
+                + inner_y[:, None, None] * np.array([150.0, 215.0, 255.0], dtype=np.float32)[None, None, :] * 0.78
+                + outer_y[:, None, None] * np.array([65.0, 125.0, 225.0], dtype=np.float32)[None, None, :] * 0.42
+            ) * horiz_prof[None, :, None]
+            out[hy0:hy1, :, :] += strip
+
+            # 中心匯聚十字星芒（隨水平收縮越亮，準備交棒給階段三餘暉光點）
+            star_r = max(14, int(round(min(W, H) * (0.055 + 0.045 * u))))
+            sy0, sy1 = max(0, int(round(cy)) - star_r), min(H, int(round(cy)) + star_r + 1)
+            sx0, sx1 = max(0, int(round(cx)) - star_r * 2), min(W, int(round(cx)) + star_r * 2 + 1)
+            gy, gx = np.mgrid[sy0:sy1, sx0:sx1].astype(np.float32)
+            dd = np.sqrt(((gx - cx) / max(1.0, star_r * 0.26)) ** 2 + ((gy - cy) / max(1.0, star_r * 0.26)) ** 2)
+            flare_core = np.exp(-(dd ** 1.45)) * (255.0 * (0.55 + 0.55 * u))
+            flare_h = np.exp(-np.abs(gy - cy) * 0.65 - np.abs(gx - cx) / max(1.0, star_r * 0.9)) * (165.0 * (0.4 + 0.6 * u))
+            flare_v = np.exp(-np.abs(gx - cx) * 0.65 - np.abs(gy - cy) / max(1.0, star_r * 0.55)) * (115.0 * u)
+            f_tot = flare_core + flare_h + flare_v
+            out[sy0:sy1, sx0:sx1, 0] += f_tot * 0.88
+            out[sy0:sy1, sx0:sx1, 1] += f_tot * 0.97
+            out[sy0:sy1, sx0:sx1, 2] += f_tot * 1.00
+            return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+        # 階段三：0.39~0.45s 中心磷光餘暉星點柔順消散至純黑（零突兀切斷）
+        u3 = max(0.0, min(1.0, (dt - 0.39) / 0.06))
+        decay = (1.0 - u3) ** 2.1
+        dot_r = max(12, int(round(min(W, H) * 0.065 * (0.35 + 0.65 * (1.0 - u3)))))
+        sy0, sy1 = max(0, int(round(cy)) - dot_r), min(H, int(round(cy)) + dot_r + 1)
+        sx0, sx1 = max(0, int(round(cx)) - dot_r * 2), min(W, int(round(cx)) + dot_r * 2 + 1)
+        gy, gx = np.mgrid[sy0:sy1, sx0:sx1].astype(np.float32)
+        d_rad = np.sqrt(((gx - cx) / max(1.0, dot_r * 0.24)) ** 2 + ((gy - cy) / max(1.0, dot_r * 0.24)) ** 2)
+        dot_glow = np.exp(-(d_rad ** 1.35)) * (265.0 * decay)
+        anamorph = np.exp(-np.abs(gy - cy) * 0.75 - np.abs(gx - cx) / max(1.0, dot_r * 0.85)) * (150.0 * decay)
+        tot = dot_glow + anamorph
+        out[sy0:sy1, sx0:sx1, 0] = tot * 0.82
+        out[sy0:sy1, sx0:sx1, 1] = tot * 0.96
+        out[sy0:sy1, sx0:sx1, 2] = tot * 1.00
+        return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
     if key == "vortex_collapse":
         if dt >= 0.60:
             return np.zeros((H, W, 3), dtype=np.uint8)
 
         u = max(0.0, min(1.0, dt / 0.60))
-        ease = u ** 2.0
-        r, theta = _get_vortex_polar_grid(W, H)
+        # 電影級平滑加速曲線（起步柔和不突兀、後段重力加速吸入奇點）
+        s5 = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+        ease = 0.42 * s5 + 0.58 * (u ** 2.35)
 
-        # 向心縮放 1.0x -> 0.0x（目標半徑反推原圖座標）
-        scale = max(0.025, 1.0 - 0.975 * ease)
-        r_src = r / scale
+        # 高速旋轉時以 0.5x~0.65x 內部解析度雙線性扭曲再雙線性放大：速度提升 4~6 倍，且帶來更絲滑的動態柔焦抗鋸齒！
+        if max(W, H) > 1000:
+            ws = 0.50
+        elif max(W, H) > 520:
+            ws = 0.65
+        else:
+            ws = 1.0
+        if ws < 0.99:
+            wW = max(120, int(round(W * ws)))
+            wH = max(120, int(round(H * ws)))
+            src_work = np.asarray(Image.fromarray(frame_rgb).resize((wW, wH), Image.Resampling.BILINEAR))
+        else:
+            wW, wH = W, H
+            src_work = frame_rgb
 
-        # 漩渦扭曲角度隨時間平方加速遞增（0° -> 540°），越靠近中心扭轉越強烈
-        max_angle = math.radians(540.0) * (u ** 2.0)
-        swirl_ang = max_angle * (0.48 + 1.15 * np.exp(-r * 1.65))
-        theta_src = theta - swirl_ang
+        r, theta = _get_vortex_polar_grid(wW, wH)
+        norm_r = max(1.0, min(wW, wH) * 0.5)
+        cx = (wW - 1) * 0.5
+        cy = (wH - 1) * 0.5
 
-        norm_r = max(1.0, min(W, H) * 0.5)
-        cx = (W - 1) * 0.5
-        cy = (H - 1) * 0.5
-        src_x = np.rint(cx + r_src * np.cos(theta_src) * norm_r).astype(np.int32)
-        src_y = np.rint(cy + r_src * np.sin(theta_src) * norm_r).astype(np.int32)
+        # 只計算目前仍可見的包圍矩形區域（後半段大量純黑，再度加速！）
+        max_r = math.hypot(wW * 0.5, wH * 0.5) / norm_r
+        vis_r = max(0.0, (max_r + 0.14) * (1.0 - ease * 1.03))
+        feather = max(0.10, 0.40 * (1.0 - u * 0.50))
+        bound_px = int(math.ceil((vis_r + feather + 0.12) * norm_r))
+        by0 = max(0, int(cy) - bound_px)
+        by1 = min(wH, int(cy) + bound_px + 2)
+        bx0 = max(0, int(cx) - bound_px)
+        bx1 = min(wW, int(cx) + bound_px + 2)
 
-        valid = (src_x >= 0) & (src_x < W) & (src_y >= 0) & (src_y < H)
-        sx_c = np.clip(src_x, 0, W - 1)
-        sy_c = np.clip(src_y, 0, H - 1)
+        out_work = np.zeros((wH, wW, 3), dtype=np.uint8)
+        if by1 <= by0 or bx1 <= bx0:
+            return np.zeros((H, W, 3), dtype=np.uint8)
 
-        warped = frame_rgb[sy_c, sx_c].astype(np.float32)
+        r_sub = r[by0:by1, bx0:bx1]
+        th_sub = theta[by0:by1, bx0:bx1]
 
-        # 純黑徑向遮罩向內吞噬，徹底消除旋轉邊緣破綻
-        max_r = math.hypot(W * 0.5, H * 0.5) / norm_r
-        vis_r = max(0.0, (max_r + 0.15) * (1.0 - ease * 1.04))
-        feather = max(0.08, 0.36 * (1.0 - u * 0.55))
-        vig = np.clip((vis_r - r) / feather, 0.0, 1.0)
-        vig = (vig * vig * (3.0 - 2.0 * vig)) * valid.astype(np.float32)
-        # 末段收束微暗至純黑
-        tail_fade = 1.0 - max(0.0, (u - 0.80) / 0.20) ** 2.0
-        mask = (vig * tail_fade)[:, :, None]
+        # 流體差速漩渦（內圈旋速高於外圈，形成優雅星系螺旋臂）+ 向心縮放 1.0x -> 0.0x
+        scale = max(0.022, 1.0 - 0.978 * ease)
+        r_src = r_sub / scale
+        max_angle = math.radians(560.0) * (0.30 * s5 + 0.70 * (u ** 2.15))
+        radial_falloff = 0.28 + 1.38 / (1.0 + 2.15 * (r_sub ** 1.35))
+        swirl_ang = max_angle * radial_falloff
+        theta_src = th_sub - swirl_ang
 
-        out = warped * mask
-        # 最後坍縮中心奇點微光（強化吸入感）
-        if 0.45 < u < 0.98:
-            pulse = math.sin(((u - 0.45) / 0.53) * math.pi)
-            core_glow = np.exp(-(r ** 2) * (48.0 + 180.0 * ease)) * (190.0 * pulse)
-            out += core_glow[:, :, None]
+        # 4-tap 雙線性內插主取樣（絲滑無鋸齒、無像素跳動）
+        fx = cx + r_src * np.cos(theta_src) * norm_r
+        fy = cy + r_src * np.sin(theta_src) * norm_r
+        warped, valid = _bilinear_sample_rgb(src_work, fx, fy)
 
-        return np.clip(out, 0.0, 255.0).astype(np.uint8)
+        # 細膩 RGB 漩渦微色散（僅在旋轉動能高時微調 R/B 角度 ±2.8%，立體質感瞬間拉滿）
+        disp = 0.032 * math.sin(math.pi * u) * max_angle
+        if disp > 0.015:
+            th_r = theta_src - disp * 0.45
+            th_b = theta_src + disp * 0.45
+            xr = np.clip(cx + r_src * np.cos(th_r) * norm_r, 0.0, float(wW - 1)).astype(np.int32)
+            yr = np.clip(cy + r_src * np.sin(th_r) * norm_r, 0.0, float(wH - 1)).astype(np.int32)
+            xb = np.clip(cx + r_src * np.cos(th_b) * norm_r, 0.0, float(wW - 1)).astype(np.int32)
+            yb = np.clip(cy + r_src * np.sin(th_b) * norm_r, 0.0, float(wH - 1)).astype(np.int32)
+            warped[:, :, 0] = warped[:, :, 0] * 0.62 + src_work[yr, xr, 0].astype(np.float32) * 0.38
+            warped[:, :, 2] = warped[:, :, 2] * 0.62 + src_work[yb, xb, 2].astype(np.float32) * 0.38
+
+        # 柔順純黑徑向吞噬遮罩
+        vig = np.clip((vis_r - r_sub) / feather, 0.0, 1.0)
+        vig = (vig * vig * (3.0 - 2.0 * vig)) * valid
+        tail_fade = 1.0 - max(0.0, (u - 0.82) / 0.18) ** 2.2
+        sub_out = warped * (vig * tail_fade)[:, :, None]
+
+        # 緊貼漩渦實際收束半徑的吸積能量光環（隨 scale 同步內縮，不飄在黑邊外）
+        if 0.18 < u < 0.94:
+            rim_env = math.sin(((u - 0.18) / 0.76) * math.pi) ** 1.25
+            rim_r = max(0.03, min(vis_r - feather * 0.35, scale * 1.02))
+            rim_w = max(0.04, min(feather * 0.28, rim_r * 0.36))
+            ring = np.exp(-(((r_sub - rim_r) / rim_w) ** 2.0)) * (0.62 + 0.38 * np.cos(th_sub * 3.0 + u * 16.0))
+            mean_col = src_work[::6, ::6].mean(axis=(0, 1)).astype(np.float32)
+            rim_rgb = np.clip(mean_col * 0.65 + np.array([110.0, 210.0, 255.0], dtype=np.float32) * 0.65, 90.0, 255.0)
+            sub_out += (ring * (0.52 * rim_env))[:, :, None] * rim_rgb[None, None, :]
+
+        # 中心奇點星芒爆發與柔順坍縮消散
+        if 0.42 < u < 0.99:
+            pulse = math.sin(((u - 0.42) / 0.57) * math.pi) ** 1.15
+            core_sharp = 36.0 + 260.0 * ease
+            core_glow = np.exp(-(r_sub ** 2) * core_sharp) * (235.0 * pulse)
+            rot_th = th_sub - u * 8.5
+            spikes = np.exp(-(r_sub ** 1.35) * (9.0 + 38.0 * ease)) * (np.abs(np.cos(rot_th * 2.0)) ** 10.0) * (140.0 * pulse)
+            glow_sum = core_glow + spikes
+            sub_out[:, :, 0] += glow_sum * 0.88
+            sub_out[:, :, 1] += glow_sum * 0.96
+            sub_out[:, :, 2] += glow_sum * 1.00
+
+        out_work[by0:by1, bx0:bx1] = np.clip(sub_out, 0.0, 255.0).astype(np.uint8)
+        if (wW, wH) != (W, H):
+            return np.asarray(Image.fromarray(out_work).resize((W, H), Image.Resampling.BILINEAR))
+        return out_work
 
     return frame_rgb
 

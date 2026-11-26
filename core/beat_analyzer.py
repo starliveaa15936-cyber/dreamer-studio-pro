@@ -330,7 +330,8 @@ def sample_storyboard_blend_ex(
     crossfade_sec: float = 0.95,
 ) -> Tuple[int, float, Optional[int], float, float]:
     """
-    擴充版分鏡查詢：額外回傳每一鏡的起始時間，讓分鏡裡的影片片段從頭 (0.0s) 起播！
+    擴充版分鏡查詢：額外回傳每一鏡的「有效起播時間」（從淡入淡出開始的那一刻起算），
+    確保分鏡裡的影片片段從 0.0s 順暢淡入並無縫銜接跨過切換點，絕不發生切點回跳！
     回傳 (img_idx_a, start_a, img_idx_b_or_None, start_b, blend_alpha_0_to_1)。
     """
     if not schedule:
@@ -338,20 +339,32 @@ def sample_storyboard_blend_ex(
     if len(schedule) == 1:
         return schedule[0][2], float(schedule[0][0]), None, 0.0, 0.0
 
+    def _seg_origin(seg_i: int) -> float:
+        s_cur, _, idx_cur = schedule[seg_i]
+        if seg_i <= 0:
+            return float(s_cur)
+        prev_s, prev_e, prev_idx = schedule[seg_i - 1]
+        prev_dur = max(0.5, prev_e - prev_s)
+        cf_in = min(float(crossfade_sec), prev_dur * 0.35)
+        if cf_in > 0.05 and idx_cur != prev_idx:
+            return max(0.0, float(prev_e - cf_in))
+        return float(s_cur)
+
     t = max(0.0, float(t))
     for i, (s_t, e_t, idx_a) in enumerate(schedule):
         if t < e_t or i == len(schedule) - 1:
+            origin_a = _seg_origin(i)
             if i + 1 < len(schedule):
-                s_next, _, idx_b = schedule[i + 1]
+                _, _, idx_b = schedule[i + 1]
                 seg_dur = max(0.5, e_t - s_t)
                 cf = min(float(crossfade_sec), seg_dur * 0.35)
                 if cf > 0.05 and idx_b != idx_a and t >= e_t - cf:
                     ratio = max(0.0, min(1.0, (t - (e_t - cf)) / cf))
                     alpha = ratio * ratio * (3.0 - 2.0 * ratio)
-                    # 轉場期間下一鏡從 t - (e_t - cf) 起算（由 0.0s 順暢進場）
-                    return idx_a, float(s_t), idx_b, float(e_t - cf), alpha
-            return idx_a, float(s_t), None, 0.0, 0.0
-    return schedule[-1][2], float(schedule[-1][0]), None, 0.0, 0.0
+                    # 轉場期間與跨過切換點後使用同一個起算點 (e_t - cf)，零回跳！
+                    return idx_a, origin_a, idx_b, max(0.0, float(e_t - cf)), alpha
+            return idx_a, origin_a, None, 0.0, 0.0
+    return schedule[-1][2], _seg_origin(len(schedule) - 1), None, 0.0, 0.0
 
 
 def sample_storyboard_blend(

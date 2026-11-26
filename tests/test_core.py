@@ -674,12 +674,28 @@ class TestV22NewFeatures(unittest.TestCase):
     def test_storyboard_video_local_start_and_cut_pruning(self):
         from core.beat_analyzer import plan_storyboard_schedule, sample_storyboard_blend_ex
 
-        # 1. 45 秒切入的第 2 鏡，在 t=45.0 時 start_a 必須是 45.0 -> 影片相對時間 (t - start_a) == 0.0s（從頭播！）
-        sched = [(0.0, 45.0, 0), (45.0, 90.0, 1)]
-        idx_a, start_a, idx_b, start_b, alpha = sample_storyboard_blend_ex(sched, 45.0, crossfade_sec=0.95)
-        self.assertEqual(idx_a, 1)
-        self.assertAlmostEqual(start_a, 45.0, places=2)
-        self.assertAlmostEqual(45.0 - start_a, 0.0, places=2)
+        # 1. 驗證分鏡影片跨過 10.0s 切換點完全連貫無回跳：
+        #    9.05s 淡入起點 (local=0.00s) -> 9.50s (0.45s) -> 9.99s (0.94s) -> 10.00s (0.95s) -> 10.05s (1.00s)
+        sched = [(0.0, 10.0, 0), (10.0, 20.0, 1)]
+        ia0, sa0, ib0, sb0, a0 = sample_storyboard_blend_ex(sched, 9.05, crossfade_sec=0.95)
+        self.assertEqual((ia0, ib0), (0, 1))
+        self.assertAlmostEqual(9.05 - sb0, 0.00, places=2)
+
+        ia1, _, ib1, sb1, _ = sample_storyboard_blend_ex(sched, 9.50, crossfade_sec=0.95)
+        self.assertEqual((ia1, ib1), (0, 1))
+        self.assertAlmostEqual(9.50 - sb1, 0.45, places=2)
+
+        _, _, ib2, sb2, _ = sample_storyboard_blend_ex(sched, 9.99, crossfade_sec=0.95)
+        local_before_cut = 9.99 - sb2
+        self.assertEqual(ib2, 1)
+        self.assertAlmostEqual(local_before_cut, 0.94, places=2)
+
+        ia3, sa3, ib3, _, _ = sample_storyboard_blend_ex(sched, 10.00, crossfade_sec=0.95)
+        local_at_cut = 10.00 - sa3
+        self.assertEqual(ia3, 1)
+        self.assertIsNone(ib3)
+        self.assertAlmostEqual(local_at_cut, 0.95, places=2)
+        self.assertAlmostEqual(local_at_cut - local_before_cut, 0.01, places=3)
 
         # 2. 過多切點時必須裁剪至 target_cuts（與註解一致）
         fake_rhythm = {"beats": [], "section_cuts": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0]}
@@ -701,41 +717,45 @@ class TestV22NewFeatures(unittest.TestCase):
         migrated = migrate_config_for_ui(saved)
         self.assertEqual(migrated["ending_effect"], "📺 CRT 電視關機 (0.45s)")
 
-        # 2. 視覺幀驗證：CRT 兩階段 + 純黑收束
+        # 2. 視覺幀驗證：CRT 三階段 (壓扁色差 -> 柔邊電子束 -> 中心餘暉光點 -> 純黑)
         frame = np.full((360, 640, 3), 140, dtype=np.uint8)
         frame[:180, :320] = (200, 80, 60)
         frame[180:, 320:] = (60, 120, 210)
 
-        # 未到片尾原樣回傳
         before = mv_renderer.apply_ending_effect_to_frame(frame, t=9.0, effect_start=9.55, ending_effect="crt_off")
         self.assertTrue(np.array_equal(before, frame))
 
-        # CRT Phase 1 (dt=0.16s): 上下純黑、中間壓扁高亮白線
+        # CRT Phase 1 (dt=0.16s): 上下純黑、中間壓扁高亮帶
         crt_p1 = mv_renderer.apply_ending_effect_to_frame(frame, t=9.55 + 0.16, effect_start=9.55, ending_effect="crt_off")
         self.assertEqual(crt_p1.shape, frame.shape)
         self.assertEqual(int(crt_p1[5, 320].max()), 0)
         self.assertEqual(int(crt_p1[-6, 320].max()), 0)
-        self.assertGreater(int(crt_p1[180, 320].mean()), 190)
+        self.assertGreater(int(crt_p1[180, 320].mean()), 180)
 
-        # CRT Phase 2 (dt=0.34s): 中心仍有高亮細白線、最左右邊緣已收縮成黑
-        crt_p2 = mv_renderer.apply_ending_effect_to_frame(frame, t=9.55 + 0.34, effect_start=9.55, ending_effect="crt_off")
+        # CRT Phase 2 (dt=0.32s): 中心高亮電子束、最左右邊緣已收縮成黑
+        crt_p2 = mv_renderer.apply_ending_effect_to_frame(frame, t=9.55 + 0.32, effect_start=9.55, ending_effect="crt_off")
         self.assertEqual(int(crt_p2[180, 4].max()), 0)
         self.assertGreater(int(crt_p2[180, 320].max()), 200)
+
+        # CRT Phase 3 (dt=0.41s): 中心餘暉星點仍亮、外圍純黑
+        crt_p3 = mv_renderer.apply_ending_effect_to_frame(frame, t=9.55 + 0.41, effect_start=9.55, ending_effect="crt_off")
+        self.assertEqual(int(crt_p3[10, 10].max()), 0)
+        self.assertGreater(int(crt_p3[180, 320].max()), 80)
 
         # CRT 結束後 (dt>=0.45s): 純黑 #000000
         crt_end = mv_renderer.apply_ending_effect_to_frame(frame, t=9.55 + 0.46, effect_start=9.55, ending_effect="crt_off")
         self.assertEqual(int(crt_end.max()), 0)
 
-        # Vortex 中段 (dt=0.30s): 邊角被純黑暗角吞噬、中心仍有彩色旋轉畫面
+        # Vortex 中段 (dt=0.30s): 邊角被純黑暗角吞噬、中心雙線性漩渦仍高亮
         vtx_mid = mv_renderer.apply_ending_effect_to_frame(frame, t=9.40 + 0.30, effect_start=9.40, ending_effect="vortex_collapse")
         self.assertEqual(int(vtx_mid[2, 2].max()), 0)
         self.assertGreater(int(vtx_mid[180, 320].max()), 40)
         vtx_end = mv_renderer.apply_ending_effect_to_frame(frame, t=9.40 + 0.61, effect_start=9.40, ending_effect="vortex_collapse")
         self.assertEqual(int(vtx_end.max()), 0)
 
-        # 3. 內建合成 SFX WAV 驗證
+        # 3. 內建合成 SFX WAV 驗證：嚴格對齊畫面時長 (0.45s / 0.60s) 且尾點歸零無爆音
         with tempfile.TemporaryDirectory() as td:
-            for fx_key in ("crt_off", "vortex_collapse"):
+            for fx_key, exp_dur in (("crt_off", 0.45), ("vortex_collapse", 0.60)):
                 wav_p = os.path.join(td, f"{fx_key}.wav")
                 res_p = synthesize_ending_sfx_wav(fx_key, wav_p)
                 self.assertEqual(res_p, wav_p)
@@ -743,7 +763,11 @@ class TestV22NewFeatures(unittest.TestCase):
                 with wave.open(wav_p, "rb") as wf:
                     self.assertEqual(wf.getnchannels(), 2)
                     self.assertEqual(wf.getframerate(), 44100)
-                    self.assertGreater(wf.getnframes(), 15000)
+                    actual_dur = wf.getnframes() / float(wf.getframerate())
+                    self.assertAlmostEqual(actual_dur, exp_dur, places=3)
+                    raw = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+                    self.assertEqual(int(raw[-1]), 0)
+                    self.assertEqual(int(raw[-2]), 0)
 
     def test_render_mv_video_ending_fx_e2e_crt_black_tail_and_vortex_short(self):
         import wave
