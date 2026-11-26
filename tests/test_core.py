@@ -875,6 +875,124 @@ class TestV22NewFeatures(unittest.TestCase):
             finally:
                 vc2.close()
 
+    def test_auto_chorus_short_range_preview_10s_and_color_matcher(self):
+        from core.beat_analyzer import suggest_preview_10s_range, suggest_short_chorus_range
+        from core.color_matcher import suggest_theme_from_image
+
+        # 1. 第一段副歌 42.0~76.0s，每 0.5s 一記重拍 -> 自動挑副歌前 1s (~41.0s) 起算，長度落在 30~45s 且吸附重拍
+        beats = [round(i * 0.5, 2) for i in range(360)]
+        rhythm = {"bpm": 120.0, "beats": beats, "chorus_ranges": [(42.0, 76.0), (110.0, 145.0)]}
+        s_t, e_t = suggest_short_chorus_range(rhythm, duration=180.0)
+        self.assertGreaterEqual(s_t, 40.0)
+        self.assertLessEqual(s_t, 42.0)
+        self.assertGreaterEqual(e_t - s_t, 30.0)
+        self.assertLessEqual(e_t - s_t, 45.0)
+        # 起終點應落在 0.5s 節拍格上
+        self.assertAlmostEqual((s_t * 2) % 1.0, 0.0, places=2)
+        self.assertAlmostEqual((e_t * 2) % 1.0, 0.0, places=2)
+
+        # 2. 10 秒副歌精華試看：應落於第一段副歌附近且精準 10 秒
+        ps, pe = suggest_preview_10s_range(rhythm, duration=180.0)
+        self.assertAlmostEqual(pe - ps, 10.0, places=1)
+        self.assertGreaterEqual(ps, 40.5)
+        self.assertLessEqual(ps, 43.0)
+
+        # 3. 背景自動取色推薦最搭主題（純金暖圖 -> 烈陽璀璨金；翠綠森林圖 -> 翡翠極光綠；雙色藍粉圖 -> 賽博藍粉；黑白極簡圖 -> 純淨亮白）
+        gold_im = Image.new("RGB", (128, 128), (245, 180, 30))
+        self.assertEqual(suggest_theme_from_image(gold_im)["theme_label"], "烈陽璀璨金")
+
+        green_im = Image.new("RGB", (128, 128), (30, 195, 130))
+        self.assertEqual(suggest_theme_from_image(green_im)["theme_label"], "翡翠極光綠")
+
+        bw_im = Image.new("RGB", (128, 128), (110, 110, 110))
+        self.assertEqual(suggest_theme_from_image(bw_im)["theme_label"], "純淨亮白")
+
+        cyber_im = Image.new("RGB", (128, 128), (20, 200, 235))
+        cyber_arr = np.array(cyber_im)
+        cyber_arr[:, 64:] = (240, 70, 175)
+        self.assertEqual(suggest_theme_from_image(Image.fromarray(cyber_arr))["theme_label"], "賽博藍粉")
+
+    def test_preflight_checks_all_warnings_estimates_and_dialog(self):
+        from core.preflight import run_export_preflight
+
+        with tempfile.TemporaryDirectory() as td:
+            aud = os.path.join(td, "a.mp3")
+            vis = os.path.join(td, "v.png")
+            with open(aud, "wb") as f:
+                f.write(b"0")
+            # 很亮的純白背景圖（測試亮背景對比度警告）
+            bright_bg = Image.new("RGB", (320, 180), (245, 245, 245))
+            bright_bg.save(vis)
+
+            style_cfg = {
+                "aspect_ratio": "16:9",
+                "sub_backdrop": "none",
+                "bg_dim": 0,
+                "enable_scrim": False,
+                "sub_offset_y": 0,
+                "fps": 30,
+                "quality_mode": "hq",
+                "enable_gpu": False,
+                "custom_font": os.path.join(td, "missing_font.ttf"),
+                "ending_effect": "crt_off",
+            }
+            # 故意把 9:16 字幕往下移進底部說明欄 (+420px)、且有紅字、重疊與超時歌詞
+            short_cfg = dict(style_cfg)
+            short_cfg.update({
+                "aspect_ratio": "9:16",
+                "enable_cd": True,
+                "cd_diameter": 200,
+                "cd_offset_x": 0,
+                "cd_offset_y": 0,
+                "sub_offset_x": 0,
+                "sub_offset_y": 420,
+                "font_size": 56,
+            })
+            subs_ln = [
+                (1.0, 5.0, "第一句", 1),
+                (4.2, 8.0, "與上一句重疊", 2),
+                (62.0, 66.0, "超過音訊長度", 3),
+            ]
+            rep = run_export_preflight(
+                audio_path=aud,
+                visual_path=vis,
+                audio_duration=60.0,
+                subtitles_with_ln=subs_ln,
+                unmatched_lines={2},
+                style_cfg=style_cfg,
+                include_main=True,
+                include_short=True,
+                short_range=(10.0, 42.0),
+                short_cfg=short_cfg,
+                bg_preview_image=bright_bg,
+            )
+            codes = {it.code for it in rep.issues}
+            self.assertFalse(rep.has_errors)
+            self.assertIn("missing_optional_file", codes)
+            self.assertIn("unmatched_lyrics", codes)
+            self.assertIn("lyrics_overlap", codes)
+            self.assertIn("lyrics_over_duration", codes)
+            self.assertIn("bright_subtitle_bg", codes)
+            self.assertIn("shorts_sub_unsafe", codes)
+            self.assertGreater(rep.est_time_high_sec, rep.est_time_low_sec)
+            self.assertGreater(rep.est_size_high_mb, rep.est_size_low_mb)
+
+            # 每一條警告都必須附有可跳轉動作
+            for iss in rep.issues:
+                self.assertTrue(bool(iss.jump_action))
+
+            # 驗證 PreflightDialog 可無錯建立並觸發跳轉與 10 秒試看
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            from PyQt6.QtWidgets import QApplication
+            from ui_widgets import PreflightDialog
+
+            app = QApplication.instance() or QApplication([])
+            dlg = PreflightDialog(rep, allow_10s_preview=True)
+            dlg._trigger_jump("lyric_line", 2)
+            self.assertEqual(dlg.result_action, "jump")
+            self.assertEqual(dlg.jump_spec, ("lyric_line", 2))
+            dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

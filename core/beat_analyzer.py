@@ -378,3 +378,107 @@ def sample_storyboard_blend(
     """
     idx_a, _, idx_b, _, alpha = sample_storyboard_blend_ex(schedule, t, crossfade_sec=crossfade_sec)
     return idx_a, idx_b, alpha
+
+
+def _snap_time_to_beat(t_val: float, beats: List[float], tolerance: float = 0.85) -> float:
+    if not beats:
+        return float(t_val)
+    pos = bisect.bisect_left(beats, t_val)
+    cands = []
+    if pos < len(beats):
+        cands.append(float(beats[pos]))
+    if pos > 0:
+        cands.append(float(beats[pos - 1]))
+    best = min(cands, key=lambda b: abs(b - t_val))
+    return best if abs(best - t_val) <= tolerance else float(t_val)
+
+
+def suggest_short_chorus_range(
+    rhythm_data: Optional[Dict],
+    duration: float,
+    min_dur: float = 30.0,
+    max_dur: float = 45.0,
+) -> Tuple[float, float]:
+    """
+    依據副歌與節拍偵測結果，自動挑選出最抓耳的 9:16 短片區間：
+      - 預設由「第一段副歌前 1 秒」起算並吸附到最近重拍
+      - 長度落在 30～45 秒（優先完整包覆第一段副歌），終點亦吸附到重拍
+    """
+    dur = float(duration or 0.0)
+    if dur <= 1.0:
+        return 0.0, min_dur
+    if dur <= min_dur + 0.5:
+        return 0.0, round(dur, 1)
+
+    beats = [float(b) for b in ((rhythm_data or {}).get("beats") or [])]
+    choruses = list((rhythm_data or {}).get("chorus_ranges") or [])
+
+    if choruses:
+        # 優先挑第一段長度 >= 6 秒的實質副歌
+        chosen = next(((float(cs), float(ce)) for cs, ce in choruses if float(ce) - float(cs) >= 6.0), (float(choruses[0][0]), float(choruses[0][1])))
+        c_start, c_end = chosen
+        raw_s = max(0.0, c_start - 1.0)
+        s_t = _snap_time_to_beat(raw_s, beats, tolerance=0.85)
+        s_t = max(0.0, min(s_t, max(0.0, dur - min_dur)))
+
+        chorus_span = (c_end + 0.5) - s_t
+        if min_dur <= chorus_span <= max_dur:
+            target_len = chorus_span
+        elif chorus_span < min_dur:
+            target_len = min(max_dur, max(min_dur, 35.0))
+        else:
+            target_len = min(max_dur, 42.0)
+
+        raw_e = min(dur, s_t + target_len)
+        e_t = _snap_time_to_beat(raw_e, beats, tolerance=0.85)
+        e_t = min(dur, max(s_t + min_dur, min(s_t + max_dur, e_t)))
+        if e_t - s_t < min_dur and dur >= min_dur:
+            s_t = max(0.0, _snap_time_to_beat(max(0.0, e_t - min_dur), beats, tolerance=0.85))
+    else:
+        raw_s = min(dur * 0.25, max(0.0, dur - 35.0))
+        s_t = max(0.0, _snap_time_to_beat(raw_s, beats, tolerance=0.85))
+        raw_e = min(dur, s_t + 35.0)
+        e_t = min(dur, max(s_t + min_dur, _snap_time_to_beat(raw_e, beats, tolerance=0.85)))
+
+    s_t = round(max(0.0, min(s_t, dur - 1.0)), 1)
+    e_t = round(max(s_t + 1.0, min(dur, e_t)), 1)
+    return s_t, e_t
+
+
+def suggest_preview_10s_range(
+    rhythm_data: Optional[Dict],
+    duration: float,
+    clip_start: float = 0.0,
+    clip_end: Optional[float] = None,
+    preview_len: float = 10.0,
+) -> Tuple[float, float]:
+    """
+    在指定時間範圍內，自動挑選最具代表性的 10 秒副歌精華試看區間（對齊重拍）。
+    """
+    dur = float(duration or 0.0)
+    lo = max(0.0, float(clip_start))
+    hi = dur if clip_end is None else min(dur, float(clip_end))
+    if hi <= lo + 0.5:
+        return round(lo, 2), round(max(lo + 1.0, dur), 2)
+    span = hi - lo
+    if span <= preview_len + 0.3:
+        return round(lo, 2), round(hi, 2)
+
+    beats = [float(b) for b in ((rhythm_data or {}).get("beats") or [])]
+    choruses = list((rhythm_data or {}).get("chorus_ranges") or [])
+
+    target_s = None
+    for cs, ce in choruses:
+        ov_s = max(lo, float(cs))
+        ov_e = min(hi, float(ce))
+        if ov_e - ov_s >= 3.0:
+            target_s = max(lo, ov_s - 0.5)
+            break
+
+    if target_s is None:
+        target_s = lo + min(span * 0.28, max(0.0, span - preview_len))
+
+    s_t = _snap_time_to_beat(target_s, beats, tolerance=0.75)
+    s_t = max(lo, min(s_t, hi - preview_len))
+    e_t = min(hi, s_t + preview_len)
+    return round(s_t, 2), round(e_t, 2)

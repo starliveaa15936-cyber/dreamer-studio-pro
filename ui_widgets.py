@@ -45,6 +45,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTextEdit,
     QVBoxLayout,
@@ -2511,3 +2512,164 @@ class StoryboardEditorDialog(QDialog):
                 val = min(val, max(0.0, self._duration - 0.5))
             self.result_items[row]["start_sec"] = round(val, 2)
         self._refresh_list(row)
+
+
+class PreflightDialog(QDialog):
+    """
+    輸出前自動健檢對話框：
+    - 列出紅字歌詞、超時／重疊、遺失素材、字幕亮背景、9:16 安全區遮擋等警告
+    - 每條警告附「跳到那裡」按鈕，一鍵導回出錯處修正
+    - 顯示預估輸出時間與檔案大小，並支援「先渲染 10 秒副歌試看」再決定是否跑整首
+    """
+
+    def __init__(self, report, allow_10s_preview: bool = True, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("輸出前自動健檢")
+        self.setModal(True)
+        self.resize(680, 510)
+
+        self.result_action: str = "cancel"   # "proceed" | "preview10s" | "jump" | "cancel"
+        self.jump_spec: Optional[Tuple[str, object]] = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        # 1. 狀態標題列
+        if report.has_errors:
+            hdr_txt = f"🔴 發現 {report.error_count} 項必要錯誤（請先修正才能輸出）"
+            hdr_col = "#FB7185"
+        elif report.warning_count > 0:
+            hdr_txt = f"⚠️ 健檢發現 {report.warning_count} 項提醒（可點「跳到那裡」修正，或直接輸出）"
+            hdr_col = "#FBBF24"
+        else:
+            hdr_txt = "✅ 輸出前健檢全數通過！畫面、時間軸與素材狀態良好"
+            hdr_col = "#34D399"
+
+        lbl_h = QLabel(hdr_txt)
+        lbl_h.setStyleSheet(f"color: {hdr_col}; font-size: 14px; font-weight: 800;")
+        lay.addWidget(lbl_h)
+
+        # 2. 預估耗時 & 檔案大小資訊卡
+        from core.preflight import format_duration_zh
+        est_card = QFrame()
+        est_card.setObjectName("StudioCardAlt")
+        el = QHBoxLayout(est_card)
+        el.setContentsMargins(12, 9, 12, 9)
+        el.setSpacing(14)
+
+        job_txt = " ＋ ".join(report.job_summaries) if report.job_summaries else "輸出任務"
+        t_txt = f"{format_duration_zh(report.est_time_low_sec)} ～ {format_duration_zh(report.est_time_high_sec)}"
+        sz_txt = f"{report.est_size_low_mb:.1f} ～ {report.est_size_high_mb:.1f} MB"
+
+        for title_m, val_m, col_m in [
+            ("📦 輸出內容", job_txt, "#E2E8F0"),
+            ("⏱️ 預估耗時", t_txt, "#38BDF8"),
+            ("💾 預估大小", sz_txt, "#34D399"),
+        ]:
+            box = QVBoxLayout()
+            box.setSpacing(2)
+            lt = QLabel(title_m)
+            lt.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+            lv = QLabel(val_m)
+            lv.setStyleSheet(f"color: {col_m}; font-size: 12.5px; font-weight: 700;")
+            box.addWidget(lt)
+            box.addWidget(lv)
+            el.addLayout(box, 1)
+        lay.addWidget(est_card)
+
+        # 3. 檢查結果清單（每項皆附「跳到那裡」按鈕）
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        inner = QWidget()
+        il = QVBoxLayout(inner)
+        il.setContentsMargins(0, 0, 4, 0)
+        il.setSpacing(7)
+
+        if not report.issues:
+            ok_card = QFrame()
+            ok_card.setObjectName("StudioCard")
+            ok_l = QVBoxLayout(ok_card)
+            ok_l.setContentsMargins(14, 14, 14, 14)
+            l_ok = QLabel("• 沒有未匹配的紅字歌詞\n• 歌詞時間軸無超時、無重疊\n• 所有素材檔案皆可正常讀取\n• 字幕對比度與安全區檢查無異常")
+            l_ok.setStyleSheet("color: #CBD5E1; font-size: 12px; line-height: 1.6;")
+            ok_l.addWidget(l_ok)
+            il.addWidget(ok_card)
+        else:
+            for iss in report.issues:
+                card = QFrame()
+                card.setObjectName("StudioCard")
+                bdr = "#F43F5E" if iss.severity == "error" else ("#F59E0B" if iss.severity == "warning" else "#38BDF8")
+                card.setStyleSheet(f"QFrame#StudioCard {{ background-color: #141926; border: 1px solid {bdr}; border-radius: 9px; }}")
+                cl = QHBoxLayout(card)
+                cl.setContentsMargins(12, 9, 12, 9)
+                cl.setSpacing(10)
+
+                txt_col = QVBoxLayout()
+                txt_col.setSpacing(3)
+                icon = "🔴" if iss.severity == "error" else ("⚠️" if iss.severity == "warning" else "ℹ️")
+                lt = QLabel(f"{icon}  {iss.title}")
+                lt.setStyleSheet(f"color: {'#FDA4AF' if iss.severity == 'error' else '#FDE68A'}; font-size: 12px; font-weight: 700;")
+                lt.setWordWrap(True)
+                ld = QLabel(iss.detail)
+                ld.setStyleSheet("color: #94A3B8; font-size: 11px;")
+                ld.setWordWrap(True)
+                txt_col.addWidget(lt)
+                txt_col.addWidget(ld)
+                cl.addLayout(txt_col, 1)
+
+                if iss.jump_action:
+                    btn_j = QPushButton(iss.jump_label or "🎯 跳到那裡")
+                    btn_j.setProperty("variant", "indigo")
+                    btn_j.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+                    btn_j.setFixedHeight(30)
+                    btn_j.clicked.connect(
+                        lambda _=False, act=iss.jump_action, pay=iss.jump_payload: self._trigger_jump(act, pay)
+                    )
+                    cl.addWidget(btn_j, 0, Qt.AlignmentFlag.AlignVCenter)
+
+                il.addWidget(card)
+
+        il.addStretch()
+        scroll.setWidget(inner)
+        lay.addWidget(scroll, 1)
+
+        # 4. 底部操作按鈕列
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(btn_cancel)
+        btns.addStretch()
+
+        if allow_10s_preview and not report.has_errors:
+            btn_10s = QPushButton("🎬 先渲染 10 秒副歌試看")
+            btn_10s.setProperty("variant", "cyan")
+            btn_10s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_10s.setToolTip("自動挑副歌 10 秒快速產出預覽檔並自動開啟播放，滿意再跑整首")
+            btn_10s.clicked.connect(self._trigger_preview10s)
+            btns.addWidget(btn_10s)
+
+        go_txt = "🚀 忽略警告繼續輸出" if report.warning_count > 0 else "🚀 立即開始合成"
+        btn_go = QPushButton(go_txt)
+        btn_go.setProperty("variant", "primary")
+        btn_go.setEnabled(not report.has_errors)
+        btn_go.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_go.clicked.connect(self._trigger_proceed)
+        btns.addWidget(btn_go)
+        lay.addLayout(btns)
+
+    def _trigger_jump(self, action: str, payload):
+        self.result_action = "jump"
+        self.jump_spec = (action, payload)
+        self.accept()
+
+    def _trigger_preview10s(self):
+        self.result_action = "preview10s"
+        self.accept()
+
+    def _trigger_proceed(self):
+        self.result_action = "proceed"
+        self.accept()

@@ -111,6 +111,7 @@ from ui_widgets import (
     InsertLyricDialog,
     LrclibSearchDialog,
     LyricsCodeEditor,
+    PreflightDialog,
     SessionChoiceDialog,
     StoryboardEditorDialog,
     StudioTimelineWidget,
@@ -124,7 +125,11 @@ from core.beat_analyzer import (
     plan_storyboard_schedule,
     sample_rhythm_at,
     sample_storyboard_blend,
+    suggest_preview_10s_range,
+    suggest_short_chorus_range,
 )
+from core.color_matcher import suggest_theme_from_image
+from core.preflight import run_export_preflight
 from core.config import (
     clamp_element_offset,
     format_offset_px,
@@ -837,11 +842,18 @@ class DreamerStudioWindow(QMainWindow):
         g1.addWidget(self.cb_aspect, 1, 0)
 
         col_hdr = QHBoxLayout()
+        col_hdr.setSpacing(6)
         l2 = QLabel("主題雙色漸層")
         l2.setObjectName("FieldLabel")
         self.color_swatch = ColorSwatchWidget()
+        btn_auto_col = QPushButton("🎨 自動取色")
+        btn_auto_col.setProperty("variant", "chip")
+        btn_auto_col.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_auto_col.setToolTip("從目前主背景圖自動擷取主色調，推薦最搭的雙色漸層主題")
+        btn_auto_col.clicked.connect(lambda: self.auto_match_theme_from_background(quiet=False))
         col_hdr.addWidget(l2)
         col_hdr.addStretch()
+        col_hdr.addWidget(btn_auto_col)
         col_hdr.addWidget(self.color_swatch)
         self.cb_color = QComboBox()
         self.cb_color.addItems(list(COLOR_THEMES.keys()))
@@ -1209,6 +1221,13 @@ class DreamerStudioWindow(QMainWindow):
 
         dur_row = QHBoxLayout()
         dur_row.setSpacing(4)
+        btn_auto_chorus = QPushButton("✨ 自動抓副歌")
+        btn_auto_chorus.setProperty("variant", "cyan")
+        btn_auto_chorus.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_auto_chorus.setToolTip("自動抓第一段副歌前 1 秒開始、長度 30～45 秒，並對齊到重拍")
+        btn_auto_chorus.clicked.connect(lambda: self.auto_select_short_chorus_range(quiet=False))
+        dur_row.addWidget(btn_auto_chorus)
+
         ld_t = QLabel("快速加長")
         ld_t.setObjectName("FieldLabel")
         dur_row.addWidget(ld_t)
@@ -1502,7 +1521,7 @@ class DreamerStudioWindow(QMainWindow):
 
         ec_lay.addLayout(cfg_row)
 
-        # Row 2: 雙核心輸出按鈕 + 取消鍵
+        # Row 2: 雙核心輸出按鈕 + 10秒試看 + 取消鍵
         act_row = QHBoxLayout()
         act_row.setSpacing(7)
 
@@ -1512,6 +1531,14 @@ class DreamerStudioWindow(QMainWindow):
         self.btn_convert.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_convert.clicked.connect(self.start_processing_thread)
         act_row.addWidget(self.btn_convert, 3)
+
+        self.btn_preview_10s = QPushButton("🎬 10秒試看")
+        self.btn_preview_10s.setProperty("variant", "cyan")
+        self.btn_preview_10s.setFixedHeight(34)
+        self.btn_preview_10s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_preview_10s.setToolTip("自動挑副歌 10 秒快速渲染試看並立即播放，滿意再輸出整首")
+        self.btn_preview_10s.clicked.connect(lambda: self.start_preview_10s_thread())
+        act_row.addWidget(self.btn_preview_10s, 1)
 
         self.btn_fast_burn = QPushButton("⚡  極速純字幕直壓")
         self.btn_fast_burn.setProperty("variant", "teal")
@@ -1609,6 +1636,8 @@ class DreamerStudioWindow(QMainWindow):
         self.btn_ai_align.setEnabled(not busy)
         self.btn_ai_align.setText("⏳ AI 對齊中..." if self.is_aligning else "✨ AI 強制對齊歌詞")
         self.btn_convert.setEnabled(not busy)
+        if hasattr(self, "btn_preview_10s"):
+            self.btn_preview_10s.setEnabled(not busy)
         self.btn_fast_burn.setEnabled(not busy)
         self.btn_export_short_only.setEnabled(not busy)
         self.btn_cancel.setEnabled(self.is_rendering or self.is_aligning)
@@ -2381,13 +2410,54 @@ class DreamerStudioWindow(QMainWindow):
         if path:
             on_pick(path)
 
+    def auto_select_short_chorus_range(self, quiet: bool = False):
+        """依副歌與節拍偵測結果，自動將 9:16 短片區間設為「第一段副歌前 1 秒開始、30～45 秒、對齊重拍」。"""
+        if self.audio_duration <= 1.0:
+            if not quiet:
+                self._set_status("⚠️ 請先載入音樂檔案，才能自動偵測第一段副歌區間", "#F59E0B")
+            return
+        s_t, e_t = suggest_short_chorus_range(self.rhythm_data, self.audio_duration)
+        self._suppress_ui_events = True
+        try:
+            self.ent_short_start.setText(self._format_mmss_short(s_t))
+            self.ent_short_end.setText(self._format_mmss_short(e_t))
+        finally:
+            self._suppress_ui_events = False
+        self._refresh_dual_short_ui(sync_tl=True)
+        if not quiet:
+            self._set_status(
+                f"✨ 已自動對齊第一段副歌重拍：{self._format_mmss_short(s_t)} ~ {self._format_mmss_short(e_t)}（{e_t - s_t:.1f}s）",
+                "#22D3EE",
+            )
+
+    def auto_match_theme_from_background(self, quiet: bool = False):
+        """從目前背景圖自動取色，推薦並套用最協調的雙色主題漸層。"""
+        src = self.cached_bg_raw if self.cached_bg_raw is not None else self.ent_visual.text().strip()
+        if not src:
+            if not quiet:
+                self._set_status("⚠️ 請先選擇背景圖片或影片，再使用自動取色配對", "#F59E0B")
+            return
+        res = suggest_theme_from_image(src)
+        label = str(res.get("theme_label") or "")
+        reason = str(res.get("reason") or "")
+        if label and self.cb_color.findText(label) >= 0:
+            self.cb_color.setCurrentText(label)
+            if not quiet:
+                self._set_status(f"🎨 已依背景主色自動推薦主題「{label}」— {reason}", "#22D3EE")
+
     def _on_audio_selected(self, path: str):
         self.session_rendered = False
         self.ent_audio.setText(path)
         if not self.ent_song_title.text().strip():
             self.ent_song_title.setText(os.path.splitext(os.path.basename(path))[0])
         self.load_audio_cache(path)
-        self._set_status(f"🎵 已載入音訊：{os.path.basename(path)}", "#34D399")
+        # 載入新音訊時自動把 9:16 短片區間對齊到第一段副歌重拍！
+        extra_note = ""
+        if self.audio_duration > 5.0:
+            self.auto_select_short_chorus_range(quiet=True)
+            s_t, e_t = self._get_short_time_range(self.audio_duration)
+            extra_note = f"（短片已自動鎖定副歌 {self._format_mmss_short(s_t)}~{self._format_mmss_short(e_t)}）"
+        self._set_status(f"🎵 已載入音訊：{os.path.basename(path)}{extra_note}", "#34D399")
         self._refresh_dual_short_ui()
         self.update_live_preview()
 
@@ -2398,7 +2468,15 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_bg_treated_key = None
         self.cached_storyboard_key = None
         self._refresh_storyboard_schedule()
-        self._set_status(f"🖼️ 已載入視覺背景：{os.path.basename(path)}", "#34D399")
+        # 載入新背景圖時自動取色推薦最搭主題配色！
+        theme_note = ""
+        if self.cached_bg_raw is not None:
+            res = suggest_theme_from_image(self.cached_bg_raw)
+            lbl = str(res.get("theme_label") or "")
+            if lbl and self.cb_color.findText(lbl) >= 0:
+                self.cb_color.setCurrentText(lbl)
+                theme_note = f"｜已自動配對主題「{lbl}」"
+        self._set_status(f"🖼️ 已載入視覺背景：{os.path.basename(path)}{theme_note}", "#34D399")
         self.update_live_preview()
 
     def _on_short_visual_selected(self, path: str):
@@ -3712,17 +3790,150 @@ class DreamerStudioWindow(QMainWindow):
         sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
         return sc
 
+    def _execute_preflight_jump(self, action: str, payload):
+        """依輸出健檢對話框的「跳到那裡」指令，直接跳轉到出錯的歌詞行、分頁或 9:16 預覽。"""
+        tab_idx_map = {"studio": 0, "visual": 1, "layout": 2, "shorts": 3}
+        if action == "lyric_line" and payload is not None:
+            ln = int(payload)
+            self._switch_tab("studio", 0)
+            self.txt_lyrics.scroll_to_line(ln)
+            blk = self.txt_lyrics.document().findBlockByNumber(ln - 1)
+            if blk.isValid() and HAS_ALIGNER:
+                ts = lyrics_aligner.extract_line_timestamp(blk.text())
+                if ts is not None:
+                    self.seek_to(max(0.0, ts - 0.30))
+            self._set_status(f"🎯 已跳至第 {ln} 行歌詞位置供檢核修正", "#22D3EE")
+        elif action == "short_preview":
+            self._switch_tab("shorts", 3)
+            self.set_preview_mode("short")
+            self._set_status("📱 已切換至 9:16 短片預覽，可直接拖曳元件回到安全區", "#34D399")
+        elif action == "storyboard_editor":
+            self._switch_tab("studio", 0)
+            self.open_storyboard_editor()
+        elif action == "tab":
+            t_key = str(payload or "studio")
+            self._switch_tab(t_key, tab_idx_map.get(t_key, 0))
+            self._set_status("🎯 已跳至對應設定分頁供調整", "#22D3EE")
+
+    def _run_preflight_and_confirm(
+        self,
+        include_main: bool,
+        include_short: bool,
+        fast_burn: bool = False,
+    ) -> str:
+        """執行輸出前自動健檢並彈出 PreflightDialog；回傳 'proceed' 或 'cancel'。"""
+        self._get_cached_subtitles()
+        a_path = self.ent_audio.text().strip()
+        v_path = self.ent_visual.text().strip()
+        sv_path = self.ent_short_visual.text().strip()
+        effective_v = (sv_path if (sv_path and os.path.exists(sv_path)) else v_path) if (include_short and not include_main) else v_path
+
+        style_cfg = self._collect_render_style_cfg()
+        s_t, e_t = self._get_short_time_range(self.audio_duration)
+        short_cfg = None
+        if include_short:
+            spec = self._build_short_job_spec(v_path, self.ent_output_dir.text().strip(), "check", suffix="short")
+            short_cfg = self._build_short_style_cfg(style_cfg, spec)
+
+        bg_img = self.cached_short_bg_raw if (include_short and not include_main and self.cached_short_bg_raw is not None) else self.cached_bg_raw
+        report = run_export_preflight(
+            audio_path=a_path,
+            visual_path=effective_v,
+            audio_duration=float(self.audio_duration),
+            subtitles_with_ln=self._cached_subs_with_ln,
+            unmatched_lines=self.unmatched_lines,
+            style_cfg=style_cfg,
+            cd_cover_path=self.ent_cd_cover.text().strip(),
+            short_visual_path=sv_path,
+            storyboard_items=self.storyboard_items,
+            include_main=include_main,
+            include_short=include_short,
+            short_range=(s_t, e_t),
+            short_cfg=short_cfg,
+            bg_preview_image=bg_img,
+            fast_burn=fast_burn,
+        )
+
+        dlg = PreflightDialog(report, allow_10s_preview=(not fast_burn), parent=self)
+        if dlg.exec() != PreflightDialog.DialogCode.Accepted:
+            return "cancel"
+        if dlg.result_action == "jump" and dlg.jump_spec:
+            self._execute_preflight_jump(*dlg.jump_spec)
+            return "cancel"
+        if dlg.result_action == "preview10s":
+            self.start_preview_10s_thread(force_short=(include_short and not include_main))
+            return "cancel"
+        return "proceed" if dlg.result_action == "proceed" else "cancel"
+
+    def start_preview_10s_thread(self, force_short: Optional[bool] = None):
+        """自動挑選第一段副歌 10 秒精華，快速渲染試看檔並直接開啟播放！"""
+        if self.is_aligning or self.is_rendering:
+            return
+        use_short = (self.preview_mode == "short") if force_short is None else bool(force_short)
+        a_path = self.ent_audio.text().strip()
+        sv = self.ent_short_visual.text().strip()
+        v_path = (sv if (use_short and sv and os.path.exists(sv)) else self.ent_visual.text().strip())
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請先選擇有效的音樂檔案！")
+            return
+        if not v_path or not os.path.exists(v_path):
+            QMessageBox.critical(self, "素材缺少", "請先選擇有效的背景圖片或影片！")
+            return
+
+        self.stop_preview_playback()
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+
+        import tempfile
+        s_title = self.ent_song_title.text().strip()
+        clean_title = self._clean_filename(s_title if s_title else "MV_Preview")
+        base_cfg = self._collect_render_style_cfg()
+
+        if use_short:
+            s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+            ps, pe = suggest_preview_10s_range(self.rhythm_data, self.audio_duration, clip_start=s_rng, clip_end=e_rng, preview_len=10.0)
+            spec = self._build_short_job_spec(v_path, tempfile.gettempdir(), clean_title, suffix="preview10s")
+            cfg = self._build_short_style_cfg(base_cfg, spec)
+            mode_tag = "9:16 副歌"
+        else:
+            ps, pe = suggest_preview_10s_range(self.rhythm_data, self.audio_duration, clip_start=0.0, clip_end=None, preview_len=10.0)
+            cfg = dict(base_cfg)
+            mode_tag = "主片副歌"
+
+        cfg["quality_mode"] = "fast"
+        cfg["enable_end_black_tail"] = False
+        out_path = os.path.join(tempfile.gettempdir(), f"Dreamer_10s試看_{clean_title}.mp4")
+
+        self._set_status(
+            f"🎬 正在快速渲染 10 秒{mode_tag}試看（{self._format_mmss_short(ps)} ~ {self._format_mmss_short(pe)}）...",
+            "#22D3EE",
+        )
+        threading.Thread(
+            target=self._process_jobs_worker,
+            args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), [
+                {
+                    "label": f"🎬 10秒{mode_tag}試看",
+                    "visual_path": v_path,
+                    "output_path": out_path,
+                    "style_cfg": cfg,
+                    "start_sec": ps,
+                    "end_sec": pe,
+                    "prog_range": (0.0, 100.0),
+                    "is_preview_10s": True,
+                }
+            ]),
+            daemon=True,
+        ).start()
+
     def start_fast_burn_thread(self):
         if not HAS_ALIGNER or self.is_aligning or self.is_rendering:
             return
         a_path = self.ent_audio.text().strip()
         v_path = self.ent_visual.text().strip()
         out_dir = self.ent_output_dir.text().strip()
-        if not a_path or not os.path.exists(a_path):
-            QMessageBox.critical(self, "素材缺少", "請選擇有效的音樂檔案！")
-            return
-        if not v_path or not os.path.exists(v_path):
-            QMessageBox.critical(self, "素材缺少", "請選擇有效的背景影片或圖片！")
+        if self._run_preflight_and_confirm(include_main=True, include_short=self.sw_dual_short.isChecked(), fast_burn=True) != "proceed":
             return
         export_lines = self._build_export_lines()
         if not export_lines:
@@ -3864,11 +4075,7 @@ class DreamerStudioWindow(QMainWindow):
         a_path = self.ent_audio.text().strip()
         sv = self.ent_short_visual.text().strip()
         v_path = sv if (sv and os.path.exists(sv)) else self.ent_visual.text().strip()
-        if not a_path or not os.path.exists(a_path):
-            QMessageBox.critical(self, "素材缺少", "請先選擇音樂檔案！")
-            return
-        if not v_path or not os.path.exists(v_path):
-            QMessageBox.critical(self, "素材缺少", "請上傳短影音直版圖影，或先設定主背景！")
+        if self._run_preflight_and_confirm(include_main=False, include_short=True, fast_burn=False) != "proceed":
             return
 
         self.stop_preview_playback()
@@ -3911,12 +4118,9 @@ class DreamerStudioWindow(QMainWindow):
         s_title = self.ent_song_title.text().strip()
         out_dir = self.ent_output_dir.text().strip()
         lyrics_text = self.txt_lyrics.toPlainText().strip()
+        dual_on = self.sw_dual_short.isChecked()
 
-        if not a_path or not os.path.exists(a_path):
-            QMessageBox.critical(self, "素材缺少", "請選擇有效的音樂檔案！")
-            return
-        if not v_path or not os.path.exists(v_path):
-            QMessageBox.critical(self, "素材缺少", "請選擇有效的背景影片或圖片！")
+        if self._run_preflight_and_confirm(include_main=True, include_short=dual_on, fast_burn=False) != "proceed":
             return
 
         self.stop_preview_playback()
@@ -3928,7 +4132,6 @@ class DreamerStudioWindow(QMainWindow):
 
         clean_title = self._clean_filename(s_title if s_title else "MV_Rendered")
         style_cfg = self._collect_render_style_cfg()
-        dual_on = self.sw_dual_short.isChecked()
 
         jobs = [
             {
@@ -3963,6 +4166,7 @@ class DreamerStudioWindow(QMainWindow):
     def _process_jobs_worker(self, audio_path, cd_cover_path, song_title, lyrics_text, jobs):
         full_subtitles = self.parse_lyrics_text(lyrics_text)
         outputs = []
+        is_preview_10s = bool(jobs and all(j.get("is_preview_10s") for j in jobs))
         try:
             for job in jobs:
                 if self.cancel_render_event.is_set():
@@ -3981,7 +4185,10 @@ class DreamerStudioWindow(QMainWindow):
                     prog_range=job["prog_range"],
                 )
                 outputs.append(job["output_path"])
-            title_ok = "雙重輸出合成完成" if len(outputs) > 1 else "影片合成完成"
+            if is_preview_10s:
+                title_ok = "10秒副歌試看完成"
+            else:
+                title_ok = "雙重輸出合成完成" if len(outputs) > 1 else "影片合成完成"
             self._signals.renderDone.emit(title_ok, outputs)
         except InterruptedError:
             self._signals.renderCancelled.emit("⏹ 已取消高畫質合成")
@@ -3993,6 +4200,19 @@ class DreamerStudioWindow(QMainWindow):
 
     def _on_render_done(self, title: str, outputs: list):
         self.progress_bar.setValue(1000)
+        if title == "10秒副歌試看完成":
+            prev_path = outputs[0] if outputs else ""
+            self._set_status(f"🎬 10 秒副歌試看已產出並開啟播放！滿意即可點擊「🚀 合成高畫質 MV」輸出整首", "#22D3EE")
+            if prev_path and os.path.exists(prev_path):
+                try:
+                    if sys.platform == "win32":
+                        os.startfile(prev_path)
+                    else:
+                        subprocess.Popen(["xdg-open", prev_path])
+                except Exception:
+                    QMessageBox.information(self, title, f"🎬 10 秒副歌試看已完成：\n{prev_path}")
+            return
+
         self.session_rendered = True
         self.session_rendered_at = datetime.now().strftime("%Y-%m-%d %H:%M")
 
