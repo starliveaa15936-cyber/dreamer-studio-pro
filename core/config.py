@@ -123,6 +123,12 @@ ALIGN_LANG_KEY_TO_LABEL: Dict[str, str] = {
     "ko": "ko (韓文)",
 }
 
+ENDING_EFFECT_KEY_TO_LABEL: Dict[str, str] = {
+    "none": "無 (自然淡出)",
+    "crt_off": "📺 CRT 電視關機 (0.45s)",
+    "vortex_collapse": "🌀 中心漩渦坍縮 (0.60s)",
+}
+
 _REGISTRIES: Dict[str, Dict[str, str]] = {
     "aspect_ratio": ASPECT_KEY_TO_LABEL,
     "wave_style": WAVE_STYLE_KEY_TO_LABEL,
@@ -135,6 +141,7 @@ _REGISTRIES: Dict[str, Dict[str, str]] = {
     "quality_mode": QUALITY_KEY_TO_LABEL,
     "output_fps": FPS_KEY_TO_LABEL,
     "align_lang": ALIGN_LANG_KEY_TO_LABEL,
+    "ending_effect": ENDING_EFFECT_KEY_TO_LABEL,
 }
 
 _REVERSE_REGISTRIES: Dict[str, Dict[str, str]] = {
@@ -190,6 +197,13 @@ def label_to_key(category: str, value: Any, default_key: str) -> str:
             return AspectKey.SQUARE_1_1.value
         if "16:9" in s:
             return AspectKey.LANDSCAPE_16_9.value
+    elif category == "ending_effect":
+        sl = s.lower()
+        if "crt" in sl or "電視" in s or "關機" in s:
+            return "crt_off"
+        if "vortex" in sl or "漩渦" in s or "坍縮" in s:
+            return "vortex_collapse"
+        return "none"
 
     return default_key
 
@@ -240,6 +254,10 @@ def normalize_aspect_key(value: Any) -> str:
 
 def normalize_color_key(value: Any) -> str:
     return label_to_key("wave_color", value, "pure_white")
+
+
+def normalize_ending_effect_key(value: Any) -> str:
+    return label_to_key("ending_effect", value, "none")
 
 
 def is_high_quality_mode(value: Any) -> bool:
@@ -357,6 +375,7 @@ def normalize_config_for_save(ui_dict: Dict[str, Any]) -> Dict[str, Any]:
         "quality_mode": QualityKey.HQ.value,
         "output_fps": "30",
         "align_lang": "auto",
+        "ending_effect": "none",
     }
     for field, dkey in defaults.items():
         if field in ui_dict:
@@ -396,6 +415,7 @@ def migrate_config_for_ui(raw_dict: Dict[str, Any]) -> Dict[str, Any]:
         "quality_mode": "高畫質 (小檔清晰)",
         "output_fps": "30fps (推薦)",
         "align_lang": "自動偵測",
+        "ending_effect": "無 (自然淡出)",
     }
     for field, dlabel in default_labels.items():
         if field in raw_dict:

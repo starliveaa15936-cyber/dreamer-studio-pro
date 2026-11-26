@@ -687,6 +687,166 @@ class TestV22NewFeatures(unittest.TestCase):
         # 100s / 24s ≈ 4 段 (target_cuts = 3)
         self.assertLessEqual(len(pruned), 5)
 
+    def test_ending_effects_crt_and_vortex_frames_and_sfx(self):
+        import wave
+        from core.ending_sfx import synthesize_ending_sfx_wav
+        from core.config import normalize_ending_effect_key, normalize_config_for_save, migrate_config_for_ui
+
+        # 1. Config 雙向 key/label 正規化
+        self.assertEqual(normalize_ending_effect_key("📺 CRT 電視關機 (0.45s)"), "crt_off")
+        self.assertEqual(normalize_ending_effect_key("🌀 中心漩渦坍縮 (0.60s)"), "vortex_collapse")
+        self.assertEqual(normalize_ending_effect_key("無 (自然淡出)"), "none")
+        saved = normalize_config_for_save({"ending_effect": "📺 CRT 電視關機 (0.45s)"})
+        self.assertEqual(saved["ending_effect"], "crt_off")
+        migrated = migrate_config_for_ui(saved)
+        self.assertEqual(migrated["ending_effect"], "📺 CRT 電視關機 (0.45s)")
+
+        # 2. 視覺幀驗證：CRT 兩階段 + 純黑收束
+        frame = np.full((360, 640, 3), 140, dtype=np.uint8)
+        frame[:180, :320] = (200, 80, 60)
+        frame[180:, 320:] = (60, 120, 210)
+
+        # 未到片尾原樣回傳
+        before = mv_renderer.apply_ending_effect_to_frame(frame, t=9.0, effect_start=9.55, ending_effect="crt_off")
+        self.assertTrue(np.array_equal(before, frame))
+
+        # CRT Phase 1 (dt=0.16s): 上下純黑、中間壓扁高亮白線
+        crt_p1 = mv_renderer.apply_ending_effect_to_frame(frame, t=9.55 + 0.16, effect_start=9.55, ending_effect="crt_off")
+        self.assertEqual(crt_p1.shape, frame.shape)
+        self.assertEqual(int(crt_p1[5, 320].max()), 0)
+        self.assertEqual(int(crt_p1[-6, 320].max()), 0)
+        self.assertGreater(int(crt_p1[180, 320].mean()), 190)
+
+        # CRT Phase 2 (dt=0.34s): 中心仍有高亮細白線、最左右邊緣已收縮成黑
+        crt_p2 = mv_renderer.apply_ending_effect_to_frame(frame, t=9.55 + 0.34, effect_start=9.55, ending_effect="crt_off")
+        self.assertEqual(int(crt_p2[180, 4].max()), 0)
+        self.assertGreater(int(crt_p2[180, 320].max()), 200)
+
+        # CRT 結束後 (dt>=0.45s): 純黑 #000000
+        crt_end = mv_renderer.apply_ending_effect_to_frame(frame, t=9.55 + 0.46, effect_start=9.55, ending_effect="crt_off")
+        self.assertEqual(int(crt_end.max()), 0)
+
+        # Vortex 中段 (dt=0.30s): 邊角被純黑暗角吞噬、中心仍有彩色旋轉畫面
+        vtx_mid = mv_renderer.apply_ending_effect_to_frame(frame, t=9.40 + 0.30, effect_start=9.40, ending_effect="vortex_collapse")
+        self.assertEqual(int(vtx_mid[2, 2].max()), 0)
+        self.assertGreater(int(vtx_mid[180, 320].max()), 40)
+        vtx_end = mv_renderer.apply_ending_effect_to_frame(frame, t=9.40 + 0.61, effect_start=9.40, ending_effect="vortex_collapse")
+        self.assertEqual(int(vtx_end.max()), 0)
+
+        # 3. 內建合成 SFX WAV 驗證
+        with tempfile.TemporaryDirectory() as td:
+            for fx_key in ("crt_off", "vortex_collapse"):
+                wav_p = os.path.join(td, f"{fx_key}.wav")
+                res_p = synthesize_ending_sfx_wav(fx_key, wav_p)
+                self.assertEqual(res_p, wav_p)
+                self.assertTrue(os.path.isfile(wav_p))
+                with wave.open(wav_p, "rb") as wf:
+                    self.assertEqual(wf.getnchannels(), 2)
+                    self.assertEqual(wf.getframerate(), 44100)
+                    self.assertGreater(wf.getnframes(), 15000)
+
+    def test_render_mv_video_ending_fx_e2e_crt_black_tail_and_vortex_short(self):
+        import wave
+        from core.render_engine import render_mv_video
+
+        with tempfile.TemporaryDirectory() as td:
+            # 產生 2.0 秒 44.1kHz 立體聲 WAV 與 640x360 測試背景圖
+            sr = 44100
+            dur = 2.0
+            t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+            tone = (0.30 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+            pcm = (np.clip(np.stack([tone, tone], axis=1), -1.0, 1.0) * 32767.0).astype(np.int16)
+            wav_path = os.path.join(td, "song.wav")
+            with wave.open(wav_path, "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+
+            bg_path = os.path.join(td, "bg.png")
+            Image.new("RGB", (640, 360), (40, 110, 190)).save(bg_path)
+
+            # A. 16:9 + CRT 電視關機 + 內建音效 + 2.5s 黑屏緩衝 -> 總長應約 4.5s，且最後幀為純黑
+            out_crt = os.path.join(td, "out_crt.mp4")
+            style_crt = {
+                "aspect_ratio": "16:9",
+                "wave_style": "bottom_spectrum",
+                "wave_color": "cyber_blue_pink",
+                "font_size": 42,
+                "subtitle_effect": "soft_fade",
+                "sub_backdrop": "none",
+                "enable_glow": False,
+                "enable_gpu": False,
+                "enable_cd": False,
+                "cd_diameter": 200,
+                "enable_wave": True,
+                "enable_pb": False,
+                "custom_font": "",
+                "cd_offset_x": 0,
+                "cd_offset_y": 0,
+                "pb_offset_x": 0,
+                "pb_offset_y": 0,
+                "sub_offset_x": 0,
+                "sub_offset_y": 0,
+                "wave_offset_y": 0,
+                "bg_dim": 15,
+                "bg_blur": 0,
+                "bg_motion": "static",
+                "enable_vignette": False,
+                "enable_scrim": False,
+                "fps": 12,
+                "quality_mode": "fast",
+                "ending_effect": "crt_off",
+                "enable_ending_sfx": True,
+                "ending_sfx_path": "",
+                "enable_end_black_tail": True,
+            }
+            render_mv_video(
+                audio_path=wav_path,
+                visual_path=bg_path,
+                cd_cover_path="",
+                song_title="CRT Test",
+                output_path=out_crt,
+                full_subtitles=[(0.1, 1.5, "CRT Testing")],
+                style_cfg=style_crt,
+                enable_parallel=False,
+            )
+            self.assertTrue(os.path.isfile(out_crt))
+            from moviepy import VideoFileClip
+            vc = VideoFileClip(out_crt)
+            try:
+                self.assertGreaterEqual(float(vc.duration), 4.2)
+                self.assertLessEqual(float(vc.duration), 4.8)
+                self.assertIsNotNone(vc.audio)
+                tail_frame = vc.get_frame(4.0)
+                self.assertLess(int(tail_frame.max()), 16)
+            finally:
+                vc.close()
+
+            # B. 9:16 短片 + 中心漩渦坍縮 + 即使勾了 enable_end_black_tail 也絕不加 2.5s 黑屏 -> 總長應約 2.0s
+            out_vtx = os.path.join(td, "out_vtx_short.mp4")
+            style_vtx = dict(style_crt)
+            style_vtx["aspect_ratio"] = "9:16"
+            style_vtx["ending_effect"] = "vortex_collapse"
+            render_mv_video(
+                audio_path=wav_path,
+                visual_path=bg_path,
+                cd_cover_path="",
+                song_title="Vortex Short",
+                output_path=out_vtx,
+                full_subtitles=[(0.1, 1.4, "Vortex Test")],
+                style_cfg=style_vtx,
+                enable_parallel=False,
+            )
+            self.assertTrue(os.path.isfile(out_vtx))
+            vc2 = VideoFileClip(out_vtx)
+            try:
+                self.assertGreaterEqual(float(vc2.duration), 1.8)
+                self.assertLessEqual(float(vc2.duration), 2.3)
+                self.assertIsNotNone(vc2.audio)
+            finally:
+                vc2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

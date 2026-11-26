@@ -45,7 +45,8 @@ from core.beat_analyzer import (
     sample_rhythm_at,
     sample_storyboard_blend_ex,
 )
-from core.config import is_bg_motion_static, is_high_quality_mode
+from core.config import is_bg_motion_static, is_high_quality_mode, normalize_ending_effect_key
+from core.ending_sfx import synthesize_ending_sfx_wav
 from core.logging_utils import get_logger
 from core.lyrics_ops import build_word_timing_map, clean_filename, slice_subtitles_and_words
 from lyrics_aligner import get_ffmpeg_exe
@@ -53,6 +54,7 @@ from mv_renderer import (
     PeakHoldTracker,
     SubtitleLayerCache,
     apply_background_treatment,
+    apply_ending_effect_to_frame,
     build_atmosphere_overlay,
     build_vinyl_cd_assets,
     compute_log_spectrum,
@@ -65,6 +67,7 @@ from mv_renderer import (
     draw_waveform_on_overlay,
     get_canvas_size,
     get_default_layout_positions,
+    get_ending_effect_duration,
     get_theme_colors,
     load_font,
     prepare_animated_bg_base,
@@ -282,23 +285,26 @@ def _build_frame_renderer(
     enable_letterbox = bool(style_cfg.get("enable_letterbox", False))
     enable_intro_card = bool(style_cfg.get("enable_intro_card", False))
     enable_kinetic_chorus = bool(style_cfg.get("enable_kinetic_chorus", True))
+    ending_fx_key = normalize_ending_effect_key(style_cfg.get("ending_effect", "none"))
+    ending_fx_dur = get_ending_effect_duration(ending_fx_key)
+    ending_fx_start = max(0.0, float(duration) - ending_fx_dur) if ending_fx_dur > 0.0 else -1.0
 
-    enable_cd = bool(style_cfg["enable_cd"])
-    enable_wave = bool(style_cfg["enable_wave"])
-    enable_pb = bool(style_cfg["enable_pb"])
-    cd_diam = int(style_cfg["cd_diameter"])
+    enable_cd = bool(style_cfg.get("enable_cd", True))
+    enable_wave = bool(style_cfg.get("enable_wave", True))
+    enable_pb = bool(style_cfg.get("enable_pb", True))
+    cd_diam = int(style_cfg.get("cd_diameter", 200))
 
     cd_x, cd_y, pb_x1, pb_y, pb_w, wave_cy, wave_bot_y = get_default_layout_positions(
         W, H,
-        style_cfg["cd_offset_x"],
-        style_cfg["cd_offset_y"],
-        style_cfg["pb_offset_x"],
-        style_cfg["pb_offset_y"],
-        style_cfg["wave_offset_y"],
+        style_cfg.get("cd_offset_x", 0),
+        style_cfg.get("cd_offset_y", 0),
+        style_cfg.get("pb_offset_x", 0),
+        style_cfg.get("pb_offset_y", 0),
+        style_cfg.get("wave_offset_y", 0),
         cd_diameter=cd_diam,
     )
 
-    color_label = style_cfg["wave_color"]
+    color_label = style_cfg.get("wave_color", "cyber_blue_pink")
     c_primary, _, c_glow = get_theme_colors(color_label)
 
     cd_assets = None
@@ -313,10 +319,11 @@ def _build_frame_renderer(
         cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=cd_diam, accent_rgb=c_primary)
 
     num_bars = 84 if W >= H else 60
-    f_size = int(style_cfg["font_size"])
-    font_main = load_font(style_cfg["custom_font"], f_size)
-    font_sub = load_font(style_cfg["custom_font"], max(22, int(f_size * 0.62)))
-    font_prev = load_font(style_cfg["custom_font"], max(22, int(f_size * 0.72)))
+    f_size = int(style_cfg.get("font_size", 50))
+    custom_font = style_cfg.get("custom_font", "")
+    font_main = load_font(custom_font, f_size)
+    font_sub = load_font(custom_font, max(22, int(f_size * 0.62)))
+    font_prev = load_font(custom_font, max(22, int(f_size * 0.72)))
     font_title = load_font(style_cfg["custom_font"], 26)
     font_time = load_font("arialbd.ttf", 30)
 
@@ -361,8 +368,13 @@ def _build_frame_renderer(
         if cancel_check():
             raise InterruptedError("使用者已取消合成。")
 
-        beat_pulse, is_chorus = sample_rhythm_at(rhythm_data, t)
-        frame_idx = int(t * sr_vis)
+        # 若已進入片尾收束後的純黑 YouTube 片尾資訊卡緩衝區，直接秒回全黑畫布！
+        if ending_fx_dur > 0.0 and t >= ending_fx_start + ending_fx_dur:
+            return np.zeros((H, W, 3), dtype=np.uint8)
+
+        t_audio = min(float(t), max(0.0, float(duration) - 0.02))
+        beat_pulse, is_chorus = sample_rhythm_at(rhythm_data, t_audio)
+        frame_idx = int(t_audio * sr_vis)
         chunk = y_vis[frame_idx : frame_idx + 2048]
         target_heights = compute_log_spectrum(chunk, sr_vis, num_bars, scale=1.0)
         if is_chorus:
@@ -372,13 +384,13 @@ def _build_frame_renderer(
         bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
 
         if active_schedule is not None:
-            idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t, crossfade_sec=0.95)
-            img = _render_bg_index(idx_a, t, start_a, bass_e, beat_pulse, is_chorus)
+            idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t_audio, crossfade_sec=0.95)
+            img = _render_bg_index(idx_a, t_audio, start_a, bass_e, beat_pulse, is_chorus)
             if idx_b is not None and blend_a > 0.01:
-                img_b = _render_bg_index(idx_b, t, start_b, bass_e, beat_pulse, is_chorus)
+                img_b = _render_bg_index(idx_b, t_audio, start_b, bass_e, beat_pulse, is_chorus)
                 img = Image.blend(img, img_b, blend_a)
         else:
-            img = _render_bg_index(0, t, 0.0, bass_e, beat_pulse, is_chorus)
+            img = _render_bg_index(0, t_audio, 0.0, bass_e, beat_pulse, is_chorus)
 
         # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（不刺眼、有律動感）
         if is_chorus and beat_pulse > 0.65 and not is_static:
@@ -400,21 +412,21 @@ def _build_frame_renderer(
             )
         if enable_cd and cd_assets:
             draw_cd_on_overlay(
-                overlay=overlay, cd_x=cd_x, cd_y=cd_y, disc_diameter=cd_diam, t=t,
+                overlay=overlay, cd_x=cd_x, cd_y=cd_y, disc_diameter=cd_diam, t=t_audio,
                 disc_assets=cd_assets, song_title=display_title, font_title=font_title, accent_rgb=c_primary,
             )
         if enable_pb:
             draw_progress_bar_on_overlay(
-                overlay=overlay, pb_x1=pb_x1, pb_y=pb_y, pb_w=pb_w, t=t,
+                overlay=overlay, pb_x1=pb_x1, pb_y=pb_y, pb_w=pb_w, t=t_audio,
                 duration=duration, color_label=color_label, font_time=font_time,
             )
-        if enable_intro_card and t <= 4.3:
+        if enable_intro_card and t_audio <= 4.3:
             draw_intro_title_card_on_overlay(
-                overlay=overlay, W=W, H=H, t=t, song_title=display_title,
+                overlay=overlay, W=W, H=H, t=t_audio, song_title=display_title,
                 font_title=font_main, font_sub=font_sub, accent_rgb=c_primary, glow_rgb=c_glow,
             )
         draw_subtitle_on_overlay(
-            overlay=overlay, W=W, H=H, t=t, subtitles=subtitles, word_timing_map=word_timing_map,
+            overlay=overlay, W=W, H=H, t=t_audio, subtitles=subtitles, word_timing_map=word_timing_map,
             font_main=font_main, font_sub=font_sub, font_preview=font_prev,
             subtitle_effect=style_cfg["subtitle_effect"], enable_glow=style_cfg["enable_glow"],
             accent_rgb=c_primary, sub_offset_x=style_cfg["sub_offset_x"], sub_offset_y=style_cfg["sub_offset_y"],
@@ -428,8 +440,13 @@ def _build_frame_renderer(
         if fd > 0.05:
             if t < fd:
                 frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, t / fd))).astype(np.uint8)
-            elif t > duration - fd:
+            elif ending_fx_dur <= 0.0 and t > duration - fd:
                 frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, (duration - t) / fd))).astype(np.uint8)
+
+        # 套用片尾收束視覺特效（CRT 電視關機 0.45s / 中心漩渦坍縮 0.60s）
+        if ending_fx_dur > 0.0 and t >= ending_fx_start:
+            frame_rgb = apply_ending_effect_to_frame(frame_rgb, t, ending_fx_start, ending_fx_key)
+
         return frame_rgb
 
     return make_frame, open_video_clips
@@ -501,6 +518,80 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
                 pass
 
 
+def _mux_video_with_audio_and_sfx(
+    video_input_args: List[str],
+    audio_path: str,
+    output_path: str,
+    start_sec: float,
+    music_dur: float,
+    total_video_dur: float,
+    fade_sec: float,
+    ending_fx_key: str = "none",
+    ending_fx_start: float = 0.0,
+    ending_sfx_path: Optional[str] = None,
+):
+    """
+    以 FFmpeg 無損複製視訊軌 (-c:v copy)，同時完成：
+      - 主音軌裁切與淡入淡出（片尾特效啟動時自動對最後 0.5 秒做快速 Fade-out 避讓）
+      - 若有片尾 SFX 檔（自訂或內建合成），精準延遲至 effect_start 以 amix 混入
+      - 若有 16:9 片尾純黑資訊卡緩衝，自動 apad 靜音對齊總長度
+    """
+    ffmpeg = get_ffmpeg_exe()
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", *video_input_args]
+    if start_sec > 0.0:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    cmd.extend(["-t", f"{music_dur:.3f}", "-i", audio_path])
+
+    has_sfx = bool(ending_sfx_path and os.path.exists(ending_sfx_path) and ending_fx_key != "none")
+    if has_sfx:
+        cmd.extend(["-i", ending_sfx_path])
+
+    # 組裝主音軌濾鏡鏈
+    a_filters: List[str] = []
+    if fade_sec > 0.05 and music_dur > fade_sec * 2.0 + 0.4:
+        fd_in = min(fade_sec, music_dur * 0.25)
+        a_filters.append(f"afade=t=in:st=0:d={fd_in:.3f}")
+
+    # 片尾特效觸發時強制對主音軌最後 0.50 秒做平滑避讓（不與關機／漩渦音效打架）
+    fade_out_d = 0.0
+    if ending_fx_key != "none" and music_dur > 0.6:
+        fade_out_d = max(0.50, min(fade_sec, music_dur * 0.25))
+    elif fade_sec > 0.05 and music_dur > fade_sec * 2.0 + 0.4:
+        fade_out_d = min(fade_sec, music_dur * 0.25)
+    if fade_out_d > 0.05:
+        st_out = max(0.0, music_dur - fade_out_d)
+        a_filters.append(f"afade=t=out:st={st_out:.3f}:d={fade_out_d:.3f}")
+
+    if total_video_dur > music_dur + 0.05:
+        a_filters.append(f"apad=whole_dur={total_video_dur:.3f}")
+
+    if has_sfx:
+        main_chain = ",".join(a_filters) if a_filters else "anull"
+        delay_ms = max(0, int(round(ending_fx_start * 1000.0)))
+        fc = (
+            f"[1:a:0]{main_chain},aformat=channel_layouts=stereo[amain];"
+            f"[2:a:0]adelay={delay_ms}:all=1,aformat=channel_layouts=stereo,volume=0.95[asfx];"
+            f"[amain][asfx]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[aout]"
+        )
+        cmd.extend(["-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        if a_filters:
+            cmd.extend(["-af", ",".join(a_filters)])
+
+    cmd.extend([
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k",
+        "-t", f"{total_video_dur:.3f}",
+        "-movflags", "+faststart",
+        output_path,
+    ])
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=creationflags)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg 影音與片尾音效合併失敗：{proc.stderr.strip()}")
+
+
 def _mux_chunks_with_audio(
     chunk_paths: List[str],
     audio_path: str,
@@ -509,40 +600,30 @@ def _mux_chunks_with_audio(
     duration: float,
     fade_sec: float,
     work_dir: str,
+    total_video_dur: Optional[float] = None,
+    ending_fx_key: str = "none",
+    ending_fx_start: float = 0.0,
+    ending_sfx_path: Optional[str] = None,
 ):
-    """以 FFmpeg 無損串接平行渲染出的影片分段，並一次混入音軌（零接縫、支援淡入淡出）。"""
-    ffmpeg = get_ffmpeg_exe()
+    """以 FFmpeg 無損串接平行渲染出的影片分段，並一次混入主音軌與片尾收束音效。"""
     concat_txt = os.path.join(work_dir, "concat_list.txt")
     with open(concat_txt, "w", encoding="utf-8") as f:
         for p in chunk_paths:
             esc = p.replace("\\", "/").replace("'", "'\\''")
             f.write(f"file '{esc}'\n")
 
-    cmd = [
-        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "concat", "-safe", "0", "-i", concat_txt,
-    ]
-    if start_sec > 0.0:
-        cmd.extend(["-ss", f"{start_sec:.3f}"])
-    cmd.extend(["-t", f"{duration:.3f}", "-i", audio_path])
-    cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
-
-    if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
-        fd = min(fade_sec, duration * 0.25)
-        st_out = max(0.0, duration - fd)
-        cmd.extend(["-af", f"afade=t=in:st=0:d={fd:.3f},afade=t=out:st={st_out:.3f}:d={fd:.3f}"])
-
-    cmd.extend([
-        "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k",
-        "-shortest",
-        "-movflags", "+faststart",
-        output_path,
-    ])
-    creationflags = 0x08000000 if os.name == "nt" else 0
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=creationflags)
-    if proc.returncode != 0:
-        raise RuntimeError(f"FFmpeg 分段合併失敗：{proc.stderr.strip()}")
+    _mux_video_with_audio_and_sfx(
+        video_input_args=["-f", "concat", "-safe", "0", "-i", concat_txt],
+        audio_path=audio_path,
+        output_path=output_path,
+        start_sec=start_sec,
+        music_dur=duration,
+        total_video_dur=float(total_video_dur if total_video_dur is not None else duration),
+        fade_sec=fade_sec,
+        ending_fx_key=ending_fx_key,
+        ending_fx_start=ending_fx_start,
+        ending_sfx_path=ending_sfx_path,
+    )
 
 
 def render_mv_video(
@@ -580,6 +661,8 @@ def render_mv_video(
     audio_clip = None
     open_video_clips: List = []
     temp_audio_path = os.path.join(tempfile.gettempdir(), f"dreamer_mpy_{uuid.uuid4().hex}.m4a")
+    temp_video_path = os.path.join(tempfile.gettempdir(), f"dreamer_vid_{uuid.uuid4().hex}.mp4")
+    temp_sfx_path: Optional[str] = None
     work_dir = None
 
     try:
@@ -623,6 +706,31 @@ def render_mv_video(
         else:
             fd = 0.0
 
+        # 片尾收束特效（CRT 關機 0.45s / 中心漩渦坍縮 0.60s）＋ 16:9 2.5s 黑屏緩衝 ＋ 音效準備
+        ending_fx_key = normalize_ending_effect_key(style_cfg.get("ending_effect", "none"))
+        ending_fx_dur = get_ending_effect_duration(ending_fx_key)
+        ending_fx_start = max(0.0, duration - ending_fx_dur) if ending_fx_dur > 0.0 else duration
+        W_out, H_out = get_canvas_size(style_cfg.get("aspect_ratio", "16:9"))
+        black_tail = (
+            2.5
+            if (ending_fx_key != "none" and W_out >= H_out and bool(style_cfg.get("enable_end_black_tail", False)))
+            else 0.0
+        )
+        total_video_dur = duration + black_tail
+
+        resolved_sfx_path: Optional[str] = None
+        if ending_fx_key != "none" and bool(style_cfg.get("enable_ending_sfx", True)):
+            user_sfx = str(style_cfg.get("ending_sfx_path") or "").strip()
+            if user_sfx and os.path.exists(user_sfx):
+                resolved_sfx_path = user_sfx
+            else:
+                temp_sfx_path = os.path.join(tempfile.gettempdir(), f"dreamer_sfx_{uuid.uuid4().hex}.wav")
+                try:
+                    resolved_sfx_path = synthesize_ending_sfx_wav(ending_fx_key, temp_sfx_path)
+                except Exception:
+                    logger.warning("內建片尾音效合成失敗，改以純畫面收束渲染", exc_info=True)
+                    resolved_sfx_path = None
+
         sr_vis = 22050
         raw_sound_vis = audio_clip.to_soundarray(fps=sr_vis)
         y_vis = (raw_sound_vis.mean(axis=1) if raw_sound_vis.ndim > 1 else raw_sound_vis).astype(np.float32)
@@ -656,12 +764,12 @@ def render_mv_video(
 
         # ==================== 路徑 A：多核心分段平行渲染 ====================
         if workers >= 2:
-            logger.info("啟動 %d 核心平行高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", workers, output_path, duration, fps, selected_codec)
+            logger.info("啟動 %d 核心平行高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", workers, output_path, total_video_dur, fps, selected_codec)
             work_dir = tempfile.mkdtemp(prefix="dreamer_par_")
             y_vis_path = os.path.join(work_dir, "y_vis.npy")
             np.save(y_vis_path, y_vis)
 
-            total_frames = max(1, int(round(duration * fps)))
+            total_frames = max(1, int(round(total_video_dur * fps)))
             frame_bounds = [int(round(k * total_frames / workers)) for k in range(workers + 1)]
             chunk_preset = "p4" if selected_codec == "h264_nvenc" else x264_preset
             chunk_params = (
@@ -779,6 +887,10 @@ def render_mv_video(
                     duration=duration,
                     fade_sec=fade_sec,
                     work_dir=work_dir,
+                    total_video_dur=total_video_dur,
+                    ending_fx_key=ending_fx_key,
+                    ending_fx_start=ending_fx_start,
+                    ending_sfx_path=resolved_sfx_path,
                 )
                 _emit_prog(100.0, f"✅ {stage_label} 平行合成完成！")
                 return output_path
@@ -786,7 +898,7 @@ def render_mv_video(
             logger.warning("平行渲染部分分段失敗，自動改以單處理序重試：%s", failed)
 
         # ==================== 路徑 B：單處理序高畫質渲染 ====================
-        logger.info("啟動單處理序高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", output_path, duration, fps, selected_codec)
+        logger.info("啟動單處理序高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", output_path, total_video_dur, fps, selected_codec)
         make_frame, open_video_clips = _build_frame_renderer(
             y_vis=y_vis,
             sr_vis=sr_vis,
@@ -805,7 +917,61 @@ def render_mv_video(
             storyboard_schedule=storyboard_schedule,
         )
 
-        visualizer_clip = VideoClip(make_frame, duration=duration)
+        visualizer_clip = VideoClip(make_frame, duration=total_video_dur)
+        cpu_threads = max(2, (multiprocessing.cpu_count() or 4) - 1)
+
+        if ending_fx_key != "none":
+            def _stage_prog_fx(idx_f, tot_f, pct):
+                _emit_prog(pct * 0.95, f"⚡ {stage_label} 合成中... {pct * 0.95:.1f}% (第 {idx_f}/{tot_f} 幀)")
+
+            prog_logger = _CallbackLogger(_stage_prog_fx)
+            try:
+                visualizer_clip.write_videofile(
+                    temp_video_path,
+                    fps=fps,
+                    codec=selected_codec,
+                    audio=False,
+                    preset="p4" if selected_codec == "h264_nvenc" else x264_preset,
+                    ffmpeg_params=nvenc_params if selected_codec == "h264_nvenc" else x264_params,
+                    threads=cpu_threads,
+                    logger=prog_logger,
+                )
+            except InterruptedError:
+                raise
+            except Exception:
+                if _is_cancelled():
+                    raise InterruptedError("使用者已取消合成。")
+                if selected_codec != "libx264":
+                    logger.warning("GPU 編碼器 (%s) 寫入失敗，自動改用 CPU libx264 重試", selected_codec, exc_info=True)
+                    visualizer_clip.write_videofile(
+                        temp_video_path,
+                        fps=fps,
+                        codec="libx264",
+                        audio=False,
+                        preset=x264_preset,
+                        ffmpeg_params=x264_params,
+                        threads=cpu_threads,
+                        logger=prog_logger,
+                    )
+                else:
+                    raise
+
+            _emit_prog(97.0, f"🔊 {stage_label} 正在混入片尾收束音效與主音軌...", "#38BDF8")
+            _mux_video_with_audio_and_sfx(
+                video_input_args=["-i", temp_video_path],
+                audio_path=audio_path,
+                output_path=output_path,
+                start_sec=s_t,
+                music_dur=duration,
+                total_video_dur=total_video_dur,
+                fade_sec=fade_sec,
+                ending_fx_key=ending_fx_key,
+                ending_fx_start=ending_fx_start,
+                ending_sfx_path=resolved_sfx_path,
+            )
+            _emit_prog(100.0, f"✅ {stage_label} 合成完成！")
+            return output_path
+
         final_clip = (
             visualizer_clip.with_audio(audio_clip)
             if hasattr(visualizer_clip, "with_audio")
@@ -816,7 +982,6 @@ def render_mv_video(
             _emit_prog(pct, f"⚡ {stage_label} 合成中... {pct:.1f}% (第 {idx_f}/{tot_f} 幀)")
 
         prog_logger = _CallbackLogger(_stage_prog)
-        cpu_threads = max(2, (multiprocessing.cpu_count() or 4) - 1)
 
         try:
             final_clip.write_videofile(
@@ -863,10 +1028,11 @@ def render_mv_video(
                     res.close()
                 except Exception:
                     pass
-        if os.path.exists(temp_audio_path):
-            try:
-                os.remove(temp_audio_path)
-            except OSError:
-                pass
+        for tmp_p in (temp_audio_path, temp_video_path, temp_sfx_path):
+            if tmp_p and os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
         if work_dir and os.path.isdir(work_dir):
             shutil.rmtree(work_dir, ignore_errors=True)

@@ -75,6 +75,7 @@ from mv_renderer import (
     BUILT_IN_PRESETS,
     CD_SIZE_MAP,
     COLOR_THEMES,
+    ENDING_EFFECTS,
     SUBTITLE_BACKDROPS,
     SUBTITLE_EFFECTS,
     WAVE_STYLES,
@@ -82,6 +83,7 @@ from mv_renderer import (
     PeakHoldTracker,
     SubtitleLayerCache,
     apply_background_treatment,
+    apply_ending_effect_to_frame,
     build_atmosphere_overlay,
     build_vinyl_cd_assets,
     compute_log_spectrum,
@@ -95,6 +97,7 @@ from mv_renderer import (
     draw_waveform_on_overlay,
     get_canvas_size,
     get_default_layout_positions,
+    get_ending_effect_duration,
     get_theme_colors,
     load_font,
     prepare_animated_bg_base,
@@ -135,6 +138,7 @@ from core.config import (
     normalize_bg_motion_key,
     normalize_color_key,
     normalize_config_for_save,
+    normalize_ending_effect_key,
     normalize_sub_backdrop_key,
     normalize_subtitle_effect_key,
     normalize_wave_style_key,
@@ -999,6 +1003,46 @@ class DreamerStudioWindow(QMainWindow):
         a_lay.addLayout(tog_b)
         lay.addWidget(c_atmo)
 
+        # 5. 片尾收束特效（CRT 電視關機 / 中心漩渦坍縮）
+        c_end, end_lay = make_card("📺 片尾收束特效（主片 & 短片共用）", "CRT 關機 (0.45s) / 漩渦坍縮 (0.60s)＋音效同步")
+
+        end_row = QHBoxLayout()
+        end_row.setSpacing(8)
+        le_fx = QLabel("收束特效模式")
+        le_fx.setObjectName("FieldLabel")
+        self.cb_ending_effect = QComboBox()
+        self.cb_ending_effect.addItems(ENDING_EFFECTS)
+        self.cb_ending_effect.setToolTip("於影片最後 0.45s (CRT) 或 0.60s (漩渦) 收束至純黑，並自動讓主音樂最後 0.5s 平滑淡出避讓")
+        self.cb_ending_effect.currentTextChanged.connect(lambda txt: self._on_ending_effect_changed(txt, source="main"))
+        end_row.addWidget(le_fx)
+        end_row.addWidget(self.cb_ending_effect, 1)
+        end_lay.addLayout(end_row)
+
+        tog_e = QHBoxLayout()
+        tog_e.setSpacing(14)
+        self.sw_ending_sfx = ToggleSwitch("🔊 片尾收束音效", accent="#06B6D4")
+        self.sw_ending_sfx.setChecked(True)
+        self.sw_ending_sfx.setToolTip("於收束特效起始點精準混入音效；下方留空時自動套用內建 CRT 放電／漩渦吸音合成音效")
+        self.sw_end_black_tail = ToggleSwitch("📺 16:9 尾端留 2.5s 黑屏", accent="#7C6BF5")
+        self.sw_end_black_tail.setChecked(False)
+        self.sw_end_black_tail.setToolTip("僅套用於 16:9 橫式長片：收束黑屏後保留 2.5 秒純黑供 YouTube 掛載片尾資訊卡（9:16 短片自動略過）")
+        tog_e.addWidget(self.sw_ending_sfx)
+        tog_e.addWidget(self.sw_end_black_tail)
+        tog_e.addStretch()
+        end_lay.addLayout(tog_e)
+
+        le_sfx = QLabel("自訂片尾音效檔 (.wav / .mp3，留空自動使用內建合成音效)")
+        le_sfx.setObjectName("FieldLabel")
+        end_lay.addWidget(le_sfx)
+        r_sfx, self.ent_ending_sfx = self._make_file_row(
+            "拖入或選擇自訂片尾音效（留空用內建）",
+            "音訊檔 (*.wav *.mp3 *.m4a *.ogg *.flac)",
+            self._on_ending_sfx_selected,
+            clear_cb=self._clear_ending_sfx,
+        )
+        end_lay.addLayout(r_sfx)
+        lay.addWidget(c_end)
+
         lay.addStretch()
         scroll.setWidget(inner)
         return scroll
@@ -1230,6 +1274,18 @@ class DreamerStudioWindow(QMainWindow):
         sg.addWidget(lsb, 0, 1)
         sg.addWidget(self.cb_short_backdrop, 1, 1)
         st_lay.addLayout(sg)
+
+        end_s_row = QHBoxLayout()
+        end_s_row.setSpacing(8)
+        l_se = QLabel("9:16 片尾收束特效")
+        l_se.setObjectName("FieldLabel")
+        self.cb_short_ending_effect = QComboBox()
+        self.cb_short_ending_effect.addItems(ENDING_EFFECTS)
+        self.cb_short_ending_effect.setToolTip("與「視覺風格」頁片尾收束特效即時同步：支援 CRT 關機 (0.45s) 與 中心漩渦坍縮 (0.60s)＋內建收束音效")
+        self.cb_short_ending_effect.currentTextChanged.connect(lambda txt: self._on_ending_effect_changed(txt, source="short"))
+        end_s_row.addWidget(l_se)
+        end_s_row.addWidget(self.cb_short_ending_effect, 1)
+        st_lay.addLayout(end_s_row)
 
         # 9:16 專屬聲浪上下位置微調滑桿（也可直接在 9:16 預覽畫布上直接上下拖曳聲浪！）
         sw_hdr = QHBoxLayout()
@@ -2383,6 +2439,29 @@ class DreamerStudioWindow(QMainWindow):
         self.preview_sub_cache.clear()
         self.update_live_preview()
 
+    def _on_ending_sfx_selected(self, path: str):
+        self.ent_ending_sfx.setText(path)
+        self._set_status(f"🔊 已指定片尾收束音效：{os.path.basename(path)}", "#34D399")
+
+    def _clear_ending_sfx(self):
+        self.ent_ending_sfx.clear()
+        self._set_status("🔊 已清除自訂音效，將自動使用內建 CRT／漩渦合成音效", "#CBD5E1")
+
+    def _on_ending_effect_changed(self, text: str, source: str = "main"):
+        if self._suppress_ui_events:
+            return
+        self._suppress_ui_events = True
+        try:
+            if source == "main" and hasattr(self, "cb_short_ending_effect"):
+                if self.cb_short_ending_effect.currentText() != text:
+                    self.cb_short_ending_effect.setCurrentText(text)
+            elif source == "short" and hasattr(self, "cb_ending_effect"):
+                if self.cb_ending_effect.currentText() != text:
+                    self.cb_ending_effect.setCurrentText(text)
+        finally:
+            self._suppress_ui_events = False
+        self.update_live_preview()
+
     def browse_output_dir(self):
         folder = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", self.ent_output_dir.text())
         if folder:
@@ -3342,6 +3421,20 @@ class DreamerStudioWindow(QMainWindow):
             )
 
             composed = Image.alpha_composite(img, overlay).convert("RGB")
+            # 若時間遊標進入最後 0.45s / 0.60s，即時預覽真實 CRT 電視關機／中心漩渦坍縮動畫！
+            if hasattr(self, "cb_ending_effect"):
+                end_fx_key = normalize_ending_effect_key(self.cb_ending_effect.currentText())
+                end_fx_dur = get_ending_effect_duration(end_fx_key)
+                if end_fx_dur > 0.0:
+                    if is_short_prev:
+                        _, clip_end = self._get_short_time_range(self.audio_duration)
+                    else:
+                        clip_end = float(self.audio_duration)
+                    if clip_end > end_fx_dur and t >= (clip_end - end_fx_dur):
+                        fx_arr = apply_ending_effect_to_frame(
+                            np.array(composed), t=t, effect_start=(clip_end - end_fx_dur), ending_effect=end_fx_key
+                        )
+                        composed = Image.fromarray(fx_arr)
             self.canvas.set_frame_pil(composed, (W, H), is_short_mode=is_short_prev)
             self._last_preview_error_sig = None
         except Exception as exc:
@@ -3583,6 +3676,10 @@ class DreamerStudioWindow(QMainWindow):
             "enable_letterbox": self.sw_letterbox.isChecked(),
             "enable_intro_card": self.sw_intro_card.isChecked(),
             "enable_kinetic_chorus": self.sw_kinetic_chorus.isChecked(),
+            "ending_effect": normalize_ending_effect_key(self.cb_ending_effect.currentText()),
+            "enable_ending_sfx": self.sw_ending_sfx.isChecked(),
+            "ending_sfx_path": self.ent_ending_sfx.text().strip(),
+            "enable_end_black_tail": self.sw_end_black_tail.isChecked(),
             "cd_offset_x": self.cd_offset_x_val,
             "cd_offset_y": self.cd_offset_y_val,
             "wave_offset_y": self.wave_offset_y_val,
@@ -4001,6 +4098,10 @@ class DreamerStudioWindow(QMainWindow):
             "enable_letterbox": self.sw_letterbox.isChecked(),
             "enable_intro_card": self.sw_intro_card.isChecked(),
             "enable_kinetic_chorus": self.sw_kinetic_chorus.isChecked(),
+            "ending_effect": self.cb_ending_effect.currentText(),
+            "enable_ending_sfx": self.sw_ending_sfx.isChecked(),
+            "ending_sfx_path": self.ent_ending_sfx.text().strip(),
+            "enable_end_black_tail": self.sw_end_black_tail.isChecked(),
             "enable_snap": self.sw_snap.isChecked(),
             "cd_offset_x": self.cb_cd_x.currentText(),
             "cd_offset_y": self.cb_cd_y.currentText(),
@@ -4071,6 +4172,9 @@ class DreamerStudioWindow(QMainWindow):
             _set_font_cb(self.cb_short_fsize, "short_font_size")
             _set_cb(self.cb_short_backdrop, "short_sub_backdrop")
             _set_cb(self.cb_bg_motion, "bg_motion")
+            _set_cb(self.cb_ending_effect, "ending_effect")
+            if hasattr(self, "cb_short_ending_effect"):
+                self.cb_short_ending_effect.setCurrentText(self.cb_ending_effect.currentText())
 
             if "align_model" in data:
                 saved_key = str(data["align_model"]).split()[0].strip()
@@ -4081,6 +4185,8 @@ class DreamerStudioWindow(QMainWindow):
 
             if "custom_font_path" in data:
                 self.ent_font.setText(str(data["custom_font_path"] or ""))
+            if "ending_sfx_path" in data and (not data["ending_sfx_path"] or os.path.exists(data["ending_sfx_path"])):
+                self.ent_ending_sfx.setText(str(data["ending_sfx_path"] or ""))
             if data.get("output_dir") and os.path.isdir(data["output_dir"]):
                 self.ent_output_dir.setText(data["output_dir"])
             if "short_visual_path" in data and (not data["short_visual_path"] or os.path.exists(data["short_visual_path"])):
@@ -4101,6 +4207,8 @@ class DreamerStudioWindow(QMainWindow):
                 (self.sw_letterbox, "enable_letterbox"),
                 (self.sw_intro_card, "enable_intro_card"),
                 (self.sw_kinetic_chorus, "enable_kinetic_chorus"),
+                (self.sw_ending_sfx, "enable_ending_sfx"),
+                (self.sw_end_black_tail, "enable_end_black_tail"),
                 (self.sw_snap, "enable_snap"),
                 (self.sw_voice_filter, "align_voice_filter"),
                 (self.sw_vocal_sep, "align_vocal_sep"),
