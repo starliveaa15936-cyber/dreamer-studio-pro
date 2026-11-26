@@ -4134,6 +4134,7 @@ class DreamerStudioWindow(QMainWindow):
                     "start_sec": spec["start_sec"],
                     "end_sec": spec["end_sec"],
                     "prog_range": (0.0, 100.0),
+                    "is_short_only": True,
                 }
             ]),
             daemon=True,
@@ -4197,6 +4198,7 @@ class DreamerStudioWindow(QMainWindow):
         full_subtitles = self.parse_lyrics_text(lyrics_text)
         outputs = []
         is_preview_10s = bool(jobs and all(j.get("is_preview_10s") for j in jobs))
+        is_short_only = bool(jobs and all(j.get("is_short_only") for j in jobs))
         try:
             for job in jobs:
                 if self.cancel_render_event.is_set():
@@ -4217,6 +4219,8 @@ class DreamerStudioWindow(QMainWindow):
                 outputs.append(job["output_path"])
             if is_preview_10s:
                 title_ok = "10秒副歌試看完成"
+            elif is_short_only:
+                title_ok = "9:16 短片合成完成"
             else:
                 title_ok = "雙重輸出合成完成" if len(outputs) > 1 else "影片合成完成"
             self._signals.renderDone.emit(title_ok, outputs)
@@ -4251,28 +4255,47 @@ class DreamerStudioWindow(QMainWindow):
             out_dir = self.ent_output_dir.text().strip()
             s_title = self.ent_song_title.text().strip() or "MV_Rendered"
             clean_title = self._clean_filename(s_title)
+            is_short_only = (title == "9:16 短片合成完成")
+            main_aspect = normalize_aspect_key(self.cb_aspect.currentText())
+            use_portrait_thumb = is_short_only or (main_aspect == "9:16")
+
             if out_dir and os.path.isdir(out_dir):
-                # 1. 自動產出 1280×720 YouTube 高質感封面縮圖
+                # 1. 依實際輸出比例自動產出封面縮圖（9:16 直式 -> 720×1280 Reels/Shorts 封面；橫式 -> 1280×720 YouTube 縮圖）
                 try:
-                    thumb_path = os.path.join(out_dir, f"{clean_title}_thumb.jpg")
-                    v_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
+                    if use_portrait_thumb:
+                        thumb_path = os.path.join(out_dir, f"{clean_title}_short_cover.jpg")
+                        sv = self.ent_short_visual.text().strip()
+                        v_src = (sv if (is_short_only and sv and os.path.exists(sv)) else (self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()))
+                        tw, th = 720, 1280
+                    else:
+                        thumb_path = os.path.join(out_dir, f"{clean_title}_thumb.jpg")
+                        v_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
+                        tw, th = 1280, 720
                     generate_youtube_thumbnail(
                         visual_path=v_src,
                         output_path=thumb_path,
                         song_title=s_title,
                         color_key=normalize_color_key(self.cb_color.currentText()),
                         custom_font_path=self.ent_font.text().strip(),
+                        width=tw,
+                        height=th,
                     )
                     extra_outputs.append(thumb_path)
                 except Exception:
-                    logger.warning("自動產生 YouTube 縮圖失敗", exc_info=True)
+                    logger.warning("自動產生封面縮圖失敗", exc_info=True)
 
-                # 2. 自動一併存出可上傳 YouTube 的 .srt 字幕檔
+                # 2. 自動存出對應長度的 .srt 字幕檔（單獨輸出 9:16 短片時自動裁切並歸零時間軸！）
                 if HAS_ALIGNER:
                     try:
                         exp_lines = self._build_export_lines()
+                        if is_short_only and exp_lines:
+                            s_t, e_t = self._get_short_time_range(self.audio_duration)
+                            exp_lines = self._slice_export_lines_for_range(exp_lines, s_t, e_t)
+                            srt_name = f"{clean_title}_short.srt"
+                        else:
+                            srt_name = f"{clean_title}.srt"
                         if exp_lines:
-                            srt_path = os.path.join(out_dir, f"{clean_title}.srt")
+                            srt_path = os.path.join(out_dir, srt_name)
                             with open(srt_path, "w", encoding="utf-8") as f:
                                 f.write(lyrics_aligner.format_srt(exp_lines))
                             extra_outputs.append(srt_path)
