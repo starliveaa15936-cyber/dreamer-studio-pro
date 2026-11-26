@@ -39,6 +39,12 @@ except Exception:
         def callback(self, **changes):
             pass
 
+from core.beat_analyzer import (
+    analyze_audio_rhythm,
+    plan_storyboard_schedule,
+    sample_rhythm_at,
+    sample_storyboard_blend,
+)
 from core.config import is_bg_motion_static, is_high_quality_mode
 from core.logging_utils import get_logger
 from core.lyrics_ops import build_word_timing_map, clean_filename, slice_subtitles_and_words
@@ -205,8 +211,10 @@ def _build_frame_renderer(
     cancel_check: Callable[[], bool],
     warmup_start_t: float = 0.0,
     fps: int = 30,
+    rhythm_data: Optional[Dict] = None,
+    storyboard_schedule: Optional[List[Tuple[float, float, int]]] = None,
 ):
-    """建立高畫質單幀繪製函式 make_frame(t_global) 與需要關閉的資源清單。"""
+    """建立高畫質單幀繪製函式 make_frame(t_global)（含多圖故事板平滑轉場與副歌／重拍視覺聯動）。"""
     W, H = get_canvas_size(style_cfg["aspect_ratio"])
     atmo_overlay = build_atmosphere_overlay(
         W, H,
@@ -216,26 +224,37 @@ def _build_frame_renderer(
     )
 
     is_bg_video = visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
-    bg_motion = style_cfg.get("bg_motion", "呼吸微縮放 (推薦)")
+    bg_motion = style_cfg.get("bg_motion", "breathe")
     bg_video_clip = None
-    bg_static_treated = None
-    bg_overscan_base = None
+    bg_static_list: List[Image.Image] = []
+    bg_overscan_list: List[Image.Image] = []
     bg_duration = 1.0
 
+    # 決定背景圖片清單：若非影片且使用者加入故事板多圖（>=2 張），啟用多圖輪播
+    sb_raw = [p for p in (style_cfg.get("storyboard_paths") or []) if p and os.path.exists(p) and not p.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))]
     if is_bg_video:
         bg_video_clip = VideoFileClip(visual_path).without_audio()
         bg_duration = max(0.1, float(bg_video_clip.duration))
     else:
-        img_raw = Image.open(visual_path).convert("RGBA")
-        if is_bg_motion_static(bg_motion):
-            bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
-            bg_static_treated = apply_background_treatment(
-                bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay
-            )
-        else:
-            bg_overscan_base = prepare_animated_bg_base(
-                img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14
-            )
+        img_paths = [visual_path]
+        for sp in sb_raw:
+            if os.path.abspath(sp) != os.path.abspath(visual_path):
+                img_paths.append(sp)
+        img_paths = img_paths[:6]
+        is_static = is_bg_motion_static(bg_motion)
+        for p in img_paths:
+            img_raw = Image.open(p).convert("RGBA")
+            if is_static:
+                bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
+                bg_static_list.append(
+                    apply_background_treatment(bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
+                )
+            else:
+                bg_overscan_list.append(
+                    prepare_animated_bg_base(img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14)
+                )
+
+    active_schedule = storyboard_schedule if (storyboard_schedule and (len(bg_overscan_list) > 1 or len(bg_static_list) > 1)) else None
 
     enable_cd = bool(style_cfg["enable_cd"])
     enable_wave = bool(style_cfg["enable_wave"])
@@ -273,10 +292,9 @@ def _build_frame_renderer(
     font_title = load_font(style_cfg["custom_font"], 26)
     font_time = load_font("arialbd.ttf", 30)
 
-    render_sub_cache = SubtitleLayerCache(max_items=32)
+    render_sub_cache = SubtitleLayerCache(max_items=48)
     peak_tracker = PeakHoldTracker(num_bars)
 
-    # 分段渲染暖機：從分段起點前 10 幀預跑 PeakHoldTracker，消除跨段波形跳變
     if warmup_start_t > 0.0 and fps > 0:
         dt = 1.0 / float(fps)
         for k in range(10, 0, -1):
@@ -286,25 +304,11 @@ def _build_frame_renderer(
             w_heights = compute_log_spectrum(w_chunk, sr_vis, num_bars, scale=1.0)
             peak_tracker.update(w_heights, gravity=0.95)
 
-    def make_frame(t: float):
-        if cancel_check():
-            raise InterruptedError("使用者已取消合成。")
-
-        frame_idx = int(t * sr_vis)
-        chunk = y_vis[frame_idx : frame_idx + 2048]
-        target_heights = compute_log_spectrum(chunk, sr_vis, num_bars, scale=1.0)
-        current_heights, current_peaks = peak_tracker.update(target_heights, gravity=0.95)
-
-        if is_bg_video and bg_video_clip is not None:
-            t_bg = t % bg_duration
-            frame = bg_video_clip.get_frame(t_bg)
-            raw_bg = Image.fromarray(frame).convert("RGBA")
-            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
-            img = apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
-        elif bg_overscan_base is not None:
-            bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
-            img = render_animated_bg_frame(
-                overscan_bg=bg_overscan_base,
+    def _render_bg_index(idx: int, t: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
+        if bg_overscan_list:
+            safe_i = idx % len(bg_overscan_list)
+            return render_animated_bg_frame(
+                overscan_bg=bg_overscan_list[safe_i],
                 W=W,
                 H=H,
                 t=t,
@@ -312,9 +316,47 @@ def _build_frame_renderer(
                 atmosphere_overlay=atmo_overlay,
                 bass_energy=bass_e,
                 accent_rgb=c_primary,
+                beat_pulse=beat_pulse,
+                is_chorus=is_chorus,
             )
+        safe_i = idx % len(bg_static_list)
+        return bg_static_list[safe_i].copy()
+
+    def make_frame(t: float):
+        if cancel_check():
+            raise InterruptedError("使用者已取消合成。")
+
+        beat_pulse, is_chorus = sample_rhythm_at(rhythm_data, t)
+        frame_idx = int(t * sr_vis)
+        chunk = y_vis[frame_idx : frame_idx + 2048]
+        target_heights = compute_log_spectrum(chunk, sr_vis, num_bars, scale=1.0)
+        if is_chorus:
+            # 副歌段落波形自動增幅（視覺層次分明！）
+            target_heights = np.clip(target_heights * (1.16 + 0.06 * beat_pulse), 0.0, 100.0)
+        current_heights, current_peaks = peak_tracker.update(target_heights, gravity=0.95)
+        bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
+
+        if is_bg_video and bg_video_clip is not None:
+            t_bg = t % bg_duration
+            frame = bg_video_clip.get_frame(t_bg)
+            raw_bg = Image.fromarray(frame).convert("RGBA")
+            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
+            img = apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
+        elif active_schedule is not None:
+            idx_a, idx_b, blend_a = sample_storyboard_blend(active_schedule, t, crossfade_sec=1.15)
+            img = _render_bg_index(idx_a, t, bass_e, beat_pulse, is_chorus)
+            if idx_b is not None and blend_a > 0.01:
+                img_b = _render_bg_index(idx_b, t, bass_e, beat_pulse, is_chorus)
+                img = Image.blend(img, img_b, blend_a)
         else:
-            img = bg_static_treated.copy()
+            img = _render_bg_index(0, t, bass_e, beat_pulse, is_chorus)
+
+        # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（不刺眼、有律動感）
+        if is_chorus and beat_pulse > 0.65 and not is_bg_motion_static(bg_motion):
+            flash_a = int(round((beat_pulse - 0.65) * 42.0))
+            if flash_a > 2:
+                flash = Image.new("RGBA", (W, H), (c_primary[0], c_primary[1], c_primary[2], flash_a))
+                img = Image.alpha_composite(img, flash)
 
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         if enable_wave:
@@ -379,6 +421,8 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
             cancel_check=mp_cancel_event.is_set,
             warmup_start_t=chunk_start,
             fps=fps,
+            rhythm_data=job.get("rhythm_data"),
+            storyboard_schedule=job.get("storyboard_schedule"),
         )
 
         def make_local_frame(t_local: float):
@@ -545,6 +589,21 @@ def render_mv_video(
         raw_sound_vis = audio_clip.to_soundarray(fps=sr_vis)
         y_vis = (raw_sound_vis.mean(axis=1) if raw_sound_vis.ndim > 1 else raw_sound_vis).astype(np.float32)
 
+        # 預先分析全曲節拍與副歌段落，並規劃多圖故事板換圖時間表（< 0.4 秒）
+        rhythm_data = analyze_audio_rhythm(y_vis, sr=sr_vis, duration=duration)
+        sb_extra = [
+            p for p in (style_cfg.get("storyboard_paths") or [])
+            if p and os.path.exists(p)
+            and os.path.abspath(p) != os.path.abspath(visual_path)
+            and not p.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
+        ]
+        total_sb_imgs = 1 + len(sb_extra)
+        storyboard_schedule = (
+            plan_storyboard_schedule(total_sb_imgs, duration, rhythm_data)
+            if (total_sb_imgs >= 2 and not visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")))
+            else None
+        )
+
         fps = int(style_cfg.get("fps", 30))
         use_gpu = bool(style_cfg.get("enable_gpu", True)) and _check_nvenc_available()
         selected_codec = "h264_nvenc" if use_gpu else "libx264"
@@ -612,6 +671,8 @@ def render_mv_video(
                     "preset": chunk_preset,
                     "ffmpeg_params": chunk_params,
                     "threads_per_worker": threads_per_worker,
+                    "rhythm_data": rhythm_data,
+                    "storyboard_schedule": storyboard_schedule,
                 }
                 p = ctx.Process(target=_render_chunk_worker, args=(job, prog_q, result_q, mp_cancel), daemon=True)
                 p.start()
@@ -700,6 +761,8 @@ def render_mv_video(
             cancel_check=_is_cancelled,
             warmup_start_t=0.0,
             fps=fps,
+            rhythm_data=rhythm_data,
+            storyboard_schedule=storyboard_schedule,
         )
 
         visualizer_clip = VideoClip(make_frame, duration=duration)

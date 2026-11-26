@@ -104,6 +104,7 @@ from ui_widgets import (
     ColorSwatchWidget,
     DropLineEdit,
     InsertLyricDialog,
+    LrclibSearchDialog,
     LyricsCodeEditor,
     SessionChoiceDialog,
     StudioTimelineWidget,
@@ -112,6 +113,12 @@ from ui_widgets import (
 )
 
 
+from core.beat_analyzer import (
+    analyze_audio_rhythm,
+    plan_storyboard_schedule,
+    sample_rhythm_at,
+    sample_storyboard_blend,
+)
 from core.config import (
     clamp_element_offset,
     format_offset_px,
@@ -133,6 +140,7 @@ from core.config import (
     parse_offset_px,
     save_json_atomic,
 )
+from core.hardware import choose_align_device_and_compute
 from core.logging_utils import get_logger, setup_logging
 from core.lyrics_ops import (
     build_word_timing_map,
@@ -145,6 +153,7 @@ from core.lyrics_ops import (
     strip_line_timestamp,
 )
 from core.render_engine import render_mv_video
+from core.thumbnail import generate_youtube_thumbnail
 
 logger = get_logger("studio_app")
 
@@ -217,6 +226,12 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_short_bg_size: Optional[Tuple[int, int]] = None
         self.cached_bg_treated_key = None
         self.cached_bg_treated_prev: Optional[Image.Image] = None
+        self.rhythm_data: Optional[dict] = None
+        self.storyboard_paths: List[str] = []
+        self.cached_storyboard_raws: List[Image.Image] = []
+        self.cached_storyboard_treated: List[Image.Image] = []
+        self.cached_storyboard_key = None
+        self.storyboard_schedule: List[Tuple[float, float, int]] = []
         self.cached_default_bg: Optional[Image.Image] = None
         self.cached_default_bg_size: Optional[Tuple[int, int]] = None
         self.cached_atmo_key = None
@@ -605,6 +620,32 @@ class DreamerStudioWindow(QMainWindow):
 
         m_lay.addLayout(g)
         m_lay.addLayout(sub_row)
+
+        # 多圖故事板輪播 + 節拍副歌偵測摘要列
+        sb_row = QHBoxLayout()
+        sb_row.setSpacing(6)
+        lbl_sb_t = QLabel("🎞️ 故事板多圖")
+        lbl_sb_t.setObjectName("FieldLabel")
+        sb_row.addWidget(lbl_sb_t)
+
+        self.lbl_storyboard_info = QLabel("單圖模式（可加 2~6 張圖踩副歌／重拍平滑切換）")
+        self.lbl_storyboard_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        sb_row.addWidget(self.lbl_storyboard_info, 1)
+
+        btn_sb_add = QPushButton("＋ 加圖")
+        btn_sb_add.setProperty("variant", "chip")
+        btn_sb_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_sb_add.setToolTip("加入 1~5 張額外背景圖片，自動依歌曲副歌／重拍平滑淡入淡出輪播")
+        btn_sb_add.clicked.connect(self.add_storyboard_images)
+        sb_row.addWidget(btn_sb_add)
+
+        btn_sb_clr = QPushButton("清空")
+        btn_sb_clr.setProperty("variant", "chip")
+        btn_sb_clr.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_sb_clr.clicked.connect(self.clear_storyboard_images)
+        sb_row.addWidget(btn_sb_clr)
+        m_lay.addLayout(sb_row)
+
         lay.addWidget(c_media)
 
         # Card 2: AI 強制對齊與歌詞工作室
@@ -618,32 +659,50 @@ class DreamerStudioWindow(QMainWindow):
         idx_small = next((i for i in range(self.cb_align_model.count()) if self.cb_align_model.itemText(i).startswith("small")), 0)
         self.cb_align_model.setCurrentIndex(idx_small)
         self.cb_align_model.setMinimumWidth(148)
+        self.cb_align_model.currentIndexChanged.connect(self._refresh_align_device_badge)
         ai_row1.addWidget(self.cb_align_model)
 
         self.cb_align_lang = QComboBox()
         self.cb_align_lang.addItems(["自動偵測", "zh (中文)", "en (英文)", "ja (日文)", "ko (韓文)"])
-        self.cb_align_lang.setFixedWidth(106)
+        self.cb_align_lang.setFixedWidth(108)
         ai_row1.addWidget(self.cb_align_lang)
 
-        self.sw_voice_filter = ToggleSwitch("人聲濾波", accent="#06B6D4")
+        self.sw_voice_filter = ToggleSwitch("濾波", accent="#06B6D4")
         self.sw_voice_filter.setChecked(True)
+        self.sw_voice_filter.setToolTip("只保留人聲頻段進行對齊")
         ai_row1.addWidget(self.sw_voice_filter)
 
-        self.sw_vocal_sep = ToggleSwitch("🎤 深度分離", accent="#F59E0B")
+        self.sw_vocal_sep = ToggleSwitch("🎤 分離", accent="#F59E0B")
         self.sw_vocal_sep.setChecked(False)
         self.sw_vocal_sep.setToolTip("使用 HTDemucs AI 剝離重鼓點與重金屬伴奏（對齊更準，多耗約 15~30 秒）")
         ai_row1.addWidget(self.sw_vocal_sep)
         ai_row1.addStretch()
         l_lay.addLayout(ai_row1)
 
+        # 硬體推論裝置徽章列（清楚告知目前跑 GPU CUDA 或 CPU 防呆）
+        dev_row = QHBoxLayout()
+        dev_row.setSpacing(6)
+        self.lbl_align_device = QLabel("")
+        self.lbl_align_device.setStyleSheet("color: #38BDF8; font-size: 10.5px; font-weight: 600;")
+        dev_row.addWidget(self.lbl_align_device)
+        dev_row.addStretch()
+        l_lay.addLayout(dev_row)
+        self._refresh_align_device_badge()
+
         # 主動作列
         ai_row2 = QHBoxLayout()
         ai_row2.setSpacing(5)
-        self.btn_ai_align = QPushButton("✨ AI 強制對齊歌詞")
+        self.btn_ai_align = QPushButton("✨ AI 強制對齊")
         self.btn_ai_align.setProperty("variant", "cyan")
         self.btn_ai_align.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_ai_align.clicked.connect(self.start_ai_align_thread)
         ai_row2.addWidget(self.btn_ai_align)
+
+        btn_lrclib = QPushButton("🌐 抓歌詞")
+        btn_lrclib.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_lrclib.setToolTip("從 LRCLIB 免費公開庫依歌名搜尋同步或純文字歌詞")
+        btn_lrclib.clicked.connect(self.open_lrclib_search_dialog)
+        ai_row2.addWidget(btn_lrclib)
 
         btn_imp = QPushButton("📂 匯入")
         btn_imp.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -1398,6 +1457,11 @@ class DreamerStudioWindow(QMainWindow):
         self.lbl_status.setStyleSheet("color: #CBD5E1; font-size: 11px;")
         stat_row.addWidget(self.lbl_status, 1)
 
+        self.sw_export_extras = ToggleSwitch("🖼️ 附縮圖+SRT", accent="#38BDF8")
+        self.sw_export_extras.setChecked(True)
+        self.sw_export_extras.setToolTip("輸出 MV 時自動在同資料夾一併產生 1280×720 YouTube 縮圖與 .srt 字幕檔")
+        stat_row.addWidget(self.sw_export_extras)
+
         self.lbl_dual_badge = QLabel("")
         self.lbl_dual_badge.setObjectName("DualBadge")
         self.lbl_dual_badge.hide()
@@ -1473,13 +1537,126 @@ class DreamerStudioWindow(QMainWindow):
         self._set_busy(self.is_aligning or self.is_rendering)
 
     def _build_model_choices(self) -> List[str]:
-        specs = [("tiny", "極速"), ("small", "推薦"), ("medium", "高精度"), ("base", "輕量")]
+        specs = [
+            ("tiny", "極速"),
+            ("base", "輕量"),
+            ("small", "推薦"),
+            ("medium", "高精度"),
+            ("large-v3-turbo", "頂規極速"),
+            ("large-v3", "旗艦"),
+        ]
         out = []
         for sz, tag in specs:
             cached = HAS_ALIGNER and lyrics_aligner.is_whisper_model_cached(sz)
             status = "已快取" if cached else "需下載"
             out.append(f"{sz} ({tag}・{status})")
         return out
+
+    def _refresh_align_device_badge(self):
+        if not hasattr(self, "lbl_align_device") or not hasattr(self, "cb_align_model"):
+            return
+        model_sz = self.cb_align_model.currentText().split()[0].strip() if self.cb_align_model.currentText() else "small"
+        dev, _, badge = choose_align_device_and_compute(model_sz)
+        color = "#34D399" if dev == "cuda" else "#94A3B8"
+        self.lbl_align_device.setText(f"推論引擎：{badge}")
+        self.lbl_align_device.setStyleSheet(f"color: {color}; font-size: 10.5px; font-weight: 600;")
+
+    def open_lrclib_search_dialog(self):
+        init_q = self.ent_song_title.text().strip()
+        dlg = LrclibSearchDialog(initial_query=init_q, parent=self)
+        if dlg.exec() == dlg.DialogCode.Accepted and dlg.selected_lyrics:
+            self.session_rendered = False
+            self.aligned_lines_cache = []
+            self._apply_unmatched_marks([])
+            self.txt_lyrics.setPlainText(dlg.selected_lyrics)
+            if not self.ent_song_title.text().strip() and dlg.selected_title:
+                self.ent_song_title.setText(dlg.selected_title)
+            self._sync_timeline()
+            self.update_live_preview()
+            self._set_status(f"🌐 已從 LRCLIB 匯入歌詞（{len(dlg.selected_lyrics.splitlines())} 行）", "#34D399")
+
+    def add_storyboard_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "加入多圖故事板背景（可多選 1~5 張圖）",
+            "",
+            "圖片檔案 (*.jpg *.jpeg *.png *.webp)",
+        )
+        if not paths:
+            return
+        added = 0
+        existing_abs = {os.path.abspath(p) for p in self.storyboard_paths}
+        main_v = self.ent_visual.text().strip()
+        if main_v and os.path.exists(main_v):
+            existing_abs.add(os.path.abspath(main_v))
+        for p in paths:
+            if len(self.storyboard_paths) >= 5:
+                break
+            ap = os.path.abspath(p)
+            if ap not in existing_abs and os.path.exists(p):
+                self.storyboard_paths.append(p)
+                existing_abs.add(ap)
+                added += 1
+        if added > 0:
+            self._reload_storyboard_cache()
+            self._refresh_storyboard_schedule()
+            self.update_live_preview()
+            self._set_status(f"🎞️ 已加入 {added} 張故事板背景圖，將依副歌／重拍自動平滑輪播", "#34D399")
+
+    def clear_storyboard_images(self):
+        self.storyboard_paths = []
+        self.cached_storyboard_raws = []
+        self.cached_storyboard_treated = []
+        self.cached_storyboard_key = None
+        self.storyboard_schedule = []
+        self._refresh_storyboard_info_label()
+        self.update_live_preview()
+        self._set_status("🎞️ 已切回單圖背景模式", "#CBD5E1")
+
+    def _reload_storyboard_cache(self):
+        self.cached_storyboard_raws = []
+        self.cached_storyboard_treated = []
+        self.cached_storyboard_key = None
+        W, H = get_canvas_size(normalize_aspect_key(self.cb_aspect.currentText()))
+        valid_paths = []
+        for p in self.storyboard_paths:
+            if p and os.path.exists(p):
+                try:
+                    raw = Image.open(p).convert("RGBA")
+                    self.cached_storyboard_raws.append(cover_resize(raw, W, H, resample=Image.BILINEAR))
+                    valid_paths.append(p)
+                except Exception:
+                    logger.warning("讀取故事板圖片失敗：%s", p, exc_info=True)
+        self.storyboard_paths = valid_paths
+
+    def _refresh_storyboard_schedule(self):
+        dur = self.audio_duration if self.audio_duration > 1.0 else 180.0
+        total_imgs = (1 if self.cached_bg_raw is not None else 0) + len(self.cached_storyboard_raws)
+        if total_imgs >= 2:
+            self.storyboard_schedule = plan_storyboard_schedule(total_imgs, dur, self.rhythm_data)
+        else:
+            self.storyboard_schedule = []
+        self._refresh_storyboard_info_label()
+
+    def _refresh_storyboard_info_label(self):
+        if not hasattr(self, "lbl_storyboard_info"):
+            return
+        total_imgs = (1 if (self.ent_visual.text().strip() or self.cached_bg_raw is not None) else 0) + len(self.storyboard_paths)
+        r_parts = []
+        if self.rhythm_data:
+            bpm = self.rhythm_data.get("bpm", 0)
+            c_cnt = len(self.rhythm_data.get("chorus_ranges") or [])
+            if bpm > 0:
+                r_parts.append(f"{bpm:.0f} BPM")
+            if c_cnt > 0:
+                r_parts.append(f"{c_cnt} 段副歌")
+        r_txt = f" · {' / '.join(r_parts)}" if r_parts else ""
+        if self.storyboard_paths:
+            self.lbl_storyboard_info.setText(f"已啟用 {max(2, total_imgs)} 張故事板輪播{r_txt}")
+            self.lbl_storyboard_info.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
+        else:
+            self.lbl_storyboard_info.setText(f"單圖模式{r_txt}（可加 2~6 張圖踩副歌／重拍輪播）")
+            self.lbl_storyboard_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
 
     # ==================== 播控與底部多軌時間軸同步 ====================
     def _update_timecode(self, cur_sec: float):
@@ -2095,6 +2272,8 @@ class DreamerStudioWindow(QMainWindow):
         self.load_visual_cache(path)
         self.cached_cd_key = None
         self.cached_bg_treated_key = None
+        self.cached_storyboard_key = None
+        self._refresh_storyboard_schedule()
         self._set_status(f"🖼️ 已載入視覺背景：{os.path.basename(path)}", "#34D399")
         self.update_live_preview()
 
@@ -2177,11 +2356,19 @@ class DreamerStudioWindow(QMainWindow):
                 self.cached_wave_envelope = np.power(env / peak, 0.72)
             else:
                 self.cached_wave_envelope = None
+            try:
+                self.rhythm_data = analyze_audio_rhythm(mono, sr=self.cached_sr, duration=self.audio_duration)
+            except Exception:
+                logger.warning("節拍與副歌分析失敗，改用基本能量律動", exc_info=True)
+                self.rhythm_data = None
+            self._refresh_storyboard_schedule()
             self._sync_timeline()
         except Exception:
             self.audio_duration = 0.0
             self.cached_audio_data = None
             self.cached_wave_envelope = None
+            self.rhythm_data = None
+            self._refresh_storyboard_schedule()
             self._sync_timeline()
         finally:
             try:
@@ -2750,8 +2937,10 @@ class DreamerStudioWindow(QMainWindow):
         blur_val: int,
         bass_energy: float,
         c_primary: Tuple[int, int, int],
+        beat_pulse: float = 0.0,
+        is_chorus: bool = False,
     ) -> Image.Image:
-        """取得即時預覽背景幀（影片自動略過圖片動態，靜態圖片套用英文 key 循環運鏡）。"""
+        """取得即時預覽背景幀（影片自動略過圖片動態，靜態圖片支援多圖故事板跨段落平滑轉場與副歌律動）。"""
         active_vid_path = None
         if is_short_prev:
             sv = self.ent_short_visual.text().strip()
@@ -2768,6 +2957,42 @@ class DreamerStudioWindow(QMainWindow):
             blur_scaled = max(0, int(round(blur_val * r_scale)))
             return apply_background_treatment(vid_rgba, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
 
+        bg_motion_key = normalize_bg_motion_key(self.cb_bg_motion.currentText())
+        is_static_only = is_bg_motion_static(bg_motion_key)
+        blur_scaled = max(0, int(round(blur_val * r_scale)))
+
+        # 若主畫面已啟用多圖故事板（主圖 + 額外 1~5 張圖），即時預覽同步展示平滑 Crossfade 輪播！
+        if (not is_short_prev) and self.cached_bg_raw is not None and self.cached_storyboard_raws and self.storyboard_schedule:
+            all_raws = [self.cached_bg_raw] + self.cached_storyboard_raws
+            sb_key = (PW, PH, tuple(id(im) for im in all_raws), blur_val, is_static_only)
+            if self.cached_storyboard_key != sb_key or len(self.cached_storyboard_treated) != len(all_raws):
+                treated_list = []
+                for src in all_raws:
+                    if is_static_only:
+                        bf = cover_resize(src, PW, PH, resample=Image.BILINEAR)
+                        treated_list.append(apply_background_treatment(bf, blur_radius=blur_scaled, atmosphere_overlay=None))
+                    else:
+                        treated_list.append(prepare_animated_bg_base(src, PW, PH, blur_radius=blur_scaled, overscan=1.14))
+                self.cached_storyboard_treated = treated_list
+                self.cached_storyboard_key = sb_key
+
+            idx_a, idx_b, blend_a = sample_storyboard_blend(self.storyboard_schedule, t, crossfade_sec=1.15)
+            img = render_animated_bg_frame(
+                overscan_bg=self.cached_storyboard_treated[idx_a % len(self.cached_storyboard_treated)],
+                W=PW, H=PH, t=t, motion_style=bg_motion_key,
+                atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
+                accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
+            )
+            if idx_b is not None and blend_a > 0.01:
+                img_b = render_animated_bg_frame(
+                    overscan_bg=self.cached_storyboard_treated[idx_b % len(self.cached_storyboard_treated)],
+                    W=PW, H=PH, t=t, motion_style=bg_motion_key,
+                    atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
+                    accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
+                )
+                img = Image.blend(img, img_b, blend_a)
+            return img
+
         bg_source = None
         bg_id = "default"
         if is_short_prev and self.cached_short_bg_raw is not None:
@@ -2777,11 +3002,8 @@ class DreamerStudioWindow(QMainWindow):
             bg_source = self.cached_bg_raw
             bg_id = f"main_{id(self.cached_bg_raw)}"
 
-        bg_motion_key = normalize_bg_motion_key(self.cb_bg_motion.currentText())
-        is_static_only = is_bg_motion_static(bg_motion_key)
         treated_key = (PW, PH, bg_id, blur_val, is_static_only)
         if self.cached_bg_treated_key != treated_key or self.cached_bg_treated_prev is None:
-            blur_scaled = max(0, int(round(blur_val * r_scale)))
             if bg_source is not None:
                 raw_src = bg_source
             else:
@@ -2805,6 +3027,8 @@ class DreamerStudioWindow(QMainWindow):
             atmosphere_overlay=self.cached_atmo_overlay,
             bass_energy=bass_energy,
             accent_rgb=c_primary,
+            beat_pulse=beat_pulse,
+            is_chorus=is_chorus,
         )
 
     def _draw_preview_overlays(
@@ -2984,10 +3208,17 @@ class DreamerStudioWindow(QMainWindow):
                 self.cached_atmo_overlay = build_atmosphere_overlay(PW, PH, bg_dim_pct=dim_val, enable_vignette=vig_on, enable_scrim=scrim_on)
                 self.cached_atmo_key = atmo_key
 
+            beat_pulse, is_chorus = sample_rhythm_at(self.rhythm_data, t)
             current_heights, current_peaks = self._compute_preview_spectrum(t, num_bars=72)
+            if is_chorus:
+                current_heights = np.clip(current_heights * (1.16 + 0.06 * beat_pulse), 0.0, 100.0)
+                current_peaks = np.clip(current_peaks * 1.12, 0.0, 102.0)
             bass_energy = float(np.mean(current_heights[:9]))
 
-            img = self._render_preview_background(is_short_prev, t, PW, PH, r_scale, blur_val, bass_energy, c_primary)
+            img = self._render_preview_background(
+                is_short_prev, t, PW, PH, r_scale, blur_val, bass_energy, c_primary,
+                beat_pulse=beat_pulse, is_chorus=is_chorus,
+            )
             overlay = Image.new("RGBA", (PW, PH), (0, 0, 0, 0))
             self._draw_preview_overlays(
                 overlay=overlay,
@@ -3256,6 +3487,7 @@ class DreamerStudioWindow(QMainWindow):
             "fps": fps,
             "quality_mode": label_to_key("quality_mode", self.cb_quality.currentText(), "hq"),
             "aligned_lines_cache": list(self.aligned_lines_cache),
+            "storyboard_paths": list(self.storyboard_paths),
         }
 
     def _build_short_style_cfg(self, base_cfg: dict, spec: dict) -> dict:
@@ -3559,9 +3791,44 @@ class DreamerStudioWindow(QMainWindow):
         self.progress_bar.setValue(1000)
         self.session_rendered = True
         self.session_rendered_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+        extra_outputs: List[str] = []
+        if hasattr(self, "sw_export_extras") and self.sw_export_extras.isChecked():
+            out_dir = self.ent_output_dir.text().strip()
+            s_title = self.ent_song_title.text().strip() or "MV_Rendered"
+            clean_title = self._clean_filename(s_title)
+            if out_dir and os.path.isdir(out_dir):
+                # 1. 自動產出 1280×720 YouTube 高質感封面縮圖
+                try:
+                    thumb_path = os.path.join(out_dir, f"{clean_title}_thumb.jpg")
+                    v_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
+                    generate_youtube_thumbnail(
+                        visual_path=v_src,
+                        output_path=thumb_path,
+                        song_title=s_title,
+                        color_key=normalize_color_key(self.cb_color.currentText()),
+                        custom_font_path=self.ent_font.text().strip(),
+                    )
+                    extra_outputs.append(thumb_path)
+                except Exception:
+                    logger.warning("自動產生 YouTube 縮圖失敗", exc_info=True)
+
+                # 2. 自動一併存出可上傳 YouTube 的 .srt 字幕檔
+                if HAS_ALIGNER:
+                    try:
+                        exp_lines = self._build_export_lines()
+                        if exp_lines:
+                            srt_path = os.path.join(out_dir, f"{clean_title}.srt")
+                            with open(srt_path, "w", encoding="utf-8") as f:
+                                f.write(lyrics_aligner.format_srt(exp_lines))
+                            extra_outputs.append(srt_path)
+                    except Exception:
+                        logger.warning("自動匯出 .srt 字幕檔失敗", exc_info=True)
+
         self.save_session_state()
-        self._set_status(f"✨ {title}（共 {len(outputs)} 支影片）！", "#34D399")
-        summary = "\n".join(outputs)
+        all_out = list(outputs) + extra_outputs
+        self._set_status(f"✨ {title}（共輸出 {len(all_out)} 個檔案）！", "#34D399")
+        summary = "\n".join(all_out)
         QMessageBox.information(self, title, f"✨ {title}！\n已儲存至：\n{summary}")
 
     def _on_render_cancelled(self, msg: str):
@@ -3640,6 +3907,7 @@ class DreamerStudioWindow(QMainWindow):
             "align_voice_filter": self.sw_voice_filter.isChecked(),
             "align_vocal_sep": self.sw_vocal_sep.isChecked(),
             "enable_dual_short": self.sw_dual_short.isChecked(),
+            "export_extras": self.sw_export_extras.isChecked(),
             "short_visual_path": self.ent_short_visual.text().strip(),
             "short_start_str": self.ent_short_start.text().strip(),
             "short_end_str": self.ent_short_end.text().strip(),
@@ -3724,6 +3992,7 @@ class DreamerStudioWindow(QMainWindow):
                 (self.sw_voice_filter, "align_voice_filter"),
                 (self.sw_vocal_sep, "align_vocal_sep"),
                 (self.sw_dual_short, "enable_dual_short"),
+                (self.sw_export_extras, "export_extras"),
                 (self.sw_short_cd, "short_enable_cd"),
                 (self.sw_short_wave, "short_enable_wave"),
                 (self.sw_short_pb, "short_enable_pb"),
@@ -3901,6 +4170,12 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_short_bg_size = None
         self.cached_bg_treated_key = None
         self.cached_bg_treated_prev = None
+        self.rhythm_data = None
+        self.storyboard_paths = []
+        self.cached_storyboard_raws = []
+        self.cached_storyboard_treated = []
+        self.cached_storyboard_key = None
+        self.storyboard_schedule = []
         self.cached_cd_key = None
         self.cached_cd_assets = None
 
@@ -3924,6 +4199,7 @@ class DreamerStudioWindow(QMainWindow):
 
         self.set_preview_mode("main")
         self._update_timecode(0.0)
+        self._refresh_storyboard_info_label()
         self._sync_timeline()
         self._refresh_dual_short_ui()
         self.update_live_preview()
@@ -3942,6 +4218,7 @@ class DreamerStudioWindow(QMainWindow):
             "unmatched_lines": sorted(self.unmatched_lines),
             "last_rendered": bool(self.session_rendered),
             "last_rendered_at": self.session_rendered_at,
+            "storyboard_paths": list(self.storyboard_paths),
         }
         save_json_atomic(SESSION_FILE, payload, compact=True)
 
@@ -3973,6 +4250,13 @@ class DreamerStudioWindow(QMainWindow):
                 sv = self.ent_short_visual.text().strip()
                 if sv and os.path.exists(sv):
                     self.load_short_visual_cache(sv)
+                sb_saved = data.get("storyboard_paths") or []
+                if sb_saved:
+                    self.storyboard_paths = [p for p in sb_saved if p and os.path.exists(p)][:5]
+                    self._reload_storyboard_cache()
+                    self._refresh_storyboard_schedule()
+                else:
+                    self._refresh_storyboard_info_label()
             finally:
                 self._suppress_ui_events = False
             self._sync_timeline()

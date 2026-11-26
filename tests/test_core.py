@@ -229,7 +229,7 @@ class TestCoreConfigAndRendererKeys(unittest.TestCase):
                 )
 
             font = mv_renderer.load_font("", 22)
-            for ek in ("soft_fade", "karaoke_sweep", "rolling_preview", "word_pop"):
+            for ek in ("soft_fade", "karaoke_sweep", "rolling_preview", "word_pop", "apple_scroll"):
                 for bk in ("none", "frosted_pill", "cinema_bar"):
                     ov = Image.new("RGBA", (320, 180), (0, 0, 0, 0))
                     mv_renderer.draw_subtitle_on_overlay(
@@ -238,6 +238,22 @@ class TestCoreConfigAndRendererKeys(unittest.TestCase):
                         subtitle_effect=ek, enable_glow=True, accent_rgb=(34, 211, 238),
                         sub_offset_x=0, sub_offset_y=0, is_live_preview=False, sub_backdrop=bk,
                     )
+            # 額外驗證 9:16 直式 Apple Music 多行平滑滾動歌詞（5 行景深）
+            ov_v = Image.new("RGBA", (360, 640), (0, 0, 0, 0))
+            bbox_v = mv_renderer.draw_subtitle_on_overlay(
+                ov_v, 360, 640, t=4.15,
+                subtitles=[
+                    (0.0, 2.0, "第一句遠景"),
+                    (2.0, 4.0, "第二句上一行"),
+                    (4.0, 6.0, "第三句主唱亮白 || English Sub"),
+                    (6.0, 8.0, "第四句下一行"),
+                    (8.0, 10.0, "第五句遠景"),
+                ],
+                word_timing_map={}, font_main=font, font_sub=font, font_preview=font,
+                subtitle_effect="apple_scroll", enable_glow=True, accent_rgb=(34, 211, 238),
+                sub_offset_x=0, sub_offset_y=0, is_live_preview=False, sub_backdrop="none",
+            )
+            self.assertIsNotNone(bbox_v)
 
             pillow_deprecations = [w for w in caught if "mode" in str(w.message) and "Pillow" in str(w.message)]
             self.assertEqual(pillow_deprecations, [], f"仍出現 Pillow mode 棄用警告：{pillow_deprecations}")
@@ -418,6 +434,111 @@ class TestStudioWorkspaceUI(unittest.TestCase):
             self.assertIn(rcfg["bg_motion"], ("breathe", "beat_pulse", "cinema_pan", "stardust", "static"))
         finally:
             win.close()
+
+
+class TestV22NewFeatures(unittest.TestCase):
+    def test_cuda_vram_decision_and_mx550_guard(self):
+        from core.hardware import choose_align_device_and_compute
+
+        # 高顯存 RTX 8GB -> large-v3-turbo 走 cuda + float16
+        dev, ct, badge = choose_align_device_and_compute("large-v3-turbo", {"has_cuda": True, "gpu_name": "RTX 4070", "vram_gb": 12.0})
+        self.assertEqual((dev, ct), ("cuda", "float16"))
+        self.assertIn("GPU CUDA", badge)
+
+        # 低顯存 MX550 2GB -> small 允許 cuda int8，large-v3-turbo 防呆走 cpu int8
+        dev_s, ct_s, _ = choose_align_device_and_compute("small", {"has_cuda": True, "gpu_name": "NVIDIA GeForce MX550", "vram_gb": 2.0})
+        self.assertEqual((dev_s, ct_s), ("cuda", "int8"))
+        dev_l, ct_l, badge_l = choose_align_device_and_compute("large-v3-turbo", {"has_cuda": True, "gpu_name": "NVIDIA GeForce MX550", "vram_gb": 2.0})
+        self.assertEqual((dev_l, ct_l), ("cpu", "int8"))
+        self.assertIn("防呆", badge_l)
+
+        # 無顯卡 -> cpu int8
+        dev_n, ct_n, _ = choose_align_device_and_compute("small", {"has_cuda": False, "gpu_name": "", "vram_gb": 0.0})
+        self.assertEqual((dev_n, ct_n), ("cpu", "int8"))
+
+    def test_lrclib_response_parsing(self):
+        import io
+        import json
+        from core.lrclib import search_lrclib
+
+        sample_json = json.dumps([
+            {
+                "trackName": "Test Song",
+                "artistName": "Dreamer",
+                "albumName": "Album",
+                "duration": 215,
+                "syncedLyrics": "[00:05.00] Hello world",
+                "plainLyrics": "Hello world",
+            }
+        ]).encode("utf-8")
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(sample_json)):
+            res = search_lrclib("Test Song")
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["track_name"], "Test Song")
+        self.assertTrue(res[0]["has_synced"])
+
+    def test_youtube_thumbnail_generation(self):
+        from core.thumbnail import generate_youtube_thumbnail
+
+        with tempfile.TemporaryDirectory() as td:
+            bg = os.path.join(td, "cover.png")
+            Image.new("RGB", (640, 360), (20, 45, 90)).save(bg)
+            out = os.path.join(td, "thumb.jpg")
+            generate_youtube_thumbnail(bg, out, song_title="Find Me Here", color_key="cyber_blue_pink")
+            self.assertTrue(os.path.isfile(out))
+            with Image.open(out) as im:
+                self.assertEqual(im.size, (1280, 720))
+
+    def test_beat_chorus_analyzer_and_storyboard_blend(self):
+        from core.beat_analyzer import (
+            analyze_audio_rhythm,
+            plan_storyboard_schedule,
+            sample_rhythm_at,
+            sample_storyboard_blend,
+        )
+
+        # 合成 24 秒 120 BPM（每 0.5 秒一記鼓點）音訊，其中 10~18 秒為高能量副歌段
+        sr = 22050
+        dur = 24.0
+        n = int(sr * dur)
+        t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+        y = 0.05 * np.sin(2.0 * np.pi * 220.0 * t)
+        # 10~18 秒副歌增幅
+        chorus_mask = (t >= 10.0) & (t <= 18.0)
+        y[chorus_mask] += 0.35 * np.sin(2.0 * np.pi * 440.0 * t[chorus_mask])
+        # 每 0.5 秒加入短促鼓點脈衝
+        for bt in np.arange(0.5, dur - 0.5, 0.5):
+            idx0 = int(bt * sr)
+            idx1 = min(n, idx0 + int(0.04 * sr))
+            env = np.exp(-np.linspace(0, 6, idx1 - idx0, dtype=np.float32))
+            y[idx0:idx1] += 0.55 * env * np.sin(2.0 * np.pi * 90.0 * np.linspace(0, 0.04, idx1 - idx0, dtype=np.float32))
+
+        rhythm = analyze_audio_rhythm(y, sr=sr, duration=dur)
+        self.assertGreaterEqual(rhythm["bpm"], 110.0)
+        self.assertLessEqual(rhythm["bpm"], 130.0)
+        self.assertGreater(len(rhythm["beats"]), 20)
+        self.assertTrue(len(rhythm["chorus_ranges"]) >= 1)
+
+        # 14 秒處應落入副歌段
+        _, is_ch = sample_rhythm_at(rhythm, 14.0)
+        self.assertTrue(is_ch)
+
+        sched = plan_storyboard_schedule(3, dur, rhythm)
+        self.assertGreaterEqual(len(sched), 3)
+        # 驗證切換前 0.3 秒處確實回傳平滑過渡 alpha (0 < a < 1)
+        cut_t = sched[0][1]
+        ia, ib, alpha = sample_storyboard_blend(sched, cut_t - 0.3, crossfade_sec=1.0)
+        self.assertIsNotNone(ib)
+        self.assertGreater(alpha, 0.0)
+        self.assertLess(alpha, 1.0)
 
 
 if __name__ == "__main__":

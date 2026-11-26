@@ -65,6 +65,7 @@ SUBTITLE_EFFECTS = [
     "卡拉OK 逐字掃光",
     "上下句滾動預告",
     "逐字打擊跳出",
+    "Apple Music 多行滾動",
 ]
 
 SUBTITLE_BACKDROPS = [
@@ -342,6 +343,8 @@ def render_animated_bg_frame(
     atmosphere_overlay: Optional[Image.Image] = None,
     bass_energy: float = 0.0,
     accent_rgb: Tuple[int, int, int] = (34, 211, 238),
+    beat_pulse: float = 0.0,
+    is_chorus: bool = False,
 ) -> Image.Image:
     """
     為靜態背景圖片套用平滑無縫循環動態（使用 Pillow C 層級亞像素 AFFINE 變換，零階梯抖動）：
@@ -368,22 +371,27 @@ def render_animated_bg_frame(
         pan_y_ratio = 0.22 * math.cos(t * 0.27)
 
         if motion_key == "beat_pulse":
-            # 依低頻能量 (0~100) 加上爆發式微縮放與重拍微震
-            beat_n = max(0.0, min(1.0, (float(bass_energy) - 24.0) / 56.0))
-            beat_punch = (beat_n ** 1.45) * 0.052
+            # 依低頻能量 (0~100) ＋ 真實重拍脈衝 (0~1) 加上爆發式微縮放與重拍微震
+            beat_n = max(float(beat_pulse), max(0.0, min(1.0, (float(bass_energy) - 24.0) / 56.0)))
+            chorus_mul = 1.25 if is_chorus else 1.0
+            beat_punch = (beat_n ** 1.35) * 0.056 * chorus_mul
             zoom = 1.028 + 0.022 * math.sin(t * 0.55) + beat_punch
-            shake = (beat_n ** 2.0) * 0.30
+            shake = (beat_n ** 2.0) * 0.34 * chorus_mul
             pan_x_ratio = 0.18 * math.sin(t * 0.40) + shake * math.sin(t * 23.0)
             pan_y_ratio = 0.16 * math.cos(t * 0.33) + shake * math.cos(t * 19.0)
         elif motion_key == "cinema_pan":
             # 電影感 8 字循環運鏡（範圍更大、節奏舒緩）
-            zoom = 1.055 + 0.028 * math.sin(t * 0.36)
+            zoom = 1.055 + 0.028 * math.sin(t * 0.36) + (0.012 * float(beat_pulse) if is_chorus else 0.0)
             pan_x_ratio = 0.72 * math.sin(t * 0.26)
             pan_y_ratio = 0.62 * math.sin(t * 0.52) * 0.65 + 0.25 * math.cos(t * 0.22)
         elif motion_key == "stardust":
-            zoom = 1.036 + 0.030 * math.sin(t * 0.48)
+            zoom = 1.036 + 0.030 * math.sin(t * 0.48) + (0.016 * float(beat_pulse) if is_chorus else 0.0)
             pan_x_ratio = 0.22 * math.sin(t * 0.30)
             pan_y_ratio = 0.20 * math.cos(t * 0.25)
+        else:
+            # 預設呼吸模式在副歌重拍時也給予極細微鏡頭呼吸推近
+            if is_chorus and beat_pulse > 0.35:
+                zoom += float(beat_pulse) * 0.016
 
         zoom = max(1.002, min(max_zoom * 0.995, zoom))
         # AFFINE 反向映射係數：output(x,y) -> input(x * inv_s + tx, y * inv_s + ty)
@@ -411,7 +419,7 @@ def render_animated_bg_frame(
             atmosphere_overlay = atmosphere_overlay.resize(out.size, Image.BILINEAR)
         out = Image.alpha_composite(out, atmosphere_overlay)
 
-    # 微光星塵漂浮：在低解析度發光層疊加柔焦光點＋亮白星芯（<1.5ms，氛圍感爆棚！）
+    # 微光星塵漂浮：在低解析度發光層疊加柔焦光點＋亮白星芯（副歌自動提速並增強光澤！）
     if motion_key == "stardust":
         scale_k = min(W, H) / 1080.0
         sw = max(160, W // 3)
@@ -421,13 +429,14 @@ def render_animated_bg_frame(
         core_p = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         cp_draw = ImageDraw.Draw(core_p)
 
+        speed_mul = 1.42 if is_chorus else 1.0
+        alpha_mul = (1.18 + 0.22 * float(beat_pulse)) if is_chorus else (1.0 + 0.12 * float(beat_pulse))
         for i in range(len(_STARDUST_X)):
-            yn = (float(_STARDUST_Y0[i]) - t * float(_STARDUST_SPEED[i])) % 1.0
+            yn = (float(_STARDUST_Y0[i]) - t * float(_STARDUST_SPEED[i]) * speed_mul) % 1.0
             xn = float(_STARDUST_X[i]) + float(_STARDUST_SWAY[i]) * math.sin(t * 0.9 + float(_STARDUST_PHASE[i]))
-            # 上下邊緣柔順淡入淡出，讓循環毫無破綻
             edge_fade = math.sin(yn * math.pi) ** 0.7
             twinkle = 0.58 + 0.42 * math.sin(t * 2.4 + float(_STARDUST_PHASE[i]) * 2.0)
-            a_f = float(_STARDUST_ALPHA[i]) * edge_fade * twinkle
+            a_f = min(1.0, float(_STARDUST_ALPHA[i]) * edge_fade * twinkle * alpha_mul)
             if a_f <= 0.04:
                 continue
 
@@ -1295,6 +1304,199 @@ def _measure_text_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.Im
         return float(max(0, b[2] - b[0]))
 
 
+def _draw_apple_music_scroll_subtitles(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    t: float,
+    subtitles: List[Tuple[float, float, str]],
+    active_idx: int,
+    font_main: ImageFont.ImageFont,
+    font_sub: ImageFont.ImageFont,
+    font_preview: ImageFont.ImageFont,
+    enable_glow: bool,
+    glow_rgb: Tuple[int, int, int],
+    anchor_cx: int,
+    anchor_y: int,
+    max_text_w: int,
+    cache: Optional[SubtitleLayerCache],
+    is_live_preview: bool,
+    bd_key: str,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Apple Music 風格多行平滑滾動歌詞：
+    - 同時顯示前後 4–5 句（-2, -1, 0, +1, +2），主唱句 100% 亮白微發光，上下句漸弱並帶景深柔焦
+    - 換句時以 0.38s 三次方緩出（cubic ease-out）平滑上推，9:16 與 16:9 皆極具商業 MV 質感
+    """
+    demo_subs = [
+        (0.0, 3.0, "上一句柔和漸隱景深"),
+        (3.0, 6.0, "Apple Music 多行平滑滾動字幕 || 拖曳可調整整體高度"),
+        (6.0, 9.0, "下一句平滑上推預告"),
+        (9.0, 12.0, "遠景歌詞柔焦淡出"),
+    ]
+    if not subtitles:
+        if not is_live_preview:
+            return None
+        use_subs = demo_subs
+        cur_idx = 1
+        sub_start = 0.0
+    else:
+        use_subs = subtitles
+        cur_idx = active_idx
+        if cur_idx == -1:
+            # 間奏過渡：若距離下一句 <= 1.8 秒，先優雅預顯示即將到來的段落
+            upcoming = next((i for i, (s_s, _, _) in enumerate(use_subs) if 0.0 < s_s - t <= 1.8), -1)
+            if upcoming >= 0:
+                cur_idx = upcoming
+                sub_start = use_subs[upcoming][0]
+            elif is_live_preview:
+                cur_idx = 0
+                sub_start = use_subs[0][0]
+            else:
+                return None
+        else:
+            sub_start = use_subs[cur_idx][0]
+
+    draw_tmp = ImageDraw.Draw(overlay)
+    f_main_sz = int(getattr(font_main, "size", 46))
+    line_step = max(int(f_main_sz * (1.68 if H > W else 1.48)), 42)
+
+    # 換句平滑上推緩動（0.38s cubic ease-out）
+    dt = max(0.0, t - sub_start)
+    scroll_prog = min(1.0, dt / 0.38)
+    ease = 1.0 - (1.0 - scroll_prog) ** 3
+    scroll_offset_y = int(round((1.0 - ease) * line_step * 0.72))
+
+    # 垂直中心點：9:16 偏向畫面中下 52%，16:9 配合既有 anchor_y 但略上提避免底部被裁切
+    center_y = int(H * 0.52) + (anchor_y - int(H * 0.61)) if H > W else max(int(H * 0.34), min(int(H * 0.76), anchor_y - int(line_step * 0.25)))
+
+    # 16:9 顯示 3 句（-1, 0, +1）避免撞到上方畫面與聲浪；9:16 直式顯示 5 句（-2..+2）發揮縱向沉浸感
+    rel_range = (-2, -1, 0, 1, 2) if H > W else (-1, 0, 1)
+
+    # 預先檢查主唱句是否有雙語副歌詞，若有則把後續行 (rel > 0) 自動往下讓位並一併納入底框包覆
+    cur_raw_sub = split_bilingual(use_subs[cur_idx][2])[1] if 0 <= cur_idx < len(use_subs) else ""
+    cur_sub_patch_info = None
+    extra_below_shift = 0
+    if cur_raw_sub:
+        w_sub = wrap_text_lines(draw_tmp, cur_raw_sub, font_sub, max_text_w)[:1]
+        if w_sub:
+            skey = ("apple_sub", tuple(w_sub), int(getattr(font_sub, "size", 24)))
+            sc = cache.get(skey) if cache else None
+            if sc is None:
+                sp_raw, spx, spy, _ = _render_styled_text_patch(w_sub, font_sub, (224, 232, 255), (16, 20, 38), False, stroke_width=2)
+                sc = (sp_raw, spx, spy)
+                if cache:
+                    cache.put(skey, sc)
+            cur_sub_patch_info = sc
+            extra_below_shift = int(getattr(font_sub, "size", 24) * 1.35)
+
+    all_x1, all_y1, all_x2, all_y2 = W, H, 0, 0
+    rendered_items = []
+    sub_draw_cmd = None
+
+    for rel in rel_range:
+        idx = cur_idx + rel
+        if idx < 0 or idx >= len(use_subs):
+            continue
+        raw_t = use_subs[idx][2]
+        m_txt, _ = split_bilingual(raw_t)
+        if not m_txt:
+            continue
+
+        is_cur = (rel == 0)
+        dist = abs(rel)
+        if is_cur:
+            use_font = font_main
+            alpha = 0.88 + 0.12 * ease
+            blur_r = 0.0
+            rgb_txt = (255, 255, 255)
+            glow_on = enable_glow
+        elif dist == 1:
+            use_font = font_preview
+            alpha = 0.46 if rel > 0 else 0.36
+            blur_r = 1.2
+            rgb_txt = (218, 226, 246)
+            glow_on = False
+        else:
+            use_font = font_sub
+            alpha = 0.22 if rel > 0 else 0.16
+            blur_r = 2.2
+            rgb_txt = (196, 206, 232)
+            glow_on = False
+
+        wrapped = wrap_text_lines(draw_tmp, m_txt, use_font, max_text_w)
+        if not wrapped:
+            continue
+        if not is_cur:
+            wrapped = wrapped[:1]
+
+        ckey = ("apple_line", tuple(wrapped), int(getattr(use_font, "size", 32)), rgb_txt, glow_rgb if glow_on else None, glow_on, blur_r)
+        cached = cache.get(ckey) if cache else None
+        if cached is None:
+            p_raw, px, py, _ = _render_styled_text_patch(
+                wrapped, use_font, rgb_txt, glow_rgb if glow_on else (14, 18, 32), glow_on, stroke_width=2 if is_cur else 1
+            )
+            if blur_r > 0.1:
+                p_raw = p_raw.filter(ImageFilter.GaussianBlur(radius=blur_r))
+            cached = (p_raw, px, py)
+            if cache:
+                cache.put(ckey, cached)
+
+        patch_raw, pad_x, pad_y = cached
+        patch = _apply_alpha_scale(patch_raw, alpha)
+
+        target_cy = center_y + rel * line_step + scroll_offset_y + (extra_below_shift if rel > 0 else 0)
+        paste_x = int(anchor_cx - patch.width // 2)
+        paste_y = int(target_cy - patch.height // 2)
+        if paste_y + patch.height < 8 or paste_y > H - 8:
+            continue
+
+        rendered_items.append((patch, paste_x, paste_y))
+        if is_cur:
+            all_x1 = min(all_x1, paste_x + pad_x)
+            all_y1 = min(all_y1, paste_y + pad_y)
+            all_x2 = max(all_x2, paste_x + patch.width - pad_x)
+            all_y2 = max(all_y2, paste_y + patch.height - pad_y)
+            if cur_sub_patch_info is not None:
+                sp_raw, spx, spy = cur_sub_patch_info
+                sp = _apply_alpha_scale(sp_raw, 0.90)
+                sx = int(anchor_cx - sp.width // 2)
+                sy = int(paste_y + patch.height - pad_y + 6 - spy)
+                if sy + sp.height <= H - 8:
+                    sub_draw_cmd = (sp, sx, sy)
+                    all_x1 = min(all_x1, sx + spx)
+                    all_x2 = max(all_x2, sx + sp.width - spx)
+                    all_y2 = max(all_y2, sy + sp.height - spy)
+
+    if not rendered_items:
+        return None
+
+    # 若使用者開啟底框，柔和完整包覆主唱句（含雙語副行）
+    if bd_key != "none" and all_x2 > all_x1:
+        bd_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        bd_draw = ImageDraw.Draw(bd_layer)
+        if bd_key == "frosted_pill":
+            bd_draw.rounded_rectangle(
+                [max(16, all_x1 - 30), max(12, all_y1 - 14), min(W - 16, all_x2 + 30), min(H - 12, all_y2 + 16)],
+                radius=22,
+                fill=(10, 12, 24, 138),
+                outline=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 95),
+                width=2,
+            )
+        elif bd_key == "cinema_bar":
+            bd_draw.rectangle([0, max(0, all_y1 - 16), W, min(H, all_y2 + 16)], fill=(6, 8, 16, 125))
+        overlay.alpha_composite(bd_layer)
+
+    for patch, paste_x, paste_y in rendered_items:
+        _safe_alpha_paste(overlay, patch, paste_x, paste_y)
+    if sub_draw_cmd is not None:
+        _safe_alpha_paste(overlay, sub_draw_cmd[0], sub_draw_cmd[1], sub_draw_cmd[2])
+
+    if all_x2 <= all_x1:
+        return None
+    return (all_x1 - 24, all_y1 - 16, all_x2 + 24, all_y2 + 16)
+
+
 def draw_subtitle_on_overlay(
     overlay: Image.Image,
     W: int,
@@ -1323,6 +1525,45 @@ def draw_subtitle_on_overlay(
         if s_sec <= t < e_sec:
             active_idx = idx
             break
+
+    eff_key = normalize_subtitle_effect_key(subtitle_effect)
+    bd_key = normalize_sub_backdrop_key(sub_backdrop)
+
+    # Apple Music 多行平滑滾動模式（專屬多行排版與平滑上推引擎）
+    if eff_key == "apple_scroll":
+        if H > W:
+            max_text_w = int(W * 0.80)
+            base_y = int(H * 0.61)
+        elif H == W:
+            max_text_w = int(W * 0.82)
+            base_y = int(H * 0.76)
+        else:
+            max_text_w = int(W * 0.72)
+            base_y = int(H * 0.80)
+        anchor_cx = W // 2 + sub_offset_x
+        min_ay = max(24, int(H * 0.08))
+        max_ay = H - max(36, int(H * 0.07))
+        anchor_y = max(min_ay, min(max_ay, base_y + sub_offset_y))
+        glow_rgb = glow_rgb_override if glow_rgb_override else (accent_rgb if accent_rgb != (255, 255, 255) else (129, 140, 248))
+        return _draw_apple_music_scroll_subtitles(
+            overlay=overlay,
+            W=W,
+            H=H,
+            t=t,
+            subtitles=subtitles,
+            active_idx=active_idx,
+            font_main=font_main,
+            font_sub=font_sub,
+            font_preview=font_preview,
+            enable_glow=enable_glow,
+            glow_rgb=glow_rgb,
+            anchor_cx=anchor_cx,
+            anchor_y=anchor_y,
+            max_text_w=max_text_w,
+            cache=cache,
+            is_live_preview=is_live_preview,
+            bd_key=bd_key,
+        )
 
     if active_idx == -1:
         if not is_live_preview:
@@ -1365,9 +1606,6 @@ def draw_subtitle_on_overlay(
 
     glow_rgb = glow_rgb_override if glow_rgb_override else (accent_rgb if accent_rgb != (255, 255, 255) else (129, 140, 248))
     ai_words = word_timing_map.get((round(float(sub_start), 2), raw_text.strip())) if word_timing_map else None
-
-    eff_key = normalize_subtitle_effect_key(subtitle_effect)
-    bd_key = normalize_sub_backdrop_key(sub_backdrop)
 
     # 1. 建構主歌詞圖層（支援單行與多行卡拉OK逐字掃光！）
     if eff_key == "karaoke_sweep":

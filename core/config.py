@@ -81,6 +81,7 @@ SUB_EFFECT_KEY_TO_LABEL: Dict[str, str] = {
     "karaoke_sweep": "卡拉OK 逐字掃光",
     "rolling_preview": "上下句滾動預告",
     "word_pop": "逐字打擊跳出",
+    "apple_scroll": "Apple Music 多行滾動",
 }
 
 SUB_BACKDROP_KEY_TO_LABEL: Dict[str, str] = {

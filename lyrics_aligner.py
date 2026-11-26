@@ -38,8 +38,18 @@ def _hf_hub_cache_dir() -> str:
 
 
 def is_whisper_model_cached(model_size: str) -> bool:
-    """檢查 faster-whisper 模型是否已存在本機 HuggingFace 快取，避免重複下載。"""
-    repo_dir = os.path.join(_hf_hub_cache_dir(), f"models--Systran--faster-whisper-{model_size}", "snapshots")
+    """檢查 faster-whisper 模型是否已存在本機 HuggingFace 快取（支援 small/medium/large-v3-turbo/large-v3）。"""
+    repo_id = f"Systran/faster-whisper-{model_size}"
+    try:
+        from faster_whisper import utils as _fw_utils
+        mapped = _fw_utils._MODELS.get(model_size)
+        if mapped:
+            repo_id = mapped
+    except Exception:
+        if model_size in ("large-v3-turbo", "turbo"):
+            repo_id = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+    cache_folder = "models--" + repo_id.replace("/", "--")
+    repo_dir = os.path.join(_hf_hub_cache_dir(), cache_folder, "snapshots")
     if not os.path.isdir(repo_dir):
         return False
     for sub in os.listdir(repo_dir):
@@ -981,7 +991,8 @@ def fast_preview_clip_ffmpeg(
 
 
 # 模型快取，避免重複載入浪費時間
-_MODEL_CACHE: Dict[Tuple[str, str], object] = {}
+_MODEL_CACHE: Dict[Tuple[str, str, str], object] = {}
+_LAST_ALIGN_DEVICE: str = "cpu (int8)"
 
 
 def _load_alignment_model(
@@ -989,38 +1000,65 @@ def _load_alignment_model(
     backend: str = "faster-whisper",
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ):
+    global _LAST_ALIGN_DEVICE
     import stable_whisper
+    from core.hardware import choose_align_device_and_compute
 
-    key = (backend, model_size)
+    device, compute_type, dev_badge = choose_align_device_and_compute(model_size)
+    key = (backend, model_size, device)
     if key in _MODEL_CACHE:
+        _LAST_ALIGN_DEVICE = f"{device} ({compute_type})"
         return _MODEL_CACHE[key]
 
+    def _try_load_fw(dev: str, ctype: str, local_only: bool):
+        return stable_whisper.load_faster_whisper(
+            model_size,
+            device=dev,
+            compute_type=ctype,
+            local_files_only=local_only,
+        )
+
     if backend == "faster-whisper":
-        # 優先純離線載入本機快取（零連網檢查，秒載！）
-        if is_whisper_model_cached(model_size):
+        cached = is_whisper_model_cached(model_size)
+        if cached:
             if progress_callback:
-                progress_callback(18.0, f"⚡ 從本機離線快取秒載 AI 模型 ({model_size})...")
+                progress_callback(18.0, f"⚡ 離線秒載 AI 模型 ({model_size} · {dev_badge})...")
             try:
-                model = stable_whisper.load_faster_whisper(
-                    model_size,
-                    device="cpu",
-                    compute_type="int8",
-                    local_files_only=True,
-                )
+                model = _try_load_fw(device, compute_type, local_only=True)
                 _MODEL_CACHE[key] = model
+                _LAST_ALIGN_DEVICE = f"{device} ({compute_type})"
                 return model
             except Exception:
-                logger.warning("本機離線快取載入模型 (%s) 失敗，將嘗試線上載入", model_size, exc_info=True)
+                if device == "cuda":
+                    logger.warning("CUDA 載入模型 (%s) 失敗，自動無縫退回 CPU int8", model_size, exc_info=True)
+                    try:
+                        model = _try_load_fw("cpu", "int8", local_only=True)
+                        _MODEL_CACHE[(backend, model_size, "cpu")] = model
+                        _LAST_ALIGN_DEVICE = "cpu (int8)"
+                        return model
+                    except Exception:
+                        logger.warning("CPU 離線快取載入 (%s) 失敗，將嘗試線上載入", model_size, exc_info=True)
+                else:
+                    logger.warning("本機離線快取載入模型 (%s) 失敗，將嘗試線上載入", model_size, exc_info=True)
 
         if progress_callback:
-            progress_callback(18.0, f"首次下載 AI 模型 ({model_size})（僅需一次，之後離線秒開）...")
-        model = stable_whisper.load_faster_whisper(
-            model_size,
-            device="cpu",
-            compute_type="int8",
-        )
+            progress_callback(18.0, f"首次下載 AI 模型 ({model_size} · {dev_badge})（僅需一次，之後離線秒開）...")
+        try:
+            model = _try_load_fw(device, compute_type, local_only=False)
+            _MODEL_CACHE[key] = model
+            _LAST_ALIGN_DEVICE = f"{device} ({compute_type})"
+            return model
+        except Exception:
+            if device == "cuda":
+                logger.warning("CUDA 線上載入模型 (%s) 失敗，自動退回 CPU int8", model_size, exc_info=True)
+                model = _try_load_fw("cpu", "int8", local_only=False)
+                _MODEL_CACHE[(backend, model_size, "cpu")] = model
+                _LAST_ALIGN_DEVICE = "cpu (int8)"
+                return model
+            raise
     else:
         model = stable_whisper.load_model(model_size, device="cpu")
+        _LAST_ALIGN_DEVICE = "cpu"
 
     _MODEL_CACHE[key] = model
     return model
@@ -1800,6 +1838,7 @@ def align_lyrics(
         "duration": round(duration, 2),
         "language": lang,
         "model": model_size,
+        "device": _LAST_ALIGN_DEVICE,
         "recovered": recovered,
         "unmatched_indices": unmatched_indices,
     }

@@ -2118,3 +2118,180 @@ class SessionChoiceDialog(QDialog):
         self.result_action = "new"
         self.keep_style = self.chk_keep_style.isChecked()
         self.accept()
+
+
+class LrclibSearchDialog(QDialog):
+    """
+    LRCLIB 免費線上歌詞搜尋對話框（免 API Key）：
+    支援輸入歌名／歌手搜尋，檢視結果與歌詞預覽，並選擇「匯入同步 LRC」或「只匯入純歌詞重跑 AI 對齊」。
+    """
+
+    def __init__(self, initial_query: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("🌐 免費線上搜尋歌詞 (LRCLIB) — Dreamer Studio Pro")
+        self.setModal(True)
+        self.resize(640, 480)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #0E121B;
+                border: 1px solid #26314A;
+            }
+            QListWidget {
+                background-color: #131826;
+                border: 1px solid #242E47;
+                border-radius: 8px;
+                color: #E2E8F0;
+                padding: 4px;
+            }
+            QListWidget::item {
+                padding: 6px 8px;
+                border-radius: 5px;
+            }
+            QListWidget::item:selected {
+                background-color: #253052;
+                color: #FFFFFF;
+            }
+            """
+        )
+
+        self.selected_lyrics: str = ""
+        self.selected_title: str = ""
+        self._items_data: List[dict] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        hdr = QLabel("🌐 搜尋公開歌詞庫（LRCLIB 免費免 Key · 適合已發行／翻唱歌曲）")
+        hdr.setStyleSheet("color: #38BDF8; font-size: 13px; font-weight: 700;")
+        lay.addWidget(hdr)
+
+        q_row = QHBoxLayout()
+        q_row.setSpacing(8)
+        self.ent_query = QLineEdit(initial_query)
+        self.ent_query.setPlaceholderText("輸入歌名或「歌名 歌手」，按 Enter 搜尋...")
+        self.ent_query.setFixedHeight(32)
+        self.ent_query.returnPressed.connect(self._do_search)
+        q_row.addWidget(self.ent_query, 1)
+
+        self.btn_search = QPushButton("🔍 搜尋")
+        self.btn_search.setProperty("variant", "cyan")
+        self.btn_search.setFixedHeight(32)
+        self.btn_search.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_search.clicked.connect(self._do_search)
+        q_row.addWidget(self.btn_search)
+        lay.addLayout(q_row)
+
+        self.lbl_info = QLabel("提示：輸入歌名並按搜尋；Suno 原創未發行歌曲不會出現在公開歌詞庫。")
+        self.lbl_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lay.addWidget(self.lbl_info)
+
+        mid = QHBoxLayout()
+        mid.setSpacing(10)
+
+        self.list_results = QListWidget()
+        self.list_results.currentRowChanged.connect(self._on_row_selected)
+        mid.addWidget(self.list_results, 5)
+
+        self.txt_preview = QPlainTextEdit()
+        self.txt_preview.setReadOnly(True)
+        self.txt_preview.setPlaceholderText("點選左側搜尋結果預覽歌詞內容...")
+        mid.addWidget(self.txt_preview, 6)
+        lay.addLayout(mid, 1)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btn_close = QPushButton("關閉")
+        btn_close.clicked.connect(self.reject)
+        btns.addWidget(btn_close)
+        btns.addStretch()
+
+        self.btn_use_plain = QPushButton("📝 匯入純歌詞（交給 AI 對齊）")
+        self.btn_use_plain.setProperty("variant", "indigo")
+        self.btn_use_plain.setEnabled(False)
+        self.btn_use_plain.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_use_plain.clicked.connect(lambda: self._accept_mode("plain"))
+        btns.addWidget(self.btn_use_plain)
+
+        self.btn_use_synced = QPushButton("⏱️ 匯入同步 LRC 時間軸")
+        self.btn_use_synced.setProperty("variant", "cyan")
+        self.btn_use_synced.setEnabled(False)
+        self.btn_use_synced.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_use_synced.clicked.connect(lambda: self._accept_mode("synced"))
+        btns.addWidget(self.btn_use_synced)
+        lay.addLayout(btns)
+
+        if initial_query.strip():
+            self.ent_query.selectAll()
+
+    def _do_search(self):
+        from core.lrclib import search_lrclib
+        q = self.ent_query.text().strip()
+        if not q:
+            return
+        self.lbl_info.setText(f"⏳ 正在向 LRCLIB 搜尋「{q}」...")
+        self.lbl_info.setStyleSheet("color: #F59E0B; font-size: 11px;")
+        self.btn_search.setEnabled(False)
+        from PyQt6.QtWidgets import QApplication
+        QApplication.processEvents()
+        try:
+            items = search_lrclib(q, timeout=6.0, limit=15)
+        except Exception as e:
+            self.lbl_info.setText(f"❌ 連線 LRCLIB 失敗：{e}")
+            self.lbl_info.setStyleSheet("color: #F43F5E; font-size: 11px;")
+            self.btn_search.setEnabled(True)
+            return
+        finally:
+            self.btn_search.setEnabled(True)
+
+        self._items_data = items
+        self.list_results.clear()
+        self.txt_preview.clear()
+        self.btn_use_plain.setEnabled(False)
+        self.btn_use_synced.setEnabled(False)
+
+        if not items:
+            self.lbl_info.setText(f"查無「{q}」的公開歌詞，請嘗試精簡歌名或加上歌手名。")
+            self.lbl_info.setStyleSheet("color: #FDA4AF; font-size: 11px;")
+            return
+
+        self.lbl_info.setText(f"✅ 找到 {len(items)} 筆結果，請點選左側檢視並匯入。")
+        self.lbl_info.setStyleSheet("color: #34D399; font-size: 11px;")
+        for it in items:
+            badge = "⏱️[LRC]" if it["has_synced"] else "📝[純文]"
+            dur = int(it["duration"])
+            d_str = f" ({dur // 60:02d}:{dur % 60:02d})" if dur > 0 else ""
+            label = f"{badge} {it['track_name']} — {it['artist_name']}{d_str}"
+            self.list_results.addItem(QListWidgetItem(label))
+        self.list_results.setCurrentRow(0)
+
+    def _on_row_selected(self, row: int):
+        if row < 0 or row >= len(self._items_data):
+            self.btn_use_plain.setEnabled(False)
+            self.btn_use_synced.setEnabled(False)
+            return
+        it = self._items_data[row]
+        self.txt_preview.setPlainText(it["synced_lyrics"] or it["plain_lyrics"])
+        self.btn_use_plain.setEnabled(bool(it["plain_lyrics"] or it["synced_lyrics"]))
+        self.btn_use_synced.setEnabled(bool(it["synced_lyrics"]))
+
+    def _accept_mode(self, mode: str):
+        row = self.list_results.currentRow()
+        if row < 0 or row >= len(self._items_data):
+            return
+        it = self._items_data[row]
+        self.selected_title = it["track_name"]
+        if mode == "synced" and it["synced_lyrics"]:
+            self.selected_lyrics = it["synced_lyrics"]
+        else:
+            if it["plain_lyrics"]:
+                self.selected_lyrics = it["plain_lyrics"]
+            else:
+                import re as _re
+                self.selected_lyrics = "\n".join(
+                    _re.sub(r"^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*", "", ln).strip()
+                    for ln in it["synced_lyrics"].splitlines()
+                    if ln.strip()
+                )
+        self.accept()
