@@ -731,18 +731,17 @@ def make_card(title: str = "", subtitle: str = "", alt: bool = False) -> Tuple[Q
     lay.setContentsMargins(12, 10, 12, 10)
     lay.setSpacing(7)
     if title:
-        hdr = QHBoxLayout()
+        hdr = QVBoxLayout()
         hdr.setContentsMargins(0, 0, 0, 2)
+        hdr.setSpacing(1)
         lbl_t = QLabel(title)
         lbl_t.setObjectName("CardTitle")
         hdr.addWidget(lbl_t)
         if subtitle:
             lbl_s = QLabel(subtitle)
             lbl_s.setObjectName("CardSub")
-            hdr.addStretch()
+            lbl_s.setWordWrap(True)
             hdr.addWidget(lbl_s)
-        else:
-            hdr.addStretch()
         lay.addLayout(hdr)
     return card, lay
 

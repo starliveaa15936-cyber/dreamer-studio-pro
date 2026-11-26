@@ -532,6 +532,11 @@ class DreamerStudioWindow(QMainWindow):
         self.tab_stack.addWidget(self._build_tab_visual())
         self.tab_stack.addWidget(self._build_tab_layout())
         self.tab_stack.addWidget(self._build_tab_shorts())
+        # 讓左欄檢視器內所有下拉選單自適應卡片欄寬，徹底消除任何欄位撐破橫向捲軸
+        for cb in self.tab_stack.findChildren(QComboBox):
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(6)
+            cb.setMinimumWidth(90)
         lay.addWidget(self.tab_stack, 1)
 
         self._switch_tab("studio", 0)
@@ -814,16 +819,16 @@ class DreamerStudioWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 4, 0)
         lay.setSpacing(9)
 
-        # 1. 一鍵風格預設集（多主題快速切換，徹底消除不同歌曲間的模板雷同感）
-        c_tpl, tpl_lay = make_card("✨ 一鍵視覺風格主題（去模板感）", "一鍵切換寬銀幕電影／戰歌／抒情滾動／黑膠等差異化版型")
+        # 1. 一鍵風格預設集（2 欄排版確保每個按鈕充裕寬度、絕不超出邊框）
+        c_tpl, tpl_lay = make_card("✨ 一鍵視覺風格主題（去模板感）", "一鍵切換寬銀幕電影／戰歌／抒情滾動／短影音等差異化版型")
         tpl_grid = QGridLayout()
         tpl_grid.setSpacing(6)
         for idx_p, pname in enumerate(BUILT_IN_PRESETS.keys()):
             b = QPushButton(pname)
             b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            b.setStyleSheet("padding: 6px 5px; font-size: 11px;")
+            b.setStyleSheet("padding: 6px 8px; font-size: 11px;")
             b.clicked.connect(lambda _=False, n=pname: self.apply_builtin_preset(n))
-            tpl_grid.addWidget(b, idx_p // 4, idx_p % 4)
+            tpl_grid.addWidget(b, idx_p // 2, idx_p % 2)
         tpl_lay.addLayout(tpl_grid)
         lay.addWidget(c_tpl)
 
@@ -1000,12 +1005,12 @@ class DreamerStudioWindow(QMainWindow):
         a_lay.addLayout(tog_a)
 
         tog_b = QHBoxLayout()
-        tog_b.setSpacing(16)
-        self.sw_letterbox = ToggleSwitch("🎬 2.35:1 寬銀幕黑邊", accent="#38BDF8")
+        tog_b.setSpacing(10)
+        self.sw_letterbox = ToggleSwitch("🎬 2.35:1 寬銀幕", accent="#38BDF8")
         self.sw_letterbox.setChecked(False)
         self.sw_letterbox.setToolTip("在 16:9 橫式畫面加入 2.35:1 電影上下黑邊，搭配隱藏 CD 立即呈現電影級 MV 質感")
         self.sw_letterbox.toggled.connect(lambda: self.update_live_preview())
-        self.sw_intro_card = ToggleSwitch("✨ 開場 4 秒歌名標題卡", accent="#10B981")
+        self.sw_intro_card = ToggleSwitch("✨ 開場 4s 標題卡", accent="#10B981")
         self.sw_intro_card.setChecked(True)
         self.sw_intro_card.setToolTip("影片前 4 秒自動優雅淡入歌名與分隔線標題卡，提升原創作品完整度")
         self.sw_intro_card.toggled.connect(lambda: self.update_live_preview())
@@ -1031,11 +1036,11 @@ class DreamerStudioWindow(QMainWindow):
         end_lay.addLayout(end_row)
 
         tog_e = QHBoxLayout()
-        tog_e.setSpacing(14)
-        self.sw_ending_sfx = ToggleSwitch("🔊 片尾收束音效", accent="#06B6D4")
+        tog_e.setSpacing(10)
+        self.sw_ending_sfx = ToggleSwitch("🔊 片尾音效", accent="#06B6D4")
         self.sw_ending_sfx.setChecked(True)
         self.sw_ending_sfx.setToolTip("於收束特效起始點精準混入音效；下方留空時自動套用內建 CRT 放電／漩渦吸音合成音效")
-        self.sw_end_black_tail = ToggleSwitch("📺 16:9 尾端留 2.5s 黑屏", accent="#7C6BF5")
+        self.sw_end_black_tail = ToggleSwitch("📺 16:9 留 2.5s 黑屏", accent="#7C6BF5")
         self.sw_end_black_tail.setChecked(False)
         self.sw_end_black_tail.setToolTip("僅套用於 16:9 橫式長片：收束黑屏後保留 2.5 秒純黑供 YouTube 掛載片尾資訊卡（9:16 短片自動略過）")
         tog_e.addWidget(self.sw_ending_sfx)
@@ -1043,7 +1048,7 @@ class DreamerStudioWindow(QMainWindow):
         tog_e.addStretch()
         end_lay.addLayout(tog_e)
 
-        le_sfx = QLabel("自訂片尾音效檔 (.wav / .mp3，留空自動使用內建合成音效)")
+        le_sfx = QLabel("自訂片尾音效檔（留空自動使用內建合成音效）")
         le_sfx.setObjectName("FieldLabel")
         end_lay.addWidget(le_sfx)
         r_sfx, self.ent_ending_sfx = self._make_file_row(
@@ -1072,14 +1077,14 @@ class DreamerStudioWindow(QMainWindow):
 
         c_mod, mod_lay = make_card("🧩 主片視覺模組開關", "自由組合黑膠唱片、聲浪與時間進度條")
         m_row = QHBoxLayout()
-        m_row.setSpacing(18)
-        self.sw_cd = ToggleSwitch("💿 黑膠旋轉 CD", accent="#7C6BF5")
+        m_row.setSpacing(10)
+        self.sw_cd = ToggleSwitch("💿 黑膠 CD", accent="#7C6BF5")
         self.sw_cd.setChecked(True)
         self.sw_cd.toggled.connect(lambda: self.update_live_preview())
-        self.sw_wave = ToggleSwitch("🌊 動態音訊聲浪", accent="#06B6D4")
+        self.sw_wave = ToggleSwitch("🌊 動態聲浪", accent="#06B6D4")
         self.sw_wave.setChecked(True)
         self.sw_wave.toggled.connect(lambda: self.update_live_preview())
-        self.sw_pb = ToggleSwitch("⏱️ 時間進度條", accent="#10B981")
+        self.sw_pb = ToggleSwitch("⏱️ 進度條", accent="#10B981")
         self.sw_pb.setChecked(True)
         self.sw_pb.toggled.connect(lambda: self.update_live_preview())
         m_row.addWidget(self.sw_cd)
@@ -1109,19 +1114,21 @@ class DreamerStudioWindow(QMainWindow):
 
         self.cb_cd_x = _make_offset_cb(0, 0, "CD X 偏移", self._on_offset_ui_changed)
         self.cb_cd_y = _make_offset_cb(0, 1, "CD Y 偏移", self._on_offset_ui_changed)
-        self.cb_sub_x = _make_offset_cb(0, 2, "字幕 X 偏移", self._on_offset_ui_changed)
-        self.cb_sub_y = _make_offset_cb(0, 3, "字幕 Y 偏移", self._on_offset_ui_changed)
-        self.cb_pb_x = _make_offset_cb(1, 0, "進度條 X 偏移", self._on_offset_ui_changed)
-        self.cb_pb_y = _make_offset_cb(1, 1, "進度條 Y 偏移", self._on_offset_ui_changed)
-        self.cb_wave_y = _make_offset_cb(1, 2, "聲浪 Y 偏移", self._on_offset_ui_changed)
+        self.cb_sub_x = _make_offset_cb(1, 0, "字幕 X 偏移", self._on_offset_ui_changed)
+        self.cb_sub_y = _make_offset_cb(1, 1, "字幕 Y 偏移", self._on_offset_ui_changed)
+        self.cb_pb_x = _make_offset_cb(2, 0, "進度條 X 偏移", self._on_offset_ui_changed)
+        self.cb_pb_y = _make_offset_cb(2, 1, "進度條 Y 偏移", self._on_offset_ui_changed)
+        self.cb_wave_y = _make_offset_cb(3, 0, "聲浪 Y 偏移", self._on_offset_ui_changed)
         pos_lay.addLayout(pg)
 
         t_row = QHBoxLayout()
-        self.sw_snap = ToggleSwitch("🧲 拖曳自動吸附畫布中線 (±14px)", accent="#22D3EE")
+        t_row.setSpacing(6)
+        self.sw_snap = ToggleSwitch("🧲 拖曳吸附中線", accent="#22D3EE")
+        self.sw_snap.setToolTip("拖曳元件靠近畫布中線 (±14px) 時自動吸附對齊")
         self.sw_snap.setChecked(True)
         t_row.addWidget(self.sw_snap)
         t_row.addStretch()
-        btn_rst = QPushButton("↺ 重置所有主片位置")
+        btn_rst = QPushButton("↺ 重置主片位置")
         btn_rst.setProperty("variant", "danger")
         btn_rst.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_rst.clicked.connect(self.reset_all_positions)
@@ -1166,7 +1173,8 @@ class DreamerStudioWindow(QMainWindow):
         lay.setSpacing(9)
 
         c_src, s_lay = make_card("📱 雙重輸出 & 直版視覺素材", "一次導出整首 MV + 9:16 短影音切片")
-        self.sw_dual_short = ToggleSwitch("啟用「雙重輸出」：按合成或極速直壓時，自動同步產出 9:16 短片", accent="#10B981")
+        self.sw_dual_short = ToggleSwitch("啟用雙重輸出（合成時同步產出 9:16 短片）", accent="#10B981")
+        self.sw_dual_short.setToolTip("開啟後，按「合成高畫質 MV」或「極速純字幕直壓」時，將自動同步產出 9:16 短片")
         self.sw_dual_short.toggled.connect(lambda: self._refresh_dual_short_ui())
         s_lay.addWidget(self.sw_dual_short)
 
@@ -1183,13 +1191,11 @@ class DreamerStudioWindow(QMainWindow):
         lay.addWidget(c_src)
 
         c_rng, r_lay = make_card("⏱️ 短影音切片區間 (START ~ END)", "也可直接拖曳底部時間軸綠框左右拉桿")
-        rg = QGridLayout()
-        rg.setHorizontalSpacing(10)
-
-        l_st = QLabel("切片起點 (分:秒)")
-        l_st.setObjectName("FieldLabel")
         st_row = QHBoxLayout()
-        st_row.setSpacing(5)
+        st_row.setSpacing(6)
+        l_st = QLabel("切片起點")
+        l_st.setObjectName("FieldLabel")
+        l_st.setFixedWidth(56)
         self.ent_short_start = QLineEdit("00:30.0")
         self.ent_short_start.setStyleSheet("color: #38BDF8; font-family: Consolas; font-weight: 700;")
         self.ent_short_start.textChanged.connect(lambda: self._refresh_dual_short_ui())
@@ -1197,15 +1203,16 @@ class DreamerStudioWindow(QMainWindow):
         btn_set_s.setProperty("variant", "indigo")
         btn_set_s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_set_s.clicked.connect(lambda: self._set_short_boundary("start"))
+        st_row.addWidget(l_st)
         st_row.addWidget(self.ent_short_start, 1)
         st_row.addWidget(btn_set_s)
-        rg.addWidget(l_st, 0, 0)
-        rg.addLayout(st_row, 1, 0)
+        r_lay.addLayout(st_row)
 
-        l_ed = QLabel("切片終點 (分:秒)")
-        l_ed.setObjectName("FieldLabel")
         ed_row = QHBoxLayout()
-        ed_row.setSpacing(5)
+        ed_row.setSpacing(6)
+        l_ed = QLabel("切片終點")
+        l_ed.setObjectName("FieldLabel")
+        l_ed.setFixedWidth(56)
         self.ent_short_end = QLineEdit("01:00.0")
         self.ent_short_end.setStyleSheet("color: #F472B6; font-family: Consolas; font-weight: 700;")
         self.ent_short_end.textChanged.connect(lambda: self._refresh_dual_short_ui())
@@ -1213,11 +1220,10 @@ class DreamerStudioWindow(QMainWindow):
         btn_set_e.setProperty("variant", "danger")
         btn_set_e.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_set_e.clicked.connect(lambda: self._set_short_boundary("end"))
+        ed_row.addWidget(l_ed)
         ed_row.addWidget(self.ent_short_end, 1)
         ed_row.addWidget(btn_set_e)
-        rg.addWidget(l_ed, 0, 1)
-        rg.addLayout(ed_row, 1, 1)
-        r_lay.addLayout(rg)
+        r_lay.addLayout(ed_row)
 
         dur_row = QHBoxLayout()
         dur_row.setSpacing(4)
@@ -1228,9 +1234,6 @@ class DreamerStudioWindow(QMainWindow):
         btn_auto_chorus.clicked.connect(lambda: self.auto_select_short_chorus_range(quiet=False))
         dur_row.addWidget(btn_auto_chorus)
 
-        ld_t = QLabel("快速加長")
-        ld_t.setObjectName("FieldLabel")
-        dur_row.addWidget(ld_t)
         for sec in (15, 30, 45, 60):
             b = QPushButton(f"+{sec}s")
             b.setProperty("variant", "chip")
@@ -1238,10 +1241,11 @@ class DreamerStudioWindow(QMainWindow):
             b.clicked.connect(lambda _=False, s=sec: self._set_short_duration_from_start(s))
             dur_row.addWidget(b)
         dur_row.addStretch()
+        r_lay.addLayout(dur_row)
+
         self.lbl_short_summary = QLabel("切片長度：30.0 秒")
         self.lbl_short_summary.setStyleSheet("color: #34D399; font-weight: 700; font-size: 11px;")
-        dur_row.addWidget(self.lbl_short_summary)
-        r_lay.addLayout(dur_row)
+        r_lay.addWidget(self.lbl_short_summary)
         lay.addWidget(c_rng)
 
         c_st, st_lay = make_card("🎨 9:16 直式專屬排版與安全區", "已內建 Reels / Shorts / TikTok 避開按鈕區排版")
@@ -1263,10 +1267,12 @@ class DreamerStudioWindow(QMainWindow):
         st_lay.addLayout(t1)
 
         t2 = QHBoxLayout()
-        t2.setSpacing(14)
-        self.sw_short_fade = ToggleSwitch("🌅 頭尾 0.8s 音畫淡入淡出", accent="#10B981")
+        t2.setSpacing(8)
+        self.sw_short_fade = ToggleSwitch("🌅 頭尾 0.8s 淡入淡出", accent="#10B981")
+        self.sw_short_fade.setToolTip("在 9:16 短片開頭與結尾套用 0.8 秒音畫淡入淡出")
         self.sw_short_fade.setChecked(True)
-        self.sw_short_loop = ToggleSwitch("🔁 預覽區間循環試聽", accent="#22D3EE")
+        self.sw_short_loop = ToggleSwitch("🔁 區間循環試聽", accent="#22D3EE")
+        self.sw_short_loop.setToolTip("於 9:16 預覽模式下自動循環播放切片區間")
         self.sw_short_loop.setChecked(True)
         t2.addWidget(self.sw_short_fade)
         t2.addWidget(self.sw_short_loop)
@@ -1325,9 +1331,10 @@ class DreamerStudioWindow(QMainWindow):
 
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
-        self.btn_toggle_short_prev = QPushButton("👁️ 切換 9:16 預覽 (可獨立拖曳)")
+        self.btn_toggle_short_prev = QPushButton("👁️ 切換 9:16 預覽")
         self.btn_toggle_short_prev.setProperty("variant", "indigo")
         self.btn_toggle_short_prev.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_toggle_short_prev.setToolTip("切換至 9:16 直式預覽畫布，可直接拖曳各元件位置")
         self.btn_toggle_short_prev.clicked.connect(lambda: self.set_preview_mode("main" if self.preview_mode == "short" else "short"))
         act_row.addWidget(self.btn_toggle_short_prev, 1)
 
@@ -1336,13 +1343,14 @@ class DreamerStudioWindow(QMainWindow):
         btn_rst_s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_rst_s.clicked.connect(self.reset_short_positions)
         act_row.addWidget(btn_rst_s)
+        st_lay.addLayout(act_row)
 
         self.btn_export_short_only = QPushButton("📱 單獨輸出 9:16 短片")
         self.btn_export_short_only.setProperty("variant", "teal")
+        self.btn_export_short_only.setFixedHeight(32)
         self.btn_export_short_only.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_export_short_only.clicked.connect(self.start_short_only_thread)
-        act_row.addWidget(self.btn_export_short_only, 1)
-        st_lay.addLayout(act_row)
+        st_lay.addWidget(self.btn_export_short_only)
         lay.addWidget(c_st)
 
         lay.addStretch()
@@ -2682,12 +2690,23 @@ class DreamerStudioWindow(QMainWindow):
         cfg = BUILT_IN_PRESETS.get(preset_name)
         if not cfg:
             return
+        aspect_changed = False
         self._suppress_ui_events = True
         try:
+            if "aspect_ratio" in cfg and self.cb_aspect.findText(cfg["aspect_ratio"]) >= 0:
+                if self.cb_aspect.currentText() != cfg["aspect_ratio"]:
+                    self.cb_aspect.setCurrentText(cfg["aspect_ratio"])
+                    aspect_changed = True
             self.cb_color.setCurrentText(cfg["wave_color"])
             self.cb_wave_style.setCurrentText(cfg["wave_style"])
             self.cb_sub_effect.setCurrentText(cfg["subtitle_effect"])
             self.cb_sub_backdrop.setCurrentText(cfg["sub_backdrop"])
+            if "font_size" in cfg:
+                f_int = parse_font_size_int(cfg["font_size"], 50)
+                labels = [self.cb_font_size.itemText(i) for i in range(self.cb_font_size.count())]
+                matched_f = match_font_size_label(f_int, labels)
+                if self.cb_font_size.findText(matched_f) >= 0:
+                    self.cb_font_size.setCurrentText(matched_f)
             if "cd_size_label" in cfg and self.cb_cd_size.findText(cfg["cd_size_label"]) >= 0:
                 self.cb_cd_size.setCurrentText(cfg["cd_size_label"])
             if "bg_motion" in cfg and self.cb_bg_motion.findText(cfg["bg_motion"]) >= 0:
@@ -2703,8 +2722,19 @@ class DreamerStudioWindow(QMainWindow):
             self.sw_letterbox.setChecked(bool(cfg.get("enable_letterbox", False)))
             self.sw_intro_card.setChecked(bool(cfg.get("enable_intro_card", True)))
             self.sw_kinetic_chorus.setChecked(bool(cfg.get("enable_kinetic_chorus", True)))
+            # 套用預設集時重置主片元件偏移，確保新比例與新排版整齊不跑位
+            self.cd_offset_x_val = self.cd_offset_y_val = 0
+            self.sub_offset_x_val = self.sub_offset_y_val = 0
+            self.pb_offset_x_val = self.pb_offset_y_val = 0
+            self.wave_offset_y_val = 0
         finally:
             self._suppress_ui_events = False
+        self._sync_offset_combos()
+        if aspect_changed:
+            v_path = self.ent_visual.text().strip()
+            if v_path and os.path.exists(v_path):
+                self.load_visual_cache(v_path)
+            self._update_res_pill()
         self._refresh_color_swatch()
         self._on_atmo_changed()
         self.cached_cd_key = None

@@ -243,7 +243,7 @@ BUILT_IN_PRESETS: Dict[str, Dict] = {
         "bg_motion": "節拍低音律動 (重拍微震)",
         "enable_scrim": True,
         "enable_vignette": True,
-        "enable_letterbox": True,
+        "enable_letterbox": False,
         "enable_intro_card": True,
         "enable_kinetic_chorus": True,
         "cd_offset_x": "0 (預設)",
@@ -908,7 +908,9 @@ def draw_waveform_on_overlay(
 
     if wave_key == "circular_cd":
         base_r = (cd_diameter // 2 + max(5, int(round(14 * scale_k)))) if enable_cd else max(40, int(round(92 * scale_k)))
-        max_h = max(30, int(round(108 * scale_k)))
+        # 依 CD 圓心到最近畫布邊緣的距離自動夾緊最大光柱長度，絕不衝出畫面被裁切！
+        edge_clear = min(cd_center_x, W - cd_center_x, cd_center_y, H - cd_center_y) - base_r - max(10, int(round(20 * scale_k)))
+        max_h = max(18, min(max(30, int(round(96 * scale_k))), int(edge_clear)))
         lw = max(2, int(round(4.0 * scale_k)))
         glw = max(2, int(round(lw * sx * 2.5)))
 
@@ -1635,8 +1637,8 @@ def _draw_apple_music_scroll_subtitles(
     ease = 1.0 - (1.0 - scroll_prog) ** 3
     scroll_offset_y = int(round((1.0 - ease) * line_step * 0.72))
 
-    # 垂直中心點：9:16 偏向畫面中下 52%，16:9 配合既有 anchor_y 但略上提避免底部被裁切
-    center_y = int(H * 0.52) + (anchor_y - int(H * 0.61)) if H > W else max(int(H * 0.34), min(int(H * 0.76), anchor_y - int(line_step * 0.25)))
+    # 垂直中心點：9:16 偏向畫面中下 52%，16:9 配合既有 anchor_y 並適度上提以完整避開 2.35:1 寬銀幕底部黑邊
+    center_y = int(H * 0.52) + (anchor_y - int(H * 0.61)) if H > W else max(int(H * 0.34), min(int(H * 0.67), anchor_y - int(line_step * 0.65)))
 
     # 16:9 顯示 3 句（-1, 0, +1）避免撞到上方畫面與聲浪；9:16 直式顯示 5 句（-2..+2）發揮縱向沉浸感
     rel_range = (-2, -1, 0, 1, 2) if H > W else (-1, 0, 1)
@@ -2451,9 +2453,9 @@ def get_default_layout_positions(
         wave_cy = int(H * 0.56) + wave_off_y
         wave_bot_y = int(H * 0.86) + wave_off_y
     else:
-        # 16:9 寬螢幕橫式（精準錯開左下進度條、中下字幕與右下黑膠，長句也零重疊）
-        cd_x = W - cd_diameter - 64 + cd_off_x
-        cd_y = H - cd_diameter - 72 + cd_off_y
+        # 16:9 寬螢幕橫式（精準錯開左下進度條、中下字幕與右下黑膠，大唱片 260px 配環形聲浪也不裁切）
+        cd_x = W - cd_diameter - 86 + cd_off_x
+        cd_y = H - cd_diameter - 94 + cd_off_y
         pb_w = 340
         pb_x1 = 72 + pb_off_x
         pb_y = H - 62 + pb_off_y
