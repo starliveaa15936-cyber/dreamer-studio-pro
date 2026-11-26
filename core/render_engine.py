@@ -126,8 +126,8 @@ def choose_parallel_worker_count(duration: float, enable_parallel: bool = True) 
     if cpu_cnt < 4:
         return 1
     avail_gb = get_available_ram_gb()
-    ram_cap = max(1, int(avail_gb // 1.1))
-    workers = min(4, max(1, cpu_cnt // 2), ram_cap)
+    ram_cap = max(1, int(avail_gb // 0.85))
+    workers = min(6, max(1, cpu_cnt // 2), ram_cap)
     return workers if workers >= 2 else 1
 
 
@@ -245,16 +245,16 @@ def _build_frame_renderer(
         if path.lower().endswith(VIDEO_EXTS):
             # 影片分鏡不預先開啟 VideoFileClip，等到本分段真正播到該鏡位時才按需開啟！
             return {"type": "video", "asset": None, "dur": 1.0, "path": path}
-        img_raw = Image.open(path).convert("RGBA")
+        img_raw = Image.open(path).convert("RGB")
         if is_static:
             bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
             treated = apply_background_treatment(
                 bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay
-            )
+            ).convert("RGB")
             return {"type": "static", "asset": treated, "dur": 1.0, "path": path}
         over = prepare_animated_bg_base(
             img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14
-        )
+        ).convert("RGB")
         return {"type": "overscan", "asset": over, "dur": 1.0, "path": path}
 
     def _ensure_video_open(ent: dict):
@@ -339,6 +339,8 @@ def _build_frame_renderer(
             w_heights = compute_log_spectrum(w_chunk, sr_vis, num_bars, scale=1.0)
             peak_tracker.update(w_heights, gravity=0.95)
 
+    flash_solid_rgb = Image.new("RGB", (W, H), c_primary)
+
     def _render_bg_index(idx: int, t: float, seg_start: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
         ent = media_entries[idx % len(media_entries)]
         if ent["type"] == "video":
@@ -346,7 +348,9 @@ def _build_frame_renderer(
             # 分鏡影片從該鏡位切入點 (0.0s) 從頭起播，而非取整首歌時間的餘數！
             t_bg = max(0.0, t - seg_start) % ent["dur"]
             frame = vc.get_frame(t_bg)
-            raw_bg = Image.fromarray(frame).convert("RGBA")
+            raw_bg = Image.fromarray(frame)
+            if raw_bg.mode != "RGB":
+                raw_bg = raw_bg.convert("RGB")
             bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
             return apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
         if ent["type"] == "overscan":
@@ -361,6 +365,7 @@ def _build_frame_renderer(
                 accent_rgb=c_primary,
                 beat_pulse=beat_pulse,
                 is_chorus=is_chorus,
+                return_rgb=True,
             )
         return ent["asset"].copy()
 
@@ -392,12 +397,11 @@ def _build_frame_renderer(
         else:
             img = _render_bg_index(0, t_audio, 0.0, bass_e, beat_pulse, is_chorus)
 
-        # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（不刺眼、有律動感）
+        # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（純 RGB 快速混合，零多餘分配）
         if is_chorus and beat_pulse > 0.65 and not is_static:
-            flash_a = int(round((beat_pulse - 0.65) * 42.0))
-            if flash_a > 2:
-                flash = Image.new("RGBA", (W, H), (c_primary[0], c_primary[1], c_primary[2], flash_a))
-                img = Image.alpha_composite(img, flash)
+            flash_alpha = (beat_pulse - 0.65) * (42.0 / 255.0)
+            if flash_alpha > 0.008:
+                img = Image.blend(img, flash_solid_rgb, min(0.35, flash_alpha))
 
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         if enable_letterbox:
@@ -436,7 +440,9 @@ def _build_frame_renderer(
             beat_pulse=(beat_pulse if enable_kinetic_chorus else 0.0),
         )
 
-        frame_rgb = np.array(Image.alpha_composite(img, overlay).convert("RGB"))
+        # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
+        img.paste(overlay, (0, 0), overlay)
+        frame_rgb = np.array(img)
         if fd > 0.05:
             if t < fd:
                 frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, t / fd))).astype(np.uint8)
