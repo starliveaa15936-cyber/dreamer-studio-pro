@@ -178,6 +178,94 @@ BUILT_IN_PRESETS: Dict[str, Dict] = {
         "bg_blur": 2,
         "enable_scrim": True,
         "enable_vignette": True,
+        "enable_letterbox": False,
+        "enable_intro_card": True,
+        "enable_kinetic_chorus": True,
+        "bg_motion": "呼吸微縮放 (推薦)",
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "🎥 2.35:1 寬銀幕電影": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "絲綢霓虹雙波",
+        "wave_color": "冰川銀藍",
+        "font_size": "50 (標準)",
+        "subtitle_effect": "Apple Music 多行滾動",
+        "sub_backdrop": "無底框 (純淨柔光)",
+        "enable_glow": True,
+        "enable_cd": False,
+        "cd_size_label": "標準 (200px)",
+        "enable_wave": False,
+        "enable_pb": False,
+        "bg_dim": 20,
+        "bg_blur": 0,
+        "bg_motion": "電影慢搖鏡頭 (循環運鏡)",
+        "enable_scrim": True,
+        "enable_vignette": True,
+        "enable_letterbox": True,
+        "enable_intro_card": True,
+        "enable_kinetic_chorus": True,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "⚔️ 史詩戰歌熱血": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "圍繞 CD 環形聲浪",
+        "wave_color": "烈陽璀璨金",
+        "font_size": "56 (大)",
+        "subtitle_effect": "卡拉OK 逐字掃光",
+        "sub_backdrop": "電影漸層底條",
+        "enable_glow": True,
+        "enable_cd": True,
+        "cd_size_label": "大唱片 (260px)",
+        "enable_wave": True,
+        "enable_pb": True,
+        "bg_dim": 24,
+        "bg_blur": 0,
+        "bg_motion": "節拍低音律動 (重拍微震)",
+        "enable_scrim": True,
+        "enable_vignette": True,
+        "enable_letterbox": True,
+        "enable_intro_card": True,
+        "enable_kinetic_chorus": True,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "🌸 純淨抒情滾動": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "絲綢霓虹雙波",
+        "wave_color": "櫻花柔粉",
+        "font_size": "50 (標準)",
+        "subtitle_effect": "Apple Music 多行滾動",
+        "sub_backdrop": "微霧膠囊底框",
+        "enable_glow": True,
+        "enable_cd": False,
+        "cd_size_label": "精巧 (160px)",
+        "enable_wave": True,
+        "enable_pb": True,
+        "bg_dim": 18,
+        "bg_blur": 2,
+        "bg_motion": "微光星塵漂浮 (呼吸＋光點)",
+        "enable_scrim": True,
+        "enable_vignette": True,
+        "enable_letterbox": False,
+        "enable_intro_card": True,
+        "enable_kinetic_chorus": True,
         "cd_offset_x": "0 (預設)",
         "cd_offset_y": "0 (預設)",
         "wave_offset_y": "0 (預設)",
@@ -1304,6 +1392,127 @@ def _measure_text_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.Im
         return float(max(0, b[2] - b[0]))
 
 
+def draw_cinema_letterbox_on_overlay(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    accent_rgb: Tuple[int, int, int] = (255, 255, 255),
+) -> None:
+    """繪製 2.35:1 電影寬銀幕上下黑邊（僅套用於橫式／方形畫布，直式 9:16 自動略過）。"""
+    if H > W:
+        return
+    bar_h = max(14, int(round(H * 0.115)))
+    draw = ImageDraw.Draw(overlay)
+    draw.rectangle([0, 0, W, bar_h], fill=(4, 5, 9, 252))
+    draw.rectangle([0, H - bar_h, W, H], fill=(4, 5, 9, 252))
+    rim = (accent_rgb[0], accent_rgb[1], accent_rgb[2], 65)
+    draw.line([(0, bar_h), (W, bar_h)], fill=rim, width=1)
+    draw.line([(0, H - bar_h), (W, H - bar_h)], fill=rim, width=1)
+
+
+def draw_intro_title_card_on_overlay(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    t: float,
+    song_title: str,
+    font_title: ImageFont.ImageFont,
+    font_sub: ImageFont.ImageFont,
+    accent_rgb: Tuple[int, int, int] = (34, 211, 238),
+    glow_rgb: Tuple[int, int, int] = (129, 140, 248),
+    duration_sec: float = 4.2,
+    eyebrow: str = "OFFICIAL LYRIC VIDEO",
+) -> None:
+    """開場前 4 秒電影感歌名標題卡（柔和淡入＋主題發光分隔線＋平滑淡出，提升原創作品完整度）。"""
+    if t < 0.0 or t > duration_sec or not (song_title or "").strip():
+        return
+    if t < 0.85:
+        alpha = max(0.0, min(1.0, (t - 0.15) / 0.70))
+    elif t > duration_sec - 0.90:
+        alpha = max(0.0, min(1.0, (duration_sec - t) / 0.90))
+    else:
+        alpha = 1.0
+    if alpha <= 0.02:
+        return
+
+    card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(card)
+    title_txt = song_title.strip()
+
+    # 上方 1/3 區間（避免與底部歌詞或中央聲浪重疊）
+    cy = int(H * (0.28 if H > W else 0.30))
+    max_w = int(W * 0.82)
+    lines = wrap_text_lines(draw, title_txt, font_title, max_w)[:2]
+    if not lines:
+        return
+
+    # 眉標
+    eb = draw.textbbox((0, 0), eyebrow, font=font_sub)
+    ew = eb[2] - eb[0]
+    eh = eb[3] - eb[1]
+    ey = cy - eh - 22
+    draw.text(
+        ((W - ew) // 2, ey),
+        eyebrow,
+        font=font_sub,
+        fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], int(225 * alpha)),
+    )
+
+    # 主歌名
+    f_sz = int(getattr(font_title, "size", 46))
+    line_step = int(f_sz * 1.24)
+    cur_y = cy
+    for ln in lines:
+        lb = draw.textbbox((0, 0), ln, font=font_title)
+        lw = lb[2] - lb[0]
+        tx = (W - lw) // 2
+        draw.text((tx, cur_y + 3), ln, font=font_title, fill=(0, 0, 0, int(160 * alpha)))
+        draw.text(
+            (tx, cur_y),
+            ln,
+            font=font_title,
+            fill=(255, 255, 255, int(252 * alpha)),
+            stroke_width=2,
+            stroke_fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(150 * alpha)),
+        )
+        cur_y += line_step
+
+    # 底部發光細分隔線（隨進場平滑展開）
+    grow = min(1.0, max(0.0, (t - 0.20) / 0.75))
+    half_line = int(min(W * 0.24, max(90, W * 0.14)) * (1.0 - (1.0 - grow) ** 3))
+    ly = cur_y + 10
+    if half_line > 4:
+        draw.line(
+            [(W // 2 - half_line, ly), (W // 2 + half_line, ly)],
+            fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], int(215 * alpha)),
+            width=max(2, int(round(2.5 * min(W, H) / 1080.0))),
+        )
+
+    overlay.alpha_composite(card)
+
+
+def _strip_climax_marker(text: str) -> Tuple[str, bool]:
+    """支援在歌詞句首手動加 [!] 或 ★ 強制觸發高潮動態字效（渲染時自動隱藏標記本身）。"""
+    s = str(text or "")
+    stripped = s.lstrip()
+    for prefix in ("[!]", "【!】", "★", "🔥"):
+        if stripped.startswith(prefix):
+            return stripped[len(prefix):].lstrip(), True
+    return s, False
+
+
+def _apply_kinetic_transform(
+    patch: Image.Image,
+    scale: float,
+) -> Image.Image:
+    """為副歌高潮句套用流暢放大縮放（Kinetic Pop-in & Beat Punch）。"""
+    if abs(scale - 1.0) < 0.008:
+        return patch
+    nw = max(4, int(round(patch.width * scale)))
+    nh = max(4, int(round(patch.height * scale)))
+    return patch.resize((nw, nh), Image.Resampling.BILINEAR)
+
+
 def _draw_apple_music_scroll_subtitles(
     overlay: Image.Image,
     W: int,
@@ -1322,6 +1531,8 @@ def _draw_apple_music_scroll_subtitles(
     cache: Optional[SubtitleLayerCache],
     is_live_preview: bool,
     bd_key: str,
+    is_chorus: bool = False,
+    beat_pulse: float = 0.0,
 ) -> Optional[Tuple[int, int, int, int]]:
     """
     Apple Music 風格多行平滑滾動歌詞：
@@ -1398,19 +1609,20 @@ def _draw_apple_music_scroll_subtitles(
         idx = cur_idx + rel
         if idx < 0 or idx >= len(use_subs):
             continue
-        raw_t = use_subs[idx][2]
-        m_txt, _ = split_bilingual(raw_t)
+        raw_clean, has_climax_tag = _strip_climax_marker(use_subs[idx][2])
+        m_txt, _ = split_bilingual(raw_clean)
         if not m_txt:
             continue
 
         is_cur = (rel == 0)
+        is_climax_cur = is_cur and (is_chorus or has_climax_tag)
         dist = abs(rel)
         if is_cur:
             use_font = font_main
             alpha = 0.88 + 0.12 * ease
             blur_r = 0.0
             rgb_txt = (255, 255, 255)
-            glow_on = enable_glow
+            glow_on = True if is_climax_cur else enable_glow
         elif dist == 1:
             use_font = font_preview
             alpha = 0.46 if rel > 0 else 0.36
@@ -1445,8 +1657,20 @@ def _draw_apple_music_scroll_subtitles(
         patch_raw, pad_x, pad_y = cached
         patch = _apply_alpha_scale(patch_raw, alpha)
 
-        target_cy = center_y + rel * line_step + scroll_offset_y + (extra_below_shift if rel > 0 else 0)
-        paste_x = int(anchor_cx - patch.width // 2)
+        shake_x = shake_y = 0
+        if is_climax_cur:
+            pop = 1.0 + 0.06 * math.sin(min(1.0, dt / 0.24) * math.pi) if dt < 0.24 else 1.0
+            k_scale = min(1.22, (1.10 + 0.045 * float(beat_pulse)) * pop)
+            patch = _apply_kinetic_transform(patch, k_scale)
+            pad_x = int(round(pad_x * k_scale))
+            pad_y = int(round(pad_y * k_scale))
+            if beat_pulse > 0.58:
+                amp = (float(beat_pulse) - 0.58) * 7.5
+                shake_x = int(round(amp * math.sin(t * 41.0)))
+                shake_y = int(round(amp * 0.65 * math.cos(t * 37.0)))
+
+        target_cy = center_y + rel * line_step + scroll_offset_y + (extra_below_shift if rel > 0 else 0) + shake_y
+        paste_x = int(anchor_cx - patch.width // 2) + shake_x
         paste_y = int(target_cy - patch.height // 2)
         if paste_y + patch.height < 8 or paste_y > H - 8:
             continue
@@ -1516,6 +1740,8 @@ def draw_subtitle_on_overlay(
     is_live_preview: bool = False,
     sub_backdrop: str = "無底框 (純淨柔光)",
     glow_rgb_override: Optional[Tuple[int, int, int]] = None,
+    is_chorus: bool = False,
+    beat_pulse: float = 0.0,
 ) -> Optional[Tuple[int, int, int, int]]:
     """
     高質感 MV 字幕引擎（支援多行卡拉OK逐字掃光、雙語排版、底框風格與安全裁切）。
@@ -1563,6 +1789,8 @@ def draw_subtitle_on_overlay(
             cache=cache,
             is_live_preview=is_live_preview,
             bd_key=bd_key,
+            is_chorus=is_chorus,
+            beat_pulse=beat_pulse,
         )
 
     if active_idx == -1:
@@ -1582,7 +1810,12 @@ def draw_subtitle_on_overlay(
     if fade_alpha <= 0.01:
         return None
 
-    main_text, sub_text = split_bilingual(raw_text)
+    clean_raw_text, has_climax_tag = _strip_climax_marker(raw_text)
+    is_climax = bool(is_chorus or has_climax_tag)
+    if is_climax:
+        enable_glow = True
+
+    main_text, sub_text = split_bilingual(clean_raw_text)
     # 9:16 直式留出左右安全邊距（避開 Reels/Shorts/TikTok 右側按讚列）；16:9 避開中央聲浪、左下進度條與右下黑膠
     if H > W:
         max_text_w = int(W * 0.78)
@@ -1692,8 +1925,22 @@ def draw_subtitle_on_overlay(
             sp_raw, spx, spy, _ = scached
             spatch = _apply_alpha_scale(sp_raw, fade_alpha * 0.92)
 
-    paste_x = int(anchor_cx - main_patch.width // 2)
-    paste_y = int(anchor_y - main_patch.height // 2)
+    # 副歌高潮句 Kinetic Typography：進場彈性放大 + 重拍能量微震
+    k_shake_x = k_shake_y = 0
+    if is_climax:
+        dt_in = max(0.0, t - sub_start)
+        pop = 1.0 + 0.07 * math.sin(min(1.0, dt_in / 0.24) * math.pi) if dt_in < 0.24 else 1.0
+        k_scale = min(1.24, (1.13 + 0.045 * float(beat_pulse)) * pop)
+        main_patch = _apply_kinetic_transform(main_patch, k_scale)
+        pad_x = int(round(pad_x * k_scale))
+        pad_y = int(round(pad_y * k_scale))
+        if beat_pulse > 0.55:
+            amp = (float(beat_pulse) - 0.55) * 8.0
+            k_shake_x = int(round(amp * math.sin(t * 41.0)))
+            k_shake_y = int(round(amp * 0.65 * math.cos(t * 37.0)))
+
+    paste_x = int(anchor_cx - main_patch.width // 2) + k_shake_x
+    paste_y = int(anchor_y - main_patch.height // 2) + k_shake_y
     cur_bottom = paste_y + main_patch.height - pad_y
 
     content_x1 = paste_x + pad_x

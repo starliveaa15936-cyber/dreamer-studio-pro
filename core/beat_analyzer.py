@@ -226,18 +226,52 @@ def plan_storyboard_schedule(
     num_images: int,
     duration: float,
     rhythm_data: Optional[Dict] = None,
+    manual_starts: Optional[List[Optional[float]]] = None,
 ) -> List[Tuple[float, float, int]]:
     """
-    為多張背景圖（2~N 張）規劃換圖時間表 [(start_t, end_t, image_index), ...]。
-    優先把換圖點對齊副歌／段落邊界，若切點數量不足則自動補上吸附到重拍的均分點，
-    確保每張圖片在整首歌都有自然流暢的出場與循環輪播。
+    為多段分鏡素材（2~N 張圖片或短片）規劃時間表 [(start_t, end_t, item_index), ...]。
+    - 若使用者在 manual_starts 中有指定時間點（例如 [0.0, 45.0, 90.0]），完全尊重手動分鏡切點；
+    - 否則自動優先把換景點對齊副歌／段落邊界，並吸附到最近重拍。
     """
     n = int(num_images)
     dur = max(1.0, float(duration))
     if n <= 1:
         return [(0.0, dur, 0)]
 
-    # 期望段落數：至少等於圖片數；長歌每 18~28 秒換一張輪播更有節奏感
+    # 若使用者指定了任何手動切點，依指定順序建立精準分鏡表（未填的時間自動線性內插）
+    if manual_starts and any(s is not None for s in manual_starts[:n]):
+        starts: List[Optional[float]] = list(manual_starts[:n])
+        while len(starts) < n:
+            starts.append(None)
+        if starts[0] is None:
+            starts[0] = 0.0
+        # 對未填寫的中間／尾段時間做安全均分內插
+        resolved: List[float] = [0.0] * n
+        known = [(i, max(0.0, min(dur - 0.5, float(s)))) for i, s in enumerate(starts) if s is not None]
+        if known[0][0] != 0:
+            known.insert(0, (0, 0.0))
+        known.append((n, dur))
+        for k_i in range(len(known) - 1):
+            i0, t0 = known[k_i]
+            i1, t1 = known[k_i + 1]
+            span = max(1, i1 - i0)
+            for j in range(i0, i1):
+                if j < n:
+                    frac = (j - i0) / float(span)
+                    resolved[j] = round(t0 + (t1 - t0) * frac, 2)
+        # 確保單調遞增且每段至少 0.5 秒
+        pairs = sorted([(resolved[i], i) for i in range(n)], key=lambda x: (x[0], x[1]))
+        schedule_m: List[Tuple[float, float, int]] = []
+        for idx_p, (s_t, item_idx) in enumerate(pairs):
+            e_t = pairs[idx_p + 1][0] if idx_p + 1 < len(pairs) else dur
+            if idx_p == 0:
+                s_t = 0.0
+            if e_t > s_t + 0.25:
+                schedule_m.append((round(s_t, 2), round(e_t, 2), item_idx))
+        if schedule_m:
+            return schedule_m
+
+    # 期望段落數：至少等於素材數；長歌每 18~28 秒換一鏡輪播更有節奏感
     target_segs = max(n, min(12, max(n, int(round(dur / 24.0)))))
     target_cuts = max(1, target_segs - 1)
 

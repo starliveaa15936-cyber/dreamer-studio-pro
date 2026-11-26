@@ -88,6 +88,8 @@ from mv_renderer import (
     cover_resize,
     create_default_studio_backdrop,
     draw_cd_on_overlay,
+    draw_cinema_letterbox_on_overlay,
+    draw_intro_title_card_on_overlay,
     draw_progress_bar_on_overlay,
     draw_subtitle_on_overlay,
     draw_waveform_on_overlay,
@@ -107,6 +109,7 @@ from ui_widgets import (
     LrclibSearchDialog,
     LyricsCodeEditor,
     SessionChoiceDialog,
+    StoryboardEditorDialog,
     StudioTimelineWidget,
     ToggleSwitch,
     make_card,
@@ -228,6 +231,7 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_bg_treated_prev: Optional[Image.Image] = None
         self.rhythm_data: Optional[dict] = None
         self.storyboard_paths: List[str] = []
+        self.storyboard_items: List[dict] = []  # [{"path": str, "start_sec": Optional[float]}]
         self.cached_storyboard_raws: List[Image.Image] = []
         self.cached_storyboard_treated: List[Image.Image] = []
         self.cached_storyboard_key = None
@@ -621,23 +625,30 @@ class DreamerStudioWindow(QMainWindow):
         m_lay.addLayout(g)
         m_lay.addLayout(sub_row)
 
-        # 多圖故事板輪播 + 節拍副歌偵測摘要列
+        # 多圖／短片分鏡故事板 + 節拍副歌偵測摘要列
         sb_row = QHBoxLayout()
-        sb_row.setSpacing(6)
-        lbl_sb_t = QLabel("🎞️ 故事板多圖")
+        sb_row.setSpacing(5)
+        lbl_sb_t = QLabel("🎞️ 分鏡故事板")
         lbl_sb_t.setObjectName("FieldLabel")
         sb_row.addWidget(lbl_sb_t)
 
-        self.lbl_storyboard_info = QLabel("單圖模式（可加 2~6 張圖踩副歌／重拍平滑切換）")
+        self.lbl_storyboard_info = QLabel("單鏡模式（可加圖／短片踩副歌平滑切換）")
         self.lbl_storyboard_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
         sb_row.addWidget(self.lbl_storyboard_info, 1)
 
-        btn_sb_add = QPushButton("＋ 加圖")
+        btn_sb_add = QPushButton("＋ 加圖影")
         btn_sb_add.setProperty("variant", "chip")
         btn_sb_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_sb_add.setToolTip("加入 1~5 張額外背景圖片，自動依歌曲副歌／重拍平滑淡入淡出輪播")
+        btn_sb_add.setToolTip("加入 1~7 個額外圖片或短片，自動依副歌／重拍平滑淡入淡出切換")
         btn_sb_add.clicked.connect(self.add_storyboard_images)
         sb_row.addWidget(btn_sb_add)
+
+        btn_sb_edit = QPushButton("編輯分鏡")
+        btn_sb_edit.setProperty("variant", "chip")
+        btn_sb_edit.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_sb_edit.setToolTip("開啟分鏡時間軸編輯器：支援圖片與短片混剪、排序、手動指定每鏡切入時間")
+        btn_sb_edit.clicked.connect(self.open_storyboard_editor)
+        sb_row.addWidget(btn_sb_edit)
 
         btn_sb_clr = QPushButton("清空")
         btn_sb_clr.setProperty("variant", "chip")
@@ -794,17 +805,17 @@ class DreamerStudioWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 4, 0)
         lay.setSpacing(9)
 
-        # 1. 一鍵風格預設集
-        c_tpl, tpl_lay = make_card("✨ 一鍵視覺風格模板", "點擊套用協調配色、聲浪與氛圍")
-        tpl_row = QHBoxLayout()
-        tpl_row.setSpacing(6)
-        for pname in BUILT_IN_PRESETS.keys():
+        # 1. 一鍵風格預設集（多主題快速切換，徹底消除不同歌曲間的模板雷同感）
+        c_tpl, tpl_lay = make_card("✨ 一鍵視覺風格主題（去模板感）", "一鍵切換寬銀幕電影／戰歌／抒情滾動／黑膠等差異化版型")
+        tpl_grid = QGridLayout()
+        tpl_grid.setSpacing(6)
+        for idx_p, pname in enumerate(BUILT_IN_PRESETS.keys()):
             b = QPushButton(pname)
             b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            b.setStyleSheet("padding: 7px 6px;")
+            b.setStyleSheet("padding: 6px 5px; font-size: 11px;")
             b.clicked.connect(lambda _=False, n=pname: self.apply_builtin_preset(n))
-            tpl_row.addWidget(b, 1)
-        tpl_lay.addLayout(tpl_row)
+            tpl_grid.addWidget(b, idx_p // 4, idx_p % 4)
+        tpl_lay.addLayout(tpl_grid)
         lay.addWidget(c_tpl)
 
         # 2. 畫布、主題色彩與聲浪
@@ -889,6 +900,12 @@ class DreamerStudioWindow(QMainWindow):
         self.sw_glow.setChecked(True)
         self.sw_glow.toggled.connect(lambda: self.update_live_preview())
         g2.addWidget(self.sw_glow, 3, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self.sw_kinetic_chorus = ToggleSwitch("🔥 副歌高潮動態強化（字級放大＋重拍微震）", accent="#F59E0B")
+        self.sw_kinetic_chorus.setChecked(True)
+        self.sw_kinetic_chorus.setToolTip("進入偵測到的副歌高能量段（或在歌詞句首手動加 [!]）時，自動觸發字體放大彈出、強化霓虹光暈與重拍微震")
+        self.sw_kinetic_chorus.toggled.connect(lambda: self.update_live_preview())
+        g2.addWidget(self.sw_kinetic_chorus, 4, 0, 1, 2)
         sub_lay.addLayout(g2)
 
         lf = QLabel("自訂字體檔 (.ttf / .otf / .ttc，留空預設微軟正黑體)")
@@ -965,6 +982,21 @@ class DreamerStudioWindow(QMainWindow):
         tog_a.addWidget(self.sw_vignette)
         tog_a.addStretch()
         a_lay.addLayout(tog_a)
+
+        tog_b = QHBoxLayout()
+        tog_b.setSpacing(16)
+        self.sw_letterbox = ToggleSwitch("🎬 2.35:1 寬銀幕黑邊", accent="#38BDF8")
+        self.sw_letterbox.setChecked(False)
+        self.sw_letterbox.setToolTip("在 16:9 橫式畫面加入 2.35:1 電影上下黑邊，搭配隱藏 CD 立即呈現電影級 MV 質感")
+        self.sw_letterbox.toggled.connect(lambda: self.update_live_preview())
+        self.sw_intro_card = ToggleSwitch("✨ 開場 4 秒歌名標題卡", accent="#10B981")
+        self.sw_intro_card.setChecked(True)
+        self.sw_intro_card.setToolTip("影片前 4 秒自動優雅淡入歌名與分隔線標題卡，提升原創作品完整度")
+        self.sw_intro_card.toggled.connect(lambda: self.update_live_preview())
+        tog_b.addWidget(self.sw_letterbox)
+        tog_b.addWidget(self.sw_intro_card)
+        tog_b.addStretch()
+        a_lay.addLayout(tog_b)
         lay.addWidget(c_atmo)
 
         lay.addStretch()
@@ -1578,32 +1610,57 @@ class DreamerStudioWindow(QMainWindow):
     def add_storyboard_images(self):
         paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "加入多圖故事板背景（可多選 1~5 張圖）",
+            "加入多鏡位分鏡素材（可多選圖片或 .mp4 短片）",
             "",
-            "圖片檔案 (*.jpg *.jpeg *.png *.webp)",
+            "圖片與影片 (*.jpg *.jpeg *.png *.webp *.mp4 *.mov *.avi *.mkv *.webm)",
         )
         if not paths:
             return
-        added = 0
-        existing_abs = {os.path.abspath(p) for p in self.storyboard_paths}
+        # 若 storyboard_items 尚未初始化且已有主背景，自動把主背景放為鏡位 1
         main_v = self.ent_visual.text().strip()
-        if main_v and os.path.exists(main_v):
-            existing_abs.add(os.path.abspath(main_v))
+        if not self.storyboard_items and main_v and os.path.exists(main_v):
+            self.storyboard_items.append({"path": main_v, "start_sec": 0.0})
+        existing_abs = {os.path.abspath(it["path"]) for it in self.storyboard_items if it.get("path")}
+        added = 0
         for p in paths:
-            if len(self.storyboard_paths) >= 5:
+            if len(self.storyboard_items) >= 8:
                 break
             ap = os.path.abspath(p)
             if ap not in existing_abs and os.path.exists(p):
-                self.storyboard_paths.append(p)
+                self.storyboard_items.append({"path": p, "start_sec": None})
                 existing_abs.add(ap)
                 added += 1
         if added > 0:
+            self.storyboard_paths = [it["path"] for it in self.storyboard_items]
             self._reload_storyboard_cache()
             self._refresh_storyboard_schedule()
             self.update_live_preview()
-            self._set_status(f"🎞️ 已加入 {added} 張故事板背景圖，將依副歌／重拍自動平滑輪播", "#34D399")
+            self._set_status(f"🎞️ 已加入 {added} 個分鏡素材（共 {len(self.storyboard_items)} 鏡），自動平滑淡入淡出切換", "#34D399")
+
+    def open_storyboard_editor(self):
+        seed_items = list(self.storyboard_items)
+        main_v = self.ent_visual.text().strip()
+        if not seed_items and main_v and os.path.exists(main_v):
+            seed_items = [{"path": main_v, "start_sec": 0.0}]
+        dlg = StoryboardEditorDialog(
+            items=seed_items,
+            rhythm_data=self.rhythm_data,
+            duration=self.audio_duration,
+            parent=self,
+        )
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            self.storyboard_items = [it for it in dlg.result_items if it.get("path") and os.path.exists(it["path"])]
+            self.storyboard_paths = [it["path"] for it in self.storyboard_items]
+            if self.storyboard_items and not self.ent_visual.text().strip():
+                self.ent_visual.setText(self.storyboard_items[0]["path"])
+                self.load_visual_cache(self.storyboard_items[0]["path"])
+            self._reload_storyboard_cache()
+            self._refresh_storyboard_schedule()
+            self.update_live_preview()
+            self._set_status(f"🎞️ 分鏡時間軸已更新（共 {len(self.storyboard_items)} 個鏡位）", "#34D399")
 
     def clear_storyboard_images(self):
+        self.storyboard_items = []
         self.storyboard_paths = []
         self.cached_storyboard_raws = []
         self.cached_storyboard_treated = []
@@ -1611,29 +1668,38 @@ class DreamerStudioWindow(QMainWindow):
         self.storyboard_schedule = []
         self._refresh_storyboard_info_label()
         self.update_live_preview()
-        self._set_status("🎞️ 已切回單圖背景模式", "#CBD5E1")
+        self._set_status("🎞️ 已切回單鏡背景模式", "#CBD5E1")
 
     def _reload_storyboard_cache(self):
         self.cached_storyboard_raws = []
         self.cached_storyboard_treated = []
         self.cached_storyboard_key = None
         W, H = get_canvas_size(normalize_aspect_key(self.cb_aspect.currentText()))
-        valid_paths = []
-        for p in self.storyboard_paths:
+        valid_items = []
+        for it in self.storyboard_items:
+            p = it.get("path", "") if isinstance(it, dict) else str(it)
             if p and os.path.exists(p):
                 try:
-                    raw = Image.open(p).convert("RGBA")
+                    if p.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                        vc = VideoFileClip(p)
+                        arr = vc.get_frame(min(0.5, float(vc.duration or 0.0) * 0.2))
+                        vc.close()
+                        raw = Image.fromarray(arr).convert("RGBA")
+                    else:
+                        raw = Image.open(p).convert("RGBA")
                     self.cached_storyboard_raws.append(cover_resize(raw, W, H, resample=Image.BILINEAR))
-                    valid_paths.append(p)
+                    valid_items.append(it if isinstance(it, dict) else {"path": p, "start_sec": None})
                 except Exception:
-                    logger.warning("讀取故事板圖片失敗：%s", p, exc_info=True)
-        self.storyboard_paths = valid_paths
+                    logger.warning("讀取分鏡素材失敗：%s", p, exc_info=True)
+        self.storyboard_items = valid_items
+        self.storyboard_paths = [it["path"] for it in valid_items]
 
     def _refresh_storyboard_schedule(self):
         dur = self.audio_duration if self.audio_duration > 1.0 else 180.0
-        total_imgs = (1 if self.cached_bg_raw is not None else 0) + len(self.cached_storyboard_raws)
-        if total_imgs >= 2:
-            self.storyboard_schedule = plan_storyboard_schedule(total_imgs, dur, self.rhythm_data)
+        n_items = len(self.storyboard_items)
+        if n_items >= 2:
+            manual_starts = [it.get("start_sec") for it in self.storyboard_items]
+            self.storyboard_schedule = plan_storyboard_schedule(n_items, dur, self.rhythm_data, manual_starts=manual_starts)
         else:
             self.storyboard_schedule = []
         self._refresh_storyboard_info_label()
@@ -1641,7 +1707,7 @@ class DreamerStudioWindow(QMainWindow):
     def _refresh_storyboard_info_label(self):
         if not hasattr(self, "lbl_storyboard_info"):
             return
-        total_imgs = (1 if (self.ent_visual.text().strip() or self.cached_bg_raw is not None) else 0) + len(self.storyboard_paths)
+        n_items = len(self.storyboard_items)
         r_parts = []
         if self.rhythm_data:
             bpm = self.rhythm_data.get("bpm", 0)
@@ -1651,11 +1717,13 @@ class DreamerStudioWindow(QMainWindow):
             if c_cnt > 0:
                 r_parts.append(f"{c_cnt} 段副歌")
         r_txt = f" · {' / '.join(r_parts)}" if r_parts else ""
-        if self.storyboard_paths:
-            self.lbl_storyboard_info.setText(f"已啟用 {max(2, total_imgs)} 張故事板輪播{r_txt}")
+        if n_items >= 2:
+            has_manual = any(it.get("start_sec") is not None for it in self.storyboard_items[1:])
+            mode_txt = "手動切點" if has_manual else "副歌自動"
+            self.lbl_storyboard_info.setText(f"已啟用 {n_items} 鏡混剪（{mode_txt}）{r_txt}")
             self.lbl_storyboard_info.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
         else:
-            self.lbl_storyboard_info.setText(f"單圖模式{r_txt}（可加 2~6 張圖踩副歌／重拍輪播）")
+            self.lbl_storyboard_info.setText(f"單鏡模式{r_txt}（可加圖／短片做多鏡分鏡）")
             self.lbl_storyboard_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
 
     # ==================== 播控與底部多軌時間軸同步 ====================
@@ -2463,11 +2531,21 @@ class DreamerStudioWindow(QMainWindow):
             self.cb_wave_style.setCurrentText(cfg["wave_style"])
             self.cb_sub_effect.setCurrentText(cfg["subtitle_effect"])
             self.cb_sub_backdrop.setCurrentText(cfg["sub_backdrop"])
-            self.sw_glow.setChecked(cfg["enable_glow"])
-            self.sl_dim.setValue(cfg["bg_dim"])
-            self.sl_blur.setValue(cfg["bg_blur"])
-            self.sw_vignette.setChecked(cfg["enable_vignette"])
-            self.sw_scrim.setChecked(cfg["enable_scrim"])
+            if "cd_size_label" in cfg and self.cb_cd_size.findText(cfg["cd_size_label"]) >= 0:
+                self.cb_cd_size.setCurrentText(cfg["cd_size_label"])
+            if "bg_motion" in cfg and self.cb_bg_motion.findText(cfg["bg_motion"]) >= 0:
+                self.cb_bg_motion.setCurrentText(cfg["bg_motion"])
+            self.sw_glow.setChecked(bool(cfg.get("enable_glow", True)))
+            self.sw_cd.setChecked(bool(cfg.get("enable_cd", True)))
+            self.sw_wave.setChecked(bool(cfg.get("enable_wave", True)))
+            self.sw_pb.setChecked(bool(cfg.get("enable_pb", True)))
+            self.sl_dim.setValue(int(cfg.get("bg_dim", 20)))
+            self.sl_blur.setValue(int(cfg.get("bg_blur", 0)))
+            self.sw_vignette.setChecked(bool(cfg.get("enable_vignette", True)))
+            self.sw_scrim.setChecked(bool(cfg.get("enable_scrim", True)))
+            self.sw_letterbox.setChecked(bool(cfg.get("enable_letterbox", False)))
+            self.sw_intro_card.setChecked(bool(cfg.get("enable_intro_card", True)))
+            self.sw_kinetic_chorus.setChecked(bool(cfg.get("enable_kinetic_chorus", True)))
         finally:
             self._suppress_ui_events = False
         self._refresh_color_swatch()
@@ -2961,9 +3039,9 @@ class DreamerStudioWindow(QMainWindow):
         is_static_only = is_bg_motion_static(bg_motion_key)
         blur_scaled = max(0, int(round(blur_val * r_scale)))
 
-        # 若主畫面已啟用多圖故事板（主圖 + 額外 1~5 張圖），即時預覽同步展示平滑 Crossfade 輪播！
-        if (not is_short_prev) and self.cached_bg_raw is not None and self.cached_storyboard_raws and self.storyboard_schedule:
-            all_raws = [self.cached_bg_raw] + self.cached_storyboard_raws
+        # 若主畫面已啟用多鏡位分鏡故事板（圖片與短片混剪 >= 2 鏡），即時預覽同步展示平滑 Crossfade 切換！
+        if (not is_short_prev) and len(self.cached_storyboard_raws) >= 2 and self.storyboard_schedule:
+            all_raws = self.cached_storyboard_raws
             sb_key = (PW, PH, tuple(id(im) for im in all_raws), blur_val, is_static_only)
             if self.cached_storyboard_key != sb_key or len(self.cached_storyboard_treated) != len(all_raws):
                 treated_list = []
@@ -2976,7 +3054,7 @@ class DreamerStudioWindow(QMainWindow):
                 self.cached_storyboard_treated = treated_list
                 self.cached_storyboard_key = sb_key
 
-            idx_a, idx_b, blend_a = sample_storyboard_blend(self.storyboard_schedule, t, crossfade_sec=1.15)
+            idx_a, idx_b, blend_a = sample_storyboard_blend(self.storyboard_schedule, t, crossfade_sec=0.95)
             img = render_animated_bg_frame(
                 overscan_bg=self.cached_storyboard_treated[idx_a % len(self.cached_storyboard_treated)],
                 W=PW, H=PH, t=t, motion_style=bg_motion_key,
@@ -3048,10 +3126,15 @@ class DreamerStudioWindow(QMainWindow):
         current_peaks: np.ndarray,
         offsets: Tuple[int, int, int, int, int, int, int],
         flags: Tuple[bool, bool, bool],
+        is_chorus: bool = False,
+        beat_pulse: float = 0.0,
     ) -> None:
-        """在透明圖層繪製聲浪、旋轉 CD、進度條與即時字幕，並更新拖曳命中框。"""
+        """在透明圖層繪製寬銀幕黑邊、聲浪、旋轉 CD、進度條、開場標題卡與即時字幕，並更新拖曳命中框。"""
         off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_sub_x, off_sub_y, off_wave_y = offsets
         use_cd, use_wave, use_pb = flags
+
+        if (not is_short_prev) and hasattr(self, "sw_letterbox") and self.sw_letterbox.isChecked():
+            draw_cinema_letterbox_on_overlay(overlay, PW, PH, accent_rgb=c_primary)
 
         cd_diam_full = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
         cd_diam_s = max(48, int(round(cd_diam_full * r_scale)))
@@ -3149,6 +3232,22 @@ class DreamerStudioWindow(QMainWindow):
         # 播放中、或已有字幕且時間已離開 0 秒起點時，100% 依真實時間軸顯示（零幽靈字幕！）
         show_sub_fallback = (not self.audio_player.is_playing) and (not subtitles or t < 0.05)
 
+        if hasattr(self, "sw_intro_card") and self.sw_intro_card.isChecked():
+            t_intro = t if t > 0.05 else 1.5
+            if t <= 4.3:
+                draw_intro_title_card_on_overlay(
+                    overlay=overlay,
+                    W=PW,
+                    H=PH,
+                    t=t_intro,
+                    song_title=self.ent_song_title.text().strip() or "Dreamer Studio",
+                    font_title=font_main,
+                    font_sub=font_sub,
+                    accent_rgb=c_primary,
+                    glow_rgb=c_glow,
+                )
+
+        kinetic_on = hasattr(self, "sw_kinetic_chorus") and self.sw_kinetic_chorus.isChecked()
         sub_bbox_s = draw_subtitle_on_overlay(
             overlay=overlay,
             W=PW,
@@ -3168,6 +3267,8 @@ class DreamerStudioWindow(QMainWindow):
             is_live_preview=show_sub_fallback,
             sub_backdrop=bd_key,
             glow_rgb_override=c_glow,
+            is_chorus=(is_chorus and kinetic_on),
+            beat_pulse=(beat_pulse if kinetic_on else 0.0),
         )
         self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
 
@@ -3236,6 +3337,8 @@ class DreamerStudioWindow(QMainWindow):
                 current_peaks=current_peaks,
                 offsets=(off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_sub_x, off_sub_y, off_wave_y),
                 flags=(use_cd, use_wave, use_pb),
+                is_chorus=is_chorus,
+                beat_pulse=beat_pulse,
             )
 
             composed = Image.alpha_composite(img, overlay).convert("RGB")
@@ -3477,6 +3580,9 @@ class DreamerStudioWindow(QMainWindow):
             "bg_motion": normalize_bg_motion_key(self.cb_bg_motion.currentText()),
             "enable_vignette": self.sw_vignette.isChecked(),
             "enable_scrim": self.sw_scrim.isChecked(),
+            "enable_letterbox": self.sw_letterbox.isChecked(),
+            "enable_intro_card": self.sw_intro_card.isChecked(),
+            "enable_kinetic_chorus": self.sw_kinetic_chorus.isChecked(),
             "cd_offset_x": self.cd_offset_x_val,
             "cd_offset_y": self.cd_offset_y_val,
             "wave_offset_y": self.wave_offset_y_val,
@@ -3488,6 +3594,7 @@ class DreamerStudioWindow(QMainWindow):
             "quality_mode": label_to_key("quality_mode", self.cb_quality.currentText(), "hq"),
             "aligned_lines_cache": list(self.aligned_lines_cache),
             "storyboard_paths": list(self.storyboard_paths),
+            "storyboard_items": [dict(it) for it in self.storyboard_items],
         }
 
     def _build_short_style_cfg(self, base_cfg: dict, spec: dict) -> dict:
@@ -3891,6 +3998,9 @@ class DreamerStudioWindow(QMainWindow):
             "bg_motion": self.cb_bg_motion.currentText(),
             "enable_vignette": self.sw_vignette.isChecked(),
             "enable_scrim": self.sw_scrim.isChecked(),
+            "enable_letterbox": self.sw_letterbox.isChecked(),
+            "enable_intro_card": self.sw_intro_card.isChecked(),
+            "enable_kinetic_chorus": self.sw_kinetic_chorus.isChecked(),
             "enable_snap": self.sw_snap.isChecked(),
             "cd_offset_x": self.cb_cd_x.currentText(),
             "cd_offset_y": self.cb_cd_y.currentText(),
@@ -3988,6 +4098,9 @@ class DreamerStudioWindow(QMainWindow):
                 (self.sw_pb, "enable_pb"),
                 (self.sw_vignette, "enable_vignette"),
                 (self.sw_scrim, "enable_scrim"),
+                (self.sw_letterbox, "enable_letterbox"),
+                (self.sw_intro_card, "enable_intro_card"),
+                (self.sw_kinetic_chorus, "enable_kinetic_chorus"),
                 (self.sw_snap, "enable_snap"),
                 (self.sw_voice_filter, "align_voice_filter"),
                 (self.sw_vocal_sep, "align_vocal_sep"),
@@ -4171,6 +4284,7 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_bg_treated_key = None
         self.cached_bg_treated_prev = None
         self.rhythm_data = None
+        self.storyboard_items = []
         self.storyboard_paths = []
         self.cached_storyboard_raws = []
         self.cached_storyboard_treated = []
@@ -4219,6 +4333,7 @@ class DreamerStudioWindow(QMainWindow):
             "last_rendered": bool(self.session_rendered),
             "last_rendered_at": self.session_rendered_at,
             "storyboard_paths": list(self.storyboard_paths),
+            "storyboard_items": [dict(it) for it in self.storyboard_items],
         }
         save_json_atomic(SESSION_FILE, payload, compact=True)
 
@@ -4250,9 +4365,21 @@ class DreamerStudioWindow(QMainWindow):
                 sv = self.ent_short_visual.text().strip()
                 if sv and os.path.exists(sv):
                     self.load_short_visual_cache(sv)
+                sb_items_saved = data.get("storyboard_items") or []
                 sb_saved = data.get("storyboard_paths") or []
-                if sb_saved:
-                    self.storyboard_paths = [p for p in sb_saved if p and os.path.exists(p)][:5]
+                if sb_items_saved:
+                    self.storyboard_items = [
+                        it for it in sb_items_saved
+                        if isinstance(it, dict) and it.get("path") and os.path.exists(it["path"])
+                    ][:8]
+                    self.storyboard_paths = [it["path"] for it in self.storyboard_items]
+                    self._reload_storyboard_cache()
+                    self._refresh_storyboard_schedule()
+                elif sb_saved:
+                    self.storyboard_items = [
+                        {"path": p, "start_sec": None} for p in sb_saved if p and os.path.exists(p)
+                    ][:8]
+                    self.storyboard_paths = [it["path"] for it in self.storyboard_items]
                     self._reload_storyboard_cache()
                     self._refresh_storyboard_schedule()
                 else:

@@ -58,6 +58,8 @@ from mv_renderer import (
     compute_log_spectrum,
     cover_resize,
     draw_cd_on_overlay,
+    draw_cinema_letterbox_on_overlay,
+    draw_intro_title_card_on_overlay,
     draw_progress_bar_on_overlay,
     draw_subtitle_on_overlay,
     draw_waveform_on_overlay,
@@ -225,36 +227,57 @@ def _build_frame_renderer(
 
     is_bg_video = visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
     bg_motion = style_cfg.get("bg_motion", "breathe")
+    is_static = is_bg_motion_static(bg_motion)
     bg_video_clip = None
-    bg_static_list: List[Image.Image] = []
-    bg_overscan_list: List[Image.Image] = []
-    bg_duration = 1.0
+    open_video_clips: List = []
 
-    # 決定背景圖片清單：若非影片且使用者加入故事板多圖（>=2 張），啟用多圖輪播
-    sb_raw = [p for p in (style_cfg.get("storyboard_paths") or []) if p and os.path.exists(p) and not p.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))]
-    if is_bg_video:
-        bg_video_clip = VideoFileClip(visual_path).without_audio()
-        bg_duration = max(0.1, float(bg_video_clip.duration))
-    else:
-        img_paths = [visual_path]
-        for sp in sb_raw:
-            if os.path.abspath(sp) != os.path.abspath(visual_path):
-                img_paths.append(sp)
-        img_paths = img_paths[:6]
-        is_static = is_bg_motion_static(bg_motion)
-        for p in img_paths:
-            img_raw = Image.open(p).convert("RGBA")
-            if is_static:
-                bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
-                bg_static_list.append(
-                    apply_background_treatment(bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
-                )
-            else:
-                bg_overscan_list.append(
-                    prepare_animated_bg_base(img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14)
-                )
+    # 支援「圖片＋短片混剪」分鏡清單（優先 storyboard_items，向下相容 storyboard_paths）
+    VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+    raw_sb_items = style_cfg.get("storyboard_items") or []
+    media_entries: List[dict] = []  # [{"type": "video"|"static"|"overscan", "asset": ..., "dur": float}]
 
-    active_schedule = storyboard_schedule if (storyboard_schedule and (len(bg_overscan_list) > 1 or len(bg_static_list) > 1)) else None
+    def _load_media_entry(path: str) -> Optional[dict]:
+        if not path or not os.path.exists(path):
+            return None
+        if path.lower().endswith(VIDEO_EXTS):
+            vc = VideoFileClip(path).without_audio()
+            open_video_clips.append(vc)
+            return {"type": "video", "asset": vc, "dur": max(0.1, float(vc.duration or 1.0)), "path": path}
+        img_raw = Image.open(path).convert("RGBA")
+        if is_static:
+            bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
+            treated = apply_background_treatment(
+                bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay
+            )
+            return {"type": "static", "asset": treated, "dur": 1.0, "path": path}
+        over = prepare_animated_bg_base(
+            img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14
+        )
+        return {"type": "overscan", "asset": over, "dur": 1.0, "path": path}
+
+    if raw_sb_items:
+        for it in raw_sb_items[:8]:
+            p = it.get("path") if isinstance(it, dict) else str(it)
+            ent = _load_media_entry(p)
+            if ent is not None:
+                media_entries.append(ent)
+    if not media_entries:
+        first_ent = _load_media_entry(visual_path)
+        if first_ent is not None:
+            media_entries.append(first_ent)
+        for sp in (style_cfg.get("storyboard_paths") or [])[:6]:
+            if sp and os.path.exists(sp) and os.path.abspath(sp) != os.path.abspath(visual_path):
+                ent = _load_media_entry(sp)
+                if ent is not None:
+                    media_entries.append(ent)
+
+    if media_entries and media_entries[0]["type"] == "video":
+        bg_video_clip = media_entries[0]["asset"]
+
+    active_schedule = storyboard_schedule if (storyboard_schedule and len(media_entries) > 1) else None
+    enable_letterbox = bool(style_cfg.get("enable_letterbox", False))
+    enable_intro_card = bool(style_cfg.get("enable_intro_card", False))
+    enable_kinetic_chorus = bool(style_cfg.get("enable_kinetic_chorus", True))
 
     enable_cd = bool(style_cfg["enable_cd"])
     enable_wave = bool(style_cfg["enable_wave"])
@@ -305,10 +328,16 @@ def _build_frame_renderer(
             peak_tracker.update(w_heights, gravity=0.95)
 
     def _render_bg_index(idx: int, t: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
-        if bg_overscan_list:
-            safe_i = idx % len(bg_overscan_list)
+        ent = media_entries[idx % len(media_entries)]
+        if ent["type"] == "video":
+            t_bg = t % ent["dur"]
+            frame = ent["asset"].get_frame(t_bg)
+            raw_bg = Image.fromarray(frame).convert("RGBA")
+            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
+            return apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
+        if ent["type"] == "overscan":
             return render_animated_bg_frame(
-                overscan_bg=bg_overscan_list[safe_i],
+                overscan_bg=ent["asset"],
                 W=W,
                 H=H,
                 t=t,
@@ -319,8 +348,7 @@ def _build_frame_renderer(
                 beat_pulse=beat_pulse,
                 is_chorus=is_chorus,
             )
-        safe_i = idx % len(bg_static_list)
-        return bg_static_list[safe_i].copy()
+        return ent["asset"].copy()
 
     def make_frame(t: float):
         if cancel_check():
@@ -336,14 +364,8 @@ def _build_frame_renderer(
         current_heights, current_peaks = peak_tracker.update(target_heights, gravity=0.95)
         bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
 
-        if is_bg_video and bg_video_clip is not None:
-            t_bg = t % bg_duration
-            frame = bg_video_clip.get_frame(t_bg)
-            raw_bg = Image.fromarray(frame).convert("RGBA")
-            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
-            img = apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
-        elif active_schedule is not None:
-            idx_a, idx_b, blend_a = sample_storyboard_blend(active_schedule, t, crossfade_sec=1.15)
+        if active_schedule is not None:
+            idx_a, idx_b, blend_a = sample_storyboard_blend(active_schedule, t, crossfade_sec=0.95)
             img = _render_bg_index(idx_a, t, bass_e, beat_pulse, is_chorus)
             if idx_b is not None and blend_a > 0.01:
                 img_b = _render_bg_index(idx_b, t, bass_e, beat_pulse, is_chorus)
@@ -352,13 +374,15 @@ def _build_frame_renderer(
             img = _render_bg_index(0, t, bass_e, beat_pulse, is_chorus)
 
         # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（不刺眼、有律動感）
-        if is_chorus and beat_pulse > 0.65 and not is_bg_motion_static(bg_motion):
+        if is_chorus and beat_pulse > 0.65 and not is_static:
             flash_a = int(round((beat_pulse - 0.65) * 42.0))
             if flash_a > 2:
                 flash = Image.new("RGBA", (W, H), (c_primary[0], c_primary[1], c_primary[2], flash_a))
                 img = Image.alpha_composite(img, flash)
 
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        if enable_letterbox:
+            draw_cinema_letterbox_on_overlay(overlay, W, H, accent_rgb=c_primary)
         if enable_wave:
             draw_waveform_on_overlay(
                 overlay=overlay, W=W, H=H, heights=current_heights,
@@ -377,6 +401,11 @@ def _build_frame_renderer(
                 overlay=overlay, pb_x1=pb_x1, pb_y=pb_y, pb_w=pb_w, t=t,
                 duration=duration, color_label=color_label, font_time=font_time,
             )
+        if enable_intro_card and t <= 4.3:
+            draw_intro_title_card_on_overlay(
+                overlay=overlay, W=W, H=H, t=t, song_title=display_title,
+                font_title=font_main, font_sub=font_sub, accent_rgb=c_primary, glow_rgb=c_glow,
+            )
         draw_subtitle_on_overlay(
             overlay=overlay, W=W, H=H, t=t, subtitles=subtitles, word_timing_map=word_timing_map,
             font_main=font_main, font_sub=font_sub, font_preview=font_prev,
@@ -384,6 +413,8 @@ def _build_frame_renderer(
             accent_rgb=c_primary, sub_offset_x=style_cfg["sub_offset_x"], sub_offset_y=style_cfg["sub_offset_y"],
             cache=render_sub_cache, is_live_preview=False,
             sub_backdrop=style_cfg["sub_backdrop"], glow_rgb_override=c_glow,
+            is_chorus=(is_chorus and enable_kinetic_chorus),
+            beat_pulse=(beat_pulse if enable_kinetic_chorus else 0.0),
         )
 
         frame_rgb = np.array(Image.alpha_composite(img, overlay).convert("RGB"))
@@ -394,20 +425,20 @@ def _build_frame_renderer(
                 frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, (duration - t) / fd))).astype(np.uint8)
         return frame_rgb
 
-    return make_frame, bg_video_clip
+    return make_frame, open_video_clips
 
 
 def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
     """子處理序頂層進入點（支援 Windows spawn）：渲染單一無聲影片分段。"""
     chunk_idx = job["chunk_idx"]
-    bg_video_clip = None
+    open_video_clips: List = []
     try:
         y_vis = np.load(job["y_vis_path"], mmap_mode="r")
         chunk_start = float(job["chunk_start"])
         chunk_dur = float(job["chunk_dur"])
         fps = int(job["fps"])
 
-        make_global_frame, bg_video_clip = _build_frame_renderer(
+        make_global_frame, open_video_clips = _build_frame_renderer(
             y_vis=y_vis,
             sr_vis=int(job["sr_vis"]),
             duration=float(job["duration"]),
@@ -456,11 +487,11 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
         import traceback
         result_q.put(("err", chunk_idx, f"{e}\n{traceback.format_exc()}"))
     finally:
-        try:
-            if bg_video_clip is not None:
-                bg_video_clip.close()
-        except Exception:
-            pass
+        for vc in open_video_clips:
+            try:
+                vc.close()
+            except Exception:
+                pass
 
 
 def _mux_chunks_with_audio(
@@ -540,7 +571,7 @@ def render_mv_video(
     raw_audio_clip = None
     parent_video_clip = None
     audio_clip = None
-    bg_video_clip = None
+    open_video_clips: List = []
     temp_audio_path = os.path.join(tempfile.gettempdir(), f"dreamer_mpy_{uuid.uuid4().hex}.m4a")
     work_dir = None
 
@@ -589,20 +620,22 @@ def render_mv_video(
         raw_sound_vis = audio_clip.to_soundarray(fps=sr_vis)
         y_vis = (raw_sound_vis.mean(axis=1) if raw_sound_vis.ndim > 1 else raw_sound_vis).astype(np.float32)
 
-        # 預先分析全曲節拍與副歌段落，並規劃多圖故事板換圖時間表（< 0.4 秒）
+        # 預先分析全曲節拍與副歌段落，並規劃圖影混剪分鏡時間表（支援手動指定切點或自動踩副歌／重拍）
         rhythm_data = analyze_audio_rhythm(y_vis, sr=sr_vis, duration=duration)
-        sb_extra = [
-            p for p in (style_cfg.get("storyboard_paths") or [])
-            if p and os.path.exists(p)
-            and os.path.abspath(p) != os.path.abspath(visual_path)
-            and not p.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
+        sb_items_cfg = [
+            it for it in (style_cfg.get("storyboard_items") or [])
+            if isinstance(it, dict) and it.get("path") and os.path.exists(it["path"])
         ]
-        total_sb_imgs = 1 + len(sb_extra)
-        storyboard_schedule = (
-            plan_storyboard_schedule(total_sb_imgs, duration, rhythm_data)
-            if (total_sb_imgs >= 2 and not visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")))
-            else None
-        )
+        if len(sb_items_cfg) >= 2:
+            manual_starts = [it.get("start_sec") for it in sb_items_cfg]
+            storyboard_schedule = plan_storyboard_schedule(len(sb_items_cfg), duration, rhythm_data, manual_starts=manual_starts)
+        else:
+            sb_extra = [
+                p for p in (style_cfg.get("storyboard_paths") or [])
+                if p and os.path.exists(p) and os.path.abspath(p) != os.path.abspath(visual_path)
+            ]
+            total_sb = 1 + len(sb_extra)
+            storyboard_schedule = plan_storyboard_schedule(total_sb, duration, rhythm_data) if total_sb >= 2 else None
 
         fps = int(style_cfg.get("fps", 30))
         use_gpu = bool(style_cfg.get("enable_gpu", True)) and _check_nvenc_available()
@@ -747,7 +780,7 @@ def render_mv_video(
 
         # ==================== 路徑 B：單處理序高畫質渲染 ====================
         logger.info("啟動單處理序高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", output_path, duration, fps, selected_codec)
-        make_frame, bg_video_clip = _build_frame_renderer(
+        make_frame, open_video_clips = _build_frame_renderer(
             y_vis=y_vis,
             sr_vis=sr_vis,
             duration=duration,
@@ -817,7 +850,7 @@ def render_mv_video(
 
         return output_path
     finally:
-        for res in (audio_clip, raw_audio_clip, parent_video_clip, bg_video_clip):
+        for res in [audio_clip, raw_audio_clip, parent_video_clip] + list(open_video_clips):
             if res is not None:
                 try:
                     res.close()

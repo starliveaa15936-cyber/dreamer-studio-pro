@@ -541,5 +541,55 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertLess(alpha, 1.0)
 
 
+        # 驗證手動指定切點 [0.0, 8.0, 16.0] 完全尊重使用者輸入
+        sched_manual = plan_storyboard_schedule(3, dur, rhythm, manual_starts=[0.0, 8.0, 16.0])
+        self.assertEqual(sched_manual, [(0.0, 8.0, 0), (8.0, 16.0, 1), (16.0, 24.0, 2)])
+
+    def test_cinema_letterbox_intro_card_and_kinetic_chorus_render(self):
+        # 驗證寬銀幕黑邊、開場 4 秒標題卡、[! ] 高潮標記解析與副歌 Kinetic 渲染皆正常且零 Pillow 警告
+        clean_t, is_tag = mv_renderer._strip_climax_marker("[!] 副歌炸裂高潮句")
+        self.assertEqual(clean_t, "副歌炸裂高潮句")
+        self.assertTrue(is_tag)
+
+        ov = Image.new("RGBA", (640, 360), (0, 0, 0, 0))
+        mv_renderer.draw_cinema_letterbox_on_overlay(ov, 640, 360, accent_rgb=(34, 211, 238))
+        # 頂部像素應為電影黑邊 (4, 5, 9, 252)
+        self.assertEqual(ov.getpixel((320, 5))[:3], (4, 5, 9))
+
+        f_main = mv_renderer.load_font("", 28)
+        f_sub = mv_renderer.load_font("", 16)
+        mv_renderer.draw_intro_title_card_on_overlay(ov, 640, 360, t=1.5, song_title="Find Me Here", font_title=f_main, font_sub=f_sub)
+        bbox = mv_renderer.draw_subtitle_on_overlay(
+            ov, 640, 360, t=1.2,
+            subtitles=[(0.5, 3.0, "[!] 副歌高潮爆發")],
+            word_timing_map={}, font_main=f_main, font_sub=f_sub, font_preview=f_sub,
+            subtitle_effect="soft_fade", enable_glow=False, accent_rgb=(34, 211, 238),
+            sub_offset_x=0, sub_offset_y=0, is_chorus=True, beat_pulse=0.85,
+        )
+        self.assertIsNotNone(bbox)
+
+        # 驗證 7 套主題預設包含寬銀幕電影模式並可正常套用
+        self.assertIn("🎥 2.35:1 寬銀幕電影", mv_renderer.BUILT_IN_PRESETS)
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        import studio_app
+        from ui_widgets import StoryboardEditorDialog
+
+        app = QApplication.instance() or QApplication([])
+        win = studio_app.DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            win.apply_builtin_preset("🎥 2.35:1 寬銀幕電影")
+            self.assertTrue(win.sw_letterbox.isChecked())
+            self.assertTrue(win.sw_intro_card.isChecked())
+            self.assertFalse(win.sw_cd.isChecked())
+            dlg = StoryboardEditorDialog(items=[], rhythm_data={"bpm": 122.0, "chorus_ranges": [(42.0, 72.0)]}, duration=180.0, parent=win)
+            self.assertEqual(dlg.list_items.count(), 0)
+            dlg.close()
+        finally:
+            win.close()
+
+
 if __name__ == "__main__":
     unittest.main()

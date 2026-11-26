@@ -2295,3 +2295,203 @@ class LrclibSearchDialog(QDialog):
                     if ln.strip()
                 )
         self.accept()
+
+
+class StoryboardEditorDialog(QDialog):
+    """
+    多鏡位分鏡故事板編輯器（支援圖片與短片混剪 + 手動指定切點時間或自動踩副歌／重拍）：
+    解決單圖重複度過高問題，輕鬆編排出主歌片A → 副歌圖B → 間奏片C 的電影級分鏡 MV。
+    """
+
+    VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+
+    def __init__(
+        self,
+        items: List[dict],
+        rhythm_data: Optional[dict] = None,
+        duration: float = 0.0,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("🎞️ 多鏡位分鏡故事板編輯器 — Dreamer Studio Pro")
+        self.setModal(True)
+        self.resize(620, 460)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #0E121B;
+                border: 1px solid #26314A;
+            }
+            QListWidget {
+                background-color: #131826;
+                border: 1px solid #242E47;
+                border-radius: 8px;
+                color: #E2E8F0;
+                padding: 5px;
+            }
+            QListWidget::item {
+                padding: 7px 10px;
+                border-radius: 6px;
+            }
+            QListWidget::item:selected {
+                background-color: #253052;
+                color: #FFFFFF;
+            }
+            """
+        )
+
+        self.result_items: List[dict] = [dict(it) for it in items]
+        self._duration = float(duration or 0.0)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        hdr = QLabel("🎞️ 多鏡位分鏡時間軸（支援 .jpg/.png 圖片與 .mp4/.mov 短片混剪，轉場自動 0.95s 淡入淡出）")
+        hdr.setStyleSheet("color: #38BDF8; font-size: 12.5px; font-weight: 700;")
+        hdr.setWordWrap(True)
+        lay.addWidget(hdr)
+
+        # 顯示偵測到的 BPM 與副歌時間點，方便使用者直接對齊手動切點
+        ref_parts = []
+        if rhythm_data:
+            if rhythm_data.get("bpm"):
+                ref_parts.append(f"偵測節奏：{rhythm_data['bpm']:.0f} BPM")
+            ch = rhythm_data.get("chorus_ranges") or []
+            if ch:
+                c_txt = "、".join(f"{int(s//60):02d}:{s%60:04.1f}~{int(e//60):02d}:{e%60:04.1f}" for s, e in ch[:4])
+                ref_parts.append(f"副歌參考：{c_txt}")
+        lbl_ref = QLabel("  ｜  ".join(ref_parts) if ref_parts else "提示：切點留空將自動依歌曲副歌／重拍切分；雙擊項目可手動指定切入時間（如 00:45）。")
+        lbl_ref.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lbl_ref.setWordWrap(True)
+        lay.addWidget(lbl_ref)
+
+        # 工具列
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        btn_add = QPushButton("＋ 加入圖片／短片")
+        btn_add.setProperty("variant", "cyan")
+        btn_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_add.clicked.connect(self._add_media)
+        bar.addWidget(btn_add)
+
+        btn_time = QPushButton("⏱️ 設定切入時間")
+        btn_time.setProperty("variant", "indigo")
+        btn_time.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_time.clicked.connect(self._edit_selected_time)
+        bar.addWidget(btn_time)
+
+        btn_up = QPushButton("▲ 上移")
+        btn_up.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_up.clicked.connect(lambda: self._move_selected(-1))
+        bar.addWidget(btn_up)
+
+        btn_dn = QPushButton("▼ 下移")
+        btn_dn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_dn.clicked.connect(lambda: self._move_selected(1))
+        bar.addWidget(btn_dn)
+
+        btn_del = QPushButton("🗑 移除")
+        btn_del.setProperty("variant", "danger")
+        btn_del.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_del.clicked.connect(self._remove_selected)
+        bar.addWidget(btn_del)
+        bar.addStretch()
+
+        btn_auto = QPushButton("↺ 全部自動切點")
+        btn_auto.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_auto.clicked.connect(self._clear_all_times)
+        bar.addWidget(btn_auto)
+        lay.addLayout(bar)
+
+        self.list_items = QListWidget()
+        self.list_items.itemDoubleClicked.connect(lambda _: self._edit_selected_time())
+        lay.addWidget(self.list_items, 1)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(btn_cancel)
+        btns.addStretch()
+
+        btn_ok = QPushButton("✔ 套用分鏡時間軸")
+        btn_ok.setProperty("variant", "cyan")
+        btn_ok.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_ok.clicked.connect(self.accept)
+        btns.addWidget(btn_ok)
+        lay.addLayout(btns)
+
+        self._refresh_list()
+
+    def _refresh_list(self, keep_row: int = 0):
+        self.list_items.clear()
+        for idx, it in enumerate(self.result_items):
+            p = str(it.get("path") or "")
+            is_vid = p.lower().endswith(self.VIDEO_EXTS)
+            kind = "🎬 短片" if is_vid else "🖼️ 圖片"
+            st = it.get("start_sec")
+            t_tag = f"{int(st // 60):02d}:{st % 60:04.1f}" if st is not None else "自動切分"
+            name = os.path.basename(p) if p else "(空)"
+            self.list_items.addItem(QListWidgetItem(f"鏡位 {idx + 1:02d}  ｜  [{t_tag}]  ｜  {kind}  {name}"))
+        if self.result_items:
+            self.list_items.setCurrentRow(max(0, min(keep_row, len(self.result_items) - 1)))
+
+    def _add_media(self):
+        from PyQt6.QtWidgets import QFileDialog
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "加入圖片或短片（最多 8 個分鏡）",
+            "",
+            "圖片與影片 (*.jpg *.jpeg *.png *.webp *.mp4 *.mov *.avi *.mkv *.webm)",
+        )
+        for p in paths:
+            if len(self.result_items) >= 8:
+                break
+            if os.path.exists(p):
+                self.result_items.append({"path": p, "start_sec": None})
+        self._refresh_list(len(self.result_items) - 1)
+
+    def _move_selected(self, delta: int):
+        row = self.list_items.currentRow()
+        nxt = row + delta
+        if 0 <= row < len(self.result_items) and 0 <= nxt < len(self.result_items):
+            self.result_items[row], self.result_items[nxt] = self.result_items[nxt], self.result_items[row]
+            self._refresh_list(nxt)
+
+    def _remove_selected(self):
+        row = self.list_items.currentRow()
+        if 0 <= row < len(self.result_items):
+            self.result_items.pop(row)
+            self._refresh_list(min(row, len(self.result_items) - 1))
+
+    def _clear_all_times(self):
+        for it in self.result_items:
+            it["start_sec"] = None
+        self._refresh_list(self.list_items.currentRow())
+
+    def _edit_selected_time(self):
+        from PyQt6.QtWidgets import QInputDialog
+        from core.lyrics_ops import parse_time_str
+        row = self.list_items.currentRow()
+        if not (0 <= row < len(self.result_items)):
+            return
+        cur = self.result_items[row].get("start_sec")
+        init_txt = f"{int(cur // 60):02d}:{cur % 60:04.1f}" if cur is not None else ""
+        txt, ok = QInputDialog.getText(
+            self,
+            f"設定鏡位 {row + 1} 切入時間",
+            "輸入切入時間（例如 00:45 或 45.5；留空代表自動踩副歌／重拍切分）：",
+            text=init_txt,
+        )
+        if not ok:
+            return
+        s = txt.strip()
+        if not s:
+            self.result_items[row]["start_sec"] = None
+        else:
+            val = parse_time_str(s)
+            if self._duration > 1.0:
+                val = min(val, max(0.0, self._duration - 0.5))
+            self.result_items[row]["start_sec"] = round(val, 2)
+        self._refresh_list(row)
