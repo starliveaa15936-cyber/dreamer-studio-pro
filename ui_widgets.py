@@ -1,0 +1,1950 @@
+# -*- coding: utf-8 -*-
+"""
+Dreamer Studio Pro — PyQt6 現代影音剪輯工作室元件庫 (CapCut Pro × Suno Studio × Linear 混合設計語言)
+包含：
+- 全域 Obsidian Studio QSS 設計系統
+- ToggleSwitch：抗鋸齒 iOS/macOS 滑動開關
+- DropLineEdit：原生拖放檔案發光輸入框
+- ColorSwatchWidget：雙色主題漸層色票膠囊
+- CinemaPreviewCanvas：高 DPI 即時影音預覽畫布（直接拖曳元件 + 磁吸雷射輔助線）
+- StudioTimelineWidget：全寬多軌剪輯時間軸（時間尺規 + 漸層波形軌 + 逐句圓角歌詞色塊 + 9:16 短片綠框拖曳手把）
+- LyricsCodeEditor：附行號溝槽、播放高亮、紅字未匹配標註與雙擊即時試聽的專業歌詞編輯器
+"""
+
+import math
+import os
+from typing import Callable, List, Optional, Set, Tuple
+
+import numpy as np
+from PIL import Image
+from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QFont,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QTextBlockFormat,
+    QTextCharFormat,
+    QTextFormat,
+)
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QSizePolicy,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+# ==================== 主流深空剪輯檯 QSS 設計系統 ====================
+STUDIO_QSS = """
+QWidget {
+    background-color: transparent;
+    color: #EEF2FF;
+    font-family: "Microsoft JhengHei UI", "Segoe UI", sans-serif;
+    font-size: 12px;
+}
+
+QMainWindow, #RootShell {
+    background-color: #0B0D12;
+}
+
+/* 頂部極簡指令列 */
+#TitleBar {
+    background-color: #10131B;
+    border-bottom: 1px solid #1E2433;
+}
+
+#BrandBadge {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06B6D4, stop:1 #7C6BF5);
+    color: #07090F;
+    font-weight: 800;
+    font-size: 10px;
+    border-radius: 6px;
+    padding: 3px 8px;
+}
+
+#BrandTitle {
+    color: #F8FAFC;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+}
+
+#BrandSub {
+    color: #6B7694;
+    font-size: 11px;
+}
+
+#StatusPill {
+    background-color: #151A26;
+    border: 1px solid #232B3E;
+    border-radius: 11px;
+    color: #93C5FD;
+    font-size: 11px;
+    padding: 3px 10px;
+}
+
+/* 面板與圓角卡片 */
+#InspectorPane {
+    background-color: #0E1118;
+    border-right: 1px solid #1D2230;
+}
+
+#StagePane {
+    background-color: #090B10;
+}
+
+#StudioCard {
+    background-color: #131722;
+    border: 1px solid #1F2638;
+    border-radius: 10px;
+}
+
+#StudioCardAlt {
+    background-color: #161B28;
+    border: 1px solid #242D42;
+    border-radius: 10px;
+}
+
+#CardTitle {
+    color: #E2E8F0;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+#CardSub {
+    color: #64748B;
+    font-size: 11px;
+}
+
+#FieldLabel {
+    color: #8E9AB8;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+#MutedHint {
+    color: #6B7794;
+    font-size: 11px;
+}
+
+/* 膠囊分頁切換列 */
+#TabStrip {
+    background-color: #131722;
+    border: 1px solid #1F2638;
+    border-radius: 10px;
+    padding: 3px;
+}
+
+QPushButton[tabBtn="true"] {
+    background-color: transparent;
+    color: #8B96B2;
+    border: none;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton[tabBtn="true"]:hover {
+    color: #E2E8F0;
+    background-color: #1B2130;
+}
+
+QPushButton[tabBtn="true"][active="true"] {
+    background-color: #21283B;
+    color: #FFFFFF;
+    border: 1px solid #323D59;
+}
+
+/* 預覽模式切換膠囊 */
+#ModeSegment {
+    background-color: #121622;
+    border: 1px solid #232B3E;
+    border-radius: 9px;
+    padding: 2px;
+}
+
+QPushButton[segBtn="true"] {
+    background-color: transparent;
+    color: #8B96B2;
+    border: none;
+    border-radius: 7px;
+    padding: 4px 12px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+QPushButton[segBtn="true"]:hover {
+    color: #F1F5F9;
+}
+
+QPushButton[segBtn="true"][active="main"] {
+    background-color: #6366F1;
+    color: #FFFFFF;
+}
+
+QPushButton[segBtn="true"][active="short"] {
+    background-color: #059669;
+    color: #FFFFFF;
+}
+
+/* 通用按鈕階級 */
+QPushButton {
+    background-color: #1D2333;
+    color: #E2E8F0;
+    border: 1px solid #2B344B;
+    border-radius: 7px;
+    padding: 5px 11px;
+    font-weight: 600;
+}
+
+QPushButton:hover {
+    background-color: #262E44;
+    border-color: #3D4A6B;
+    color: #FFFFFF;
+}
+
+QPushButton:pressed {
+    background-color: #171C29;
+}
+
+QPushButton:disabled {
+    background-color: #151924;
+    color: #4B556D;
+    border-color: #1E2433;
+}
+
+QPushButton[variant="primary"] {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:1 #7C3AED);
+    color: #FFFFFF;
+    border: 1px solid #818CF8;
+    font-weight: 700;
+}
+
+QPushButton[variant="primary"]:hover {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4F46E5, stop:1 #6D28D9);
+}
+
+QPushButton[variant="primary"]:disabled {
+    background-color: #20253A;
+    color: #5C6682;
+    border-color: #262D42;
+}
+
+QPushButton[variant="cyan"] {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06B6D4, stop:1 #10B981);
+    color: #041A18;
+    border: 1px solid #22D3EE;
+    font-weight: 800;
+}
+
+QPushButton[variant="cyan"]:hover {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #22D3EE, stop:1 #34D399);
+}
+
+QPushButton[variant="cyan"]:disabled {
+    background-color: #182529;
+    color: #4D6A70;
+    border-color: #21343A;
+}
+
+QPushButton[variant="teal"] {
+    background-color: #0E4A47;
+    color: #A7F3D0;
+    border: 1px solid #14B8A6;
+    font-weight: 700;
+}
+
+QPushButton[variant="teal"]:hover {
+    background-color: #115E59;
+    color: #FFFFFF;
+}
+
+QPushButton[variant="danger"] {
+    background-color: #3B1522;
+    color: #FDA4AF;
+    border: 1px solid #881337;
+    font-weight: 700;
+}
+
+QPushButton[variant="danger"]:hover {
+    background-color: #E11D48;
+    color: #FFFFFF;
+    border-color: #FB7185;
+}
+
+QPushButton[variant="indigo"] {
+    background-color: #252259;
+    color: #C7D2FE;
+    border: 1px solid #4338CA;
+    font-weight: 700;
+}
+
+QPushButton[variant="indigo"]:hover {
+    background-color: #3730A3;
+    color: #FFFFFF;
+}
+
+QPushButton[variant="ghost"] {
+    background-color: transparent;
+    color: #94A3B8;
+    border: none;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+
+QPushButton[variant="ghost"]:hover {
+    background-color: #1E2436;
+    color: #FFFFFF;
+}
+
+QPushButton[variant="winClose"] {
+    background-color: transparent;
+    color: #94A3B8;
+    border: none;
+    border-radius: 0px;
+    font-size: 13px;
+}
+
+QPushButton[variant="winClose"]:hover {
+    background-color: #E11D48;
+    color: #FFFFFF;
+}
+
+QPushButton[variant="winCtrl"] {
+    background-color: transparent;
+    color: #94A3B8;
+    border: none;
+    border-radius: 0px;
+    font-size: 13px;
+}
+
+QPushButton[variant="winCtrl"]:hover {
+    background-color: #232A3E;
+    color: #FFFFFF;
+}
+
+QPushButton[variant="chip"] {
+    background-color: #191F2E;
+    color: #CBD5E1;
+    border: 1px solid #283148;
+    border-radius: 6px;
+    padding: 3px 7px;
+    font-family: "Consolas", monospace;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+QPushButton[variant="chip"]:hover {
+    background-color: #26314A;
+    border-color: #38BDF8;
+    color: #FFFFFF;
+}
+
+QPushButton[variant="playBtn"] {
+    background-color: #FFFFFF;
+    color: #0B0D12;
+    border: none;
+    border-radius: 17px;
+    font-size: 13px;
+    font-weight: 800;
+    padding: 0px;
+}
+
+QPushButton[variant="playBtn"]:hover {
+    background-color: #22D3EE;
+    color: #041218;
+}
+
+QPushButton[variant="playBtn"][playing="true"] {
+    background-color: #F43F5E;
+    color: #FFFFFF;
+}
+
+QPushButton[variant="playBtn"][playing="true"]:hover {
+    background-color: #FB7185;
+}
+
+/* 輸入框與下拉選單 */
+QLineEdit {
+    background-color: #0B0E16;
+    color: #F1F5F9;
+    border: 1px solid #232B3E;
+    border-radius: 7px;
+    padding: 5px 9px;
+    selection-background-color: #6366F1;
+}
+
+QLineEdit:focus {
+    border-color: #22D3EE;
+    background-color: #0E1320;
+}
+
+QLineEdit[dropHover="true"] {
+    border: 1.5px solid #22D3EE;
+    background-color: #0D1E2B;
+}
+
+QComboBox {
+    background-color: #0B0E16;
+    color: #F1F5F9;
+    border: 1px solid #242D42;
+    border-radius: 7px;
+    padding: 5px 26px 5px 9px;
+    min-height: 18px;
+}
+
+QComboBox:hover {
+    border-color: #3A4768;
+}
+
+QComboBox:focus, QComboBox:on {
+    border-color: #22D3EE;
+}
+
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 24px;
+    border: none;
+}
+
+QComboBox::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid #8E9AB8;
+    border-bottom: none;
+    margin-right: 8px;
+}
+
+QComboBox QAbstractItemView {
+    background-color: #141926;
+    color: #F1F5F9;
+    border: 1px solid #2E3852;
+    border-radius: 8px;
+    padding: 4px;
+    selection-background-color: #6366F1;
+    selection-color: #FFFFFF;
+    outline: 0;
+}
+
+/* 滑桿 */
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #1E2538;
+    border-radius: 2px;
+}
+
+QSlider::sub-page:horizontal {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06B6D4, stop:1 #7C6BF5);
+    border-radius: 2px;
+}
+
+QSlider::handle:horizontal {
+    background: #F8FAFC;
+    border: 2px solid #22D3EE;
+    width: 13px;
+    height: 13px;
+    margin: -5px 0;
+    border-radius: 7px;
+}
+
+QSlider::handle:horizontal:hover {
+    background: #22D3EE;
+    border-color: #FFFFFF;
+}
+
+/* 進度條 */
+QProgressBar {
+    background-color: #151A28;
+    border: 1px solid #222B40;
+    border-radius: 4px;
+    height: 7px;
+    text-align: center;
+}
+
+QProgressBar::chunk {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06B6D4, stop:0.5 #6366F1, stop:1 #10B981);
+    border-radius: 3px;
+}
+
+/* 細緻深色捲軸 */
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 2px 1px;
+}
+
+QScrollBar::handle:vertical {
+    background: #2A334B;
+    border-radius: 4px;
+    min-height: 24px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #3E4C70;
+}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+    height: 0px;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+}
+
+QScrollBar::handle:horizontal {
+    background: #2A334B;
+    border-radius: 4px;
+    min-width: 24px;
+}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
+    width: 0px;
+}
+
+/* 紅字未匹配檢核列 */
+#UnmatchedBar {
+    background-color: #2A121D;
+    border: 1px solid #881337;
+    border-radius: 8px;
+}
+
+/* 雙重輸出啟用膠囊 */
+#DualBadge {
+    background-color: #082F26;
+    border: 1px solid #10B981;
+    border-radius: 7px;
+    color: #34D399;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+}
+
+/* 底部多軌時間軸外框 */
+#TimelineDock {
+    background-color: #0E1118;
+    border-top: 1px solid #1F2638;
+}
+
+/* 分隔條 */
+QSplitter::handle {
+    background-color: #1A2030;
+    width: 2px;
+    height: 2px;
+}
+
+QSplitter::handle:hover {
+    background-color: #22D3EE;
+}
+
+/* 對話框深色美化 */
+QMessageBox {
+    background-color: #131722;
+    color: #F1F5F9;
+}
+
+QMessageBox QLabel {
+    color: #E2E8F0;
+    font-size: 12px;
+}
+"""
+
+
+# ==================== 1. 抗鋸齒 iOS/CapCut 滑動開關 ====================
+class ToggleSwitch(QCheckBox):
+    def __init__(self, text: str = "", accent: str = "#06B6D4", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self._accent = QColor(accent)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setMinimumHeight(22)
+        self._track_w = 34
+        self._track_h = 18
+
+    def sizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        txt_w = fm.horizontalAdvance(self.text()) + (8 if self.text() else 0)
+        return QSize(self._track_w + txt_w + 4, max(22, fm.height() + 4))
+
+    def hitButton(self, pos: QPoint) -> bool:
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        h = self.height()
+        ty = (h - self._track_h) // 2
+        track_rect = QRectF(1, ty, self._track_w, self._track_h)
+
+        if self.isChecked():
+            bg = self._accent
+            border = self._accent.lighter(115)
+        else:
+            bg = QColor("#20273B")
+            border = QColor("#323C59")
+
+        if not self.isEnabled():
+            bg = QColor("#181D2B")
+            border = QColor("#252C40")
+
+        p.setPen(QPen(border, 1.0))
+        p.setBrush(QBrush(bg))
+        p.drawRoundedRect(track_rect, self._track_h / 2.0, self._track_h / 2.0)
+
+        # 圓形滑塊
+        knob_d = self._track_h - 4
+        kx = (1 + self._track_w - knob_d - 2) if self.isChecked() else 3
+        ky = ty + 2
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor("#FFFFFF" if self.isEnabled() else "#64748B")))
+        p.drawEllipse(QRectF(kx, ky, knob_d, knob_d))
+
+        # 標籤文字
+        if self.text():
+            txt_col = QColor("#E2E8F0") if self.isChecked() else QColor("#94A3B8")
+            if not self.isEnabled():
+                txt_col = QColor("#505A72")
+            p.setPen(txt_col)
+            p.setFont(self.font())
+            txt_rect = QRect(self._track_w + 8, 0, self.width() - self._track_w - 8, h)
+            p.drawText(txt_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+
+
+# ==================== 2. 支援系統檔案拖放的發光輸入框 ====================
+class DropLineEdit(QLineEdit):
+    fileDropped = pyqtSignal(str)
+
+    def __init__(self, placeholder: str = "", read_only: bool = True, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setPlaceholderText(placeholder)
+        self.setReadOnly(read_only)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.setProperty("dropHover", True)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.setProperty("dropHover", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def dropEvent(self, event):
+        self.setProperty("dropHover", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        urls = event.mimeData().urls()
+        if urls:
+            path = urls[0].toLocalFile()
+            if path and os.path.exists(path):
+                self.fileDropped.emit(path)
+                event.acceptProposedAction()
+
+
+# ==================== 3. 主題雙色漸層膠囊色票 ====================
+class ColorSwatchWidget(QWidget):
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._c1 = (0, 240, 255)
+        self._c2 = (255, 0, 170)
+        self.setFixedSize(48, 14)
+
+    def set_colors(self, c1: Tuple[int, int, int], c2: Tuple[int, int, int]):
+        self._c1 = c1
+        self._c2 = c2
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        grad = QLinearGradient(0, 0, self.width(), 0)
+        grad.setColorAt(0.0, QColor(*self._c1))
+        grad.setColorAt(1.0, QColor(*self._c2))
+        p.setPen(QPen(QColor(255, 255, 255, 45), 1))
+        p.setBrush(QBrush(grad))
+        p.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 6, 6)
+
+
+# ==================== 4. 高質感圓角卡片輔助工廠 ====================
+def make_card(title: str = "", subtitle: str = "", alt: bool = False) -> Tuple[QFrame, QVBoxLayout]:
+    card = QFrame()
+    card.setObjectName("StudioCardAlt" if alt else "StudioCard")
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(12, 10, 12, 10)
+    lay.setSpacing(7)
+    if title:
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 2)
+        lbl_t = QLabel(title)
+        lbl_t.setObjectName("CardTitle")
+        hdr.addWidget(lbl_t)
+        if subtitle:
+            lbl_s = QLabel(subtitle)
+            lbl_s.setObjectName("CardSub")
+            hdr.addStretch()
+            hdr.addWidget(lbl_s)
+        else:
+            hdr.addStretch()
+        lay.addLayout(hdr)
+    return card, lay
+
+
+# ==================== 5. 沉浸式電影預覽畫布 (支援直接拖曳 & 磁吸輔助線) ====================
+class CinemaPreviewCanvas(QWidget):
+    dragStarted = pyqtSignal(int, int)
+    dragMoved = pyqtSignal(int, int)
+    dragReleased = pyqtSignal()
+    hovered = pyqtSignal(int, int)
+    leftCanvas = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(460, 270)
+        self._pixmap: Optional[QPixmap] = None
+        self._img_rect = QRect()
+        self._is_short_mode = False
+        self._hover_rect_canvas: Optional[Tuple[int, int, int, int]] = None
+        self._hover_label: str = ""
+        self._hover_color: str = "#22D3EE"
+        self._snap_v = False
+        self._snap_h = False
+        self._canvas_wh = (1920, 1080)
+
+    def set_frame_pil(self, pil_rgb: Image.Image, canvas_wh: Tuple[int, int], is_short_mode: bool = False):
+        if pil_rgb.mode != "RGB":
+            pil_rgb = pil_rgb.convert("RGB")
+        w, h = pil_rgb.size
+        raw = pil_rgb.tobytes("raw", "RGB")
+        qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        self._pixmap = QPixmap.fromImage(qimg)
+        self._canvas_wh = canvas_wh
+        self._is_short_mode = is_short_mode
+        self.update()
+
+    def set_guides(
+        self,
+        hover_bbox: Optional[Tuple[int, int, int, int]],
+        hover_label: str,
+        hover_color: str,
+        snap_v: bool,
+        snap_h: bool,
+    ):
+        self._hover_rect_canvas = hover_bbox
+        self._hover_label = hover_label
+        self._hover_color = hover_color
+        self._snap_v = snap_v
+        self._snap_h = snap_h
+        self.update()
+
+    def get_image_rect(self) -> QRect:
+        return self._img_rect
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            self.dragStarted.emit(int(pos.x()), int(pos.y()))
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self.dragMoved.emit(int(pos.x()), int(pos.y()))
+        else:
+            self.hovered.emit(int(pos.x()), int(pos.y()))
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.dragReleased.emit()
+
+    def leaveEvent(self, event):
+        self.leftCanvas.emit()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        # 電影監看黑底與圓角細框
+        outer = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        p.setPen(QPen(QColor("#1F2638"), 1))
+        p.setBrush(QBrush(QColor("#06070B")))
+        p.drawRoundedRect(outer, 10, 10)
+
+        if self._pixmap is None or self._pixmap.isNull():
+            p.setPen(QColor("#475569"))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "即時預覽畫布載入中...")
+            return
+
+        pad = 10
+        avail_w = max(10, self.width() - pad * 2)
+        avail_h = max(10, self.height() - pad * 2)
+        cw, ch = self._canvas_wh
+        scale = min(avail_w / max(1, cw), avail_h / max(1, ch))
+        dw = max(1, int(round(cw * scale)))
+        dh = max(1, int(round(ch * scale)))
+        dx = (self.width() - dw) // 2
+        dy = (self.height() - dh) // 2
+        self._img_rect = QRect(dx, dy, dw, dh)
+
+        # 柔和監看畫面圓角裁切
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(QRectF(self._img_rect), 6, 6)
+        p.save()
+        p.setClipPath(clip_path)
+        p.drawPixmap(self._img_rect, self._pixmap)
+
+        # 磁吸中線雷射輔助線
+        if self._snap_v:
+            cx = dx + dw // 2
+            pen = QPen(QColor("#22D3EE"), 1.5, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.drawLine(cx, dy, cx, dy + dh)
+        if self._snap_h:
+            cy = dy + dh // 2
+            pen = QPen(QColor("#F472B6"), 1.5, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.drawLine(dx, cy, dx + dw, cy)
+
+        # 懸停 / 拖曳元件選框
+        if self._hover_rect_canvas:
+            x1, y1, x2, y2 = self._hover_rect_canvas
+            rx1 = dx + x1 * scale
+            ry1 = dy + y1 * scale
+            rx2 = dx + x2 * scale
+            ry2 = dy + y2 * scale
+            col = QColor(self._hover_color)
+            pen = QPen(col, 1.5, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 22)))
+            p.drawRoundedRect(QRectF(rx1, ry1, rx2 - rx1, ry2 - ry1), 5, 5)
+
+            if self._hover_label:
+                tag_f = QFont("Microsoft JhengHei UI", 8, QFont.Weight.Bold)
+                p.setFont(tag_f)
+                fm = p.fontMetrics()
+                tw = fm.horizontalAdvance(self._hover_label) + 12
+                th = 18
+                tx = max(dx + 4, min(dx + dw - tw - 4, rx1))
+                ty = max(dy + 4, ry1 - th - 4)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(11, 14, 22, 215)))
+                p.drawRoundedRect(QRectF(tx, ty, tw, th), 4, 4)
+                p.setPen(col)
+                p.drawText(QRectF(tx, ty, tw, th), Qt.AlignmentFlag.AlignCenter, self._hover_label)
+
+        p.restore()
+
+        # 畫面外細緻描邊
+        p.setPen(QPen(QColor("#28324B"), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(self._img_rect), 6, 6)
+
+        # 9:16 短片預覽模式浮動徽章
+        if self._is_short_mode:
+            pill = QRectF(18, 16, 142, 22)
+            p.setPen(QPen(QColor("#10B981"), 1))
+            p.setBrush(QBrush(QColor(6, 46, 38, 220)))
+            p.drawRoundedRect(pill, 11, 11)
+            p.setPen(QColor("#34D399"))
+            p.setFont(QFont("Microsoft JhengHei UI", 8, QFont.Weight.Bold))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, "📱 9:16 短片預覽模式")
+
+
+# ==================== 6. CapCut 風格底部全寬多軌剪輯時間軸 ====================
+class StudioTimelineWidget(QWidget):
+    """
+    全寬多軌剪輯時間軸：
+    - 頂部時間尺規（動態分:秒刻度）
+    - Track 1：漸層音訊波形軌
+    - Track 2：逐句圓角歌詞色塊軌（高亮播放中青色、未匹配紅字色塊、點擊色塊即跳轉試聽！）
+    - 9:16 切片綠框區間（支援左右手把直接拖曳調整 START / END！）
+    - 貫穿全軌的雷射播頭（拖曳即時無卡頓刷幀預覽）
+    """
+    scrubStarted = pyqtSignal(float)
+    scrubMoved = pyqtSignal(float)
+    scrubReleased = pyqtSignal(float)
+    lyricClipClicked = pyqtSignal(float, int)
+    lyricClipRangeChanged = pyqtSignal(int, float, float, str)  # line_no, new_s, new_e, mode("left"|"right"|"body")
+    contextInsertRequested = pyqtSignal(float)
+    contextStampCursorRequested = pyqtSignal(float)
+    contextEditClipRequested = pyqtSignal(int)
+    contextDeleteClipRequested = pyqtSignal(int)
+    shortRangeChanged = pyqtSignal(float, float)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setFixedHeight(148)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self._duration: float = 0.0
+        self._cur_time: float = 0.0
+        self._envelope: Optional[np.ndarray] = None
+        # subtitles: list of (start, end, text, line_num)
+        self._subtitles: List[Tuple[float, float, str, int]] = []
+        self._unmatched_lines: Set[int] = set()
+        self._theme_c1: Tuple[int, int, int] = (34, 211, 238)
+        self._theme_c2: Tuple[int, int, int] = (124, 107, 245)
+
+        self._show_short_band: bool = False
+        self._short_start: float = 30.0
+        self._short_end: float = 60.0
+
+        # 時間軸縮放與水平捲動（滾輪縮放 1x~8x，方便精準拉長／縮短每一句歌詞！）
+        self._zoom: float = 1.0
+        self._view_start: float = 0.0
+
+        self._label_w = 82
+        self._pad_r = 16
+        self._ruler_h = 24
+        self._wave_h = 54
+        self._lyric_h = 46
+
+        self._drag_mode: Optional[str] = None  # "scrub", "short_left", "short_right", "clip_body", "clip_left", "clip_right", "pan_bar"
+        self._hover_clip_idx: int = -1
+        self._hover_clip_zone: str = ""  # "left", "right", "body"
+        self._selected_clip_ln: int = -1
+        self._drag_clip_idx: int = -1
+        self._drag_clip_ln: int = -1
+        self._drag_clip_orig_s: float = 0.0
+        self._drag_clip_orig_e: float = 0.0
+        self._drag_clip_press_x: float = 0.0
+        self._drag_clip_preview_s: float = 0.0
+        self._drag_clip_preview_e: float = 0.0
+        self._drag_clip_moved: bool = False
+        self._pan_press_x: float = 0.0
+        self._pan_orig_start: float = 0.0
+
+    def set_data(
+        self,
+        duration: float,
+        cur_time: float,
+        envelope: Optional[np.ndarray],
+        subtitles: List[Tuple[float, float, str, int]],
+        unmatched_lines: Set[int],
+        c1: Tuple[int, int, int],
+        c2: Tuple[int, int, int],
+        show_short_band: bool,
+        short_start: float,
+        short_end: float,
+    ):
+        self._duration = max(0.0, float(duration))
+        self._cur_time = max(0.0, float(cur_time))
+        self._envelope = envelope
+        self._subtitles = subtitles
+        self._unmatched_lines = set(unmatched_lines or ())
+        self._theme_c1 = c1
+        self._theme_c2 = c2
+        self._show_short_band = show_short_band
+        self._short_start = short_start
+        self._short_end = short_end
+        self.update()
+
+    def set_current_time(self, cur_time: float):
+        self._cur_time = max(0.0, float(cur_time))
+        # 放大檢視時若播頭快超出畫面，自動平滑捲動跟隨
+        if self._duration > 0 and self._zoom > 1.01 and self._drag_mode is None:
+            vis = self._view_span()
+            if self._cur_time < self._view_start or self._cur_time > self._view_start + vis * 0.94:
+                self._view_start = max(0.0, min(self._duration - vis, self._cur_time - vis * 0.15))
+        self.update()
+
+    def _track_x0(self) -> float:
+        return float(self._label_w)
+
+    def _track_w(self) -> float:
+        return max(40.0, float(self.width() - self._label_w - self._pad_r))
+
+    def _view_span(self) -> float:
+        if self._duration <= 0.0:
+            return 1.0
+        return max(4.0, self._duration / max(1.0, self._zoom))
+
+    def _clamp_view_start(self):
+        vis = self._view_span()
+        self._view_start = max(0.0, min(max(0.0, self._duration - vis), self._view_start))
+
+    def set_zoom(self, new_zoom: float, anchor_sec: Optional[float] = None):
+        if self._duration <= 0.0:
+            return
+        old_span = self._view_span()
+        anchor = self._cur_time if anchor_sec is None else max(0.0, min(self._duration, anchor_sec))
+        anchor_ratio = (anchor - self._view_start) / max(0.01, old_span)
+        anchor_ratio = max(0.0, min(1.0, anchor_ratio))
+        self._zoom = max(1.0, min(10.0, float(new_zoom)))
+        new_span = self._view_span()
+        self._view_start = anchor - anchor_ratio * new_span
+        self._clamp_view_start()
+        self.update()
+
+    def _sec_to_x(self, sec: float) -> float:
+        if self._duration <= 0.0:
+            return self._track_x0()
+        vis = self._view_span()
+        ratio = (sec - self._view_start) / max(0.01, vis)
+        return self._track_x0() + ratio * self._track_w()
+
+    def _x_to_sec(self, x: float) -> float:
+        if self._duration <= 0.0:
+            return 0.0
+        vis = self._view_span()
+        ratio = (x - self._track_x0()) / self._track_w()
+        return max(0.0, min(self._duration, self._view_start + ratio * vis))
+
+    def _zoom_btn_rects(self) -> Tuple[QRectF, QRectF]:
+        y_btn = self.height() - 22
+        return QRectF(8, y_btn, 22, 16), QRectF(52, y_btn, 22, 16)
+
+    def _scrollbar_rect(self) -> QRectF:
+        return QRectF(self._track_x0(), self.height() - 10, self._track_w(), 6)
+
+    def _hit_lyric_clip(self, x: float, y: float) -> Optional[Tuple[int, float, float, int, str]]:
+        ly_top = self._ruler_h + self._wave_h + 4
+        ly_bot = ly_top + self._lyric_h - 2
+        if not (ly_top <= y <= ly_bot) or self._duration <= 0:
+            return None
+
+        # 1. 優先偵測「已選取色塊」的左右外側拉耳（即使紅字色塊非常窄，也能輕鬆拉長／縮短！）
+        if self._selected_clip_ln > 0:
+            for idx, (s, e, _, ln_no) in enumerate(self._subtitles):
+                if ln_no != self._selected_clip_ln:
+                    continue
+                x1 = self._sec_to_x(s)
+                x2 = max(x1 + 10.0, self._sec_to_x(e) - 1.5)
+                if x1 - 8.0 <= x <= x1 + 6.0:
+                    return (idx, s, e, ln_no, "left")
+                if x2 - 6.0 <= x <= x2 + 8.0:
+                    return (idx, s, e, ln_no, "right")
+                if x1 < x < x2:
+                    return (idx, s, e, ln_no, "body")
+                break
+
+        # 2. 一般命中測試（無論寬窄色塊都保留可抓取的左右邊緣修剪區）
+        for idx, (s, e, _, ln_no) in enumerate(self._subtitles):
+            x1 = self._sec_to_x(s)
+            x2 = max(x1 + 10.0, self._sec_to_x(e) - 1.5)
+            if x2 < self._track_x0() or x1 > self._track_x0() + self._track_w():
+                continue
+            if x1 - 3.5 <= x <= x2 + 3.5:
+                cw = x2 - x1
+                edge = min(8.0, max(3.5, cw * 0.30))
+                if x <= x1 + edge:
+                    zone = "left"
+                elif x >= x2 - edge:
+                    zone = "right"
+                else:
+                    zone = "body"
+                return (idx, s, e, ln_no, zone)
+        return None
+
+    def _compute_non_overlapping_body_range(self, idx: int, desired_s: float, orig_dur: float) -> Tuple[float, float]:
+        """移動色塊時自動防重疊：在相鄰區間內磁吸不壓線；跨段拖曳時自動對齊落入目標空檔。"""
+        dur = max(0.30, float(orig_dur))
+        others = [(s, e) for j, (s, e, _, _) in enumerate(self._subtitles) if j != idx]
+        others.sort(key=lambda it: it[0])
+
+        # 建立所有不重疊空檔 [gap_s, gap_e]
+        gaps: List[Tuple[float, float]] = []
+        cursor = 0.0
+        for os_t, oe_t in others:
+            if os_t > cursor + 0.02:
+                gaps.append((cursor, os_t))
+            cursor = max(cursor, oe_t)
+        if self._duration > cursor + 0.02:
+            gaps.append((cursor, self._duration))
+        if not gaps:
+            return max(0.0, desired_s), min(self._duration, max(0.0, desired_s) + dur)
+
+        # 先判斷是否仍靠近原本所在的空檔（避免輕推一下突然跳過鄰句）
+        desired_center = max(0.0, min(self._duration, desired_s + dur * 0.5))
+        valid_gaps = [g for g in gaps if (g[1] - g[0]) >= 0.30]
+        if not valid_gaps:
+            valid_gaps = gaps
+
+        # 找包含目標中心點、或距離目標中心最近的可用空檔
+        best_gap = valid_gaps[0]
+        best_dist = 1e9
+        for g in valid_gaps:
+            if g[0] <= desired_center <= g[1]:
+                best_gap = g
+                best_dist = 0.0
+                break
+            d = min(abs(desired_center - g[0]), abs(desired_center - g[1]))
+            if d < best_dist:
+                best_dist = d
+                best_gap = g
+
+        gs, ge = best_gap
+        fit_dur = min(dur, max(0.25, ge - gs))
+        ns = max(gs, min(ge - fit_dur, desired_s))
+        ne = min(ge, ns + fit_dur)
+        return round(ns, 2), round(max(ns + 0.25, ne), 2)
+
+    def wheelEvent(self, event):
+        if self._duration <= 0:
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            # Shift+滾輪：水平平移時間軸
+            step = self._view_span() * 0.18 * (-1 if delta > 0 else 1)
+            self._view_start += step
+            self._clamp_view_start()
+            self.update()
+        else:
+            # 滾輪：以滑鼠位置為中心平滑縮放時間軸（1x~10x）
+            x = event.position().x()
+            anchor = self._x_to_sec(x) if x >= self._track_x0() else self._cur_time
+            factor = 1.25 if delta > 0 else (1.0 / 1.25)
+            self.set_zoom(self._zoom * factor, anchor_sec=anchor)
+        event.accept()
+
+    def contextMenuEvent(self, event):
+        if self._duration <= 0:
+            return
+        x = event.pos().x()
+        y = event.pos().y()
+        if x < self._track_x0() - 4:
+            return
+        t_click = round(self._x_to_sec(x), 2)
+        mm = int(t_click // 60)
+        ss = t_click % 60
+        ts_label = f"{mm:02d}:{ss:04.1f}"
+
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #141926;
+                color: #F1F5F9;
+                border: 1px solid #2E3852;
+                border-radius: 8px;
+                padding: 5px;
+            }
+            QMenu::item {
+                padding: 6px 14px;
+                border-radius: 5px;
+            }
+            QMenu::item:selected {
+                background-color: #6366F1;
+                color: #FFFFFF;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #242E45;
+                margin: 4px 8px;
+            }
+            """
+        )
+        act_ins = menu.addAction(f"➕ 在 {ts_label} 插入／指定歌詞...")
+        act_stamp = menu.addAction(f"📍 將左側游標行移到 {ts_label}")
+
+        hit = self._hit_lyric_clip(x, y)
+        act_zoom = None
+        act_edit = None
+        act_del = None
+        if hit is not None:
+            _, s_c, e_c, ln_no, _ = hit
+            self._selected_clip_ln = ln_no
+            self.update()
+            menu.addSeparator()
+            act_zoom = menu.addAction(f"🔍 放大檢視第 {ln_no} 行（方便微調長度）")
+            act_edit = menu.addAction(f"✏️ 編輯第 {ln_no} 行歌詞文字...")
+            act_del = menu.addAction(f"🗑 刪除第 {ln_no} 行歌詞")
+
+        chosen = menu.exec(event.globalPos())
+        if chosen is None:
+            return
+        if chosen == act_ins:
+            self.contextInsertRequested.emit(t_click)
+        elif chosen == act_stamp:
+            self.contextStampCursorRequested.emit(t_click)
+        elif act_zoom is not None and chosen == act_zoom:
+            self.set_zoom(max(4.0, self._zoom), anchor_sec=(hit[1] + hit[2]) * 0.5)
+        elif act_edit is not None and chosen == act_edit:
+            self.contextEditClipRequested.emit(hit[3])
+        elif act_del is not None and chosen == act_del:
+            self.contextDeleteClipRequested.emit(hit[3])
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton or self._duration <= 0:
+            return
+        hit = self._hit_lyric_clip(event.position().x(), event.position().y())
+        if hit is not None:
+            _, s_c, e_c, ln_no, _ = hit
+            self._selected_clip_ln = ln_no
+            target_zoom = 1.0 if self._zoom >= 3.8 else 4.0
+            self.set_zoom(target_zoom, anchor_sec=(s_c + e_c) * 0.5)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton or self._duration <= 0:
+            return
+        x = event.position().x()
+        y = event.position().y()
+
+        # 0. 左下角縮放按鈕 (- / +)
+        r_minus, r_plus = self._zoom_btn_rects()
+        if r_minus.contains(x, y):
+            self.set_zoom(self._zoom / 1.4)
+            return
+        if r_plus.contains(x, y):
+            self.set_zoom(self._zoom * 1.4)
+            return
+
+        # 0.5 底部水平捲動條（放大時可用滑鼠拖曳平移）
+        sb = self._scrollbar_rect()
+        if self._zoom > 1.01 and sb.adjusted(0, -4, 0, 4).contains(x, y):
+            self._drag_mode = "pan_bar"
+            self._pan_press_x = x
+            self._pan_orig_start = self._view_start
+            return
+
+        if x < self._track_x0() - 6:
+            return
+
+        # 1. 優先偵測 9:16 切片左右拉桿
+        if self._show_short_band:
+            xs = self._sec_to_x(self._short_start)
+            xe = self._sec_to_x(self._short_end)
+            if abs(x - xs) <= 8:
+                self._drag_mode = "short_left"
+                return
+            if abs(x - xe) <= 8:
+                self._drag_mode = "short_right"
+                return
+
+        # 2. 歌詞色塊：左緣縮放 / 右緣縮放 / 本體點聽或防重疊移動！
+        hit = self._hit_lyric_clip(x, y)
+        if hit is not None:
+            idx, s_sec, e_sec, ln_no, zone = hit
+            self._selected_clip_ln = ln_no
+            self._drag_mode = f"clip_{zone}"
+            self._drag_clip_idx = idx
+            self._drag_clip_ln = ln_no
+            self._drag_clip_orig_s = s_sec
+            self._drag_clip_orig_e = e_sec
+            self._drag_clip_press_x = x
+            self._drag_clip_preview_s = s_sec
+            self._drag_clip_preview_e = e_sec
+            self._drag_clip_moved = False
+            self.update()
+            return
+
+        # 點擊空白處取消色塊選取並開始時間軸刷幀
+        self._selected_clip_ln = -1
+
+        # 3. 一般時間軸拖曳刷幀
+        self._drag_mode = "scrub"
+        t = self._x_to_sec(x)
+        self._cur_time = t
+        self.update()
+        self.scrubStarted.emit(t)
+
+    def mouseMoveEvent(self, event):
+        x = event.position().x()
+        y = event.position().y()
+
+        if self._drag_mode == "pan_bar":
+            dx = x - self._pan_press_x
+            dt = (dx / self._track_w()) * self._duration
+            self._view_start = self._pan_orig_start + dt
+            self._clamp_view_start()
+            self.update()
+            return
+
+        if self._drag_mode in ("clip_left", "clip_right", "clip_body"):
+            dx = x - self._drag_clip_press_x
+            if abs(dx) >= 3.0 or self._drag_clip_moved:
+                self._drag_clip_moved = True
+                idx = self._drag_clip_idx
+                # Rolling Edit 智慧邊界：相鄰色塊貼齊時，允許往相鄰側推開最多保留鄰句 0.35s，不再被相鄰色塊鎖死！
+                prev_limit = (self._subtitles[idx - 1][0] + 0.35) if idx > 0 else 0.0
+                next_limit = (self._subtitles[idx + 1][1] - 0.35) if (idx + 1 < len(self._subtitles)) else self._duration
+                t_mouse = self._x_to_sec(x)
+
+                if self._drag_mode == "clip_left":
+                    ns = max(min(prev_limit, self._drag_clip_orig_s), min(self._drag_clip_orig_e - 0.25, t_mouse))
+                    ns = max(0.0, ns)
+                    self._drag_clip_preview_s = round(ns, 2)
+                    self._drag_clip_preview_e = round(self._drag_clip_orig_e, 2)
+                    self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
+                elif self._drag_mode == "clip_right":
+                    ne = min(max(next_limit, self._drag_clip_orig_e), max(self._drag_clip_orig_s + 0.25, t_mouse))
+                    ne = min(self._duration, ne)
+                    self._drag_clip_preview_s = round(self._drag_clip_orig_s, 2)
+                    self._drag_clip_preview_e = round(ne, 2)
+                    self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
+                else:
+                    dt = (dx / self._track_w()) * self._view_span()
+                    desired_s = self._drag_clip_orig_s + dt
+                    orig_dur = max(0.30, self._drag_clip_orig_e - self._drag_clip_orig_s)
+                    ns, ne = self._compute_non_overlapping_body_range(idx, desired_s, orig_dur)
+                    self._drag_clip_preview_s = ns
+                    self._drag_clip_preview_e = ne
+                    self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+                self.update()
+            return
+
+        if self._drag_mode == "scrub":
+            t = self._x_to_sec(x)
+            self._cur_time = t
+            self.update()
+            self.scrubMoved.emit(t)
+            return
+        if self._drag_mode == "short_left":
+            t = min(self._short_end - 2.0, max(0.0, self._x_to_sec(x)))
+            self._short_start = round(t, 1)
+            self.update()
+            self.shortRangeChanged.emit(self._short_start, self._short_end)
+            return
+        if self._drag_mode == "short_right":
+            t = max(self._short_start + 2.0, min(self._duration, self._x_to_sec(x)))
+            self._short_end = round(t, 1)
+            self.update()
+            self.shortRangeChanged.emit(self._short_start, self._short_end)
+            return
+
+        # 懸停游標回饋
+        r_minus, r_plus = self._zoom_btn_rects()
+        if r_minus.contains(x, y) or r_plus.contains(x, y):
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            return
+
+        if self._duration > 0 and self._show_short_band:
+            xs = self._sec_to_x(self._short_start)
+            xe = self._sec_to_x(self._short_end)
+            if abs(x - xs) <= 8 or abs(x - xe) <= 8:
+                self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
+                return
+
+        hit = self._hit_lyric_clip(x, y)
+        new_hover = hit[0] if hit else -1
+        new_zone = hit[4] if hit else ""
+        if new_hover != self._hover_clip_idx or new_zone != self._hover_clip_zone:
+            self._hover_clip_idx = new_hover
+            self._hover_clip_zone = new_zone
+            self.update()
+        if hit is not None:
+            if new_zone in ("left", "right"):
+                self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
+            else:
+                self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+        elif x >= self._track_x0():
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        else:
+            self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_mode in ("clip_left", "clip_right", "clip_body"):
+            mode = self._drag_mode.replace("clip_", "")
+            ln_no = self._drag_clip_ln
+            orig_s = self._drag_clip_orig_s
+            new_s = round(self._drag_clip_preview_s, 2)
+            new_e = round(self._drag_clip_preview_e, 2)
+            moved = self._drag_clip_moved
+            self._drag_mode = None
+            self._drag_clip_idx = -1
+            self._drag_clip_moved = False
+            self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+            self.update()
+            if moved:
+                self.lyricClipRangeChanged.emit(ln_no, new_s, new_e, mode)
+            else:
+                self.lyricClipClicked.emit(orig_s, ln_no)
+            return
+        if self._drag_mode == "scrub":
+            t = self._x_to_sec(event.position().x())
+            self._cur_time = t
+            self._drag_mode = None
+            self.update()
+            self.scrubReleased.emit(t)
+        else:
+            self._drag_mode = None
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        W = self.width()
+        H = self.height()
+        x0 = self._track_x0()
+        tw = self._track_w()
+        r_h = self._ruler_h
+        w_top = r_h + 4
+        w_h = self._wave_h
+        l_top = w_top + w_h + 6
+        l_h = self._lyric_h
+
+        # 背景底色與左側軌頭欄
+        p.fillRect(0, 0, W, H, QColor("#0C0F16"))
+        p.fillRect(0, 0, int(x0) - 1, H, QColor("#111520"))
+        p.setPen(QPen(QColor("#1F2638"), 1))
+        p.drawLine(int(x0) - 1, 0, int(x0) - 1, H)
+        p.drawLine(0, r_h, W, r_h)
+
+        # 左側軌道標籤
+        lbl_font = QFont("Microsoft JhengHei UI", 8, QFont.Weight.Bold)
+        p.setFont(lbl_font)
+        p.setPen(QColor("#64748B"))
+        p.drawText(QRectF(8, 0, x0 - 14, r_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "TIMELINE")
+
+        # 音訊軌標籤徽章
+        p.setPen(QColor("#38BDF8"))
+        p.drawText(QRectF(10, w_top, x0 - 16, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "🎵 音訊波形")
+        # 字幕軌標籤徽章
+        p.setPen(QColor("#A78BFA"))
+        p.drawText(QRectF(10, l_top, x0 - 16, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "💬 字幕色塊")
+
+        # 軌道槽圓角底框
+        p.setPen(QPen(QColor("#1B2233"), 1))
+        p.setBrush(QBrush(QColor("#10141F")))
+        p.drawRoundedRect(QRectF(x0, w_top, tw, w_h), 6, 6)
+        p.drawRoundedRect(QRectF(x0, l_top, tw, l_h - 4), 6, 6)
+
+        # 左下角迷你縮放列 (- 1.0x +)
+        r_minus, r_plus = self._zoom_btn_rects()
+        p.setPen(QPen(QColor("#2A344D"), 1))
+        p.setBrush(QBrush(QColor("#171C2A")))
+        p.drawRoundedRect(r_minus, 4, 4)
+        p.drawRoundedRect(r_plus, 4, 4)
+        p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        p.setPen(QColor("#CBD5E1"))
+        p.drawText(r_minus, Qt.AlignmentFlag.AlignCenter, "-")
+        p.drawText(r_plus, Qt.AlignmentFlag.AlignCenter, "+")
+        p.setPen(QColor("#38BDF8" if self._zoom > 1.01 else "#64748B"))
+        p.drawText(QRectF(30, r_minus.top(), 22, r_minus.height()), Qt.AlignmentFlag.AlignCenter, f"{self._zoom:.0f}x")
+
+        # 1. 時間尺規刻度（依目前可視跨度動態加密刻度，放大後精準到 1~2 秒！）
+        p.save()
+        p.setClipRect(QRectF(x0, 0, tw + 4, H))
+        ruler_font = QFont("Consolas", 8)
+        p.setFont(ruler_font)
+        if self._duration > 0:
+            vis = self._view_span()
+            if vis <= 20:
+                step = 2
+            elif vis <= 50:
+                step = 5
+            elif vis <= 120:
+                step = 10
+            elif vis <= 260:
+                step = 15
+            else:
+                step = 30
+            t_mark = max(0.0, math.floor(self._view_start / step) * step) if hasattr(self, "_zoom") else 0.0
+            end_vis = min(self._duration, self._view_start + vis)
+            while t_mark <= end_vis + 0.01:
+                mx = self._sec_to_x(t_mark)
+                p.setPen(QPen(QColor("#2E3852"), 1))
+                p.drawLine(int(mx), r_h - 6, int(mx), r_h)
+                mm = int(t_mark // 60)
+                ss = int(t_mark % 60)
+                p.setPen(QColor("#6B7794"))
+                p.drawText(QRectF(mx + 3, 2, 42, r_h - 6), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{mm:02d}:{ss:02d}")
+                half = t_mark + step / 2.0
+                if half <= end_vis:
+                    hx = self._sec_to_x(half)
+                    p.setPen(QPen(QColor("#1E263B"), 1))
+                    p.drawLine(int(hx), r_h - 3, int(hx), r_h)
+                t_mark += step
+        else:
+            p.setPen(QColor("#475569"))
+            p.drawText(QRectF(x0 + 10, w_top, tw - 20, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "請在左上方拖入或選擇音樂檔，即刻展開全曲波形與字幕色塊時間軸...")
+
+        # 2. 9:16 短片綠框高亮區間（畫在底層不遮字）
+        if self._duration > 0 and self._show_short_band:
+            xs = self._sec_to_x(self._short_start)
+            xe = self._sec_to_x(self._short_end)
+            band_rect = QRectF(xs, w_top, max(6.0, xe - xs), (l_top + l_h - 4) - w_top)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(16, 185, 129, 26)))
+            p.drawRoundedRect(band_rect, 5, 5)
+            p.setPen(QPen(QColor("#10B981"), 1.5))
+            p.drawLine(int(xs), int(w_top), int(xs), int(l_top + l_h - 4))
+            p.drawLine(int(xe), int(w_top), int(xe), int(l_top + l_h - 4))
+            p.setBrush(QBrush(QColor("#10B981")))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(xs - 4, w_top + 2, 8, 16), 3, 3)
+            p.drawRoundedRect(QRectF(xe - 4, w_top + 2, 8, 16), 3, 3)
+
+        # 3. 音訊波形渲染（支援放大縮放，僅繪製可視區間）
+        play_x = self._sec_to_x(self._cur_time)
+        cy = w_top + w_h / 2.0
+        if self._envelope is not None and len(self._envelope) > 0 and self._duration > 0:
+            n = len(self._envelope)
+            full_w = tw * (self._duration / max(0.01, self._view_span()))
+            bar_step = full_w / n
+            bar_w = max(1.6, min(5.5, bar_step * 0.62))
+            grad_played = QLinearGradient(x0, w_top, x0 + tw, w_top)
+            grad_played.setColorAt(0.0, QColor(*self._theme_c1))
+            grad_played.setColorAt(1.0, QColor(*self._theme_c2))
+            unplayed_brush = QBrush(QColor("#2A3550"))
+            played_brush = QBrush(grad_played)
+            p.setPen(Qt.PenStyle.NoPen)
+            for i, amp in enumerate(self._envelope):
+                t_bin = (i / n) * self._duration
+                bx = self._sec_to_x(t_bin)
+                if bx + bar_w < x0 or bx > x0 + tw:
+                    continue
+                bh = max(3.0, float(amp) * (w_h * 0.43))
+                p.setBrush(played_brush if (bx <= play_x) else unplayed_brush)
+                p.drawRoundedRect(QRectF(bx, cy - bh, bar_w, bh * 2.0), bar_w / 2.0, bar_w / 2.0)
+
+        # 4. 逐句圓角字幕色塊（支援左右拉長／縮短握把＋防重疊移動＋即時區間長度浮標！）
+        if self._duration > 0 and self._subtitles:
+            clip_font = QFont("Microsoft JhengHei UI", 8)
+            p.setFont(clip_font)
+            clip_y = l_top + 5
+            clip_h = l_h - 14
+            drag_badge_info = None
+            for idx, (s, e, txt, ln_no) in enumerate(self._subtitles):
+                is_dragging = (self._drag_mode in ("clip_left", "clip_right", "clip_body") and self._drag_clip_moved and idx == self._drag_clip_idx)
+                draw_s = self._drag_clip_preview_s if is_dragging else s
+                draw_e = self._drag_clip_preview_e if is_dragging else e
+                # Rolling Edit 即時連動預覽：拖曳相鄰邊緣時，隔壁色塊跟著同步退讓！
+                if self._drag_clip_moved and self._drag_mode == "clip_left" and idx == self._drag_clip_idx - 1:
+                    draw_e = min(draw_e, self._drag_clip_preview_s)
+                elif self._drag_clip_moved and self._drag_mode == "clip_right" and idx == self._drag_clip_idx + 1:
+                    draw_s = max(draw_s, self._drag_clip_preview_e)
+
+                cx1 = self._sec_to_x(draw_s)
+                cx2 = max(cx1 + 10.0, self._sec_to_x(draw_e) - 2.0)
+                if cx2 < x0 - 6 or cx1 > x0 + tw + 6:
+                    continue
+                cw = cx2 - cx1
+                is_active = draw_s <= self._cur_time < draw_e
+                is_unmatched = ln_no in self._unmatched_lines
+                is_hover = idx == self._hover_clip_idx
+                is_selected = ln_no == self._selected_clip_ln
+
+                if is_dragging:
+                    fill = QColor("#065F46")
+                    border = QColor("#34D399")
+                    txt_col = QColor("#FFFFFF")
+                elif is_unmatched:
+                    fill = QColor("#9F1239" if (is_active or is_selected) else "#7F1D3A")
+                    border = QColor("#FFFFFF" if is_selected else "#FB7185")
+                    txt_col = QColor("#FFE4E6")
+                elif is_selected:
+                    fill = QColor("#1D3B63")
+                    border = QColor("#38BDF8")
+                    txt_col = QColor("#FFFFFF")
+                elif is_active:
+                    fill = QColor("#0E4E63")
+                    border = QColor("#22D3EE")
+                    txt_col = QColor("#FFFFFF")
+                elif is_hover:
+                    fill = QColor("#293452")
+                    border = QColor("#818CF8")
+                    txt_col = QColor("#F8FAFC")
+                else:
+                    fill = QColor("#1B2338")
+                    border = QColor("#324066")
+                    txt_col = QColor("#CBD5E1")
+
+                rect = QRectF(cx1, clip_y, cw, clip_h)
+                p.setPen(QPen(border, 1.8 if (is_dragging or is_selected) else (1.4 if (is_active or is_hover or is_unmatched) else 0.9)))
+                p.setBrush(QBrush(fill))
+                p.drawRoundedRect(rect, 5, 5)
+
+                # 左右縮放拉耳（選取／懸停／拖曳時繪製醒目外耳，窄紅字色塊也能輕鬆拖拉！）
+                if is_selected or is_hover or is_dragging:
+                    lh_active = (is_dragging and self._drag_mode == "clip_left") or (is_hover and self._hover_clip_zone == "left")
+                    rh_active = (is_dragging and self._drag_mode == "clip_right") or (is_hover and self._hover_clip_zone == "right")
+                    lh_col = QColor("#34D399") if lh_active else QColor("#F8FAFC" if is_selected else "#CBD5E1")
+                    rh_col = QColor("#34D399") if rh_active else QColor("#F8FAFC" if is_selected else "#CBD5E1")
+                    ear_w = 5.0 if is_selected else 3.2
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QBrush(lh_col))
+                    p.drawRoundedRect(QRectF(cx1 - (ear_w * 0.45 if is_selected else -1.0), clip_y + 2, ear_w, clip_h - 4), 2.0, 2.0)
+                    p.setBrush(QBrush(rh_col))
+                    p.drawRoundedRect(QRectF(cx2 - ear_w + (ear_w * 0.45 if is_selected else -1.0), clip_y + 2, ear_w, clip_h - 4), 2.0, 2.0)
+
+                if cw >= 28:
+                    clean_txt = txt.split("||")[0].strip()
+                    p.setPen(txt_col)
+                    elided = p.fontMetrics().elidedText(clean_txt, Qt.TextElideMode.ElideRight, int(cw - 14))
+                    p.drawText(QRectF(cx1 + 7, clip_y, cw - 14, clip_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+
+                if is_dragging:
+                    drag_badge_info = (cx1, draw_s, draw_e)
+
+            if drag_badge_info is not None:
+                cx1_b, ds, de = drag_badge_info
+                dur_b = max(0.0, de - ds)
+                badge = f"{int(ds//60):02d}:{ds%60:05.2f} → {int(de//60):02d}:{de%60:05.2f} ({dur_b:.1f}s)"
+                bw = 166
+                bx = max(x0 + 2, min(x0 + tw - bw - 2, cx1_b))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor("#059669")))
+                p.drawRoundedRect(QRectF(bx, w_top + 2, bw, 19), 5, 5)
+                p.setPen(QColor("#FFFFFF"))
+                p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                p.drawText(QRectF(bx, w_top + 2, bw, 19), Qt.AlignmentFlag.AlignCenter, badge)
+        elif self._duration > 0:
+            p.setPen(QColor("#475569"))
+            p.setFont(QFont("Microsoft JhengHei UI", 8))
+            p.drawText(QRectF(x0 + 10, l_top, tw - 20, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "貼上歌詞並點擊「✨ AI 強制對齊」後，這裡會出現可拉長縮短、點擊試聽的逐句字幕色塊")
+
+        # 5. 全高雷射播頭與頂部鑽石頭
+        if self._duration > 0 and x0 - 2 <= play_x <= x0 + tw + 2:
+            px = play_x
+            p.setPen(QPen(QColor("#22D3EE"), 1.6))
+            p.drawLine(int(px), r_h - 2, int(px), H - 12)
+            head = QPainterPath()
+            head.moveTo(px, r_h + 1)
+            head.lineTo(px - 6, r_h - 7)
+            head.lineTo(px - 6, r_h - 14)
+            head.lineTo(px + 6, r_h - 14)
+            head.lineTo(px + 6, r_h - 7)
+            head.closeSubpath()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor("#22D3EE")))
+            p.drawPath(head)
+
+        p.restore()
+
+        # 6. 放大時的底部水平捲動指示條（可直接拖曳平移！）
+        if self._duration > 0 and self._zoom > 1.01:
+            sb = self._scrollbar_rect()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor("#171C2B")))
+            p.drawRoundedRect(sb, 3, 3)
+            thumb_w = max(28.0, sb.width() * (self._view_span() / self._duration))
+            thumb_x = sb.left() + (self._view_start / self._duration) * sb.width()
+            p.setBrush(QBrush(QColor("#38BDF8")))
+            p.drawRoundedRect(QRectF(thumb_x, sb.top(), min(thumb_w, sb.right() - thumb_x), sb.height()), 3, 3)
+
+
+# ==================== 7. 專業歌詞編輯器（行號溝槽 + 播放高亮 + 紅字標註 + 雙擊試聽） ====================
+class _LineNumberArea(QWidget):
+    def __init__(self, editor: "LyricsCodeEditor"):
+        super().__init__(editor)
+        self._editor = editor
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._editor.line_number_area_width(), 0)
+
+    def paintEvent(self, event):
+        self._editor.paint_line_numbers(event)
+
+
+class LyricsCodeEditor(QPlainTextEdit):
+    lineDoubleClicked = pyqtSignal(int)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._line_area = _LineNumberArea(self)
+        self._active_line: Optional[int] = None
+        self._unmatched_lines: Set[int] = set()
+
+        self.setFont(QFont("Microsoft JhengHei UI", 10))
+        self.setStyleSheet(
+            """
+            QPlainTextEdit {
+                background-color: #0A0D14;
+                color: #E2E8F0;
+                border: 1px solid #222B3F;
+                border-radius: 8px;
+                selection-background-color: #6366F1;
+                selection-color: #FFFFFF;
+                padding: 4px 6px 4px 4px;
+            }
+            QPlainTextEdit:focus {
+                border-color: #22D3EE;
+            }
+            """
+        )
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+
+        self.blockCountChanged.connect(self._update_line_number_width)
+        self.updateRequest.connect(self._update_line_number_area)
+        self._update_line_number_width(0)
+
+    def line_number_area_width(self) -> int:
+        digits = max(2, len(str(max(1, self.blockCount()))))
+        return 14 + self.fontMetrics().horizontalAdvance("9") * digits
+
+    def _update_line_number_width(self, _):
+        self.setViewportMargins(self.line_number_area_width(), 0, 0, 0)
+
+    def _update_line_number_area(self, rect: QRect, dy: int):
+        if dy:
+            self._line_area.scroll(0, dy)
+        else:
+            self._line_area.update(0, rect.y(), self._line_area.width(), rect.height())
+        if rect.contains(self.viewport().rect()):
+            self._update_line_number_width(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        cr = self.contentsRect()
+        self._line_area.setGeometry(QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height()))
+
+    def paint_line_numbers(self, event):
+        p = QPainter(self._line_area)
+        p.fillRect(event.rect(), QColor("#0E121C"))
+        p.setPen(QPen(QColor("#1B2336"), 1))
+        p.drawLine(self._line_area.width() - 1, event.rect().top(), self._line_area.width() - 1, event.rect().bottom())
+
+        block = self.firstVisibleBlock()
+        block_num = block.blockNumber() + 1
+        top = int(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        bottom = top + int(self.blockBoundingRect(block).height())
+        f = QFont("Consolas", 8)
+        p.setFont(f)
+
+        while block.isValid() and top <= event.rect().bottom():
+            if block.isVisible() and bottom >= event.rect().top():
+                if block_num in self._unmatched_lines:
+                    p.setPen(QColor("#FB7185"))
+                elif block_num == self._active_line:
+                    p.setPen(QColor("#22D3EE"))
+                else:
+                    p.setPen(QColor("#4B5775"))
+                p.drawText(0, top, self._line_area.width() - 6, self.fontMetrics().height(), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(block_num))
+            block = block.next()
+            top = bottom
+            bottom = top + int(self.blockBoundingRect(block).height())
+            block_num += 1
+
+    def set_highlights(self, active_line: Optional[int], unmatched_lines: Set[int]):
+        self._active_line = active_line
+        self._unmatched_lines = set(unmatched_lines or ())
+        self._refresh_extra_selections()
+        self._line_area.update()
+
+    def _refresh_extra_selections(self):
+        selections = []
+        doc = self.document()
+        # 1. 紅字未匹配行
+        for ln in sorted(self._unmatched_lines):
+            blk = doc.findBlockByNumber(ln - 1)
+            if not blk.isValid():
+                continue
+            sel = QTextEdit.ExtraSelection()
+            fmt = QTextCharFormat()
+            fmt.setBackground(QColor("#2D1320"))
+            fmt.setForeground(QColor("#FDA4AF"))
+            fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            sel.format = fmt
+            cur = self.textCursor()
+            cur.setPosition(blk.position())
+            cur.movePosition(cur.MoveOperation.EndOfBlock, cur.MoveMode.KeepAnchor)
+            sel.cursor = cur
+            selections.append(sel)
+
+        # 2. 正在播放的歌詞行（層級高於未匹配行背景，確保動態追蹤清楚）
+        if self._active_line is not None:
+            blk = doc.findBlockByNumber(self._active_line - 1)
+            if blk.isValid():
+                sel = QTextEdit.ExtraSelection()
+                fmt = QTextCharFormat()
+                fmt.setBackground(QColor("#142C3D"))
+                fmt.setForeground(QColor("#38BDF8"))
+                fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
+                sel.format = fmt
+                cur = self.textCursor()
+                cur.setPosition(blk.position())
+                cur.movePosition(cur.MoveOperation.EndOfBlock, cur.MoveMode.KeepAnchor)
+                sel.cursor = cur
+                selections.append(sel)
+
+        self.setExtraSelections(selections)
+
+    def scroll_to_line(self, line_num: int):
+        blk = self.document().findBlockByNumber(max(0, line_num - 1))
+        if blk.isValid():
+            cur = self.textCursor()
+            cur.setPosition(blk.position())
+            self.setTextCursor(cur)
+            self.centerCursor()
+
+    def mouseDoubleClickEvent(self, event):
+        cur = self.cursorForPosition(event.position().toPoint())
+        line_num = cur.blockNumber() + 1
+        self.lineDoubleClicked.emit(line_num)
+        super().mouseDoubleClickEvent(event)
+
+
+# ==================== 8. 指定時間點「插入新歌詞 / 移動既有歌詞」現代對話框 ====================
+class InsertLyricDialog(QDialog):
+    """
+    在目前預覽時間點直接插入新歌詞，或指定清單中的既有歌詞（紅字未匹配優先）移到此時間！
+    回傳：
+      result_mode: "insert" 或 "move"
+      result_time_str: 時間字串 (MM:SS.xx)
+      result_text: 歌詞純文字
+      result_line_no: 若為 "move"，為原本的行號 (1-based)
+    """
+
+    def __init__(
+        self,
+        time_str: str,
+        existing_items: List[Tuple[int, str, bool]],
+        initial_text: str = "",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("在目前預覽時間插入／指定歌詞")
+        self.setModal(True)
+        self.setFixedWidth(520)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #121622;
+                color: #F1F5F9;
+                border: 1px solid #2A3550;
+            }
+            QListWidget {
+                background-color: #0B0E16;
+                color: #E2E8F0;
+                border: 1px solid #232B3E;
+                border-radius: 7px;
+                padding: 4px;
+                outline: 0;
+            }
+            QListWidget::item {
+                padding: 5px 8px;
+                border-radius: 5px;
+            }
+            QListWidget::item:selected {
+                background-color: #253052;
+                color: #FFFFFF;
+            }
+            QListWidget::item:hover {
+                background-color: #1A2238;
+            }
+            """
+        )
+
+        self.result_mode: str = "insert"
+        self.result_time_str: str = time_str
+        self.result_text: str = ""
+        self.result_line_no: Optional[int] = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        lbl_h = QLabel("📍 目標插入時間點")
+        lbl_h.setStyleSheet("color: #22D3EE; font-size: 13px; font-weight: 700;")
+        hdr.addWidget(lbl_h)
+        hdr.addStretch()
+
+        self.ent_time = QLineEdit(time_str)
+        self.ent_time.setFixedWidth(108)
+        self.ent_time.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ent_time.setStyleSheet("color: #38BDF8; font-family: Consolas; font-size: 13px; font-weight: 800;")
+        hdr.addWidget(self.ent_time)
+        lay.addLayout(hdr)
+
+        lbl_new = QLabel("方式 A：直接輸入／貼上這一句歌詞（支援雙語：中文 || English）")
+        lbl_new.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
+        lay.addWidget(lbl_new)
+
+        self.ent_text = QLineEdit(initial_text)
+        self.ent_text.setPlaceholderText("輸入歌詞內容後按 Enter 立即插入時間軸...")
+        self.ent_text.setFixedHeight(34)
+        self.ent_text.returnPressed.connect(self._accept_insert)
+        lay.addWidget(self.ent_text)
+
+        self.list_existing: Optional[QListWidget] = None
+        if existing_items:
+            lbl_pick = QLabel("方式 B：或點選既有歌詞直接「移到此時間」（🔴 紅字未匹配排在最前面，雙擊立即套用）")
+            lbl_pick.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
+            lay.addWidget(lbl_pick)
+
+            self.list_existing = QListWidget()
+            self.list_existing.setFixedHeight(170)
+            # 紅字未匹配置頂方便一秒挑出來對位
+            sorted_items = sorted(existing_items, key=lambda it: (0 if it[2] else 1, it[0]))
+            for ln_no, display_txt, is_unmatched in sorted_items:
+                prefix = "🔴 [未匹配] " if is_unmatched else "    "
+                item = QListWidgetItem(f"{prefix}第 {ln_no:02d} 行｜{display_txt}")
+                item.setData(Qt.ItemDataRole.UserRole, (ln_no, display_txt))
+                if is_unmatched:
+                    item.setForeground(QColor("#FDA4AF"))
+                self.list_existing.addItem(item)
+            self.list_existing.itemDoubleClicked.connect(self._accept_move_selected)
+            lay.addWidget(self.list_existing)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(btn_cancel)
+        btns.addStretch()
+
+        if self.list_existing is not None:
+            btn_move = QPushButton("📌 將所選歌詞移到此時間")
+            btn_move.setProperty("variant", "indigo")
+            btn_move.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_move.clicked.connect(self._accept_move_selected)
+            btns.addWidget(btn_move)
+
+        btn_ok = QPushButton("➕ 插入為新歌詞 [Enter]")
+        btn_ok.setProperty("variant", "cyan")
+        btn_ok.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_ok.clicked.connect(self._accept_insert)
+        btns.addWidget(btn_ok)
+        lay.addLayout(btns)
+
+        self.ent_text.setFocus()
+
+    def _accept_insert(self):
+        txt = self.ent_text.text().strip()
+        if not txt:
+            if self.list_existing is not None and self.list_existing.currentItem() is not None:
+                self._accept_move_selected()
+            return
+        self.result_mode = "insert"
+        self.result_time_str = self.ent_time.text().strip()
+        self.result_text = txt
+        self.result_line_no = None
+        self.accept()
+
+    def _accept_move_selected(self):
+        if self.list_existing is None or self.list_existing.currentItem() is None:
+            return
+        ln_no, _ = self.list_existing.currentItem().data(Qt.ItemDataRole.UserRole)
+        self.result_mode = "move"
+        self.result_time_str = self.ent_time.text().strip()
+        self.result_line_no = int(ln_no)
+        self.accept()

@@ -1,0 +1,31 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# User runtime configs, sessions, and logs
+dreamer_config.json
+dreamer_session.json
+dreamer.log
+dreamer.log.*
+
+# Media outputs & temporary MoviePy / FFmpeg files
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.srt
+*.lrc
+*.ass
+*TEMP_MPY*

@@ -1,0 +1,1678 @@
+import ctypes
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from collections import OrderedDict
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+
+try:
+    import sounddevice as sd
+    HAS_SD = True
+except Exception:
+    sd = None
+    HAS_SD = False
+
+from lyrics_aligner import get_ffmpeg_exe, split_bilingual
+
+
+# 主題色彩系統：包含主色、漸層副色、發光暈色
+COLOR_THEMES: Dict[str, Dict[str, Tuple[int, int, int]]] = {
+    "純淨亮白": {"primary": (255, 255, 255), "secondary": (199, 210, 254), "glow": (129, 140, 248)},
+    "霓虹電光藍": {"primary": (0, 243, 255), "secondary": (99, 102, 241), "glow": (0, 210, 255)},
+    "賽博藍粉": {"primary": (34, 211, 238), "secondary": (244, 114, 182), "glow": (236, 72, 153)},
+    "夢幻霓紫": {"primary": (192, 132, 252), "secondary": (244, 114, 182), "glow": (168, 85, 247)},
+    "翡翠極光綠": {"primary": (52, 211, 153), "secondary": (34, 211, 238), "glow": (16, 185, 129)},
+    "烈陽璀璨金": {"primary": (251, 191, 36), "secondary": (251, 113, 133), "glow": (245, 158, 11)},
+    "櫻花柔粉": {"primary": (251, 207, 232), "secondary": (244, 114, 182), "glow": (236, 72, 153)},
+    "冰川銀藍": {"primary": (224, 242, 254), "secondary": (96, 165, 250), "glow": (56, 189, 248)},
+}
+
+# 向後相容的單色映射表
+COLOR_MAP: Dict[str, Tuple[int, int, int]] = {
+    k: v["primary"] for k, v in COLOR_THEMES.items()
+}
+
+ASPECT_PRESETS: Dict[str, Tuple[int, int]] = {
+    "16:9 橫式 (1920x1080)": (1920, 1080),
+    "9:16 直式 (1080x1920)": (1080, 1920),
+    "1:1 方形 (1080x1080)": (1080, 1080),
+}
+
+WAVE_STYLES = [
+    "對稱霓虹光柱",
+    "絲綢霓虹雙波",
+    "圍繞 CD 環形聲浪",
+    "底部頻譜柱形圖",
+    "經典水平聲浪",
+]
+
+SUBTITLE_EFFECTS = [
+    "柔光淡入淡出 (整句)",
+    "卡拉OK 逐字掃光",
+    "上下句滾動預告",
+    "逐字打擊跳出",
+]
+
+SUBTITLE_BACKDROPS = [
+    "無底框 (純淨柔光)",
+    "微霧膠囊底框",
+    "電影漸層底條",
+]
+
+BG_MOTION_STYLES = [
+    "呼吸微縮放 (推薦)",
+    "節拍低音律動 (重拍微震)",
+    "電影慢搖鏡頭 (循環運鏡)",
+    "微光星塵漂浮 (呼吸＋光點)",
+    "靜止 (無動態)",
+]
+
+CD_SIZE_MAP = {
+    "精巧 (160px)": 160,
+    "標準 (200px)": 200,
+    "大唱片 (260px)": 260,
+}
+
+# 一鍵視覺風格模板
+BUILT_IN_PRESETS: Dict[str, Dict] = {
+    "🌌 霓虹夜景 MV": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "對稱霓虹光柱",
+        "wave_color": "賽博藍粉",
+        "font_size": "50 (標準)",
+        "subtitle_effect": "卡拉OK 逐字掃光",
+        "sub_backdrop": "無底框 (純淨柔光)",
+        "enable_glow": True,
+        "enable_cd": True,
+        "cd_size_label": "標準 (200px)",
+        "enable_wave": True,
+        "enable_pb": True,
+        "bg_dim": 22,
+        "bg_blur": 0,
+        "enable_scrim": True,
+        "enable_vignette": True,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "💿 復古暖金黑膠": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "圍繞 CD 環形聲浪",
+        "wave_color": "烈陽璀璨金",
+        "font_size": "48 (標準)",
+        "subtitle_effect": "柔光淡入淡出 (整句)",
+        "sub_backdrop": "無底框 (純淨柔光)",
+        "enable_glow": True,
+        "enable_cd": True,
+        "cd_size_label": "大唱片 (260px)",
+        "enable_wave": True,
+        "enable_pb": True,
+        "bg_dim": 28,
+        "bg_blur": 3,
+        "enable_scrim": True,
+        "enable_vignette": True,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "🎬 極簡電影字幕": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "經典水平聲浪",
+        "wave_color": "純淨亮白",
+        "font_size": "48 (標準)",
+        "subtitle_effect": "上下句滾動預告",
+        "sub_backdrop": "電影漸層底條",
+        "enable_glow": True,
+        "enable_cd": False,
+        "cd_size_label": "標準 (200px)",
+        "enable_wave": False,
+        "enable_pb": True,
+        "bg_dim": 18,
+        "bg_blur": 0,
+        "enable_scrim": True,
+        "enable_vignette": True,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "📱 短影音爆款直式": {
+        "aspect_ratio": "9:16 直式 (1080x1920)",
+        "wave_style": "底部頻譜柱形圖",
+        "wave_color": "夢幻霓紫",
+        "font_size": "56 (大)",
+        "subtitle_effect": "卡拉OK 逐字掃光",
+        "sub_backdrop": "微霧膠囊底框",
+        "enable_glow": True,
+        "enable_cd": True,
+        "cd_size_label": "大唱片 (260px)",
+        "enable_wave": True,
+        "enable_pb": True,
+        "bg_dim": 24,
+        "bg_blur": 2,
+        "enable_scrim": True,
+        "enable_vignette": True,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+}
+
+
+def get_canvas_size(aspect_label: str) -> Tuple[int, int]:
+    return ASPECT_PRESETS.get(aspect_label, (1920, 1080))
+
+
+def get_theme_colors(color_label: str) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]:
+    theme = COLOR_THEMES.get(color_label, COLOR_THEMES["純淨亮白"])
+    return theme["primary"], theme["secondary"], theme["glow"]
+
+
+def _lerp_rgb(c1: Tuple[int, int, int], c2: Tuple[int, int, int], t: float) -> Tuple[int, int, int]:
+    t = max(0.0, min(1.0, float(t)))
+    return (
+        int(round(c1[0] + (c2[0] - c1[0]) * t)),
+        int(round(c1[1] + (c2[1] - c1[1]) * t)),
+        int(round(c1[2] + (c2[2] - c1[2]) * t)),
+    )
+
+
+def cover_resize(img: Image.Image, target_w: int, target_h: int, resample=Image.LANCZOS) -> Image.Image:
+    """等比例放大並置中裁切填滿目標解析度（不拉伸變形）。"""
+    iw, ih = img.size
+    if iw == target_w and ih == target_h:
+        return img
+    scale = max(target_w / max(1, iw), target_h / max(1, ih))
+    new_w = max(target_w, int(round(iw * scale)))
+    new_h = max(target_h, int(round(ih * scale)))
+    resized = img.resize((new_w, new_h), resample)
+    left = (new_w - target_w) // 2
+    top = (new_h - target_h) // 2
+    return resized.crop((left, top, left + target_w, top + target_h))
+
+
+def create_default_studio_backdrop(W: int, H: int) -> Image.Image:
+    """未選擇背景素材時的精緻暗夜極光漸層底圖，讓啟動即見質感預覽。"""
+    y_norm = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
+    x_norm = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
+
+    # 深邃夜空藍紫基底
+    r = 10.0 + 18.0 * (1.0 - y_norm) + 22.0 * np.exp(-((x_norm - 0.22) ** 2 + (y_norm - 0.25) ** 2) / 0.14)
+    g = 12.0 + 14.0 * (1.0 - y_norm) + 18.0 * np.exp(-((x_norm - 0.78) ** 2 + (y_norm - 0.30) ** 2) / 0.16)
+    b = 24.0 + 30.0 * (1.0 - y_norm) + 52.0 * np.exp(-((x_norm - 0.22) ** 2 + (y_norm - 0.25) ** 2) / 0.16) + 38.0 * np.exp(-((x_norm - 0.78) ** 2 + (y_norm - 0.30) ** 2) / 0.18)
+
+    arr = np.zeros((H, W, 4), dtype=np.uint8)
+    arr[:, :, 0] = np.clip(r, 0, 255).astype(np.uint8)
+    arr[:, :, 1] = np.clip(g, 0, 255).astype(np.uint8)
+    arr[:, :, 2] = np.clip(b, 0, 255).astype(np.uint8)
+    arr[:, :, 3] = 255
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def build_atmosphere_overlay(
+    W: int,
+    H: int,
+    bg_dim_pct: int = 20,
+    enable_vignette: bool = True,
+    enable_scrim: bool = True,
+) -> Optional[Image.Image]:
+    """
+    預先建立背景氛圍遮罩（亮度壓暗 + 電影感暗角 Vignette + 底部文字護眼漸層暗幕）。
+    只需產生一次即可高速疊加到每一幀！
+    """
+    bg_dim_pct = max(0, min(80, int(bg_dim_pct)))
+    if bg_dim_pct == 0 and not enable_vignette and not enable_scrim:
+        return None
+
+    # 先以低解析度建立再平滑放大，兼顧超快啟動與零色帶
+    sw, sh = max(120, W // 6), max(120, H // 6)
+    alpha = np.full((sh, sw), bg_dim_pct / 100.0, dtype=np.float32)
+
+    if enable_vignette:
+        yy, xx = np.mgrid[0:sh, 0:sw]
+        nx = (xx / max(1, sw - 1) - 0.5) * 2.0
+        ny = (yy / max(1, sh - 1) - 0.5) * 2.0
+        dist = np.sqrt(nx * nx + ny * ny)
+        vig = np.clip((dist - 0.62) / 0.85, 0.0, 1.0) ** 1.8 * 0.48
+        alpha = np.clip(alpha + vig * (1.0 - alpha), 0.0, 0.92)
+
+    if enable_scrim:
+        y_line = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
+        scrim = np.clip((y_line - 0.54) / 0.46, 0.0, 1.0) ** 1.55 * 0.62
+        alpha = np.clip(alpha + scrim * (1.0 - alpha), 0.0, 0.94)
+
+    rgba_small = np.zeros((sh, sw, 4), dtype=np.uint8)
+    rgba_small[:, :, 0] = 6
+    rgba_small[:, :, 1] = 8
+    rgba_small[:, :, 2] = 16
+    rgba_small[:, :, 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+    return Image.fromarray(rgba_small, mode="RGBA").resize((W, H), Image.BILINEAR)
+
+
+def apply_background_treatment(
+    bg_rgba: Image.Image,
+    blur_radius: int = 0,
+    atmosphere_overlay: Optional[Image.Image] = None,
+) -> Image.Image:
+    out = bg_rgba.copy()
+    if blur_radius > 0:
+        r = min(20, int(blur_radius))
+        bw, bh = out.size
+        # 對高解析度影格採 1/3 降採樣模糊再還原，柔焦質感幾乎一致但速度提升 4~6 倍！
+        if bw >= 960 and r >= 2:
+            sw, sh = max(120, bw // 3), max(120, bh // 3)
+            out = out.resize((sw, sh), Image.BILINEAR).filter(ImageFilter.GaussianBlur(radius=max(1.0, r / 3.0))).resize((bw, bh), Image.BILINEAR)
+        else:
+            out = out.filter(ImageFilter.GaussianBlur(radius=r))
+    if atmosphere_overlay is not None:
+        if atmosphere_overlay.size != out.size:
+            atmosphere_overlay = atmosphere_overlay.resize(out.size, Image.BILINEAR)
+        out = Image.alpha_composite(out, atmosphere_overlay)
+    return out
+
+
+# 預先產生 38 顆確定性光點軌跡參數（微光星塵漂浮模式用，任意時間點皆平滑無縫循環）
+_STARDUST_RNG = np.random.default_rng(202611)
+_STARDUST_X = _STARDUST_RNG.uniform(0.03, 0.97, 38).astype(np.float32)
+_STARDUST_Y0 = _STARDUST_RNG.uniform(0.0, 1.0, 38).astype(np.float32)
+_STARDUST_SPEED = _STARDUST_RNG.uniform(0.018, 0.052, 38).astype(np.float32)
+_STARDUST_SWAY = _STARDUST_RNG.uniform(0.008, 0.028, 38).astype(np.float32)
+_STARDUST_PHASE = _STARDUST_RNG.uniform(0.0, math.pi * 2.0, 38).astype(np.float32)
+_STARDUST_RAD = _STARDUST_RNG.uniform(1.8, 5.2, 38).astype(np.float32)
+_STARDUST_ALPHA = _STARDUST_RNG.uniform(0.35, 0.92, 38).astype(np.float32)
+
+
+def prepare_animated_bg_base(
+    raw_rgba: Image.Image,
+    W: int,
+    H: int,
+    blur_radius: int = 0,
+    overscan: float = 1.14,
+) -> Image.Image:
+    """
+    預先建立略大於畫布 (預設 1.14x) 且已完成景深模糊的靜態圖底板。
+    後續每一幀只需一次亞像素 AFFINE 變換即可呈現零抖動的無縫呼吸／運鏡循環！
+    """
+    ow = max(W + 4, int(round(W * overscan)))
+    oh = max(H + 4, int(round(H * overscan)))
+    resample = Image.LANCZOS if max(W, H) >= 900 else Image.BILINEAR
+    base = cover_resize(raw_rgba, ow, oh, resample=resample)
+    if blur_radius > 0:
+        base = apply_background_treatment(base, blur_radius=blur_radius, atmosphere_overlay=None)
+    return base
+
+
+def render_animated_bg_frame(
+    overscan_bg: Image.Image,
+    W: int,
+    H: int,
+    t: float,
+    motion_style: str = "呼吸微縮放 (推薦)",
+    atmosphere_overlay: Optional[Image.Image] = None,
+    bass_energy: float = 0.0,
+    accent_rgb: Tuple[int, int, int] = (34, 211, 238),
+) -> Image.Image:
+    """
+    為靜態背景圖片套用平滑無縫循環動態（使用 Pillow C 層級亞像素 AFFINE 變換，零階梯抖動）：
+      - 呼吸微縮放：約 12 秒正弦呼吸縮放 + 極柔和 8 字微漂浮
+      - 節拍低音律動：呼吸漂浮 + 隨鼓點能量即時微推鏡頭 & 重拍微震
+      - 電影慢搖鏡頭：流暢無縫 8 字全景運鏡（Ken Burns 循環）
+      - 微光星塵漂浮：呼吸微縮放 + 主題發光浮塵／柔焦光點緩緩升空
+    """
+    ow, oh = overscan_bg.size
+    max_zoom = min(ow / max(1, W), oh / max(1, H))
+
+    if not motion_style or "靜止" in motion_style or max_zoom <= 1.005:
+        if (ow, oh) == (W, H):
+            out = overscan_bg.copy()
+        else:
+            cx = (ow - W) / 2.0
+            cy = (oh - H) / 2.0
+            out = overscan_bg.transform((W, H), Image.Transform.AFFINE, (1.0, 0.0, cx, 0.0, 1.0, cy), resample=Image.Resampling.BILINEAR)
+    else:
+        # 預設柔和呼吸縮放參數
+        zoom = 1.038 + 0.032 * math.sin(t * 0.52)
+        pan_x_ratio = 0.24 * math.sin(t * 0.34)
+        pan_y_ratio = 0.22 * math.cos(t * 0.27)
+
+        if "節拍" in motion_style:
+            # 依低頻能量 (0~100) 加上爆發式微縮放與重拍微震
+            beat_n = max(0.0, min(1.0, (float(bass_energy) - 24.0) / 56.0))
+            beat_punch = (beat_n ** 1.45) * 0.052
+            zoom = 1.028 + 0.022 * math.sin(t * 0.55) + beat_punch
+            shake = (beat_n ** 2.0) * 0.30
+            pan_x_ratio = 0.18 * math.sin(t * 0.40) + shake * math.sin(t * 23.0)
+            pan_y_ratio = 0.16 * math.cos(t * 0.33) + shake * math.cos(t * 19.0)
+        elif "慢搖" in motion_style:
+            # 電影感 8 字循環運鏡（範圍更大、節奏舒緩）
+            zoom = 1.055 + 0.028 * math.sin(t * 0.36)
+            pan_x_ratio = 0.72 * math.sin(t * 0.26)
+            pan_y_ratio = 0.62 * math.sin(t * 0.52) * 0.65 + 0.25 * math.cos(t * 0.22)
+        elif "星塵" in motion_style:
+            zoom = 1.036 + 0.030 * math.sin(t * 0.48)
+            pan_x_ratio = 0.22 * math.sin(t * 0.30)
+            pan_y_ratio = 0.20 * math.cos(t * 0.25)
+
+        zoom = max(1.002, min(max_zoom * 0.995, zoom))
+        # AFFINE 反向映射係數：output(x,y) -> input(x * inv_s + tx, y * inv_s + ty)
+        # overscan 圖為 max_zoom 倍畫布，目標視窗寬度為 ow / zoom
+        view_w = ow / zoom
+        view_h = oh / zoom
+        # 若寬高比略不同則保持等比
+        inv_s = min(view_w / max(1, W), view_h / max(1, H))
+        used_w = W * inv_s
+        used_h = H * inv_s
+        slack_x = max(0.0, (ow - used_w) * 0.5)
+        slack_y = max(0.0, (oh - used_h) * 0.5)
+        tx = slack_x + max(-1.0, min(1.0, pan_x_ratio)) * slack_x * 0.88
+        ty = slack_y + max(-1.0, min(1.0, pan_y_ratio)) * slack_y * 0.88
+
+        out = overscan_bg.transform(
+            (W, H),
+            Image.Transform.AFFINE,
+            (inv_s, 0.0, tx, 0.0, inv_s, ty),
+            resample=Image.Resampling.BILINEAR,
+        )
+
+    if atmosphere_overlay is not None:
+        if atmosphere_overlay.size != out.size:
+            atmosphere_overlay = atmosphere_overlay.resize(out.size, Image.BILINEAR)
+        out = Image.alpha_composite(out, atmosphere_overlay)
+
+    # 微光星塵漂浮：在低解析度發光層疊加柔焦光點＋亮白星芯（<1.5ms，氛圍感爆棚！）
+    if motion_style and "星塵" in motion_style:
+        scale_k = min(W, H) / 1080.0
+        sw = max(160, W // 3)
+        sh = max(160, H // 3)
+        glow_p = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        gp_draw = ImageDraw.Draw(glow_p)
+        core_p = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        cp_draw = ImageDraw.Draw(core_p)
+
+        for i in range(len(_STARDUST_X)):
+            yn = (float(_STARDUST_Y0[i]) - t * float(_STARDUST_SPEED[i])) % 1.0
+            xn = float(_STARDUST_X[i]) + float(_STARDUST_SWAY[i]) * math.sin(t * 0.9 + float(_STARDUST_PHASE[i]))
+            # 上下邊緣柔順淡入淡出，讓循環毫無破綻
+            edge_fade = math.sin(yn * math.pi) ** 0.7
+            twinkle = 0.58 + 0.42 * math.sin(t * 2.4 + float(_STARDUST_PHASE[i]) * 2.0)
+            a_f = float(_STARDUST_ALPHA[i]) * edge_fade * twinkle
+            if a_f <= 0.04:
+                continue
+
+            px = xn * W
+            py = yn * H
+            rad = max(1.2, float(_STARDUST_RAD[i]) * scale_k)
+            # 雙色微粒：一半帶主題霓虹色、一半帶溫暖星白
+            col = accent_rgb if (i % 2 == 0) else (255, 244, 214)
+            gx = px * (sw / max(1, W))
+            gy = py * (sh / max(1, H))
+            gr = max(1.8, rad * 2.2 * (sw / max(1, W)))
+            gp_draw.ellipse((gx - gr, gy - gr, gx + gr, gy + gr), fill=(col[0], col[1], col[2], int(210 * a_f)))
+            cp_draw.ellipse((px - rad * 0.55, py - rad * 0.55, px + rad * 0.55, py + rad * 0.55), fill=(255, 255, 255, int(230 * a_f)))
+
+        glow_p = glow_p.filter(ImageFilter.GaussianBlur(radius=max(1.5, 3.0 * scale_k))).resize((W, H), Image.BILINEAR)
+        out = Image.alpha_composite(out, glow_p)
+        out = Image.alpha_composite(out, core_p)
+
+    return out
+
+
+def load_font(font_path: str, size: int) -> ImageFont.FreeTypeFont:
+    candidates = []
+    if font_path and os.path.exists(font_path):
+        candidates.append(font_path)
+    candidates.extend([
+        "C:\\Windows\\Fonts\\msjhbd.ttc",
+        "C:\\Windows\\Fonts\\msjh.ttc",
+        "msjhbd.ttc",
+        "msjh.ttc",
+        "arialbd.ttf",
+    ])
+    for fp in candidates:
+        try:
+            return ImageFont.truetype(fp, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def build_vinyl_cd_assets(
+    cover_img: Optional[Image.Image],
+    disc_diameter: int = 200,
+    accent_rgb: Tuple[int, int, int] = (255, 255, 255),
+) -> Tuple[Image.Image, Image.Image, Image.Image]:
+    """
+    製作高質感擬真黑膠唱片素材組：
+      1. `disc_rotatable`: 含黑膠紋路、圓形封面、中心金屬圈的可旋轉圓盤
+      2. `sheen_static`: 固定 45 度高光反光與外環柔光（旋轉時反光不動更逼真！）
+      3. `shadow_static`: 圓盤底部柔和立體投影
+    三張圖尺寸皆為 `(total_size, total_size)`，方便直接對齊疊加。
+    """
+    pad = 24
+    total_size = disc_diameter + pad * 2
+    cx = total_size // 2
+    cy = total_size // 2
+    r_outer = disc_diameter // 2
+    cover_diam = int(disc_diameter * 0.72)
+    r_cover = cover_diam // 2
+
+    # 1. 立體投影層
+    shadow = Image.new("RGBA", (total_size, total_size), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(shadow)
+    sdraw.ellipse(
+        (cx - r_outer, cy - r_outer + 8, cx + r_outer, cy + r_outer + 8),
+        fill=(0, 0, 0, 145),
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=10))
+
+    # 2. 可旋轉黑膠盤本體
+    disc = Image.new("RGBA", (total_size, total_size), (0, 0, 0, 0))
+    ddraw = ImageDraw.Draw(disc)
+    # 黑膠外框底盤
+    ddraw.ellipse(
+        (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
+        fill=(14, 15, 22, 255),
+    )
+    # 同心圓唱片微細紋路
+    for gr in range(r_cover + 4, r_outer - 2, 4):
+        alpha_g = 38 if (gr // 4) % 2 == 0 else 18
+        ddraw.ellipse(
+            (cx - gr, cy - gr, cx + gr, cy + gr),
+            outline=(220, 225, 245, alpha_g),
+            width=1,
+        )
+
+    # 貼上圓形封面
+    if cover_img is not None:
+        cw, ch = cover_img.size
+        min_dim = min(cw, ch)
+        cropped = cover_img.crop((
+            (cw - min_dim) // 2,
+            (ch - min_dim) // 2,
+            (cw + min_dim) // 2,
+            (ch + min_dim) // 2,
+        )).resize((cover_diam, cover_diam), Image.LANCZOS).convert("RGBA")
+    else:
+        # 預設高質感漸層唱片中心標籤
+        cropped = Image.new("RGBA", (cover_diam, cover_diam), (30, 34, 58, 255))
+        cd_d = ImageDraw.Draw(cropped)
+        cd_d.ellipse((6, 6, cover_diam - 6, cover_diam - 6), fill=(accent_rgb[0] // 3 + 22, accent_rgb[1] // 3 + 22, accent_rgb[2] // 3 + 32, 255))
+        cd_d.ellipse((cover_diam // 5, cover_diam // 5, cover_diam * 4 // 5, cover_diam * 4 // 5), outline=(255, 255, 255, 90), width=2)
+
+    mask = Image.new("L", (cover_diam, cover_diam), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, cover_diam, cover_diam), fill=255)
+    round_cover = Image.new("RGBA", (cover_diam, cover_diam), (0, 0, 0, 0))
+    round_cover.paste(cropped, (0, 0), mask=mask)
+    disc.alpha_composite(round_cover, (cx - r_cover, cy - r_cover))
+
+    # 封面邊緣細框 & 唱片中心金屬圈與孔洞
+    ddraw.ellipse((cx - r_cover, cy - r_cover, cx + r_cover, cy + r_cover), outline=(255, 255, 255, 130), width=2)
+    r_hub = max(10, int(disc_diameter * 0.085))
+    r_hole = max(5, int(disc_diameter * 0.042))
+    ddraw.ellipse((cx - r_hub, cy - r_hub, cx + r_hub, cy + r_hub), fill=(26, 28, 38, 235), outline=(255, 255, 255, 180), width=2)
+    ddraw.ellipse((cx - r_hole, cy - r_hole, cx + r_hole, cy + r_hole), fill=(8, 10, 16, 255), outline=(200, 208, 230, 200), width=1)
+
+    # 3. 固定不旋轉的 45 度光澤反光 + 細緻外環
+    sheen = Image.new("RGBA", (total_size, total_size), (0, 0, 0, 0))
+    sh_draw = ImageDraw.Draw(sheen)
+    # 扇形高光反光（對角兩個柔和光束）
+    sh_draw.pieslice((cx - r_outer + 2, cy - r_outer + 2, cx + r_outer - 2, cy + r_outer - 2), start=210, end=255, fill=(255, 255, 255, 36))
+    sh_draw.pieslice((cx - r_outer + 2, cy - r_outer + 2, cx + r_outer - 2, cy + r_outer - 2), start=30, end=75, fill=(255, 255, 255, 26))
+    sheen = sheen.filter(ImageFilter.GaussianBlur(radius=5))
+    # 裁回圓形範圍內避免光澤溢出黑膠外緣
+    sheen_mask = Image.new("L", (total_size, total_size), 0)
+    ImageDraw.Draw(sheen_mask).ellipse((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), fill=255)
+    sheen_clipped = Image.new("RGBA", (total_size, total_size), (0, 0, 0, 0))
+    sheen_clipped.paste(sheen, (0, 0), mask=sheen_mask)
+
+    rim_draw = ImageDraw.Draw(sheen_clipped)
+    rim_draw.ellipse(
+        (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
+        outline=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 175),
+        width=2,
+    )
+
+    return disc, sheen_clipped, shadow
+
+
+def draw_cd_on_overlay(
+    overlay: Image.Image,
+    cd_x: int,
+    cd_y: int,
+    disc_diameter: int,
+    t: float,
+    disc_assets: Tuple[Image.Image, Image.Image, Image.Image],
+    song_title: str,
+    font_title: ImageFont.ImageFont,
+    accent_rgb: Tuple[int, int, int] = (255, 255, 255),
+) -> Tuple[int, int, int, int]:
+    """在 overlay 繪製旋轉擬真黑膠 CD 與精緻歌名，回傳互動命中框 bbox。"""
+    disc_rot, sheen_static, shadow_static = disc_assets
+    pad = (disc_rot.width - disc_diameter) // 2
+    px = int(cd_x - pad)
+    py = int(cd_y - pad)
+
+    _safe_alpha_paste(overlay, shadow_static, px, py)
+    rotated = disc_rot.rotate(-(t * 32.0) % 360.0, resample=Image.BILINEAR)
+    _safe_alpha_paste(overlay, rotated, px, py)
+    _safe_alpha_paste(overlay, sheen_static, px, py)
+
+    if song_title:
+        draw = ImageDraw.Draw(overlay)
+        tb = draw.textbbox((0, 0), song_title, font=font_title)
+        tw = tb[2] - tb[0]
+        title_x = int(cd_x + disc_diameter // 2 - tw // 2)
+        title_y = int(cd_y + disc_diameter + 12)
+        # 柔和投影 + 乾淨白字
+        draw.text((title_x + 2, title_y + 2), song_title, font=font_title, fill=(0, 0, 0, 175))
+        draw.text((title_x, title_y), song_title, font=font_title, fill=(255, 255, 255, 245))
+
+    return (cd_x, cd_y, cd_x + disc_diameter, cd_y + disc_diameter)
+
+
+def compute_log_spectrum(
+    chunk: np.ndarray,
+    sr: int,
+    num_bars: int,
+    scale: float = 1.0,
+) -> np.ndarray:
+    """
+    專業聽覺對數分頻頻譜引擎（45Hz ~ 12kHz，回傳 0~100 標準能量單位）：
+    - 正確依 FFT 窗長正規化，避免大音量歌曲（如 Suno / 流行混音）全部頂到天花板變平磚牆
+    - 對數 dB 動態映射 (-50dB ~ -6dB) + 節奏反差伽瑪曲線，讓鼓點爆發與人聲起伏層次分明
+    """
+    if chunk is None or len(chunk) < 256 or np.all(chunk == 0):
+        return np.zeros(num_bars, dtype=np.float32)
+
+    n = len(chunk)
+    win = np.hanning(n).astype(np.float32)
+    win_sum = float(np.sum(win)) * 0.5 + 1e-6
+    windowed = chunk.astype(np.float32) * win
+    mag = np.abs(np.fft.rfft(windowed)) / win_sum
+    freqs = np.fft.rfftfreq(n, d=1.0 / max(1, sr))
+
+    f_min = 42.0
+    f_max = min(12000.0, sr * 0.48)
+    edges = np.geomspace(f_min, f_max, num_bars + 1)
+    idx_edges = np.searchsorted(freqs, edges)
+
+    bands = np.zeros(num_bars, dtype=np.float32)
+    max_idx = len(mag) - 1
+    for i in range(num_bars):
+        lo = min(max_idx, int(idx_edges[i]))
+        hi = min(max_idx + 1, max(lo + 1, int(idx_edges[i + 1])))
+        seg = mag[lo:hi]
+        bands[i] = float(np.max(seg) * 0.72 + np.mean(seg) * 0.28) if len(seg) > 0 else 0.0
+
+    # 聽覺頻率斜率補償（低頻飽滿不過載、中高頻細節清脆）
+    tilt = np.linspace(0.65, 2.8, num_bars, dtype=np.float32)
+    comp = bands * tilt
+
+    # 對數 dB 轉換：把 -56dB ~ -6dB 映射到 [0, 1]，搭配 1.38 反差曲線兼顧飽滿度與重拍衝擊！
+    db = 20.0 * np.log10(comp + 1e-6)
+    norm = np.clip((db + 56.0) / 50.0, 0.0, 1.0)
+    shaped = np.power(norm, 1.38) * (98.0 * scale)
+
+    # 輕量空間平滑保留尖銳峰谷
+    heights = np.convolve(shaped, np.array([0.15, 0.70, 0.15], dtype=np.float32), mode="same")
+    return np.clip(heights, 0.0, 105.0 * scale).astype(np.float32)
+
+
+class PeakHoldTracker:
+    """追蹤每根音浪柱的平滑高度與混音台慣性峰值浮點（Peak Hold 重力回落）。"""
+    def __init__(self, num_bars: int):
+        self.num_bars = num_bars
+        self.heights = np.zeros(num_bars, dtype=np.float32)
+        self.peaks = np.zeros(num_bars, dtype=np.float32)
+        self.peak_vel = np.zeros(num_bars, dtype=np.float32)
+
+    def update(self, target: np.ndarray, gravity: float = 0.85) -> Tuple[np.ndarray, np.ndarray]:
+        if len(target) != self.num_bars:
+            self.num_bars = len(target)
+            self.heights = np.zeros(self.num_bars, dtype=np.float32)
+            self.peaks = np.zeros(self.num_bars, dtype=np.float32)
+            self.peak_vel = np.zeros(self.num_bars, dtype=np.float32)
+
+        # 極速爆發抬升（0.82）、柔順律動回落（0.70），打擊樂拍點感超強！
+        rising = target > self.heights
+        self.heights = np.where(rising, self.heights * 0.18 + target * 0.82, self.heights * 0.70 + target * 0.30)
+
+        # 峰值浮點被推高時短暫懸停再優雅墜落
+        hit = self.heights >= self.peaks
+        self.peaks = np.where(hit, self.heights, np.maximum(0.0, self.peaks - self.peak_vel))
+        self.peak_vel = np.where(hit, 0.0, np.minimum(7.5, self.peak_vel + gravity))
+        return self.heights, self.peaks
+
+
+def _smooth_curve_points(xs: np.ndarray, ys: np.ndarray, steps_per_seg: int = 5) -> List[Tuple[float, float]]:
+    """使用 Catmull-Rom 樣條內插產生極致滑順的絲綢波形點列。"""
+    n = len(xs)
+    if n < 3:
+        return list(zip(xs.tolist(), ys.tolist()))
+    pts: List[Tuple[float, float]] = []
+    for i in range(n - 1):
+        x0, y0 = xs[max(0, i - 1)], ys[max(0, i - 1)]
+        x1, y1 = xs[i], ys[i]
+        x2, y2 = xs[i + 1], ys[i + 1]
+        x3, y3 = xs[min(n - 1, i + 2)], ys[min(n - 1, i + 2)]
+        for s in range(steps_per_seg):
+            u = s / steps_per_seg
+            u2 = u * u
+            u3 = u2 * u
+            px = 0.5 * ((2 * x1) + (-x0 + x2) * u + (2 * x0 - 5 * x1 + 4 * x2 - x3) * u2 + (-x0 + 3 * x1 - 3 * x2 + x3) * u3)
+            py = 0.5 * ((2 * y1) + (-y0 + y2) * u + (2 * y0 - 5 * y1 + 4 * y2 - y3) * u2 + (-y0 + 3 * y1 - 3 * y2 + x3 * 0 + y3) * u3)
+            pts.append((float(px), float(py)))
+    pts.append((float(xs[-1]), float(ys[-1])))
+    return pts
+
+
+def draw_waveform_on_overlay(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    heights: np.ndarray,
+    wave_style: str,
+    color_label: str,
+    cd_center_x: int,
+    cd_center_y: int,
+    cd_diameter: int,
+    enable_cd: bool,
+    wave_cy: int,
+    wave_bot_y: int,
+    peaks: Optional[np.ndarray] = None,
+) -> None:
+    """
+    旗艦級霓虹發光音浪渲染引擎（1080p 正式輸出與低解析度預覽自動等比縮放，絕不頂格裁切）：
+    - 雙層高斯 Bloom（緊緻核心輝光 + 廣域氛圍光暈）
+    - 每根光柱漸層能量段 + 亮白等離子內核 + 混音台慣性發光峰值星點
+    - 三層漸層色流體「絲綢霓虹雙波」與重拍衝擊波「黑膠星環脈衝」
+    """
+    c1, c2, glow_c = get_theme_colors(color_label)
+    num_bars = len(heights)
+    if num_bars <= 0:
+        return
+
+    scale_k = min(W, H) / 1080.0
+    # 統一把 0~100 標準能量等比映射到當前畫布解析度（解決預覽與正式輸出比例不一致問題！）
+    h_arr = np.asarray(heights, dtype=np.float32) * scale_k
+    p_arr = (np.asarray(peaks, dtype=np.float32) * scale_k) if (peaks is not None and len(peaks) == num_bars) else None
+
+    # 1/3 縮放雙層發光畫布（高速產出電影級立體霓虹 Bloom）
+    gw = max(140, W // 3)
+    gh = max(140, H // 3)
+    sx = gw / max(1, W)
+    sy = gh / max(1, H)
+    glow_canvas = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow_canvas)
+
+    core_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(core_layer)
+    white_tint = (255, 255, 255)
+    bass_energy = float(np.mean(h_arr[: max(3, num_bars // 8)]))
+
+    if wave_style == "圍繞 CD 環形聲浪":
+        base_r = (cd_diameter // 2 + max(5, int(round(14 * scale_k)))) if enable_cd else max(40, int(round(92 * scale_k)))
+        max_h = max(30, int(round(108 * scale_k)))
+        lw = max(2, int(round(4.0 * scale_k)))
+        glw = max(2, int(round(lw * sx * 2.5)))
+
+        # 重拍擴散雙衝擊光環（隨低音鼓點呼吸擴張）
+        pulse_r1 = base_r + min(max_h * 0.55, bass_energy * 0.72)
+        pulse_r2 = base_r + min(max_h * 0.90, bass_energy * 1.15)
+        gdraw.ellipse(
+            [int((cd_center_x - pulse_r1) * sx), int((cd_center_y - pulse_r1) * sy), int((cd_center_x + pulse_r1) * sx), int((cd_center_y + pulse_r1) * sy)],
+            outline=(glow_c[0], glow_c[1], glow_c[2], 185),
+            width=max(2, int(round(5 * sx))),
+        )
+        if bass_energy > 28 * scale_k:
+            draw.ellipse(
+                [int(cd_center_x - pulse_r2), int(cd_center_y - pulse_r2), int(cd_center_x + pulse_r2), int(cd_center_y + pulse_r2)],
+                outline=(c2[0], c2[1], c2[2], 70),
+                width=max(1, int(round(1.6 * scale_k))),
+            )
+        draw.ellipse(
+            [int(cd_center_x - base_r), int(cd_center_y - base_r), int(cd_center_x + base_r), int(cd_center_y + base_r)],
+            outline=(c1[0], c1[1], c1[2], 185),
+            width=max(1, int(round(2.2 * scale_k))),
+        )
+
+        # 低頻置頂對稱環繞（NCS / Trap Nation 經典構圖）
+        half = num_bars // 2
+        ring_h = np.concatenate([h_arr[:half], h_arr[: num_bars - half][::-1]])
+        ring_p = np.concatenate([p_arr[:half], p_arr[: num_bars - half][::-1]]) if p_arr is not None else None
+
+        for i, h in enumerate(ring_h):
+            ratio = abs((i / max(1, num_bars - 1)) * 2.0 - 1.0)
+            rgb = _lerp_rgb(c1, c2, ratio)
+            tip_rgb = _lerp_rgb(rgb, white_tint, 0.62)
+            angle_rad = (i / num_bars) * (2.0 * math.pi) - math.pi / 2.0
+            h_out = max(3, int(min(h * 1.15, max_h)))
+            h_in = max(1, int(h_out * 0.14))
+            cos_a = math.cos(angle_rad)
+            sin_a = math.sin(angle_rad)
+
+            x0 = int(cd_center_x + (base_r - h_in) * cos_a)
+            y0 = int(cd_center_y + (base_r - h_in) * sin_a)
+            xm = int(cd_center_x + (base_r + h_out * 0.62) * cos_a)
+            ym = int(cd_center_y + (base_r + h_out * 0.62) * sin_a)
+            x2 = int(cd_center_x + (base_r + h_out) * cos_a)
+            y2 = int(cd_center_y + (base_r + h_out) * sin_a)
+
+            gdraw.line([(int(x0 * sx), int(y0 * sy)), (int(x2 * sx), int(y2 * sy))], fill=(rgb[0], rgb[1], rgb[2], 235), width=glw)
+            draw.line([(x0, y0), (x2, y2)], fill=(rgb[0], rgb[1], rgb[2], 242), width=lw)
+            draw.line([(xm, ym), (x2, y2)], fill=(tip_rgb[0], tip_rgb[1], tip_rgb[2], 225), width=max(1, int(lw * 0.65)))
+
+            tip_h = max(h_out, int(min(ring_p[i] * 1.15, max_h))) if ring_p is not None else h_out
+            if tip_h > max(6, int(14 * scale_k)):
+                tx = int(cd_center_x + (base_r + tip_h + max(3, int(6 * scale_k))) * cos_a)
+                ty = int(cd_center_y + (base_r + tip_h + max(3, int(6 * scale_k))) * sin_a)
+                pr = max(1, int(round(2.6 * scale_k)))
+                gdraw.ellipse((int((tx - pr * 2) * sx), int((ty - pr * 2) * sy), int((tx + pr * 2) * sx), int((ty + pr * 2) * sy)), fill=(255, 255, 255, 190))
+                draw.ellipse((tx - pr, ty - pr, tx + pr, ty + pr), fill=(255, 255, 255, 245))
+
+    elif wave_style == "絲綢霓虹雙波":
+        margin = max(24, int(W * 0.045))
+        ctrl_n = 40
+        half = num_bars // 2
+        # 中央放低中頻重拍、兩側平滑遞減成電影級流體光帶
+        mirrored = np.concatenate([h_arr[:half][::-1], h_arr[: num_bars - half]])
+        idx_sample = np.linspace(0, len(mirrored) - 1, ctrl_n).astype(int)
+        vals = mirrored[idx_sample]
+        taper = np.sin(np.linspace(0.0, math.pi, ctrl_n)) ** 0.68
+        max_amp = max(34, int(round(132 * scale_k)))
+
+        xs = np.linspace(margin, W - margin, ctrl_n)
+        amp_outer = np.clip(vals * 1.38 * taper + 4.0 * scale_k * taper, 2.0 * scale_k, max_amp)
+        amp_mid = np.clip(np.roll(vals, 2) * 1.02 * taper + 3.0 * scale_k * taper, 1.5 * scale_k, max_amp * 0.82)
+        amp_core = np.clip(np.roll(vals, -2) * 0.58 * taper + 2.0 * scale_k * taper, 1.0 * scale_k, max_amp * 0.52)
+
+        pts_t1 = _smooth_curve_points(xs, wave_cy - amp_outer, steps_per_seg=4)
+        pts_b1 = _smooth_curve_points(xs, wave_cy + amp_outer, steps_per_seg=4)
+        pts_t2 = _smooth_curve_points(xs, wave_cy - amp_mid, steps_per_seg=4)
+        pts_b2 = _smooth_curve_points(xs, wave_cy + amp_mid, steps_per_seg=4)
+        pts_t3 = _smooth_curve_points(xs, wave_cy - amp_core, steps_per_seg=4)
+        pts_b3 = _smooth_curve_points(xs, wave_cy + amp_core, steps_per_seg=4)
+
+        # 三層半透明極光漸層絲綢面
+        draw.polygon(pts_t1 + pts_b1[::-1], fill=(c2[0], c2[1], c2[2], 38))
+        draw.polygon(pts_t2 + pts_b2[::-1], fill=(c1[0], c1[1], c1[2], 54))
+        draw.polygon(pts_t3 + pts_b3[::-1], fill=(glow_c[0], glow_c[1], glow_c[2], 42))
+
+        # 逐段漸層色霓虹發光輪廓線（左 c1 → 中亮色 → 右 c2，告別單調純色線！）
+        n_pts = len(pts_t1)
+        lw1 = max(2, int(round(3.4 * scale_k)))
+        lw2 = max(1, int(round(2.2 * scale_k)))
+        lw3 = max(1, int(round(1.5 * scale_k)))
+        glw = max(2, int(round(6.5 * sx)))
+        seg_stride = max(1, n_pts // 28)
+        for s_i in range(0, n_pts - 1, seg_stride):
+            e_i = min(n_pts, s_i + seg_stride + 1)
+            ratio = s_i / max(1, n_pts - 1)
+            col_top = _lerp_rgb(c1, c2, ratio)
+            col_bot = _lerp_rgb(c2, c1, ratio)
+            col_hi = _lerp_rgb(col_top, white_tint, 0.60)
+
+            seg_t1 = pts_t1[s_i:e_i]
+            seg_b1 = pts_b1[s_i:e_i]
+            seg_t2 = pts_t2[s_i:e_i]
+            seg_b2 = pts_b2[s_i:e_i]
+            seg_t3 = pts_t3[s_i:e_i]
+            seg_b3 = pts_b3[s_i:e_i]
+
+            gdraw.line([(int(px * sx), int(py * sy)) for px, py in seg_t1], fill=(col_top[0], col_top[1], col_top[2], 240), width=glw)
+            gdraw.line([(int(px * sx), int(py * sy)) for px, py in seg_b1], fill=(col_bot[0], col_bot[1], col_bot[2], 225), width=glw)
+            gdraw.line([(int(px * sx), int(py * sy)) for px, py in seg_t2], fill=(glow_c[0], glow_c[1], glow_c[2], 185), width=max(2, glw - 1))
+
+            draw.line(seg_t1, fill=(col_top[0], col_top[1], col_top[2], 250), width=lw1)
+            draw.line(seg_b1, fill=(col_bot[0], col_bot[1], col_bot[2], 240), width=lw1)
+            draw.line(seg_t2, fill=(col_hi[0], col_hi[1], col_hi[2], 210), width=lw2)
+            draw.line(seg_b2, fill=(col_hi[0], col_hi[1], col_hi[2], 175), width=lw2)
+            draw.line(seg_t3, fill=(255, 255, 255, 195), width=lw3)
+            draw.line(seg_b3, fill=(255, 255, 255, 150), width=lw3)
+
+        # 中央發光地平線 + 波峰高光星點
+        draw.line([(margin, wave_cy), (W - margin, wave_cy)], fill=(255, 255, 255, 95), width=max(1, int(round(1.5 * scale_k))))
+        pr = max(1, int(round(2.4 * scale_k)))
+        for idx_k in range(2, ctrl_n - 2, 2):
+            if amp_outer[idx_k] > max(12 * scale_k, amp_outer[idx_k - 1]) and amp_outer[idx_k] >= amp_outer[idx_k + 1]:
+                kx, ky = int(xs[idx_k]), int(wave_cy - amp_outer[idx_k] - max(3, int(5 * scale_k)))
+                gdraw.ellipse((int((kx - pr * 2) * sx), int((ky - pr * 2) * sy), int((kx + pr * 2) * sx), int((ky + pr * 2) * sy)), fill=(255, 255, 255, 210))
+                draw.ellipse((kx - pr, ky - pr, kx + pr, ky + pr), fill=(255, 255, 255, 245))
+
+    elif wave_style == "底部頻譜柱形圖":
+        margin = max(24, int(W * 0.05))
+        usable_w = W - 2 * margin
+        bar_pitch = usable_w / num_bars
+        bar_w = max(3, int(bar_pitch * 0.62))
+        rad = max(1, bar_w // 2)
+        max_h = max(42, int(round(168 * scale_k)))
+        cap_h = max(2, int(round(4.5 * scale_k)))
+        cap_gap = max(3, int(round(6.5 * scale_k)))
+
+        # 底部微光玻璃地板基準線
+        gdraw.line([(int(margin * sx), int(wave_bot_y * sy)), (int((W - margin) * sx), int(wave_bot_y * sy))], fill=(c1[0], c1[1], c1[2], 180), width=max(2, int(round(4 * sx))))
+        draw.line([(margin, wave_bot_y + 1), (W - margin, wave_bot_y + 1)], fill=(255, 255, 255, 130), width=max(1, int(round(1.8 * scale_k))))
+
+        for i, h in enumerate(h_arr):
+            t_col = i / max(1, num_bars - 1)
+            rgb = _lerp_rgb(c1, c2, t_col)
+            mid_rgb = _lerp_rgb(rgb, glow_c, 0.45)
+            top_rgb = _lerp_rgb(rgb, white_tint, 0.68)
+            x = int(margin + i * bar_pitch)
+            h_clamped = max(4, int(min(h * 1.55, max_h)))
+            y_top = wave_bot_y - h_clamped
+
+            # 1. 霓虹光暈柱
+            gdraw.rectangle(
+                [int(x * sx), int(y_top * sy), max(int(x * sx) + 1, int((x + bar_w) * sx)), int(wave_bot_y * sy)],
+                fill=(rgb[0], rgb[1], rgb[2], 225),
+            )
+            # 2. 玻璃地板鏡像倒影
+            refl_h = max(2, int(h_clamped * 0.30))
+            draw.rounded_rectangle([x, wave_bot_y + 3, x + bar_w, wave_bot_y + 3 + refl_h], radius=rad, fill=(rgb[0], rgb[1], rgb[2], 62))
+            # 3. 三段式縱向能量漸層柱（底座飽和 → 中段發光 → 頂部白熱）
+            draw.rounded_rectangle([x, y_top, x + bar_w, wave_bot_y], radius=rad, fill=(rgb[0], rgb[1], rgb[2], 235))
+            if h_clamped > 10:
+                mid_y = wave_bot_y - int(h_clamped * 0.45)
+                draw.rounded_rectangle([x, y_top, x + bar_w, mid_y], radius=rad, fill=(mid_rgb[0], mid_rgb[1], mid_rgb[2], 215))
+            if h_clamped > 16 and bar_w >= 4:
+                hi_y = y_top + max(3, int(h_clamped * 0.28))
+                draw.rounded_rectangle([x + 1, y_top + 1, max(x + 1, x + bar_w - 1), hi_y], radius=max(1, rad - 1), fill=(top_rgb[0], top_rgb[1], top_rgb[2], 210))
+
+            # 4. 混音台慣性發光峰值浮點（Peak Hold Cap）
+            pk_val = float(p_arr[i]) if p_arr is not None else float(h)
+            pk_h = max(h_clamped, int(min(pk_val * 1.55, max_h)))
+            py_cap = wave_bot_y - pk_h - cap_gap
+            gdraw.rectangle([int(x * sx), int((py_cap - cap_h) * sy), max(int(x * sx) + 1, int((x + bar_w) * sx)), int(py_cap * sy)], fill=(255, 255, 255, 190))
+            draw.rounded_rectangle([x, py_cap - cap_h, x + bar_w, py_cap], radius=max(1, cap_h // 2), fill=(255, 255, 255, 245))
+
+    elif wave_style == "對稱霓虹光柱":
+        margin = max(24, int(W * 0.055))
+        usable_w = W - 2 * margin
+        half = num_bars // 2
+        mirrored = np.concatenate([h_arr[:half][::-1], h_arr[: num_bars - half]])
+        mirrored_pk = np.concatenate([p_arr[:half][::-1], p_arr[: num_bars - half]]) if p_arr is not None else None
+
+        bar_pitch = usable_w / num_bars
+        bar_w = max(3, int(bar_pitch * 0.58))
+        rad = max(1, bar_w // 2)
+        max_h = max(34, int(round(126 * scale_k)))
+        dot_r = max(1, int(round(2.5 * scale_k)))
+        dot_gap = max(4, int(round(8 * scale_k)))
+
+        # 中央霓虹等離子地平線
+        gdraw.line([(int(margin * sx), int(wave_cy * sy)), (int((W - margin) * sx), int(wave_cy * sy))], fill=(c1[0], c1[1], c1[2], 200), width=max(2, int(round(5 * sx))))
+        draw.line([(margin, wave_cy), (W - margin, wave_cy)], fill=(255, 255, 255, 165), width=max(1, int(round(1.6 * scale_k))))
+
+        for i, h in enumerate(mirrored):
+            dist_center = abs(i - num_bars / 2.0) / max(1.0, num_bars / 2.0)
+            rgb = _lerp_rgb(c1, c2, dist_center)
+            core_rgb = _lerp_rgb(rgb, white_tint, 0.68)
+            x = int(margin + i * bar_pitch)
+            taper = 0.24 + 0.76 * (math.sin(math.pi * (i / max(1, num_bars - 1))) ** 0.72)
+            h_clamped = max(3, int(min(h * 1.32 * taper, max_h)))
+
+            # 1. 真實高斯光暈底層
+            gdraw.rectangle(
+                [int(x * sx), int((wave_cy - h_clamped) * sy), max(int(x * sx) + 1, int((x + bar_w) * sx)), int((wave_cy + h_clamped) * sy)],
+                fill=(rgb[0], rgb[1], rgb[2], 238),
+            )
+            # 2. 外層飽和圓角光柱
+            draw.rounded_rectangle([x, wave_cy - h_clamped, x + bar_w, wave_cy + h_clamped], radius=rad, fill=(rgb[0], rgb[1], rgb[2], 240))
+            # 3. 中央等離子亮白內核（強立體發光核心）
+            if h_clamped > 6 and bar_w >= 4:
+                inner_h = max(2, int(h_clamped * 0.54))
+                draw.rounded_rectangle(
+                    [x + 1, wave_cy - inner_h, x + bar_w - 1, wave_cy + inner_h],
+                    radius=max(1, rad - 1),
+                    fill=(core_rgb[0], core_rgb[1], core_rgb[2], 225),
+                )
+            # 4. 上下發光慣性峰值星點
+            pk_h = max(h_clamped, int(min(mirrored_pk[i] * 1.32 * taper, max_h))) if mirrored_pk is not None else h_clamped
+            if pk_h > max(7, int(14 * scale_k)):
+                cx_bar = x + bar_w // 2
+                draw.ellipse((cx_bar - dot_r, wave_cy - pk_h - dot_gap - dot_r, cx_bar + dot_r, wave_cy - pk_h - dot_gap + dot_r), fill=(255, 255, 255, 240))
+                draw.ellipse((cx_bar - dot_r, wave_cy + pk_h + dot_gap - dot_r, cx_bar + dot_r, wave_cy + pk_h + dot_gap + dot_r), fill=(rgb[0], rgb[1], rgb[2], 210))
+
+    else:
+        # 經典水平聲浪（升級為高密度精細玻璃霓虹指針 + 亮白等離子核心）
+        margin = max(24, int(W * 0.045))
+        usable_w = W - 2 * margin
+        bar_pitch = usable_w / num_bars
+        bar_w = max(2, int(bar_pitch * 0.50))
+        rad = max(1, bar_w // 2)
+        max_h = max(28, int(round(102 * scale_k)))
+        gdraw.line([(int(margin * sx), int(wave_cy * sy)), (int((W - margin) * sx), int(wave_cy * sy))], fill=(c1[0], c1[1], c1[2], 165), width=max(2, int(round(4 * sx))))
+        draw.line([(margin, wave_cy), (W - margin, wave_cy)], fill=(255, 255, 255, 145), width=max(1, int(round(1.5 * scale_k))))
+        for i, h in enumerate(h_arr):
+            rgb = _lerp_rgb(c1, c2, i / max(1, num_bars - 1))
+            core_rgb = _lerp_rgb(rgb, white_tint, 0.60)
+            x = int(margin + i * bar_pitch)
+            h_clamped = max(2, int(min(h * 1.15, max_h)))
+            gdraw.rectangle([int(x * sx), int((wave_cy - h_clamped) * sy), max(int(x * sx) + 1, int((x + bar_w) * sx)), int((wave_cy + h_clamped) * sy)], fill=(rgb[0], rgb[1], rgb[2], 225))
+            draw.rounded_rectangle([x, wave_cy - h_clamped, x + bar_w, wave_cy + h_clamped], radius=rad, fill=(rgb[0], rgb[1], rgb[2], 238))
+            if h_clamped > 6 and bar_w >= 4:
+                ih = max(2, int(h_clamped * 0.50))
+                draw.rounded_rectangle([x + 1, wave_cy - ih, x + bar_w - 1, wave_cy + ih], radius=max(1, rad - 1), fill=(core_rgb[0], core_rgb[1], core_rgb[2], 215))
+
+    # 雙段電影級高斯 Bloom（緊緻亮光 + 柔和擴散光暈）→ 疊加銳利核心層
+    blur_tight = max(1.8, 3.6 * scale_k)
+    blur_wide = max(4.2, 9.5 * scale_k)
+    glow_tight = glow_canvas.filter(ImageFilter.GaussianBlur(radius=blur_tight)).resize((W, H), Image.BILINEAR)
+    glow_wide = glow_canvas.filter(ImageFilter.GaussianBlur(radius=blur_wide)).resize((W, H), Image.BILINEAR)
+    # 廣域光暈降透明避免過曝，同時讓霓虹氛圍感大增！
+    gw_arr = np.array(glow_wide, dtype=np.uint8)
+    gw_arr[:, :, 3] = (gw_arr[:, :, 3].astype(np.float32) * 0.55).astype(np.uint8)
+    overlay.alpha_composite(Image.fromarray(gw_arr, mode="RGBA"))
+    overlay.alpha_composite(glow_tight)
+    overlay.alpha_composite(core_layer)
+
+
+def draw_progress_bar_on_overlay(
+    overlay: Image.Image,
+    pb_x1: int,
+    pb_y: int,
+    pb_w: int,
+    t: float,
+    duration: float,
+    color_label: str,
+    font_time: ImageFont.ImageFont,
+) -> Tuple[int, int, int, int]:
+    """繪製現代圓角漸層時間進度條（含目前時間與總時長、發光進度點）。"""
+    draw = ImageDraw.Draw(overlay)
+    c1, c2, glow_c = get_theme_colors(color_label)
+    pb_x2 = pb_x1 + pb_w
+    dur = max(0.1, float(duration))
+    ratio = min(max(t / dur, 0.0), 1.0)
+    dot_x = int(pb_x1 + ratio * pb_w)
+
+    cur_str = f"{int(t // 60):02d}:{int(t % 60):02d}"
+    tot_str = f"{int(dur // 60):02d}:{int(dur % 60):02d}" if duration > 0 else "--:--"
+
+    # 時間文字（左目前 / 右總時長，自適應預覽與 1080p 縮放比例）
+    tb_tot = draw.textbbox((0, 0), tot_str, font=font_time)
+    tot_w = tb_tot[2] - tb_tot[0]
+    tot_h = max(12, tb_tot[3] - tb_tot[1])
+    ty = pb_y - tot_h - max(8, int(round(pb_w * 0.035)))
+    draw.text((pb_x1 + 1, ty + 1), cur_str, font=font_time, fill=(0, 0, 0, 160))
+    draw.text((pb_x1, ty), cur_str, font=font_time, fill=(255, 255, 255, 245))
+    draw.text((pb_x2 - tot_w + 1, ty + 1), tot_str, font=font_time, fill=(0, 0, 0, 140))
+    draw.text((pb_x2 - tot_w, ty), tot_str, font=font_time, fill=(210, 218, 240, 195))
+
+    # 圓角軌道底槽
+    bar_h = max(3, min(6, int(round(pb_w * 0.018))))
+    rad_b = max(1, bar_h // 2)
+    draw.rounded_rectangle([pb_x1, pb_y - rad_b, pb_x2, pb_y + rad_b], radius=rad_b, fill=(255, 255, 255, 65))
+
+    # 已播放高亮進度段
+    if dot_x > pb_x1 + 2:
+        draw.rounded_rectangle(
+            [pb_x1, pb_y - rad_b - 1, dot_x, pb_y + rad_b + 1],
+            radius=rad_b + 1,
+            fill=(glow_c[0], glow_c[1], glow_c[2], 95),
+        )
+        draw.rounded_rectangle(
+            [pb_x1, pb_y - rad_b, dot_x, pb_y + rad_b],
+            radius=rad_b,
+            fill=(c1[0], c1[1], c1[2], 245),
+        )
+
+    # 發光播放頭光環
+    r_glow = max(5, min(13, int(round(pb_w * 0.036))))
+    r_dot = max(3, min(8, int(round(pb_w * 0.022))))
+    draw.ellipse((dot_x - r_glow, pb_y - r_glow, dot_x + r_glow, pb_y + r_glow), fill=(glow_c[0], glow_c[1], glow_c[2], 80))
+    draw.ellipse((dot_x - r_dot, pb_y - r_dot, dot_x + r_dot, pb_y + r_dot), fill=(255, 255, 255, 255), outline=(c1[0], c1[1], c1[2], 255), width=max(1, r_dot // 4))
+
+    return (pb_x1 - 16, ty - 6, pb_x2 + 16, pb_y + r_glow + 8)
+
+
+def wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_width: int) -> List[str]:
+    """
+    長句智慧均衡斷行（兼顧中文與英文單字邊界，徹底避免第二行只剩 1~2 個孤立字！）。
+    """
+    text = text.strip()
+    if not text:
+        return []
+    bbox = draw.textbbox((0, 0), text, font=font)
+    full_w = bbox[2] - bbox[0]
+    if full_w <= max_width:
+        return [text]
+
+    # 預估最少需要的行數，並計算對稱均衡目標寬度
+    n_lines_est = max(2, int(math.ceil(full_w / max(1.0, float(max_width)))))
+    balanced_w = min(max_width, int((full_w / n_lines_est) * 1.14))
+
+    is_latin = (" " in text and sum(c.isascii() for c in text) > len(text) * 0.6)
+    tokens = text.split(" ") if is_latin else list(text)
+    joiner = " " if is_latin else ""
+
+    # 若中文句含自然空白分隔且剛好適合分成兩句，優先在接近中點的空白處切開
+    if not is_latin and n_lines_est == 2 and " " in text:
+        mid = len(text) // 2
+        spaces = [idx for idx, ch in enumerate(text) if ch == " "]
+        best_sp = min(spaces, key=lambda idx: abs(idx - mid))
+        p1, p2 = text[:best_sp].strip(), text[best_sp + 1:].strip()
+        if p1 and p2:
+            w1 = draw.textbbox((0, 0), p1, font=font)
+            w2 = draw.textbbox((0, 0), p2, font=font)
+            if (w1[2] - w1[0]) <= max_width and (w2[2] - w2[0]) <= max_width:
+                return [p1, p2]
+
+    def _greedy_pack(limit_w: int) -> List[str]:
+        out: List[str] = []
+        curr = ""
+        for tok in tokens:
+            cand = f"{curr}{joiner}{tok}" if curr else tok
+            cb = draw.textbbox((0, 0), cand, font=font)
+            if (cb[2] - cb[0]) <= limit_w or not curr:
+                curr = cand
+            else:
+                out.append(curr)
+                curr = tok
+        if curr:
+            out.append(curr)
+        return out
+
+    lines = _greedy_pack(balanced_w)
+    # 若均衡寬度反而多擠出額外一行，放寬回 max_width
+    if len(lines) > n_lines_est:
+        lines = _greedy_pack(max_width)
+    return lines
+
+
+def compute_fade_alpha(t: float, start_sec: float, end_sec: float, fade_sec: float = 0.18) -> float:
+    """計算平滑淡入淡出透明度 (0.0 ~ 1.0)。"""
+    dur = max(0.05, end_sec - start_sec)
+    eff_fade = min(fade_sec, dur * 0.35)
+    if eff_fade <= 0.01:
+        return 1.0
+    if t < start_sec + eff_fade:
+        return max(0.0, min(1.0, (t - start_sec) / eff_fade))
+    if t > end_sec - eff_fade:
+        return max(0.0, min(1.0, (end_sec - t) / eff_fade))
+    return 1.0
+
+
+def _compute_karaoke_progress(
+    t: float,
+    sub_start: float,
+    sub_end: float,
+    main_text: str,
+    ai_words: Optional[List[Dict]],
+) -> float:
+    total_chars = len(main_text)
+    if total_chars == 0:
+        return 0.0
+
+    if not ai_words:
+        ratio = max(0.0, min(1.0, (t - sub_start) / max(0.1, sub_end - sub_start)))
+        return ratio * total_chars
+
+    non_space_prog = 0.0
+    for w in ai_words:
+        w_len = len(w["word"].strip())
+        if w_len <= 0:
+            continue
+        ws = float(w["start"])
+        we = max(ws + 0.03, float(w["end"]))
+        if t >= we:
+            non_space_prog += w_len
+        elif t > ws:
+            non_space_prog += w_len * ((t - ws) / (we - ws))
+            break
+        else:
+            break
+
+    target_int = int(non_space_prog)
+    frac = non_space_prog - target_int
+    non_space_seen = 0
+    for idx, ch in enumerate(main_text):
+        if not ch.isspace():
+            if non_space_seen == target_int:
+                return min(float(total_chars), idx + frac)
+            non_space_seen += 1
+    return float(total_chars)
+
+
+class SubtitleLayerCache:
+    """快取靜態字幕與柔光圖層（避免同一句連續 70~100 幀重複計算 GaussianBlur）。"""
+    def __init__(self, max_items: int = 32):
+        self.max_items = max_items
+        self._cache: OrderedDict = OrderedDict()
+
+    def get(self, key):
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        return None
+
+    def put(self, key, value):
+        self._cache[key] = value
+        self._cache.move_to_end(key)
+        while len(self._cache) > self.max_items:
+            self._cache.popitem(last=False)
+
+
+def _render_styled_text_patch(
+    lines: List[str],
+    font: ImageFont.ImageFont,
+    text_rgb: Tuple[int, int, int],
+    glow_rgb: Tuple[int, int, int],
+    enable_glow: bool,
+    stroke_width: int = 2,
+    line_spacing: int = 12,
+) -> Tuple[Image.Image, int, int, List[Tuple[int, int, int, int]]]:
+    """
+    繪製帶細緻深色描邊 + 真實高斯模糊柔光陰影的文字圖層。
+    回傳 (rgba_patch, pad_x, pad_y, line_rects)，其中 line_rects 供多行卡拉OK精準逐行掃光使用。
+    """
+    dummy = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    ddraw = ImageDraw.Draw(dummy)
+    line_boxes = [ddraw.textbbox((0, 0), ln, font=font, stroke_width=stroke_width) for ln in lines]
+    widths = [b[2] - b[0] for b in line_boxes]
+    heights = [b[3] - b[1] for b in line_boxes]
+    max_w = max(widths) if widths else 10
+    total_h = sum(heights) + line_spacing * max(0, len(lines) - 1)
+
+    pad = 24 if enable_glow else 10
+    pw = max_w + pad * 2
+    ph = total_h + pad * 2
+    patch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+
+    line_rects: List[Tuple[int, int, int, int]] = []
+    cy = pad
+    for w, h in zip(widths, heights):
+        lx = (pw - w) // 2
+        line_rects.append((lx, cy, lx + w, cy + h))
+        cy += h + line_spacing
+
+    if enable_glow:
+        glow_layer = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow_layer)
+        cy = pad
+        for ln, w, h, b in zip(lines, widths, heights, line_boxes):
+            cx = (pw - w) // 2 - b[0]
+            gdraw.text(
+                (cx, cy - b[1]),
+                ln,
+                font=font,
+                fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 220),
+                stroke_width=stroke_width + 2,
+                stroke_fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 195),
+            )
+            cy += h + line_spacing
+        glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=7))
+        patch = Image.alpha_composite(patch, glow_layer)
+
+    tdraw = ImageDraw.Draw(patch)
+    cy = pad
+    for ln, w, h, b in zip(lines, widths, heights, line_boxes):
+        cx = (pw - w) // 2 - b[0]
+        tdraw.text((cx + 2, cy - b[1] + 2), ln, font=font, fill=(0, 0, 0, 165))
+        tdraw.text(
+            (cx, cy - b[1]),
+            ln,
+            font=font,
+            fill=(text_rgb[0], text_rgb[1], text_rgb[2], 255),
+            stroke_width=stroke_width,
+            stroke_fill=(10, 12, 24, 235),
+        )
+        cy += h + line_spacing
+
+    return patch, pad, pad, line_rects
+
+
+def _apply_alpha_scale(img_rgba: Image.Image, alpha_scale: float) -> Image.Image:
+    if alpha_scale >= 0.995:
+        return img_rgba
+    if alpha_scale <= 0.005:
+        return Image.new("RGBA", img_rgba.size, (0, 0, 0, 0))
+    arr = np.array(img_rgba, dtype=np.uint8)
+    arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * alpha_scale).astype(np.uint8)
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def _safe_alpha_paste(canvas: Image.Image, patch: Image.Image, x: int, y: int) -> None:
+    """安全進行 alpha_composite，自動裁切負座標或超出畫布邊界區域。"""
+    cw, ch = canvas.size
+    pw, ph = patch.size
+    if x >= cw or y >= ch or x + pw <= 0 or y + ph <= 0:
+        return
+    src_x1 = max(0, -x)
+    src_y1 = max(0, -y)
+    src_x2 = min(pw, cw - x)
+    src_y2 = min(ph, ch - y)
+    if src_x2 <= src_x1 or src_y2 <= src_y1:
+        return
+    dst_x = max(0, x)
+    dst_y = max(0, y)
+    if src_x1 == 0 and src_y1 == 0 and src_x2 == pw and src_y2 == ph:
+        canvas.alpha_composite(patch, (dst_x, dst_y))
+    else:
+        canvas.alpha_composite(patch.crop((src_x1, src_y1, src_x2, src_y2)), (dst_x, dst_y))
+
+
+def _measure_text_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> float:
+    if not text:
+        return 0.0
+    try:
+        return float(draw.textlength(text, font=font))
+    except Exception:
+        b = draw.textbbox((0, 0), text, font=font)
+        return float(max(0, b[2] - b[0]))
+
+
+def draw_subtitle_on_overlay(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    t: float,
+    subtitles: List[Tuple[float, float, str]],
+    word_timing_map: Dict,
+    font_main: ImageFont.ImageFont,
+    font_sub: ImageFont.ImageFont,
+    font_preview: ImageFont.ImageFont,
+    subtitle_effect: str,
+    enable_glow: bool,
+    accent_rgb: Tuple[int, int, int],
+    sub_offset_x: int,
+    sub_offset_y: int,
+    cache: Optional[SubtitleLayerCache] = None,
+    is_live_preview: bool = False,
+    sub_backdrop: str = "無底框 (純淨柔光)",
+    glow_rgb_override: Optional[Tuple[int, int, int]] = None,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    高質感 MV 字幕引擎（支援多行卡拉OK逐字掃光、雙語排版、底框風格與安全裁切）。
+    """
+    active_idx = -1
+    for idx, (s_sec, e_sec, _) in enumerate(subtitles):
+        if s_sec <= t < e_sec:
+            active_idx = idx
+            break
+
+    if active_idx == -1:
+        if not is_live_preview:
+            return None
+        if subtitles:
+            active_idx = 0
+            sub_start, sub_end, raw_text = subtitles[0]
+            fade_alpha = 1.0
+        else:
+            sub_start, sub_end, raw_text = 0.0, 10.0, "Dreamer Studio 柔光字幕預覽 || 可直接拖曳調整位置"
+            fade_alpha = 1.0
+    else:
+        sub_start, sub_end, raw_text = subtitles[active_idx]
+        fade_alpha = compute_fade_alpha(t, sub_start, sub_end, fade_sec=0.18)
+
+    if fade_alpha <= 0.01:
+        return None
+
+    main_text, sub_text = split_bilingual(raw_text)
+    # 9:16 直式留出左右安全邊距（避開 Reels/Shorts/TikTok 右側按讚列）；16:9 避開中央聲浪、左下進度條與右下黑膠
+    if H > W:
+        max_text_w = int(W * 0.78)
+        base_y = int(H * 0.61)
+    elif H == W:
+        max_text_w = int(W * 0.82)
+        base_y = int(H * 0.76)
+    else:
+        max_text_w = int(W * 0.68)
+        base_y = int(H * 0.80)
+    draw_tmp = ImageDraw.Draw(overlay)
+    wrapped_main = wrap_text_lines(draw_tmp, main_text, font_main, max_text_w)
+    if not wrapped_main:
+        return None
+
+    anchor_cx = W // 2 + sub_offset_x
+    # 防呆邊界保護：避免舊設定檔或過度拖曳把字幕推到畫面外看不見
+    min_ay = max(24, int(H * 0.08))
+    max_ay = H - max(36, int(H * 0.07))
+    anchor_y = max(min_ay, min(max_ay, base_y + sub_offset_y))
+
+    glow_rgb = glow_rgb_override if glow_rgb_override else (accent_rgb if accent_rgb != (255, 255, 255) else (129, 140, 248))
+    ai_words = word_timing_map.get((round(float(sub_start), 2), raw_text.strip())) if word_timing_map else None
+
+    # 1. 建構主歌詞圖層（支援單行與多行卡拉OK逐字掃光！）
+    if "卡拉OK" in subtitle_effect:
+        base_key = ("kara_base", tuple(wrapped_main), getattr(font_main, "size", 42), enable_glow)
+        lit_key = ("kara_lit", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow)
+        base_item = cache.get(base_key) if cache else None
+        lit_item = cache.get(lit_key) if cache else None
+        if base_item is None:
+            bp, bpx, bpy, b_rects = _render_styled_text_patch(wrapped_main, font_main, (188, 194, 214), (25, 30, 50), False, stroke_width=2)
+            base_item = (_apply_alpha_scale(bp, 0.56), bpx, bpy, b_rects)
+            if cache:
+                cache.put(base_key, base_item)
+        if lit_item is None:
+            lit_item = _render_styled_text_patch(wrapped_main, font_main, (255, 255, 255), glow_rgb, enable_glow, stroke_width=2)
+            if cache:
+                cache.put(lit_key, lit_item)
+
+        base_patch, bpx, bpy, _ = base_item
+        lit_patch, lpx, lpy, lit_rects = lit_item
+
+        prog_chars = len(main_text) * 0.58 if (is_live_preview and active_idx == 0 and t < sub_start) else _compute_karaoke_progress(t, sub_start, sub_end, main_text, ai_words)
+
+        combined = Image.new("RGBA", lit_patch.size, (0, 0, 0, 0))
+        bx = (lit_patch.width - base_patch.width) // 2
+        by = (lit_patch.height - base_patch.height) // 2
+        _safe_alpha_paste(combined, base_patch, bx, by)
+
+        # 逐行計算掃光範圍（完整支援單行與自動換行後的多行）
+        char_cursor = 0
+        for line_idx, (ln_text, rect) in enumerate(zip(wrapped_main, lit_rects)):
+            ln_len = max(1, len(ln_text))
+            local_prog = prog_chars - char_cursor
+            char_cursor += len(ln_text) + (1 if line_idx + 1 < len(wrapped_main) and main_text[min(len(main_text) - 1, char_cursor):min(len(main_text), char_cursor + 1)] == " " else 0)
+
+            band_y1 = 0 if line_idx == 0 else max(0, rect[1] - 10)
+            band_y2 = lit_patch.height if line_idx == len(wrapped_main) - 1 else min(lit_patch.height, rect[3] + 10)
+
+            if local_prog >= ln_len:
+                strip = lit_patch.crop((0, band_y1, lit_patch.width, band_y2))
+                _safe_alpha_paste(combined, strip, 0, band_y1)
+            elif local_prog > 0:
+                whole_c = int(local_prog)
+                frac_c = local_prog - whole_c
+                full_w = _measure_text_width(draw_tmp, ln_text, font_main)
+                pref_w = _measure_text_width(draw_tmp, ln_text[:whole_c], font_main)
+                next_w = _measure_text_width(draw_tmp, ln_text[whole_c:whole_c + 1], font_main) if whole_c < len(ln_text) else 0.0
+                sweep_ratio = min(1.0, max(0.0, (pref_w + next_w * frac_c) / max(1.0, full_w)))
+                clip_x = int(rect[0] + (rect[2] - rect[0]) * sweep_ratio)
+                if clip_x > 0:
+                    strip = lit_patch.crop((0, band_y1, min(lit_patch.width, clip_x), band_y2))
+                    _safe_alpha_paste(combined, strip, 0, band_y1)
+
+        main_patch, pad_x, pad_y = _apply_alpha_scale(combined, fade_alpha), lpx, lpy
+
+    elif "逐字打擊跳出" in subtitle_effect:
+        prog_chars = len(main_text) if (is_live_preview and active_idx == 0 and t < sub_start) else _compute_karaoke_progress(t, sub_start, sub_end, main_text, ai_words)
+        vis_cnt = max(1, min(len(main_text), int(prog_chars) + 1))
+        vis_lines = wrap_text_lines(draw_tmp, main_text[:vis_cnt], font_main, max_text_w)
+        patch_raw, pad_x, pad_y, _ = _render_styled_text_patch(vis_lines or [main_text[:1]], font_main, (255, 255, 255), glow_rgb, enable_glow, stroke_width=2)
+        main_patch = _apply_alpha_scale(patch_raw, fade_alpha)
+
+    else:
+        m_key = ("main", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow)
+        cached = cache.get(m_key) if cache else None
+        if cached is None:
+            cached = _render_styled_text_patch(wrapped_main, font_main, (255, 255, 255), glow_rgb, enable_glow, stroke_width=2)
+            if cache:
+                cache.put(m_key, cached)
+        patch_raw, pad_x, pad_y, _ = cached
+        main_patch = _apply_alpha_scale(patch_raw, fade_alpha)
+
+    # 預先計算雙語副歌詞 patch（方便底框一起包覆）
+    spatch = None
+    spx = spy = 0
+    if sub_text:
+        wrapped_sub = wrap_text_lines(draw_tmp, sub_text, font_sub, max_text_w)
+        if wrapped_sub:
+            s_key = ("sub", tuple(wrapped_sub), getattr(font_sub, "size", 28))
+            scached = cache.get(s_key) if cache else None
+            if scached is None:
+                scached = _render_styled_text_patch(wrapped_sub, font_sub, (224, 232, 255), (20, 24, 48), False, stroke_width=2)
+                if cache:
+                    cache.put(s_key, scached)
+            sp_raw, spx, spy, _ = scached
+            spatch = _apply_alpha_scale(sp_raw, fade_alpha * 0.92)
+
+    paste_x = int(anchor_cx - main_patch.width // 2)
+    paste_y = int(anchor_y - main_patch.height // 2)
+    cur_bottom = paste_y + main_patch.height - pad_y
+
+    content_x1 = paste_x + pad_x
+    content_y1 = paste_y + pad_y
+    content_x2 = paste_x + main_patch.width - pad_x
+    content_y2 = cur_bottom
+
+    sx = sy = 0
+    if spatch is not None:
+        sx = int(anchor_cx - spatch.width // 2)
+        sy = int(cur_bottom + 8 - spy)
+        content_x1 = min(content_x1, sx + spx)
+        content_x2 = max(content_x2, sx + spatch.width - spx)
+        content_y2 = max(content_y2, sy + spatch.height - spy)
+
+    # 繪製可選字幕底框（微霧膠囊 / 電影漸層底條）
+    if sub_backdrop and "無底框" not in sub_backdrop:
+        bd_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        bd_draw = ImageDraw.Draw(bd_layer)
+        a_pill = int(148 * fade_alpha)
+        a_border = int(95 * fade_alpha)
+        if "膠囊" in sub_backdrop:
+            rx1 = max(16, content_x1 - 30)
+            ry1 = max(12, content_y1 - 14)
+            rx2 = min(W - 16, content_x2 + 30)
+            ry2 = min(H - 12, content_y2 + 16)
+            bd_draw.rounded_rectangle(
+                [rx1, ry1, rx2, ry2],
+                radius=22,
+                fill=(10, 12, 24, a_pill),
+                outline=(glow_rgb[0], glow_rgb[1], glow_rgb[2], a_border),
+                width=2,
+            )
+        elif "電影" in sub_backdrop:
+            ry1 = max(0, content_y1 - 18)
+            ry2 = min(H, content_y2 + 18)
+            bd_draw.rectangle([0, ry1, W, ry2], fill=(6, 8, 16, int(135 * fade_alpha)))
+            bd_draw.line([(int(W * 0.12), ry1), (int(W * 0.88), ry1)], fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(85 * fade_alpha)), width=1)
+            bd_draw.line([(int(W * 0.12), ry2), (int(W * 0.88), ry2)], fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(85 * fade_alpha)), width=1)
+        overlay.alpha_composite(bd_layer)
+
+    _safe_alpha_paste(overlay, main_patch, paste_x, paste_y)
+    if spatch is not None:
+        _safe_alpha_paste(overlay, spatch, sx, sy)
+        cur_bottom = sy + spatch.height - spy
+
+    bbox_x1 = content_x1 - 20
+    bbox_y1 = content_y1 - 10
+    bbox_x2 = content_x2 + 20
+    bbox_y2 = content_y2 + 10
+
+    # 3. 上下句滾動預告
+    if "預告" in subtitle_effect and active_idx >= 0 and active_idx + 1 < len(subtitles):
+        next_main, _ = split_bilingual(subtitles[active_idx + 1][2])
+        wrapped_next = wrap_text_lines(draw_tmp, next_main, font_preview, max_text_w)
+        if wrapped_next:
+            p_key = ("prev", tuple(wrapped_next), getattr(font_preview, "size", 30))
+            pcached = cache.get(p_key) if cache else None
+            if pcached is None:
+                pcached = _render_styled_text_patch(wrapped_next[:1], font_preview, (215, 222, 244), (15, 18, 32), False, stroke_width=1)
+                if cache:
+                    cache.put(p_key, pcached)
+            ppatch, ppx, ppy, _ = pcached
+            ppatch = _apply_alpha_scale(ppatch, fade_alpha * 0.48)
+            px = int(anchor_cx - ppatch.width // 2)
+            py = int(cur_bottom + 16 - ppy)
+            if py + ppatch.height <= H - 8:
+                _safe_alpha_paste(overlay, ppatch, px, py)
+
+    return (bbox_x1, bbox_y1, bbox_x2, bbox_y2)
+
+
+def get_default_layout_positions(
+    W: int,
+    H: int,
+    cd_off_x: int,
+    cd_off_y: int,
+    pb_off_x: int,
+    pb_off_y: int,
+    wave_off_y: int,
+    cd_diameter: int = 200,
+):
+    """依據 16:9 橫式、9:16 直式或 1:1 方形回傳各元件的協調基準座標。"""
+    if H > W:
+        # 9:16 短影音直式（避開 Shorts / Reels / TikTok 底部標題欄、右側互動按鈕，且兩行雙語膠囊與底部頻譜零碰觸）
+        cd_x = (W - cd_diameter) // 2 + cd_off_x
+        cd_y = int(H * 0.14) + cd_off_y
+        pb_w = 520
+        pb_x1 = (W - pb_w) // 2 + pb_off_x
+        pb_y = int(H * 0.86) + pb_off_y
+        wave_cy = int(H * 0.45) + wave_off_y
+        wave_bot_y = int(H * 0.80) + wave_off_y
+    elif H == W:
+        # 1:1 方形專輯風
+        cd_x = (W - cd_diameter) // 2 + cd_off_x
+        cd_y = int(H * 0.14) + cd_off_y
+        pb_w = 540
+        pb_x1 = (W - pb_w) // 2 + pb_off_x
+        pb_y = int(H * 0.91) + pb_off_y
+        wave_cy = int(H * 0.56) + wave_off_y
+        wave_bot_y = int(H * 0.86) + wave_off_y
+    else:
+        # 16:9 寬螢幕橫式（精準錯開左下進度條、中下字幕與右下黑膠，長句也零重疊）
+        cd_x = W - cd_diameter - 64 + cd_off_x
+        cd_y = H - cd_diameter - 72 + cd_off_y
+        pb_w = 340
+        pb_x1 = 72 + pb_off_x
+        pb_y = H - 62 + pb_off_y
+        wave_cy = int(H * 0.50) + wave_off_y
+        wave_bot_y = H - 135 + wave_off_y
+    return cd_x, cd_y, pb_x1, pb_y, pb_w, wave_cy, wave_bot_y
+
+
+class AudioPreviewPlayer:
+    """
+    跨套件零依賴即時播音器：
+    - 優先使用 sounddevice 直接播放記憶體中的音訊陣列（零延遲、無暫存檔）
+    - 若未安裝 sounddevice，自動無縫退回 Windows 內建 winmm.dll MCI 播音
+    """
+    def __init__(self):
+        self.is_playing = False
+        self.start_wall_time = 0.0
+        self.start_audio_sec = 0.0
+        self.duration = 0.0
+        self._mci_alias = f"dreamer_{uuid.uuid4().hex[:8]}"
+        self._mci_wav_path: Optional[str] = None
+        self._mci_loaded_source: Optional[str] = None
+        self._sd_data: Optional[np.ndarray] = None
+        self._sd_sr: int = 22050
+
+    @property
+    def backend_name(self) -> str:
+        return "SoundDevice 極速播音" if HAS_SD else "Windows 內建 MCI 播音"
+
+    def set_audio_data(self, source_path: str, mono_data: Optional[np.ndarray], sr: int, duration: float):
+        self.stop()
+        self._sd_data = mono_data
+        self._sd_sr = sr
+        self.duration = duration
+        if source_path != self._mci_loaded_source:
+            self._close_mci()
+            self._mci_loaded_source = source_path
+
+    def _mci_send(self, cmd: str) -> int:
+        if sys.platform != "win32":
+            return -1
+        return ctypes.windll.winmm.mciSendStringW(cmd, None, 0, None)
+
+    def _ensure_mci_loaded(self) -> bool:
+        if not self._mci_loaded_source or not os.path.exists(self._mci_loaded_source):
+            return False
+        if self._mci_wav_path and os.path.exists(self._mci_wav_path):
+            return True
+
+        tmp_wav = os.path.join(tempfile.gettempdir(), f"dreamer_prev_{uuid.uuid4().hex[:8]}.wav")
+        ffmpeg_exe = get_ffmpeg_exe()
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        proc = subprocess.run(
+            [ffmpeg_exe, "-y", "-nostdin", "-i", self._mci_loaded_source, "-ac", "2", "-ar", "22050", "-acodec", "pcm_s16le", tmp_wav],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+        )
+        if proc.returncode != 0 or not os.path.exists(tmp_wav):
+            return False
+
+        self._mci_wav_path = tmp_wav
+        rc = self._mci_send(f'open "{tmp_wav}" type waveaudio alias {self._mci_alias}')
+        self._mci_send(f"set {self._mci_alias} time format milliseconds")
+        return rc == 0
+
+    def _close_mci(self):
+        if self._mci_wav_path:
+            try:
+                self._mci_send(f"stop {self._mci_alias}")
+                self._mci_send(f"close {self._mci_alias}")
+            except Exception:
+                pass
+            try:
+                if os.path.exists(self._mci_wav_path):
+                    os.remove(self._mci_wav_path)
+            except Exception:
+                pass
+            self._mci_wav_path = None
+
+    def play(self, start_sec: float = 0.0) -> bool:
+        self.stop()
+        start_sec = max(0.0, min(start_sec, max(0.0, self.duration - 0.05)))
+
+        if HAS_SD and self._sd_data is not None and len(self._sd_data) > 0:
+            try:
+                idx = int(start_sec * self._sd_sr)
+                seg = self._sd_data[idx:].astype(np.float32)
+                if len(seg) > 0:
+                    sd.play(seg, self._sd_sr)
+                    self.is_playing = True
+                    self.start_audio_sec = start_sec
+                    self.start_wall_time = time.perf_counter()
+                    return True
+            except Exception:
+                pass
+
+        if sys.platform == "win32" and self._ensure_mci_loaded():
+            ms = int(start_sec * 1000)
+            rc = self._mci_send(f"play {self._mci_alias} from {ms}")
+            if rc == 0:
+                self.is_playing = True
+                self.start_audio_sec = start_sec
+                self.start_wall_time = time.perf_counter()
+                return True
+        return False
+
+    def stop(self):
+        if HAS_SD:
+            try:
+                sd.stop()
+            except Exception:
+                pass
+        if self._mci_wav_path:
+            try:
+                self._mci_send(f"stop {self._mci_alias}")
+            except Exception:
+                pass
+        self.is_playing = False
+
+    def current_time(self) -> float:
+        if not self.is_playing:
+            return self.start_audio_sec
+        elapsed = time.perf_counter() - self.start_wall_time
+        return min(self.duration, self.start_audio_sec + elapsed)
+
+    def cleanup(self):
+        self.stop()
+        self._close_mci()

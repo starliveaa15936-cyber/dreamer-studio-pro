@@ -1,0 +1,4024 @@
+# -*- coding: utf-8 -*-
+"""
+Dreamer Studio Pro — PyQt6 現代影音剪輯工作室主程式
+參考 CapCut Pro × Suno Studio × Linear 三區專業剪輯檯架構：
+- 頂部極簡指令列（品牌徽章 + 風格存讀 + 右上角極速／高畫質雙核心匯出鍵）
+- 中左檢視器（圓角膠囊分頁：素材歌詞 / 視覺風格 / 排版微調 / 9:16 短片）
+- 中右沉浸電影預覽檯（大畫面 16:9 / 9:16 即時切換 + 元件直接拖曳吸附 + 精簡播控與渲染列）
+- 底部全寬多軌剪輯時間軸（時間尺規 + 漸層音訊波形 + 逐句可點擊試聽歌詞色塊 + 9:16 綠框區間拉桿）
+"""
+
+import json
+import multiprocessing
+import os
+import subprocess
+import sys
+import threading
+import warnings
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+from PIL import Image, ImageFont
+from PyQt6.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QCursor, QFont, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizeGrip,
+    QSizePolicy,
+    QSlider,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+warnings.filterwarnings("ignore")
+
+try:
+    from moviepy import AudioFileClip, VideoClip, VideoFileClip
+except ImportError:
+    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+
+try:
+    from proglog import ProgressBarLogger as BASE_LOGGER
+except Exception:
+    class BASE_LOGGER:
+        def __init__(self):
+            self.state = {}
+        def callback(self, **changes):
+            pass
+
+try:
+    import lyrics_aligner
+    HAS_ALIGNER = True
+except Exception:
+    lyrics_aligner = None
+    HAS_ALIGNER = False
+
+from mv_renderer import (
+    ASPECT_PRESETS,
+    BG_MOTION_STYLES,
+    BUILT_IN_PRESETS,
+    CD_SIZE_MAP,
+    COLOR_THEMES,
+    SUBTITLE_BACKDROPS,
+    SUBTITLE_EFFECTS,
+    WAVE_STYLES,
+    AudioPreviewPlayer,
+    PeakHoldTracker,
+    SubtitleLayerCache,
+    apply_background_treatment,
+    build_atmosphere_overlay,
+    build_vinyl_cd_assets,
+    compute_log_spectrum,
+    cover_resize,
+    create_default_studio_backdrop,
+    draw_cd_on_overlay,
+    draw_progress_bar_on_overlay,
+    draw_subtitle_on_overlay,
+    draw_waveform_on_overlay,
+    get_canvas_size,
+    get_default_layout_positions,
+    get_theme_colors,
+    load_font,
+    prepare_animated_bg_base,
+    render_animated_bg_frame,
+)
+from ui_widgets import (
+    STUDIO_QSS,
+    CinemaPreviewCanvas,
+    ColorSwatchWidget,
+    DropLineEdit,
+    InsertLyricDialog,
+    LyricsCodeEditor,
+    StudioTimelineWidget,
+    ToggleSwitch,
+    make_card,
+)
+
+
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dreamer_config.json")
+SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dreamer_session.json")
+
+
+class _GuiLogger(BASE_LOGGER):
+    def __init__(self, callback):
+        super().__init__()
+        self._cb = callback
+
+    def callback(self, **changes):
+        for _, v in self.state.get("bars", {}).items():
+            total = v.get("total", 0)
+            index = v.get("index", 0)
+            if total > 0:
+                self._cb(index, total, (index / total) * 100.0)
+
+
+class _WorkerSignals(QObject):
+    progress = pyqtSignal(float, str, str)  # pct, text, color_hex
+    alignDone = pyqtSignal(dict)
+    alignError = pyqtSignal(str)
+    alignCancelled = pyqtSignal()
+    renderDone = pyqtSignal(str, list)  # title, outputs
+    renderError = pyqtSignal(str, str)  # title, err
+    renderCancelled = pyqtSignal(str)
+    workerFinished = pyqtSignal(str)  # "align" or "render"
+
+
+class DreamerStudioWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Dreamer Studio Pro — AI 音樂歌詞 MV 工作室")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowSystemMenuHint
+        )
+        self.setMinimumSize(1120, 740)
+
+        # 自適應寬螢幕尺寸（1920x1080 下為寬敞 1440x900）
+        screen = QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            w = min(1440, max(1140, geo.width() - 60))
+            h = min(900, max(760, geo.height() - 48))
+            self.resize(w, h)
+            self.move(geo.x() + (geo.width() - w) // 2, geo.y() + (geo.height() - h) // 2)
+        else:
+            self.resize(1400, 880)
+
+        self._drag_win_pos: Optional[QPoint] = None
+        self._signals = _WorkerSignals()
+        self._connect_worker_signals()
+
+        # ==================== 狀態與快取 ====================
+        self.preview_mode = "main"  # "main" 或 "short"
+        self.audio_duration: float = 0.0
+        self.preview_time: float = 0.0
+        self.cached_sr: int = 22050
+        self.cached_audio_data: Optional[np.ndarray] = None
+        self.cached_wave_envelope: Optional[np.ndarray] = None
+
+        self.cached_bg_raw: Optional[Image.Image] = None
+        self.cached_bg_size: Optional[Tuple[int, int]] = None
+        self.cached_short_bg_raw: Optional[Image.Image] = None
+        self.cached_short_bg_size: Optional[Tuple[int, int]] = None
+        self.cached_bg_treated_key = None
+        self.cached_bg_treated_prev: Optional[Image.Image] = None
+        self.cached_default_bg: Optional[Image.Image] = None
+        self.cached_default_bg_size: Optional[Tuple[int, int]] = None
+        self.cached_atmo_key = None
+        self.cached_atmo_overlay: Optional[Image.Image] = None
+        self.cached_cd_key = None
+        self.cached_cd_assets = None
+        self._font_cache: Dict = {}
+
+        # 動態背景影片預覽器
+        self._preview_vid_clip = None
+        self._preview_vid_path: Optional[str] = None
+        self._preview_vid_dur: float = 1.0
+        self._preview_vid_last_bucket: int = -1
+        self._preview_vid_frame_rgba: Optional[Image.Image] = None
+
+        # 歌詞與未匹配追蹤
+        self.aligned_lines_cache: List[dict] = []
+        self._cached_subs_text: Optional[str] = None
+        self._cached_subs_cache_id: Optional[int] = None
+        self._cached_subs: List[Tuple[float, float, str]] = []
+        self._cached_subs_with_ln: List[Tuple[float, float, str, int]] = []
+        self._cached_word_map: Dict = {}
+        self.unmatched_lines: Set[int] = set()
+        self.last_highlighted_line: Optional[int] = None
+
+        # 主片與 9:16 短片獨立偏移座標
+        self.cd_offset_x_val = 0
+        self.cd_offset_y_val = 0
+        self.wave_offset_y_val = 0
+        self.pb_offset_x_val = 0
+        self.pb_offset_y_val = 0
+        self.sub_offset_x_val = 0
+        self.sub_offset_y_val = 0
+
+        self.short_cd_offset_x_val = 0
+        self.short_cd_offset_y_val = 0
+        self.short_wave_offset_y_val = 0
+        self.short_pb_offset_x_val = 0
+        self.short_pb_offset_y_val = 0
+        self.short_sub_offset_x_val = 0
+        self.short_sub_offset_y_val = 0
+
+        self.last_sub_bbox = None
+        self.last_cd_bbox = None
+        self.last_pb_bbox = None
+        self.last_wave_bbox = None
+        self.dragging_target: Optional[str] = None
+        self.hover_target: Optional[str] = None
+        self.drag_start_canvas = (0, 0)
+        self.snap_guide_v = False
+        self.snap_guide_h = False
+
+        # 音訊播放與渲染執行緒控制
+        self.preview_sub_cache = SubtitleLayerCache(max_items=32)
+        self.preview_peak_tracker = PeakHoldTracker(72)
+        self.audio_player = AudioPreviewPlayer()
+        self.is_aligning = False
+        self.is_rendering = False
+        self.cancel_render_event = threading.Event()
+        self.cancel_align_event = threading.Event()
+        self._scrub_was_playing = False
+        self._suppress_ui_events = False
+
+        # 25fps 播放定時器 & 預覽節流計時器
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(40)
+        self._play_timer.timeout.connect(self._on_playback_tick)
+
+        self._debounce_timer = QTimer(self)
+        self._debounce_timer.setSingleShot(True)
+        self._debounce_timer.setInterval(120)
+        self._debounce_timer.timeout.connect(self._on_debounced_lyrics_change)
+
+        self._build_ui()
+        self._setup_shortcuts()
+        self.load_last_config()
+        self.load_session_state()
+        self._refresh_color_swatch()
+        self._refresh_dual_short_ui()
+        QTimer.singleShot(60, self.update_live_preview)
+
+    # ==================== 建構整體三區現代剪輯檯 UI ====================
+    def _build_ui(self):
+        shell = QWidget()
+        shell.setObjectName("RootShell")
+        self.setCentralWidget(shell)
+        root_lay = QVBoxLayout(shell)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
+
+        # 1. 頂部極簡指令列 (CapCut / Figma 模式)
+        root_lay.addWidget(self._build_title_bar())
+
+        # 2. 中央雙欄可調工作區（左檢視器 + 右電影監看舞台）
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        self.inspector_pane = self._build_inspector_pane()
+        self.stage_pane = self._build_stage_pane()
+        splitter.addWidget(self.inspector_pane)
+        splitter.addWidget(self.stage_pane)
+        splitter.setStretchFactor(0, 44)
+        splitter.setStretchFactor(1, 56)
+        splitter.setSizes([590, 840])
+        root_lay.addWidget(splitter, 1)
+
+        # 3. 底部全寬多軌剪輯時間軸 (CapCut Pro 靈魂區)
+        timeline_dock = QFrame()
+        timeline_dock.setObjectName("TimelineDock")
+        tl_lay = QVBoxLayout(timeline_dock)
+        tl_lay.setContentsMargins(0, 0, 0, 0)
+        tl_lay.setSpacing(0)
+
+        self.timeline = StudioTimelineWidget()
+        self.timeline.scrubStarted.connect(self._on_timeline_scrub_start)
+        self.timeline.scrubMoved.connect(self._on_timeline_scrub_move)
+        self.timeline.scrubReleased.connect(self._on_timeline_scrub_release)
+        self.timeline.lyricClipClicked.connect(self._on_timeline_clip_clicked)
+        self.timeline.lyricClipRangeChanged.connect(self._on_timeline_clip_range_changed)
+        self.timeline.contextInsertRequested.connect(self.open_insert_lyric_dialog)
+        self.timeline.contextStampCursorRequested.connect(self._stamp_cursor_line_to_time)
+        self.timeline.contextEditClipRequested.connect(self._edit_lyric_line_text)
+        self.timeline.contextDeleteClipRequested.connect(self._delete_lyric_line_by_no)
+        self.timeline.shortRangeChanged.connect(self._on_timeline_short_range_dragged)
+        tl_lay.addWidget(self.timeline)
+
+        # 底部極細狀態列 + 右下角縮放握把
+        foot = QFrame()
+        foot.setFixedHeight(22)
+        foot.setStyleSheet("background-color: #090B10; border-top: 1px solid #181E2D;")
+        f_lay = QHBoxLayout(foot)
+        f_lay.setContentsMargins(12, 0, 4, 0)
+        f_lay.setSpacing(12)
+        lbl_tip = QLabel("Space 播放/暫停  ·  Ctrl+I 插入歌詞  ·  滾輪縮放時間軸  ·  拖曳色塊左右邊緣可縮短／拉長（自動防重疊）  ·  右鍵快速編輯")
+        lbl_tip.setStyleSheet("color: #55617D; font-size: 10px;")
+        f_lay.addWidget(lbl_tip)
+        f_lay.addStretch()
+        grip = QSizeGrip(self)
+        grip.setFixedSize(16, 16)
+        f_lay.addWidget(grip, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        tl_lay.addWidget(foot)
+
+        root_lay.addWidget(timeline_dock, 0)
+
+    def _build_title_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("TitleBar")
+        bar.setFixedHeight(48)
+        bar.installEventFilter(self)
+        self._title_bar = bar
+
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(14, 0, 0, 0)
+        lay.setSpacing(8)
+
+        badge = QLabel("✦ PRO")
+        badge.setObjectName("BrandBadge")
+        lay.addWidget(badge)
+
+        title = QLabel("Dreamer Studio")
+        title.setObjectName("BrandTitle")
+        lay.addWidget(title)
+
+        sub = QLabel("AI 歌詞對軸 · 雙重輸出 MV 剪輯檯")
+        sub.setObjectName("BrandSub")
+        lay.addWidget(sub)
+
+        lay.addSpacing(8)
+        audio_pill = QLabel(f"🔊 {self.audio_player.backend_name}")
+        audio_pill.setObjectName("StatusPill")
+        lay.addWidget(audio_pill)
+
+        lay.addStretch()
+
+        # 風格設定存取
+        btn_save_p = QPushButton("💾 儲存風格")
+        btn_save_p.setProperty("variant", "ghost")
+        btn_save_p.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_save_p.clicked.connect(self.save_preset)
+        lay.addWidget(btn_save_p)
+
+        btn_load_p = QPushButton("📂 載入風格")
+        btn_load_p.setProperty("variant", "ghost")
+        btn_load_p.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_load_p.clicked.connect(self.load_preset)
+        lay.addWidget(btn_load_p)
+
+        lay.addSpacing(8)
+
+        # 視窗控制按鈕
+        for txt, variant, fn in [
+            ("─", "winCtrl", self.showMinimized),
+            ("□", "winCtrl", self._toggle_maximize),
+            ("✕", "winClose", self.close),
+        ]:
+            b = QPushButton(txt)
+            b.setProperty("variant", variant)
+            b.setFixedSize(42, 48)
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(fn)
+            if txt == "□":
+                self.btn_max = b
+            lay.addWidget(b)
+
+        return bar
+
+    def _toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+            self.btn_max.setText("□")
+        else:
+            self.showMaximized()
+            self.btn_max.setText("❐")
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "_title_bar", None):
+            if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                if not self.isMaximized():
+                    self._drag_win_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                return True
+            elif event.type() == QEvent.Type.MouseMove and self._drag_win_pos is not None:
+                self.move(event.globalPosition().toPoint() - self._drag_win_pos)
+                return True
+            elif event.type() == QEvent.Type.MouseButtonRelease:
+                self._drag_win_pos = None
+                return True
+            elif event.type() == QEvent.Type.MouseButtonDblClick:
+                self._toggle_maximize()
+                return True
+        return super().eventFilter(obj, event)
+
+    # ==================== 左欄：現代膠囊分頁檢視器 ====================
+    def _build_inspector_pane(self) -> QFrame:
+        pane = QFrame()
+        pane.setObjectName("InspectorPane")
+        pane.setMinimumWidth(470)
+        lay = QVBoxLayout(pane)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(9)
+
+        # 膠囊分頁切換列
+        strip = QFrame()
+        strip.setObjectName("TabStrip")
+        s_lay = QHBoxLayout(strip)
+        s_lay.setContentsMargins(3, 3, 3, 3)
+        s_lay.setSpacing(4)
+
+        self._tab_btns: Dict[str, QPushButton] = {}
+        tabs_meta = [
+            ("studio", "🎵 素材與歌詞"),
+            ("visual", "✨ 視覺與特效"),
+            ("layout", "🎛️ 排版與微調"),
+            ("shorts", "📱 9:16 短片"),
+        ]
+        for idx, (tid, text) in enumerate(tabs_meta):
+            btn = QPushButton(text)
+            btn.setProperty("tabBtn", True)
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(lambda _=False, k=tid, i=idx: self._switch_tab(k, i))
+            s_lay.addWidget(btn, 1)
+            self._tab_btns[tid] = btn
+        lay.addWidget(strip)
+
+        self.tab_stack = QStackedWidget()
+        self.tab_stack.addWidget(self._build_tab_studio())
+        self.tab_stack.addWidget(self._build_tab_visual())
+        self.tab_stack.addWidget(self._build_tab_layout())
+        self.tab_stack.addWidget(self._build_tab_shorts())
+        lay.addWidget(self.tab_stack, 1)
+
+        self._switch_tab("studio", 0)
+        return pane
+
+    def _switch_tab(self, tab_id: str, index: int):
+        self.tab_stack.setCurrentIndex(index)
+        for tid, btn in self._tab_btns.items():
+            btn.setProperty("active", tid == tab_id)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _make_file_row(self, placeholder: str, file_filter: str, on_pick, clear_cb=None) -> Tuple[QHBoxLayout, DropLineEdit]:
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        ent = DropLineEdit(placeholder=placeholder, read_only=True)
+        ent.fileDropped.connect(on_pick)
+        row.addWidget(ent, 1)
+
+        btn_b = QPushButton("瀏覽")
+        btn_b.setFixedHeight(28)
+        btn_b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_b.clicked.connect(lambda: self._browse_file(file_filter, on_pick))
+        row.addWidget(btn_b)
+
+        if clear_cb:
+            btn_c = QPushButton("✕")
+            btn_c.setFixedSize(28, 28)
+            btn_c.setProperty("variant", "danger")
+            btn_c.setStyleSheet("padding: 0px; font-size: 12px;")
+            btn_c.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_c.clicked.connect(clear_cb)
+            row.addWidget(btn_c)
+        return row, ent
+
+    # ---------- Tab 1: 素材與 AI 歌詞 ----------
+    def _build_tab_studio(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(9)
+
+        # Card 1: 素材檔案
+        c_media, m_lay = make_card("📁 素材檔案與歌名", "支援直接拖放檔案至輸入框")
+
+        g = QGridLayout()
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(5)
+
+        lbl_a = QLabel("音樂本體")
+        lbl_a.setObjectName("FieldLabel")
+        r_a, self.ent_audio = self._make_file_row(
+            "拖入或選擇 .mp3 / .wav / .flac / .mp4",
+            "音訊或影片 (*.mp3 *.wav *.flac *.m4a *.mp4)",
+            self._on_audio_selected,
+        )
+        g.addWidget(lbl_a, 0, 0)
+        g.addLayout(r_a, 0, 1)
+
+        lbl_v = QLabel("背景圖影")
+        lbl_v.setObjectName("FieldLabel")
+        r_v, self.ent_visual = self._make_file_row(
+            "拖入或選擇 .mp4 / .jpg / .png（留空用預設極光）",
+            "影片或圖片 (*.mp4 *.mov *.avi *.mkv *.jpg *.png *.jpeg *.webp)",
+            self._on_visual_selected,
+        )
+        g.addWidget(lbl_v, 1, 0)
+        g.addLayout(r_v, 1, 1)
+
+        # CD 封面與歌名並排
+        sub_row = QHBoxLayout()
+        sub_row.setSpacing(8)
+
+        cd_col = QVBoxLayout()
+        cd_col.setSpacing(3)
+        l_cd = QLabel("CD 封面 (選填)")
+        l_cd.setObjectName("FieldLabel")
+        cd_col.addWidget(l_cd)
+        r_cd, self.ent_cd_cover = self._make_file_row(
+            "留空自動取背景圖",
+            "圖片 (*.jpg *.png *.jpeg *.webp)",
+            self._on_cd_cover_selected,
+            clear_cb=self._clear_cd_cover,
+        )
+        cd_col.addLayout(r_cd)
+
+        name_col = QVBoxLayout()
+        name_col.setSpacing(3)
+        l_nm = QLabel("歌曲名稱 (顯示於黑膠與檔名)")
+        l_nm.setObjectName("FieldLabel")
+        name_col.addWidget(l_nm)
+        self.ent_song_title = QLineEdit()
+        self.ent_song_title.setPlaceholderText("輸入歌名（載入音樂自動帶入）")
+        self.ent_song_title.textChanged.connect(lambda: self._debounce_timer.start())
+        name_col.addWidget(self.ent_song_title)
+
+        sub_row.addLayout(cd_col, 1)
+        sub_row.addLayout(name_col, 1)
+
+        m_lay.addLayout(g)
+        m_lay.addLayout(sub_row)
+        lay.addWidget(c_media)
+
+        # Card 2: AI 強制對齊與歌詞工作室
+        c_lrc, l_lay = make_card("✨ AI 強制對齊 & 歌詞時間軸", "雙語以 || 分隔 · 雙擊句即聽對軸")
+
+        # AI 模型參數列
+        ai_row1 = QHBoxLayout()
+        ai_row1.setSpacing(6)
+        self.cb_align_model = QComboBox()
+        self.cb_align_model.addItems(self._build_model_choices())
+        idx_small = next((i for i in range(self.cb_align_model.count()) if self.cb_align_model.itemText(i).startswith("small")), 0)
+        self.cb_align_model.setCurrentIndex(idx_small)
+        self.cb_align_model.setMinimumWidth(148)
+        ai_row1.addWidget(self.cb_align_model)
+
+        self.cb_align_lang = QComboBox()
+        self.cb_align_lang.addItems(["自動偵測", "zh (中文)", "en (英文)", "ja (日文)", "ko (韓文)"])
+        self.cb_align_lang.setFixedWidth(106)
+        ai_row1.addWidget(self.cb_align_lang)
+
+        self.sw_voice_filter = ToggleSwitch("人聲濾波", accent="#06B6D4")
+        self.sw_voice_filter.setChecked(True)
+        ai_row1.addWidget(self.sw_voice_filter)
+
+        self.sw_vocal_sep = ToggleSwitch("🎤 深度分離", accent="#F59E0B")
+        self.sw_vocal_sep.setChecked(False)
+        self.sw_vocal_sep.setToolTip("使用 HTDemucs AI 剝離重鼓點與重金屬伴奏（對齊更準，多耗約 15~30 秒）")
+        ai_row1.addWidget(self.sw_vocal_sep)
+        ai_row1.addStretch()
+        l_lay.addLayout(ai_row1)
+
+        # 主動作列
+        ai_row2 = QHBoxLayout()
+        ai_row2.setSpacing(5)
+        self.btn_ai_align = QPushButton("✨ AI 強制對齊歌詞")
+        self.btn_ai_align.setProperty("variant", "cyan")
+        self.btn_ai_align.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_ai_align.clicked.connect(self.start_ai_align_thread)
+        ai_row2.addWidget(self.btn_ai_align)
+
+        btn_imp = QPushButton("📂 匯入")
+        btn_imp.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_imp.clicked.connect(self.import_lyrics_file)
+        ai_row2.addWidget(btn_imp)
+
+        btn_cln = QPushButton("🧹 清標籤")
+        btn_cln.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_cln.clicked.connect(self.clean_suno_tags_action)
+        ai_row2.addWidget(btn_cln)
+
+        ai_row2.addStretch()
+
+        lbl_ex = QLabel("匯出")
+        lbl_ex.setObjectName("MutedHint")
+        ai_row2.addWidget(lbl_ex)
+        for fmt in ("srt", "lrc", "ass"):
+            b = QPushButton(fmt.upper())
+            b.setProperty("variant", "chip")
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(lambda _=False, f=fmt: self.export_subtitles_file(f))
+            ai_row2.addWidget(b)
+        l_lay.addLayout(ai_row2)
+
+        # 全體時間軸微調條
+        shift_row = QHBoxLayout()
+        shift_row.setSpacing(4)
+        lbl_sh = QLabel("全體微調")
+        lbl_sh.setObjectName("FieldLabel")
+        shift_row.addWidget(lbl_sh)
+        for lab, d in [("-0.5s", -0.5), ("-0.2s", -0.2), ("-0.1s", -0.1), ("+0.1s", 0.1), ("+0.2s", 0.2), ("+0.5s", 0.5)]:
+            b = QPushButton(lab)
+            b.setProperty("variant", "chip")
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(lambda _=False, delta=d: self.shift_all_timestamps(delta))
+            shift_row.addWidget(b)
+        shift_row.addStretch()
+        btn_f2 = QPushButton("📍 游標行打點 [F2]")
+        btn_f2.setProperty("variant", "indigo")
+        btn_f2.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_f2.clicked.connect(self.stamp_cursor_line_time)
+        shift_row.addWidget(btn_f2)
+        l_lay.addLayout(shift_row)
+
+        # 紅字未匹配動態檢核列（有紅字時自動顯示）
+        self.unmatched_bar = QFrame()
+        self.unmatched_bar.setObjectName("UnmatchedBar")
+        ub_lay = QHBoxLayout(self.unmatched_bar)
+        ub_lay.setContentsMargins(9, 5, 9, 5)
+        ub_lay.setSpacing(5)
+        self.lbl_unmatched_info = QLabel("⚠️ 紅字未匹配：0 句")
+        self.lbl_unmatched_info.setStyleSheet("color: #FDA4AF; font-weight: 700; font-size: 11px;")
+        ub_lay.addWidget(self.lbl_unmatched_info)
+        ub_lay.addStretch()
+
+        for text, variant, fn in [
+            ("⬇ 下個紅字", "danger", self.jump_next_unmatched),
+            ("🗑 刪此行", "danger", self.delete_cursor_lyric_line),
+            ("✔ 標正常", "teal", self.clear_cursor_unmatched_mark),
+            ("🗑 刪全紅", "danger", self.delete_all_unmatched_lines),
+        ]:
+            b = QPushButton(text)
+            b.setProperty("variant", variant)
+            b.setStyleSheet("padding: 3px 7px; font-size: 11px;")
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(fn)
+            ub_lay.addWidget(b)
+        self.unmatched_bar.hide()
+        l_lay.addWidget(self.unmatched_bar)
+
+        # 專業附行號歌詞編輯器
+        self.txt_lyrics = LyricsCodeEditor()
+        self.txt_lyrics.setPlaceholderText("貼上 Suno 純歌詞（每行一句）後點上方「✨ AI 強制對齊歌詞」...\n也支援直接貼入 SRT / LRC 格式，或雙語格式：中文歌詞 || English Subtitle")
+        self.txt_lyrics.textChanged.connect(lambda: self._debounce_timer.start())
+        self.txt_lyrics.lineDoubleClicked.connect(self._on_lyrics_line_double_clicked)
+        l_lay.addWidget(self.txt_lyrics, 1)
+
+        lay.addWidget(c_lrc, 1)
+        return w
+
+    # ---------- Tab 2: 視覺與特效 ----------
+    def _build_tab_visual(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 4, 0)
+        lay.setSpacing(9)
+
+        # 1. 一鍵風格預設集
+        c_tpl, tpl_lay = make_card("✨ 一鍵視覺風格模板", "點擊套用協調配色、聲浪與氛圍")
+        tpl_row = QHBoxLayout()
+        tpl_row.setSpacing(6)
+        for pname in BUILT_IN_PRESETS.keys():
+            b = QPushButton(pname)
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.setStyleSheet("padding: 7px 6px;")
+            b.clicked.connect(lambda _=False, n=pname: self.apply_builtin_preset(n))
+            tpl_row.addWidget(b, 1)
+        tpl_lay.addLayout(tpl_row)
+        lay.addWidget(c_tpl)
+
+        # 2. 畫布、主題色彩與聲浪
+        c_th, th_lay = make_card("🎨 畫布比例、雙色主題與聲浪樣式")
+        g1 = QGridLayout()
+        g1.setHorizontalSpacing(10)
+        g1.setVerticalSpacing(6)
+
+        l1 = QLabel("畫面比例")
+        l1.setObjectName("FieldLabel")
+        self.cb_aspect = QComboBox()
+        self.cb_aspect.addItems(list(ASPECT_PRESETS.keys()))
+        self.cb_aspect.currentTextChanged.connect(self._on_aspect_changed)
+        g1.addWidget(l1, 0, 0)
+        g1.addWidget(self.cb_aspect, 1, 0)
+
+        col_hdr = QHBoxLayout()
+        l2 = QLabel("主題雙色漸層")
+        l2.setObjectName("FieldLabel")
+        self.color_swatch = ColorSwatchWidget()
+        col_hdr.addWidget(l2)
+        col_hdr.addStretch()
+        col_hdr.addWidget(self.color_swatch)
+        self.cb_color = QComboBox()
+        self.cb_color.addItems(list(COLOR_THEMES.keys()))
+        self.cb_color.currentTextChanged.connect(self._on_color_changed)
+        g1.addLayout(col_hdr, 0, 1)
+        g1.addWidget(self.cb_color, 1, 1)
+
+        l3 = QLabel("音訊聲浪視覺樣式")
+        l3.setObjectName("FieldLabel")
+        self.cb_wave_style = QComboBox()
+        self.cb_wave_style.addItems(WAVE_STYLES)
+        self.cb_wave_style.currentTextChanged.connect(lambda: self.update_live_preview())
+        g1.addWidget(l3, 2, 0)
+        g1.addWidget(self.cb_wave_style, 3, 0)
+
+        l4 = QLabel("黑膠 CD 唱片尺寸")
+        l4.setObjectName("FieldLabel")
+        self.cb_cd_size = QComboBox()
+        self.cb_cd_size.addItems(list(CD_SIZE_MAP.keys()))
+        self.cb_cd_size.setCurrentText("標準 (200px)")
+        self.cb_cd_size.currentTextChanged.connect(self._on_cd_visual_changed)
+        g1.addWidget(l4, 2, 1)
+        g1.addWidget(self.cb_cd_size, 3, 1)
+
+        th_lay.addLayout(g1)
+        lay.addWidget(c_th)
+
+        # 3. 字幕動畫與字體美術
+        c_sub, sub_lay = make_card("📝 字幕動畫、底框與字體")
+        g2 = QGridLayout()
+        g2.setHorizontalSpacing(10)
+        g2.setVerticalSpacing(6)
+
+        ls1 = QLabel("字幕動畫模式")
+        ls1.setObjectName("FieldLabel")
+        self.cb_sub_effect = QComboBox()
+        self.cb_sub_effect.addItems(SUBTITLE_EFFECTS)
+        self.cb_sub_effect.currentTextChanged.connect(lambda: self.update_live_preview())
+        g2.addWidget(ls1, 0, 0)
+        g2.addWidget(self.cb_sub_effect, 1, 0)
+
+        ls2 = QLabel("字幕底框風格")
+        ls2.setObjectName("FieldLabel")
+        self.cb_sub_backdrop = QComboBox()
+        self.cb_sub_backdrop.addItems(SUBTITLE_BACKDROPS)
+        self.cb_sub_backdrop.currentTextChanged.connect(lambda: self.update_live_preview())
+        g2.addWidget(ls2, 0, 1)
+        g2.addWidget(self.cb_sub_backdrop, 1, 1)
+
+        ls3 = QLabel("主字幕字級大小")
+        ls3.setObjectName("FieldLabel")
+        self.cb_font_size = QComboBox()
+        self.cb_font_size.addItems(["34 (小)", "42 (適中)", "50 (標準)", "56 (大)", "68 (特大)"])
+        self.cb_font_size.setCurrentText("50 (標準)")
+        self.cb_font_size.currentTextChanged.connect(lambda: self.update_live_preview())
+        g2.addWidget(ls3, 2, 0)
+        g2.addWidget(self.cb_font_size, 3, 0)
+
+        self.sw_glow = ToggleSwitch("✨ 字幕高斯柔光發光", accent="#7C6BF5")
+        self.sw_glow.setChecked(True)
+        self.sw_glow.toggled.connect(lambda: self.update_live_preview())
+        g2.addWidget(self.sw_glow, 3, 1, Qt.AlignmentFlag.AlignVCenter)
+        sub_lay.addLayout(g2)
+
+        lf = QLabel("自訂字體檔 (.ttf / .otf / .ttc，留空預設微軟正黑體)")
+        lf.setObjectName("FieldLabel")
+        sub_lay.addWidget(lf)
+        r_f, self.ent_font = self._make_file_row(
+            "拖入或選擇字體檔",
+            "字體檔 (*.ttf *.otf *.ttc)",
+            self._on_font_selected,
+            clear_cb=self._clear_custom_font,
+        )
+        sub_lay.addLayout(r_f)
+        lay.addWidget(c_sub)
+
+        # 4. 電影感背景氛圍與靜態圖動態循環
+        c_atmo, a_lay = make_card("🎬 背景電影氛圍 & 靜態圖動態循環", "讓圖片像 MV 般呼吸律動，不死板")
+
+        mot_row = QHBoxLayout()
+        mot_row.setSpacing(8)
+        lm = QLabel("靜態背景動態效果")
+        lm.setObjectName("FieldLabel")
+        self.cb_bg_motion = QComboBox()
+        self.cb_bg_motion.addItems(BG_MOTION_STYLES)
+        self.cb_bg_motion.setCurrentText("呼吸微縮放 (推薦)")
+        self.cb_bg_motion.setToolTip("套用於靜態 JPG/PNG/WebP 背景（含主片與 9:16 短片），播放預覽即時可見！")
+        self.cb_bg_motion.currentTextChanged.connect(lambda: [setattr(self, "cached_bg_treated_key", None), self.update_live_preview()])
+        mot_row.addWidget(lm)
+        mot_row.addWidget(self.cb_bg_motion, 1)
+        a_lay.addLayout(mot_row)
+
+        sl_grid = QGridLayout()
+        sl_grid.setHorizontalSpacing(14)
+
+        dim_hdr = QHBoxLayout()
+        ld = QLabel("背景壓暗強度")
+        ld.setObjectName("FieldLabel")
+        self.lbl_dim_val = QLabel("20%")
+        self.lbl_dim_val.setStyleSheet("color: #22D3EE; font-family: Consolas; font-weight: 700;")
+        dim_hdr.addWidget(ld)
+        dim_hdr.addStretch()
+        dim_hdr.addWidget(self.lbl_dim_val)
+        self.sl_dim = QSlider(Qt.Orientation.Horizontal)
+        self.sl_dim.setRange(0, 70)
+        self.sl_dim.setValue(20)
+        self.sl_dim.valueChanged.connect(self._on_atmo_changed)
+        sl_grid.addLayout(dim_hdr, 0, 0)
+        sl_grid.addWidget(self.sl_dim, 1, 0)
+
+        blur_hdr = QHBoxLayout()
+        lb = QLabel("背景景深模糊")
+        lb.setObjectName("FieldLabel")
+        self.lbl_blur_val = QLabel("0 px")
+        self.lbl_blur_val.setStyleSheet("color: #22D3EE; font-family: Consolas; font-weight: 700;")
+        blur_hdr.addWidget(lb)
+        blur_hdr.addStretch()
+        blur_hdr.addWidget(self.lbl_blur_val)
+        self.sl_blur = QSlider(Qt.Orientation.Horizontal)
+        self.sl_blur.setRange(0, 12)
+        self.sl_blur.setValue(0)
+        self.sl_blur.valueChanged.connect(self._on_atmo_changed)
+        sl_grid.addLayout(blur_hdr, 0, 1)
+        sl_grid.addWidget(self.sl_blur, 1, 1)
+        a_lay.addLayout(sl_grid)
+
+        tog_a = QHBoxLayout()
+        tog_a.setSpacing(16)
+        self.sw_scrim = ToggleSwitch("底部漸層護眼暗幕", accent="#06B6D4")
+        self.sw_scrim.setChecked(True)
+        self.sw_scrim.toggled.connect(self._on_atmo_changed)
+        self.sw_vignette = ToggleSwitch("電影感四周暗角", accent="#7C6BF5")
+        self.sw_vignette.setChecked(True)
+        self.sw_vignette.toggled.connect(self._on_atmo_changed)
+        tog_a.addWidget(self.sw_scrim)
+        tog_a.addWidget(self.sw_vignette)
+        tog_a.addStretch()
+        a_lay.addLayout(tog_a)
+        lay.addWidget(c_atmo)
+
+        lay.addStretch()
+        scroll.setWidget(inner)
+        return scroll
+
+    # ---------- Tab 3: 排版與微調 ----------
+    def _build_tab_layout(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 4, 0)
+        lay.setSpacing(9)
+
+        c_mod, mod_lay = make_card("🧩 主片視覺模組開關", "自由組合黑膠唱片、聲浪與時間進度條")
+        m_row = QHBoxLayout()
+        m_row.setSpacing(18)
+        self.sw_cd = ToggleSwitch("💿 黑膠旋轉 CD", accent="#7C6BF5")
+        self.sw_cd.setChecked(True)
+        self.sw_cd.toggled.connect(lambda: self.update_live_preview())
+        self.sw_wave = ToggleSwitch("🌊 動態音訊聲浪", accent="#06B6D4")
+        self.sw_wave.setChecked(True)
+        self.sw_wave.toggled.connect(lambda: self.update_live_preview())
+        self.sw_pb = ToggleSwitch("⏱️ 時間進度條", accent="#10B981")
+        self.sw_pb.setChecked(True)
+        self.sw_pb.toggled.connect(lambda: self.update_live_preview())
+        m_row.addWidget(self.sw_cd)
+        m_row.addWidget(self.sw_wave)
+        m_row.addWidget(self.sw_pb)
+        m_row.addStretch()
+        mod_lay.addLayout(m_row)
+        lay.addWidget(c_mod)
+
+        c_pos, pos_lay = make_card("📐 元件精準座標微調", "也可直接在右側預覽畫面滑鼠拖曳")
+        pg = QGridLayout()
+        pg.setHorizontalSpacing(8)
+        pg.setVerticalSpacing(6)
+        offset_vals = ["-300px", "-200px", "-100px", "0 (預設)", "+100px", "+200px", "+300px"]
+
+        def _make_offset_cb(row, col, label, handler):
+            lb = QLabel(label)
+            lb.setObjectName("FieldLabel")
+            cb = QComboBox()
+            cb.setEditable(True)
+            cb.addItems(offset_vals)
+            cb.setCurrentText("0 (預設)")
+            cb.currentTextChanged.connect(handler)
+            pg.addWidget(lb, row * 2, col)
+            pg.addWidget(cb, row * 2 + 1, col)
+            return cb
+
+        self.cb_cd_x = _make_offset_cb(0, 0, "CD X 偏移", self._on_offset_ui_changed)
+        self.cb_cd_y = _make_offset_cb(0, 1, "CD Y 偏移", self._on_offset_ui_changed)
+        self.cb_sub_x = _make_offset_cb(0, 2, "字幕 X 偏移", self._on_offset_ui_changed)
+        self.cb_sub_y = _make_offset_cb(0, 3, "字幕 Y 偏移", self._on_offset_ui_changed)
+        self.cb_pb_x = _make_offset_cb(1, 0, "進度條 X 偏移", self._on_offset_ui_changed)
+        self.cb_pb_y = _make_offset_cb(1, 1, "進度條 Y 偏移", self._on_offset_ui_changed)
+        self.cb_wave_y = _make_offset_cb(1, 2, "聲浪 Y 偏移", self._on_offset_ui_changed)
+        pos_lay.addLayout(pg)
+
+        t_row = QHBoxLayout()
+        self.sw_snap = ToggleSwitch("🧲 拖曳自動吸附畫布中線 (±14px)", accent="#22D3EE")
+        self.sw_snap.setChecked(True)
+        t_row.addWidget(self.sw_snap)
+        t_row.addStretch()
+        btn_rst = QPushButton("↺ 重置所有主片位置")
+        btn_rst.setProperty("variant", "danger")
+        btn_rst.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_rst.clicked.connect(self.reset_all_positions)
+        t_row.addWidget(btn_rst)
+        pos_lay.addLayout(t_row)
+        lay.addWidget(c_pos)
+
+        c_key, key_lay = make_card("⌨️ 工作室效率快捷鍵")
+        guides = [
+            ("Space", "播放 / 暫停全曲即時對軸預覽（非輸入狀態）"),
+            ("← / →", "時間軸快退 / 快進 2 秒"),
+            ("F2", "將游標所在歌詞行設為目前時間並自動跳下一行"),
+            ("雙擊歌詞 / 點擊色塊", "提前 0.3 秒進點並立刻播音確認對軸"),
+            ("時間軸綠框拉桿", "直接拖曳 9:16 短片切片起終點"),
+        ]
+        for k, d in guides:
+            r = QHBoxLayout()
+            kb = QLabel(k)
+            kb.setFixedWidth(122)
+            kb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            kb.setStyleSheet("background-color: #1B2236; color: #93C5FD; border: 1px solid #2C3754; border-radius: 5px; padding: 3px 6px; font-family: Consolas; font-size: 11px; font-weight: 700;")
+            kd = QLabel(d)
+            kd.setStyleSheet("color: #CBD5E1; font-size: 11px;")
+            r.addWidget(kb)
+            r.addWidget(kd, 1)
+            key_lay.addLayout(r)
+        lay.addWidget(c_key)
+
+        lay.addStretch()
+        scroll.setWidget(inner)
+        return scroll
+
+    # ---------- Tab 4: 9:16 短片雙重輸出 ----------
+    def _build_tab_shorts(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 4, 0)
+        lay.setSpacing(9)
+
+        c_src, s_lay = make_card("📱 雙重輸出 & 直版視覺素材", "一次導出整首 MV + 9:16 短影音切片")
+        self.sw_dual_short = ToggleSwitch("啟用「雙重輸出」：按合成或極速直壓時，自動同步產出 9:16 短片", accent="#10B981")
+        self.sw_dual_short.toggled.connect(lambda: self._refresh_dual_short_ui())
+        s_lay.addWidget(self.sw_dual_short)
+
+        ls = QLabel("專屬直版圖片 / 影片（留空自動智慧裁切主背景）")
+        ls.setObjectName("FieldLabel")
+        s_lay.addWidget(ls)
+        r_sv, self.ent_short_visual = self._make_file_row(
+            "拖入或選擇直版 .mp4 / .jpg / .png",
+            "影片或圖片 (*.mp4 *.mov *.avi *.mkv *.jpg *.png *.jpeg *.webp)",
+            self._on_short_visual_selected,
+            clear_cb=self._clear_short_visual,
+        )
+        s_lay.addLayout(r_sv)
+        lay.addWidget(c_src)
+
+        c_rng, r_lay = make_card("⏱️ 短影音切片區間 (START ~ END)", "也可直接拖曳底部時間軸綠框左右拉桿")
+        rg = QGridLayout()
+        rg.setHorizontalSpacing(10)
+
+        l_st = QLabel("切片起點 (分:秒)")
+        l_st.setObjectName("FieldLabel")
+        st_row = QHBoxLayout()
+        st_row.setSpacing(5)
+        self.ent_short_start = QLineEdit("00:30.0")
+        self.ent_short_start.setStyleSheet("color: #38BDF8; font-family: Consolas; font-weight: 700;")
+        self.ent_short_start.textChanged.connect(lambda: self._refresh_dual_short_ui())
+        btn_set_s = QPushButton("📍 設為目前時間")
+        btn_set_s.setProperty("variant", "indigo")
+        btn_set_s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_set_s.clicked.connect(lambda: self._set_short_boundary("start"))
+        st_row.addWidget(self.ent_short_start, 1)
+        st_row.addWidget(btn_set_s)
+        rg.addWidget(l_st, 0, 0)
+        rg.addLayout(st_row, 1, 0)
+
+        l_ed = QLabel("切片終點 (分:秒)")
+        l_ed.setObjectName("FieldLabel")
+        ed_row = QHBoxLayout()
+        ed_row.setSpacing(5)
+        self.ent_short_end = QLineEdit("01:00.0")
+        self.ent_short_end.setStyleSheet("color: #F472B6; font-family: Consolas; font-weight: 700;")
+        self.ent_short_end.textChanged.connect(lambda: self._refresh_dual_short_ui())
+        btn_set_e = QPushButton("📍 設為目前時間")
+        btn_set_e.setProperty("variant", "danger")
+        btn_set_e.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_set_e.clicked.connect(lambda: self._set_short_boundary("end"))
+        ed_row.addWidget(self.ent_short_end, 1)
+        ed_row.addWidget(btn_set_e)
+        rg.addWidget(l_ed, 0, 1)
+        rg.addLayout(ed_row, 1, 1)
+        r_lay.addLayout(rg)
+
+        dur_row = QHBoxLayout()
+        dur_row.setSpacing(4)
+        ld_t = QLabel("快速加長")
+        ld_t.setObjectName("FieldLabel")
+        dur_row.addWidget(ld_t)
+        for sec in (15, 30, 45, 60):
+            b = QPushButton(f"+{sec}s")
+            b.setProperty("variant", "chip")
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(lambda _=False, s=sec: self._set_short_duration_from_start(s))
+            dur_row.addWidget(b)
+        dur_row.addStretch()
+        self.lbl_short_summary = QLabel("切片長度：30.0 秒")
+        self.lbl_short_summary.setStyleSheet("color: #34D399; font-weight: 700; font-size: 11px;")
+        dur_row.addWidget(self.lbl_short_summary)
+        r_lay.addLayout(dur_row)
+        lay.addWidget(c_rng)
+
+        c_st, st_lay = make_card("🎨 9:16 直式專屬排版與安全區", "已內建 Reels / Shorts / TikTok 避開按鈕區排版")
+        t1 = QHBoxLayout()
+        t1.setSpacing(14)
+        self.sw_short_cd = ToggleSwitch("💿 黑膠 CD", accent="#7C6BF5")
+        self.sw_short_cd.setChecked(True)
+        self.sw_short_cd.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
+        self.sw_short_wave = ToggleSwitch("🌊 動態聲浪", accent="#06B6D4")
+        self.sw_short_wave.setChecked(True)
+        self.sw_short_wave.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
+        self.sw_short_pb = ToggleSwitch("⏱️ 進度條", accent="#10B981")
+        self.sw_short_pb.setChecked(True)
+        self.sw_short_pb.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
+        t1.addWidget(self.sw_short_cd)
+        t1.addWidget(self.sw_short_wave)
+        t1.addWidget(self.sw_short_pb)
+        t1.addStretch()
+        st_lay.addLayout(t1)
+
+        t2 = QHBoxLayout()
+        t2.setSpacing(14)
+        self.sw_short_fade = ToggleSwitch("🌅 頭尾 0.8s 音畫淡入淡出", accent="#10B981")
+        self.sw_short_fade.setChecked(True)
+        self.sw_short_loop = ToggleSwitch("🔁 預覽區間循環試聽", accent="#22D3EE")
+        self.sw_short_loop.setChecked(True)
+        t2.addWidget(self.sw_short_fade)
+        t2.addWidget(self.sw_short_loop)
+        t2.addStretch()
+        st_lay.addLayout(t2)
+
+        sg = QGridLayout()
+        sg.setHorizontalSpacing(10)
+        lsf = QLabel("直式字幕字級")
+        lsf.setObjectName("FieldLabel")
+        self.cb_short_fsize = QComboBox()
+        self.cb_short_fsize.addItems(["42 (適中)", "50 (標準)", "56 (大)", "64 (特大)"])
+        self.cb_short_fsize.setCurrentText("56 (大)")
+        self.cb_short_fsize.currentTextChanged.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
+        sg.addWidget(lsf, 0, 0)
+        sg.addWidget(self.cb_short_fsize, 1, 0)
+
+        lsb = QLabel("直式字幕底框")
+        lsb.setObjectName("FieldLabel")
+        self.cb_short_backdrop = QComboBox()
+        self.cb_short_backdrop.addItems(SUBTITLE_BACKDROPS)
+        self.cb_short_backdrop.setCurrentText("微霧膠囊底框")
+        self.cb_short_backdrop.currentTextChanged.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
+        sg.addWidget(lsb, 0, 1)
+        sg.addWidget(self.cb_short_backdrop, 1, 1)
+        st_lay.addLayout(sg)
+
+        # 9:16 專屬聲浪上下位置微調滑桿（也可直接在 9:16 預覽畫布上直接上下拖曳聲浪！）
+        sw_hdr = QHBoxLayout()
+        l_swy = QLabel("直式聲浪上下位置偏移（也可直接在右側預覽拖曳聲浪）")
+        l_swy.setObjectName("FieldLabel")
+        self.lbl_short_wave_y = QLabel("0 px")
+        self.lbl_short_wave_y.setStyleSheet("color: #22D3EE; font-family: Consolas; font-weight: 700;")
+        sw_hdr.addWidget(l_swy)
+        sw_hdr.addStretch()
+        sw_hdr.addWidget(self.lbl_short_wave_y)
+        st_lay.addLayout(sw_hdr)
+
+        self.sl_short_wave_y = QSlider(Qt.Orientation.Horizontal)
+        self.sl_short_wave_y.setRange(-650, 550)
+        self.sl_short_wave_y.setValue(0)
+        self.sl_short_wave_y.valueChanged.connect(self._on_short_wave_slider_changed)
+        st_lay.addWidget(self.sl_short_wave_y)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        self.btn_toggle_short_prev = QPushButton("👁️ 切換 9:16 預覽 (可獨立拖曳)")
+        self.btn_toggle_short_prev.setProperty("variant", "indigo")
+        self.btn_toggle_short_prev.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_toggle_short_prev.clicked.connect(lambda: self.set_preview_mode("main" if self.preview_mode == "short" else "short"))
+        act_row.addWidget(self.btn_toggle_short_prev, 1)
+
+        btn_rst_s = QPushButton("↺ 重置直式座標")
+        btn_rst_s.setProperty("variant", "danger")
+        btn_rst_s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_rst_s.clicked.connect(self.reset_short_positions)
+        act_row.addWidget(btn_rst_s)
+
+        self.btn_export_short_only = QPushButton("📱 單獨輸出 9:16 短片")
+        self.btn_export_short_only.setProperty("variant", "teal")
+        self.btn_export_short_only.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_export_short_only.clicked.connect(self.start_short_only_thread)
+        act_row.addWidget(self.btn_export_short_only, 1)
+        st_lay.addLayout(act_row)
+        lay.addWidget(c_st)
+
+        lay.addStretch()
+        scroll.setWidget(inner)
+        return scroll
+
+    # ==================== 右欄：沉浸式電影預覽舞台 & 精簡輸出條 ====================
+    def _build_stage_pane(self) -> QFrame:
+        pane = QFrame()
+        pane.setObjectName("StagePane")
+        lay = QVBoxLayout(pane)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(8)
+
+        # 1. 舞台頂列：純粹監看控制（主片 / 9:16 預覽切換膠囊 + 畫布解析度 + 操作提示）
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
+
+        seg = QFrame()
+        seg.setObjectName("ModeSegment")
+        seg_lay = QHBoxLayout(seg)
+        seg_lay.setContentsMargins(2, 2, 2, 2)
+        seg_lay.setSpacing(2)
+        self.btn_mon_main = QPushButton("🖥️ 主片預覽")
+        self.btn_mon_main.setProperty("segBtn", True)
+        self.btn_mon_main.setProperty("active", "main")
+        self.btn_mon_main.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_mon_main.clicked.connect(lambda: self.set_preview_mode("main"))
+        self.btn_mon_short = QPushButton("📱 9:16 短片預覽")
+        self.btn_mon_short.setProperty("segBtn", True)
+        self.btn_mon_short.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_mon_short.clicked.connect(lambda: self.set_preview_mode("short"))
+        seg_lay.addWidget(self.btn_mon_main)
+        seg_lay.addWidget(self.btn_mon_short)
+        top_bar.addWidget(seg)
+
+        self.lbl_res_pill = QLabel("1920 × 1080")
+        self.lbl_res_pill.setStyleSheet("background-color: #141926; border: 1px solid #232B3E; border-radius: 7px; color: #94A3B8; font-family: Consolas; font-size: 11px; padding: 3px 9px;")
+        top_bar.addWidget(self.lbl_res_pill)
+
+        top_bar.addStretch()
+
+        lbl_stage_hint = QLabel("💡 可直接在畫面拖曳字幕 / 黑膠 CD / 進度條調整排版")
+        lbl_stage_hint.setObjectName("MutedHint")
+        top_bar.addWidget(lbl_stage_hint)
+
+        lay.addLayout(top_bar)
+
+        # 2. 超大沉浸式電影監看畫布
+        self.canvas = CinemaPreviewCanvas()
+        self.canvas.dragStarted.connect(self._on_canvas_drag_start)
+        self.canvas.dragMoved.connect(self._on_canvas_drag_move)
+        self.canvas.dragReleased.connect(self._on_canvas_drag_stop)
+        self.canvas.hovered.connect(self._on_canvas_hover)
+        self.canvas.leftCanvas.connect(self._on_canvas_leave)
+        lay.addWidget(self.canvas, 1)
+
+        # 3. 置中極簡播控列 (NLE Transport Bar)
+        trans_card = QFrame()
+        trans_card.setObjectName("StudioCard")
+        tr_lay = QHBoxLayout(trans_card)
+        tr_lay.setContentsMargins(12, 6, 12, 6)
+        tr_lay.setSpacing(6)
+
+        self.lbl_timecode = QLabel("00:00.0")
+        self.lbl_timecode.setStyleSheet("color: #22D3EE; font-family: Consolas; font-size: 14px; font-weight: 800;")
+        self.lbl_duration = QLabel("/ 00:00.0")
+        self.lbl_duration.setStyleSheet("color: #64748B; font-family: Consolas; font-size: 12px;")
+        tr_lay.addWidget(self.lbl_timecode)
+        tr_lay.addWidget(self.lbl_duration)
+        tr_lay.addStretch()
+
+        b_prev = QPushButton("⏮ 上句")
+        b_prev.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_prev.clicked.connect(lambda: self.jump_adjacent_lyric(-1))
+        tr_lay.addWidget(b_prev)
+
+        b_rew = QPushButton("-3s")
+        b_rew.setProperty("variant", "chip")
+        b_rew.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_rew.clicked.connect(lambda: self.seek_relative(-3.0))
+        tr_lay.addWidget(b_rew)
+
+        self.btn_play = QPushButton("▶")
+        self.btn_play.setProperty("variant", "playBtn")
+        self.btn_play.setFixedSize(34, 34)
+        self.btn_play.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_play.setToolTip("播放 / 暫停即時音畫對軸預覽 [Space]")
+        self.btn_play.clicked.connect(self.toggle_preview_playback)
+        tr_lay.addWidget(self.btn_play)
+
+        b_fwd = QPushButton("+3s")
+        b_fwd.setProperty("variant", "chip")
+        b_fwd.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_fwd.clicked.connect(lambda: self.seek_relative(3.0))
+        tr_lay.addWidget(b_fwd)
+
+        b_next = QPushButton("⏭ 下句")
+        b_next.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_next.clicked.connect(lambda: self.jump_adjacent_lyric(1))
+        tr_lay.addWidget(b_next)
+
+        tr_lay.addStretch()
+
+        b_ins = QPushButton("➕ 插入歌詞 [Ctrl+I]")
+        b_ins.setProperty("variant", "cyan")
+        b_ins.setToolTip("在目前預覽時間點插入新歌詞，或指定既有歌詞（含紅字）移到這個時間")
+        b_ins.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_ins.clicked.connect(lambda: self.open_insert_lyric_dialog())
+        tr_lay.addWidget(b_ins)
+
+        b_stamp = QPushButton("📍 打點 [F2]")
+        b_stamp.setProperty("variant", "indigo")
+        b_stamp.setToolTip("將左側歌詞框游標所在行，直接設為目前預覽時間並跳下一行")
+        b_stamp.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_stamp.clicked.connect(self.stamp_cursor_line_time)
+        tr_lay.addWidget(b_stamp)
+
+        lay.addWidget(trans_card)
+
+        # 4. 整合式輸出與渲染控制台（輸出位置 + 畫質參數 + 雙核心合成按鈕 + 進度條全部集中在此！）
+        exp_card = QFrame()
+        exp_card.setObjectName("StudioCardAlt")
+        ec_lay = QVBoxLayout(exp_card)
+        ec_lay.setContentsMargins(12, 9, 12, 9)
+        ec_lay.setSpacing(7)
+
+        # Row 1: 輸出資料夾 + FPS + 畫質 + GPU
+        cfg_row = QHBoxLayout()
+        cfg_row.setSpacing(7)
+
+        lbl_out = QLabel("輸出資料夾")
+        lbl_out.setObjectName("FieldLabel")
+        cfg_row.addWidget(lbl_out)
+
+        desktop_dir = os.path.join(os.path.expanduser("~"), "Desktop")
+        self.ent_output_dir = QLineEdit(desktop_dir)
+        self.ent_output_dir.setReadOnly(True)
+        self.ent_output_dir.setFixedHeight(27)
+        cfg_row.addWidget(self.ent_output_dir, 1)
+
+        btn_od = QPushButton("變更")
+        btn_od.setFixedHeight(27)
+        btn_od.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_od.clicked.connect(self.browse_output_dir)
+        cfg_row.addWidget(btn_od)
+
+        btn_open_od = QPushButton("📂")
+        btn_open_od.setFixedSize(30, 27)
+        btn_open_od.setStyleSheet("padding: 0px;")
+        btn_open_od.setToolTip("開啟輸出資料夾")
+        btn_open_od.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_open_od.clicked.connect(self.open_output_dir)
+        cfg_row.addWidget(btn_open_od)
+
+        sep_e = QFrame()
+        sep_e.setFixedSize(1, 18)
+        sep_e.setStyleSheet("background-color: #28324B;")
+        cfg_row.addWidget(sep_e)
+
+        self.cb_fps = QComboBox()
+        self.cb_fps.addItems(["24fps (輕量)", "30fps (推薦)", "60fps (超順)"])
+        self.cb_fps.setCurrentText("30fps (推薦)")
+        self.cb_fps.setFixedWidth(132)
+        cfg_row.addWidget(self.cb_fps)
+
+        self.cb_quality = QComboBox()
+        self.cb_quality.addItems(["高畫質 (小檔清晰)", "極速渲染"])
+        self.cb_quality.setFixedWidth(158)
+        cfg_row.addWidget(self.cb_quality)
+
+        self.sw_gpu = ToggleSwitch("⚡ GPU", accent="#10B981")
+        self.sw_gpu.setChecked(True)
+        self.sw_gpu.setToolTip("啟用 NVIDIA NVENC 硬體加速編碼（若無獨顯自動無縫退回 CPU）")
+        cfg_row.addWidget(self.sw_gpu)
+
+        ec_lay.addLayout(cfg_row)
+
+        # Row 2: 雙核心輸出按鈕 + 取消鍵
+        act_row = QHBoxLayout()
+        act_row.setSpacing(7)
+
+        self.btn_convert = QPushButton("🚀  合成高畫質 MV（黑膠 CD + 聲浪 + 氛圍 + 字幕）")
+        self.btn_convert.setProperty("variant", "primary")
+        self.btn_convert.setFixedHeight(34)
+        self.btn_convert.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_convert.clicked.connect(self.start_processing_thread)
+        act_row.addWidget(self.btn_convert, 3)
+
+        self.btn_fast_burn = QPushButton("⚡  極速純字幕直壓")
+        self.btn_fast_burn.setProperty("variant", "teal")
+        self.btn_fast_burn.setFixedHeight(34)
+        self.btn_fast_burn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_fast_burn.setToolTip("FFmpeg 硬壓字幕（約 10~20 秒完工，不含 CD/聲浪；支援同步輸出 9:16 短片）")
+        self.btn_fast_burn.clicked.connect(self.start_fast_burn_thread)
+        act_row.addWidget(self.btn_fast_burn, 2)
+
+        self.btn_cancel = QPushButton("⏹ 取消")
+        self.btn_cancel.setProperty("variant", "danger")
+        self.btn_cancel.setFixedSize(72, 34)
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_cancel.clicked.connect(self.cancel_current_render)
+        act_row.addWidget(self.btn_cancel)
+
+        ec_lay.addLayout(act_row)
+
+        # Row 3: 進度條 + 狀態文字 + 雙重輸出啟用膠囊
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(7)
+        ec_lay.addWidget(self.progress_bar)
+
+        stat_row = QHBoxLayout()
+        stat_row.setSpacing(8)
+        self.lbl_status = QLabel("就緒 — 拖入音樂與背景，或直接調整視覺風格預覽")
+        self.lbl_status.setStyleSheet("color: #CBD5E1; font-size: 11px;")
+        stat_row.addWidget(self.lbl_status, 1)
+
+        self.lbl_dual_badge = QLabel("")
+        self.lbl_dual_badge.setObjectName("DualBadge")
+        self.lbl_dual_badge.hide()
+        stat_row.addWidget(self.lbl_dual_badge)
+
+        ec_lay.addLayout(stat_row)
+
+        lay.addWidget(exp_card)
+        return pane
+
+    def _setup_shortcuts(self):
+        sc_space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        sc_space.activated.connect(self._on_space_shortcut)
+
+        sc_f2 = QShortcut(QKeySequence(Qt.Key.Key_F2), self)
+        sc_f2.activated.connect(self.stamp_cursor_line_time)
+
+        sc_ins = QShortcut(QKeySequence("Ctrl+I"), self)
+        sc_ins.activated.connect(lambda: self.open_insert_lyric_dialog())
+
+        sc_left = QShortcut(QKeySequence(Qt.Key.Key_Left), self)
+        sc_left.activated.connect(lambda: self._on_arrow_shortcut(-2.0))
+
+        sc_right = QShortcut(QKeySequence(Qt.Key.Key_Right), self)
+        sc_right.activated.connect(lambda: self._on_arrow_shortcut(2.0))
+
+    def _is_typing_widget(self) -> bool:
+        fw = QApplication.focusWidget()
+        return isinstance(fw, (QLineEdit, LyricsCodeEditor))
+
+    def _on_space_shortcut(self):
+        if self._is_typing_widget():
+            return
+        self.toggle_preview_playback()
+
+    def _on_arrow_shortcut(self, delta: float):
+        if self._is_typing_widget():
+            return
+        self.seek_relative(delta)
+
+    # ==================== Worker 信號連結 ====================
+    def _connect_worker_signals(self):
+        self._signals.progress.connect(self._on_worker_progress)
+        self._signals.alignDone.connect(self._on_align_done)
+        self._signals.alignError.connect(self._on_align_error)
+        self._signals.alignCancelled.connect(self._on_align_cancelled)
+        self._signals.renderDone.connect(self._on_render_done)
+        self._signals.renderError.connect(self._on_render_error)
+        self._signals.renderCancelled.connect(self._on_render_cancelled)
+        self._signals.workerFinished.connect(self._on_worker_finished)
+
+    def _set_status(self, text: str, color: str = "#CBD5E1"):
+        self.lbl_status.setText(text)
+        self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    def _set_busy(self, busy: bool):
+        self.btn_ai_align.setEnabled(not busy)
+        self.btn_ai_align.setText("⏳ AI 對齊中..." if self.is_aligning else "✨ AI 強制對齊歌詞")
+        self.btn_convert.setEnabled(not busy)
+        self.btn_fast_burn.setEnabled(not busy)
+        self.btn_export_short_only.setEnabled(not busy)
+        self.btn_cancel.setEnabled(self.is_rendering or self.is_aligning)
+
+    def _on_worker_progress(self, pct: float, msg: str, color: str):
+        self.progress_bar.setValue(int(max(0.0, min(100.0, pct)) * 10))
+        self._set_status(msg, color)
+
+    def _on_worker_finished(self, kind: str):
+        if kind == "align":
+            self.is_aligning = False
+        else:
+            self.is_rendering = False
+        self._set_busy(self.is_aligning or self.is_rendering)
+
+    def _build_model_choices(self) -> List[str]:
+        specs = [("tiny", "極速"), ("small", "推薦"), ("medium", "高精度"), ("base", "輕量")]
+        out = []
+        for sz, tag in specs:
+            cached = HAS_ALIGNER and lyrics_aligner.is_whisper_model_cached(sz)
+            status = "已快取" if cached else "需下載"
+            out.append(f"{sz} ({tag}・{status})")
+        return out
+
+    # ==================== 播控與底部多軌時間軸同步 ====================
+    def _update_timecode(self, cur_sec: float):
+        m, s = int(cur_sec // 60), cur_sec % 60
+        tm, ts = int(self.audio_duration // 60), self.audio_duration % 60
+        self.lbl_timecode.setText(f"{m:02d}:{s:04.1f}")
+        self.lbl_duration.setText(f"/ {tm:02d}:{ts:04.1f}")
+
+    def _sync_timeline(self):
+        c1, c2, _ = get_theme_colors(self.cb_color.currentText())
+        self._get_cached_subtitles()
+        s_t, e_t = self._get_short_time_range(self.audio_duration)
+        show_short = self.preview_mode == "short" or self.sw_dual_short.isChecked()
+        self.timeline.set_data(
+            duration=self.audio_duration,
+            cur_time=self.preview_time,
+            envelope=self.cached_wave_envelope,
+            subtitles=self._cached_subs_with_ln,
+            unmatched_lines=self.unmatched_lines,
+            c1=c1,
+            c2=c2,
+            show_short_band=show_short,
+            short_start=s_t,
+            short_end=e_t,
+        )
+
+    def seek_relative(self, delta: float):
+        if self.audio_duration <= 0:
+            return
+        self.seek_to(max(0.0, min(self.audio_duration, self.preview_time + delta)))
+
+    def seek_to(self, target_sec: float):
+        target_sec = max(0.0, min(self.audio_duration, float(target_sec))) if self.audio_duration > 0 else max(0.0, float(target_sec))
+        self.preview_time = target_sec
+        self._update_timecode(target_sec)
+        self.timeline.set_current_time(target_sec)
+        if self.audio_player.is_playing:
+            self.audio_player.play(target_sec)
+        self.update_live_preview()
+        self._highlight_active_lyric_line(target_sec)
+
+    def toggle_preview_playback(self):
+        if self.audio_player.is_playing:
+            self.stop_preview_playback()
+        else:
+            self.start_preview_playback()
+
+    def start_preview_playback(self):
+        if self.audio_duration <= 0 or not self.ent_audio.text().strip():
+            QMessageBox.information(self, "尚未載入音樂", "請先在左上角拖入或選擇音樂檔，即可即時播放對軸預覽！")
+            return
+        cur_t = self.preview_time
+        if cur_t >= self.audio_duration - 0.1:
+            cur_t = 0.0
+            self.preview_time = 0.0
+        ok = self.audio_player.play(cur_t)
+        if not ok:
+            QMessageBox.warning(self, "播音失敗", "無法啟動本機音訊播放，請確認喇叭裝置正常或執行「安裝進階套件.bat」。")
+            return
+        self.btn_play.setText("⏸")
+        self.btn_play.setProperty("playing", True)
+        self.btn_play.style().unpolish(self.btn_play)
+        self.btn_play.style().polish(self.btn_play)
+        self._play_timer.start()
+        self.update_live_preview()
+
+    def stop_preview_playback(self):
+        self._play_timer.stop()
+        if self.audio_player.is_playing:
+            cur_t = self.audio_player.current_time()
+            self.audio_player.stop()
+            self.preview_time = cur_t
+            self._update_timecode(cur_t)
+            self.timeline.set_current_time(cur_t)
+            self.update_live_preview()
+        self.btn_play.setText("▶")
+        self.btn_play.setProperty("playing", False)
+        self.btn_play.style().unpolish(self.btn_play)
+        self.btn_play.style().polish(self.btn_play)
+
+    def _on_playback_tick(self):
+        if not self.audio_player.is_playing:
+            self._play_timer.stop()
+            return
+        cur_t = self.audio_player.current_time()
+        if self.preview_mode == "short" and self.sw_short_loop.isChecked():
+            s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+            if cur_t >= e_rng - 0.06:
+                self.audio_player.play(s_rng)
+                cur_t = s_rng
+
+        if cur_t >= self.audio_duration - 0.05:
+            self.preview_time = self.audio_duration
+            self._update_timecode(self.audio_duration)
+            self.timeline.set_current_time(self.audio_duration)
+            self.update_live_preview()
+            self.stop_preview_playback()
+            return
+
+        self.preview_time = cur_t
+        self._update_timecode(cur_t)
+        self.timeline.set_current_time(cur_t)
+        self.update_live_preview()
+        self._highlight_active_lyric_line(cur_t)
+
+    def _preview_frame_only(self, target_sec: float):
+        self.preview_time = max(0.0, min(self.audio_duration, float(target_sec))) if self.audio_duration > 0 else max(0.0, float(target_sec))
+        self._update_timecode(self.preview_time)
+        self.timeline.set_current_time(self.preview_time)
+        self.update_live_preview()
+        self._highlight_active_lyric_line(self.preview_time)
+
+    def _on_timeline_scrub_start(self, t: float):
+        self._scrub_was_playing = self.audio_player.is_playing
+        if self._scrub_was_playing:
+            self._play_timer.stop()
+            self.audio_player.stop()
+        self._preview_frame_only(t)
+
+    def _on_timeline_scrub_move(self, t: float):
+        self._preview_frame_only(t)
+
+    def _on_timeline_scrub_release(self, t: float):
+        was_playing = self._scrub_was_playing
+        self._scrub_was_playing = False
+        self._preview_frame_only(t)
+        if was_playing:
+            self.start_preview_playback()
+
+    def _on_timeline_clip_clicked(self, start_sec: float, line_no: int):
+        self.txt_lyrics.scroll_to_line(line_no)
+        pre_roll = max(0.0, start_sec - 0.30)
+        self.seek_to(pre_roll)
+        if self.audio_duration > 0 and not self.audio_player.is_playing:
+            self.start_preview_playback()
+        ts_txt = lyrics_aligner.format_timestamp_mmss(start_sec, True) if HAS_ALIGNER else self._format_mmss_short(start_sec)
+        self._set_status(f"🎧 即時試聽第 {line_no} 句 ({ts_txt}) 音畫對軸中...", "#34D399")
+
+    def _on_timeline_short_range_dragged(self, s_t: float, e_t: float):
+        self._suppress_ui_events = True
+        try:
+            self.ent_short_start.setText(self._format_mmss_short(s_t))
+            self.ent_short_end.setText(self._format_mmss_short(e_t))
+        finally:
+            self._suppress_ui_events = False
+        self._refresh_dual_short_ui(sync_tl=False)
+
+    def jump_adjacent_lyric(self, direction: int):
+        if not HAS_ALIGNER:
+            return
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        cues = []
+        for i, ln in enumerate(lines, start=1):
+            ts = lyrics_aligner.extract_line_timestamp(ln)
+            if ts is not None:
+                cues.append((ts, i))
+        if not cues:
+            self._set_status("⚠ 歌詞框尚無時間軸，請先執行 AI 對齊或載入字幕", "#F59E0B")
+            return
+        cues.sort(key=lambda x: x[0])
+        cur_t = self.preview_time
+        playing = self.audio_player.is_playing
+
+        chosen = None
+        if direction > 0:
+            thresh = cur_t + (0.45 if playing else 0.05)
+            for ts, ln_no in cues:
+                if ts > thresh:
+                    chosen = (ts, ln_no)
+                    break
+            if chosen is None:
+                chosen = cues[-1]
+        else:
+            thresh = cur_t - (0.45 if playing else 0.15)
+            for ts, ln_no in reversed(cues):
+                if ts < thresh:
+                    chosen = (ts, ln_no)
+                    break
+            if chosen is None:
+                chosen = cues[0]
+
+        ts_target, ln_no = chosen
+        seek_t = max(0.0, ts_target - 0.30) if playing else (ts_target + 0.12)
+        self.seek_to(seek_t)
+        self.txt_lyrics.scroll_to_line(ln_no)
+        arrow = "⏭ 下一句" if direction > 0 else "⏮ 上一句"
+        self._set_status(f"{arrow}：第 {ln_no} 行 ({lyrics_aligner.format_timestamp_mmss(ts_target, True)})", "#38BDF8")
+
+    # ==================== 歌詞編輯、高亮與紅字未匹配校對 ====================
+    def _on_debounced_lyrics_change(self):
+        self._sync_timeline()
+        self._refresh_dual_short_ui(sync_tl=False)
+        self.update_live_preview()
+
+    def _on_lyrics_line_double_clicked(self, line_num: int):
+        if not HAS_ALIGNER:
+            return
+        blk = self.txt_lyrics.document().findBlockByNumber(line_num - 1)
+        if not blk.isValid():
+            return
+        ts = lyrics_aligner.extract_line_timestamp(blk.text())
+        if ts is not None:
+            if self.audio_duration > 0 and self.ent_audio.text().strip():
+                self.seek_to(max(0.0, ts - 0.30))
+                if not self.audio_player.is_playing:
+                    self.start_preview_playback()
+                self._set_status(f"🎧 即時試聽第 {line_num} 行 ({lyrics_aligner.format_timestamp_mmss(ts, True)}) 對軸中...", "#34D399")
+            else:
+                self.seek_to(ts + 0.12)
+                self._set_status(f"🎯 已跳轉至第 {line_num} 行 ({lyrics_aligner.format_timestamp_mmss(ts, True)})", "#38BDF8")
+
+    def _highlight_active_lyric_line(self, cur_t: float):
+        if not HAS_ALIGNER:
+            return
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        best_line = None
+        best_ts = -1.0
+        for i, ln in enumerate(lines, start=1):
+            ts = lyrics_aligner.extract_line_timestamp(ln)
+            if ts is not None and ts <= cur_t + 0.05 and ts >= best_ts:
+                best_ts = ts
+                best_line = i
+        if best_line == self.last_highlighted_line:
+            return
+        self.last_highlighted_line = best_line
+        self.txt_lyrics.set_highlights(best_line, self.unmatched_lines)
+
+    def _apply_unmatched_marks(self, line_numbers: List[int]):
+        total = self.txt_lyrics.blockCount()
+        self.unmatched_lines = {int(n) for n in (line_numbers or []) if 1 <= int(n) <= total}
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self._refresh_unmatched_bar()
+        self._sync_timeline()
+
+    def _refresh_unmatched_bar(self):
+        cnt = len(self.unmatched_lines)
+        if cnt > 0:
+            self.lbl_unmatched_info.setText(f"⚠️ 紅字未匹配：{cnt} 句")
+            self.unmatched_bar.show()
+        else:
+            self.unmatched_bar.hide()
+
+    def jump_next_unmatched(self):
+        if not self.unmatched_lines:
+            self._refresh_unmatched_bar()
+            return
+        cur_ln = self.txt_lyrics.textCursor().blockNumber() + 1
+        sorted_u = sorted(self.unmatched_lines)
+        target = next((n for n in sorted_u if n > cur_ln), sorted_u[0])
+        self.txt_lyrics.scroll_to_line(target)
+        blk = self.txt_lyrics.document().findBlockByNumber(target - 1)
+        if blk.isValid() and HAS_ALIGNER:
+            ts = lyrics_aligner.extract_line_timestamp(blk.text())
+            if ts is not None:
+                self.seek_to(max(0.0, ts - 0.30))
+                if self.audio_duration > 0 and not self.audio_player.is_playing:
+                    self.start_preview_playback()
+                self._set_status(f"🔴 檢核紅字第 {target} 行 ({lyrics_aligner.format_timestamp_mmss(ts, True)})", "#FDA4AF")
+
+    def clear_cursor_unmatched_mark(self):
+        ln = self.txt_lyrics.textCursor().blockNumber() + 1
+        if ln in self.unmatched_lines:
+            self.unmatched_lines.discard(ln)
+            self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+            self._refresh_unmatched_bar()
+            self._sync_timeline()
+            self._set_status(f"✔ 已將第 {ln} 行標記為正常字幕", "#34D399")
+
+    def delete_cursor_lyric_line(self):
+        cur = self.txt_lyrics.textCursor()
+        ln = cur.blockNumber() + 1
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        if not (1 <= ln <= len(lines)):
+            return
+        del lines[ln - 1]
+        new_unmatched = set()
+        for u in self.unmatched_lines:
+            if u < ln:
+                new_unmatched.add(u)
+            elif u > ln:
+                new_unmatched.add(u - 1)
+        self.txt_lyrics.setPlainText("\n".join(lines))
+        self.unmatched_lines = new_unmatched
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self._refresh_unmatched_bar()
+        self._sync_timeline()
+        self.update_live_preview()
+        self._set_status(f"🗑 已刪除第 {ln} 行歌詞", "#F59E0B")
+
+    def delete_all_unmatched_lines(self):
+        if not self.unmatched_lines:
+            return
+        cnt = len(self.unmatched_lines)
+        ans = QMessageBox.question(self, "刪除全部紅字歌詞", f"確定要一次刪除全部 {cnt} 句紅字標註的未匹配歌詞嗎？")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        kept = [l for i, l in enumerate(lines, start=1) if i not in self.unmatched_lines]
+        self.txt_lyrics.setPlainText("\n".join(kept))
+        self.unmatched_lines.clear()
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self._refresh_unmatched_bar()
+        self._sync_timeline()
+        self.update_live_preview()
+        self._set_status(f"🗑 已一次刪除 {cnt} 句未匹配歌詞", "#34D399")
+
+    def _strip_line_timestamp(self, line: str) -> str:
+        s = line.strip()
+        if not s:
+            return ""
+        import re as _re
+        s = _re.sub(r"^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*", "", s)
+        s = _re.sub(r"^\d{1,2}:\d{2}(?:\.\d{1,3})?\s*[-~]\s*\d{1,2}:\d{2}(?:\.\d{1,3})?\s*[,，]\s*", "", s)
+        s = _re.sub(r"^\d{1,2}:\d{2}(?:\.\d{1,3})?\s*[,，]\s*", "", s)
+        return s.strip()
+
+    def _sort_lyrics_chronologically(
+        self,
+        lines: List[str],
+        unmatched_set: Set[int],
+        focus_idx_0: Optional[int] = None,
+    ) -> Tuple[List[str], Set[int], Optional[int]]:
+        """依時間軸先後重排歌詞行，同步維護紅字未匹配行號並回傳焦點行的新 1-based 行號。"""
+        entries = []
+        for idx0, txt in enumerate(lines):
+            ts = lyrics_aligner.extract_line_timestamp(txt) if HAS_ALIGNER else None
+            sort_key = (0, ts, idx0) if ts is not None else (1, 1e9, idx0)
+            entries.append((sort_key, txt, (idx0 + 1) in unmatched_set, idx0 == focus_idx_0))
+        entries.sort(key=lambda e: e[0])
+        new_lines = [e[1] for e in entries]
+        new_unmatched = {i + 1 for i, e in enumerate(entries) if e[2]}
+        new_focus = next((i + 1 for i, e in enumerate(entries) if e[3]), None)
+        return new_lines, new_unmatched, new_focus
+
+    def _apply_lines_and_refresh(
+        self,
+        lines: List[str],
+        unmatched_set: Set[int],
+        focus_line_1: Optional[int] = None,
+        status_msg: str = "",
+        status_col: str = "#34D399",
+    ):
+        self.txt_lyrics.setPlainText("\n".join(lines))
+        self.unmatched_lines = set(unmatched_set)
+        self._cached_subs_text = None
+        if focus_line_1 is not None and 1 <= focus_line_1 <= len(lines):
+            self.txt_lyrics.scroll_to_line(focus_line_1)
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self._refresh_unmatched_bar()
+        self._sync_timeline()
+        self._refresh_dual_short_ui(sync_tl=False)
+        self.update_live_preview()
+        self.save_session_state()
+        if status_msg:
+            self._set_status(status_msg, status_col)
+
+    def open_insert_lyric_dialog(self, target_sec: Optional[float] = None):
+        """在目前預覽時間點插入新歌詞，或指定既有歌詞（紅字優先）移到此時間！"""
+        if not HAS_ALIGNER:
+            return
+        was_playing = self.audio_player.is_playing
+        if target_sec is None:
+            t_use = self.audio_player.current_time() if was_playing else self.preview_time
+        else:
+            t_use = float(target_sec)
+        if was_playing:
+            self.stop_preview_playback()
+
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        existing_items: List[Tuple[int, str, bool]] = []
+        for idx, ln in enumerate(lines, start=1):
+            clean = self._strip_line_timestamp(ln)
+            if clean:
+                existing_items.append((idx, clean, idx in self.unmatched_lines))
+
+        time_str = lyrics_aligner.format_timestamp_mmss(t_use, True)
+        dlg = InsertLyricDialog(time_str=time_str, existing_items=existing_items, parent=self)
+        if dlg.exec() != InsertLyricDialog.DialogCode.Accepted:
+            return
+
+        parsed_t = self._parse_time_str(dlg.result_time_str)
+        if self.audio_duration > 0:
+            parsed_t = max(0.0, min(self.audio_duration, parsed_t))
+        ts_formatted = lyrics_aligner.format_timestamp_mmss(parsed_t, True)
+
+        if dlg.result_mode == "move" and dlg.result_line_no is not None:
+            ln_no = dlg.result_line_no
+            if 1 <= ln_no <= len(lines):
+                lines[ln_no - 1] = lyrics_aligner.set_line_timestamp(lines[ln_no - 1], parsed_t)
+                new_u = set(self.unmatched_lines)
+                new_u.discard(ln_no)
+                sorted_lines, sorted_u, new_ln = self._sort_lyrics_chronologically(lines, new_u, focus_idx_0=ln_no - 1)
+                self._apply_lines_and_refresh(
+                    sorted_lines, sorted_u, focus_line_1=new_ln,
+                    status_msg=f"📌 已將歌詞移至 {ts_formatted}（第 {new_ln} 行）並自動排好順序！",
+                )
+                self.seek_to(parsed_t + 0.12)
+        else:
+            new_txt = dlg.result_text.strip()
+            if not new_txt:
+                return
+            new_line = f"{ts_formatted}, {new_txt}"
+            lines.append(new_line)
+            sorted_lines, sorted_u, new_ln = self._sort_lyrics_chronologically(lines, set(self.unmatched_lines), focus_idx_0=len(lines) - 1)
+            self._apply_lines_and_refresh(
+                sorted_lines, sorted_u, focus_line_1=new_ln,
+                status_msg=f"➕ 已在 {ts_formatted} 插入歌詞「{new_txt[:18]}」（第 {new_ln} 行）！",
+            )
+            self.seek_to(parsed_t + 0.12)
+
+    def _on_timeline_clip_range_changed(self, line_no: int, new_s: float, new_e: float, mode: str):
+        """拖曳色塊本體移動或拖曳左右邊緣縮短／拉長時，精準寫入起終時間並自動防重疊排序！"""
+        if not HAS_ALIGNER:
+            return
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        if not (1 <= line_no <= len(lines)):
+            return
+        old_line = lines[line_no - 1]
+        old_s, _ = lyrics_aligner.extract_line_range(old_line)
+        clean_txt = self._strip_line_timestamp(old_line)
+
+        lines[line_no - 1] = lyrics_aligner.set_line_range(old_line, new_s, new_e)
+
+        # 若使用者透過 Rolling Edit 把邊界拉進緊鄰的前一句／後一句，自動同步退讓鄰句邊界避免任何重疊！
+        for other_i, other_ln in enumerate(lines):
+            if other_i == line_no - 1:
+                continue
+            os_t, oe_t = lyrics_aligner.extract_line_range(other_ln)
+            if os_t is None:
+                continue
+            if mode == "left" and os_t < new_s and oe_t is not None and oe_t > new_s:
+                lines[other_i] = lyrics_aligner.set_line_range(other_ln, os_t, max(os_t + 0.25, new_s))
+            elif mode == "right" and os_t >= new_s and os_t < new_e:
+                # 鄰句開頭被右緣推過 -> 順勢把鄰句開頭往後退讓
+                eff_oe = oe_t if (oe_t is not None and oe_t > new_e + 0.25) else (new_e + 1.5)
+                lines[other_i] = lyrics_aligner.set_line_range(other_ln, new_e, max(new_e + 0.25, eff_oe))
+
+        # 同步縮放 aligned_lines_cache 對應句的逐字時間，讓卡拉 OK 掃光完美貼合新長度！
+        if old_s is not None and self.aligned_lines_cache:
+            for item in self.aligned_lines_cache:
+                if abs(float(item.get("start", -99)) - old_s) <= 0.08 and str(item.get("text", "")).strip() == clean_txt:
+                    old_d = max(0.15, float(item.get("end", old_s + 1.0)) - float(item.get("start", old_s)))
+                    new_d = max(0.20, new_e - new_s)
+                    if item.get("words"):
+                        for w in item["words"]:
+                            rel_s = (float(w["start"]) - float(item["start"])) / old_d
+                            rel_e = (float(w["end"]) - float(item["start"])) / old_d
+                            w["start"] = round(new_s + max(0.0, min(1.0, rel_s)) * new_d, 3)
+                            w["end"] = round(max(w["start"] + 0.02, new_s + max(0.0, min(1.0, rel_e)) * new_d), 3)
+                    item["start"] = round(new_s, 2)
+                    item["end"] = round(new_e, 2)
+                    break
+
+        new_u = set(self.unmatched_lines)
+        new_u.discard(line_no)
+        sorted_lines, sorted_u, new_ln = self._sort_lyrics_chronologically(lines, new_u, focus_idx_0=line_no - 1)
+        s_str = lyrics_aligner.format_timestamp_mmss(new_s, True)
+        e_str = lyrics_aligner.format_timestamp_mmss(new_e, True)
+        act_lbl = {"left": "調整開頭", "right": "縮短／拉長結尾", "body": "移動位置"}.get(mode, "調整時間")
+        self._apply_lines_and_refresh(
+            sorted_lines, sorted_u, focus_line_1=new_ln,
+            status_msg=f"🎯 第 {new_ln} 行已{act_lbl}：{s_str} → {e_str}（{new_e - new_s:.1f}s）",
+            status_col="#22D3EE",
+        )
+        # 拉右緣時預覽結尾附近，其餘預覽開頭附近
+        preview_t = max(new_s + 0.12, new_e - 0.15) if mode == "right" else (new_s + 0.12)
+        self.seek_to(preview_t)
+
+    def _stamp_cursor_line_to_time(self, target_sec: float):
+        if not HAS_ALIGNER:
+            return
+        cur = self.txt_lyrics.textCursor()
+        ln = cur.blockNumber() + 1
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        if not lines or not (1 <= ln <= len(lines)):
+            return
+        lines[ln - 1] = lyrics_aligner.set_line_timestamp(lines[ln - 1], target_sec)
+        new_u = set(self.unmatched_lines)
+        new_u.discard(ln)
+        sorted_lines, sorted_u, new_ln = self._sort_lyrics_chronologically(lines, new_u, focus_idx_0=ln - 1)
+        ts_str = lyrics_aligner.format_timestamp_mmss(target_sec, True)
+        self._apply_lines_and_refresh(
+            sorted_lines, sorted_u, focus_line_1=new_ln,
+            status_msg=f"📍 已將游標行移至 {ts_str}（第 {new_ln} 行）",
+        )
+        self.seek_to(target_sec + 0.12)
+
+    def _edit_lyric_line_text(self, line_no: int):
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        if not (1 <= line_no <= len(lines)):
+            return
+        orig_line = lines[line_no - 1]
+        clean = self._strip_line_timestamp(orig_line)
+        ts = lyrics_aligner.extract_line_timestamp(orig_line) if HAS_ALIGNER else None
+        new_txt, ok = QInputDialog.getText(self, f"編輯第 {line_no} 行歌詞", "歌詞內容（雙語以 || 分隔）：", text=clean)
+        if not ok or not new_txt.strip():
+            return
+        if ts is not None and HAS_ALIGNER:
+            lines[line_no - 1] = f"{lyrics_aligner.format_timestamp_mmss(ts, True)}, {new_txt.strip()}"
+        else:
+            lines[line_no - 1] = new_txt.strip()
+        self._apply_lines_and_refresh(
+            lines, self.unmatched_lines, focus_line_1=line_no,
+            status_msg=f"✏️ 已更新第 {line_no} 行歌詞文字",
+        )
+
+    def _delete_lyric_line_by_no(self, line_no: int):
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        if not (1 <= line_no <= len(lines)):
+            return
+        del lines[line_no - 1]
+        new_u = set()
+        for u in self.unmatched_lines:
+            if u < line_no:
+                new_u.add(u)
+            elif u > line_no:
+                new_u.add(u - 1)
+        self._apply_lines_and_refresh(
+            lines, new_u, focus_line_1=min(len(lines), line_no) if lines else None,
+            status_msg=f"🗑 已刪除第 {line_no} 行歌詞",
+            status_col="#F59E0B",
+        )
+
+    def stamp_cursor_line_time(self):
+        if not HAS_ALIGNER:
+            return
+        cur = self.txt_lyrics.textCursor()
+        ln = cur.blockNumber() + 1
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        if not lines or not (1 <= ln <= len(lines)):
+            return
+        now_t = self.audio_player.current_time() if self.audio_player.is_playing else self.preview_time
+        new_line = lyrics_aligner.set_line_timestamp(lines[ln - 1], now_t)
+        lines[ln - 1] = new_line
+        self.unmatched_lines.discard(ln)
+        self.txt_lyrics.setPlainText("\n".join(lines))
+        next_ln = min(len(lines), ln + 1)
+        self.txt_lyrics.scroll_to_line(next_ln)
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self._refresh_unmatched_bar()
+        self._sync_timeline()
+        self.update_live_preview()
+        self._set_status(f"📍 第 {ln} 行已打點為 {lyrics_aligner.format_timestamp_mmss(now_t, True)}", "#34D399")
+
+    def shift_all_timestamps(self, delta: float):
+        if not HAS_ALIGNER:
+            return
+        raw = self.txt_lyrics.toPlainText().strip()
+        if not raw:
+            return
+        shifted = lyrics_aligner.shift_lyrics_text(raw, delta)
+        self.txt_lyrics.setPlainText(shifted)
+        for item in self.aligned_lines_cache:
+            item["start"] = max(0.0, float(item["start"]) + delta)
+            item["end"] = max(item["start"] + 0.15, float(item["end"]) + delta)
+            for w in item.get("words") or []:
+                w["start"] = max(0.0, float(w["start"]) + delta)
+                w["end"] = max(w["start"] + 0.02, float(w["end"]) + delta)
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self._sync_timeline()
+        self.update_live_preview()
+        sign = "+" if delta > 0 else ""
+        self._set_status(f"⏱️ 全體歌詞已平移 {sign}{delta:.1f} 秒", "#22D3EE")
+
+    def clean_suno_tags_action(self):
+        if not HAS_ALIGNER:
+            return
+        raw = self.txt_lyrics.toPlainText().strip()
+        if not raw:
+            return
+        cleaned = lyrics_aligner.clean_suno_tags_preserve_timestamps(raw)
+        self.txt_lyrics.setPlainText(cleaned)
+        self._sync_timeline()
+        self.update_live_preview()
+        self._set_status("🧹 已清理 Suno 結構標籤（[Verse] / [Chorus] 等）與空行", "#34D399")
+
+    def import_lyrics_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "匯入字幕或歌詞檔", "", "字幕/歌詞 (*.srt *.lrc *.txt)")
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                content = f.read()
+        except Exception:
+            with open(path, "r", encoding="cp950", errors="ignore") as f:
+                content = f.read()
+        if HAS_ALIGNER and path.lower().endswith((".srt", ".lrc")):
+            parsed = lyrics_aligner.parse_any_subtitles(content)
+            if parsed:
+                lines_obj = [{"start": s, "end": e, "text": t, "words": []} for s, e, t in parsed]
+                content = lyrics_aligner.format_for_app(lines_obj)
+                self.aligned_lines_cache = lines_obj
+        self.txt_lyrics.setPlainText(content)
+        self.unmatched_lines.clear()
+        self._refresh_unmatched_bar()
+        self._sync_timeline()
+        self.update_live_preview()
+        self._set_status(f"📂 已匯入歌詞：{os.path.basename(path)}", "#34D399")
+
+    # ==================== 檔案選擇與快取 ====================
+    def _browse_file(self, file_filter: str, on_pick):
+        path, _ = QFileDialog.getOpenFileName(self, "選擇檔案", "", file_filter)
+        if path:
+            on_pick(path)
+
+    def _on_audio_selected(self, path: str):
+        self.ent_audio.setText(path)
+        if not self.ent_song_title.text().strip():
+            self.ent_song_title.setText(os.path.splitext(os.path.basename(path))[0])
+        self.load_audio_cache(path)
+        self._set_status(f"🎵 已載入音訊：{os.path.basename(path)}", "#34D399")
+        self._refresh_dual_short_ui()
+        self.update_live_preview()
+
+    def _on_visual_selected(self, path: str):
+        self.ent_visual.setText(path)
+        self.load_visual_cache(path)
+        self.cached_cd_key = None
+        self.cached_bg_treated_key = None
+        self._set_status(f"🖼️ 已載入視覺背景：{os.path.basename(path)}", "#34D399")
+        self.update_live_preview()
+
+    def _on_short_visual_selected(self, path: str):
+        self.ent_short_visual.setText(path)
+        self.load_short_visual_cache(path)
+        self.cached_bg_treated_key = None
+        self._refresh_dual_short_ui()
+        self.set_preview_mode("short")
+        self._set_status(f"📱 已載入直版短影音素材：{os.path.basename(path)}（已切換 9:16 預覽）", "#34D399")
+
+    def _clear_short_visual(self):
+        self.ent_short_visual.clear()
+        self.cached_short_bg_raw = None
+        self.cached_short_bg_size = None
+        self.cached_bg_treated_key = None
+        self._refresh_dual_short_ui()
+        self.update_live_preview()
+
+    def _on_cd_cover_selected(self, path: str):
+        self.ent_cd_cover.setText(path)
+        self.cached_cd_key = None
+        self.update_live_preview()
+
+    def _clear_cd_cover(self):
+        self.ent_cd_cover.clear()
+        self.cached_cd_key = None
+        self.update_live_preview()
+
+    def _on_font_selected(self, path: str):
+        self.ent_font.setText(path)
+        self._font_cache.clear()
+        self.preview_sub_cache.clear()
+        self.update_live_preview()
+
+    def _clear_custom_font(self):
+        self.ent_font.clear()
+        self._font_cache.clear()
+        self.preview_sub_cache.clear()
+        self.update_live_preview()
+
+    def browse_output_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", self.ent_output_dir.text())
+        if folder:
+            self.ent_output_dir.setText(folder)
+
+    def open_output_dir(self):
+        out_dir = self.ent_output_dir.text().strip()
+        if out_dir and os.path.isdir(out_dir):
+            if sys.platform == "win32":
+                os.startfile(out_dir)
+            else:
+                subprocess.Popen(["xdg-open", out_dir])
+
+    def load_audio_cache(self, path: str):
+        self.stop_preview_playback()
+        temp_v = None
+        clip = None
+        try:
+            try:
+                clip = AudioFileClip(path)
+            except Exception:
+                temp_v = VideoFileClip(path)
+                clip = temp_v.audio
+            self.audio_duration = float(clip.duration or 0.0)
+            self.preview_time = 0.0
+            self._update_timecode(0.0)
+
+            raw_sound = clip.to_soundarray(fps=self.cached_sr)
+            mono = raw_sound.mean(axis=1).astype(np.float32) if raw_sound.ndim > 1 else raw_sound.astype(np.float32)
+            self.cached_audio_data = mono
+            self.audio_player.set_audio_data(path, mono, self.cached_sr, self.audio_duration)
+
+            n_bins = 240
+            if len(mono) >= n_bins:
+                chunk_sz = len(mono) // n_bins
+                trimmed = np.abs(mono[: chunk_sz * n_bins]).reshape(n_bins, chunk_sz)
+                env = trimmed.max(axis=1)
+                peak = float(env.max()) or 1.0
+                self.cached_wave_envelope = np.power(env / peak, 0.72)
+            else:
+                self.cached_wave_envelope = None
+            self._sync_timeline()
+        except Exception:
+            self.audio_duration = 0.0
+            self.cached_audio_data = None
+            self.cached_wave_envelope = None
+            self._sync_timeline()
+        finally:
+            try:
+                if clip is not None:
+                    clip.close()
+                if temp_v is not None:
+                    temp_v.close()
+            except Exception:
+                pass
+
+    def load_visual_cache(self, path: str):
+        try:
+            W, H = get_canvas_size(self.cb_aspect.currentText())
+            if path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                clip = VideoFileClip(path)
+                frame = clip.get_frame(0)
+                clip.close()
+                raw_img = Image.fromarray(frame).convert("RGBA")
+            else:
+                raw_img = Image.open(path).convert("RGBA")
+            self.cached_bg_raw = cover_resize(raw_img, W, H, resample=Image.BILINEAR)
+            self.cached_bg_size = (W, H)
+        except Exception:
+            self.cached_bg_raw = None
+            self.cached_bg_size = None
+
+    def load_short_visual_cache(self, path: str):
+        try:
+            W, H = 1080, 1920
+            if path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                clip = VideoFileClip(path)
+                frame = clip.get_frame(0)
+                clip.close()
+                raw_img = Image.fromarray(frame).convert("RGBA")
+            else:
+                raw_img = Image.open(path).convert("RGBA")
+            self.cached_short_bg_raw = cover_resize(raw_img, W, H, resample=Image.BILINEAR)
+            self.cached_short_bg_size = (W, H)
+        except Exception:
+            self.cached_short_bg_raw = None
+            self.cached_short_bg_size = None
+
+    def _close_preview_video(self):
+        if self._preview_vid_clip is not None:
+            try:
+                self._preview_vid_clip.close()
+            except Exception:
+                pass
+            self._preview_vid_clip = None
+        self._preview_vid_path = None
+        self._preview_vid_last_bucket = -1
+        self._preview_vid_frame_rgba = None
+
+    # ==================== 視覺風格與排版回調 ====================
+    def _refresh_color_swatch(self):
+        c1, c2, _ = get_theme_colors(self.cb_color.currentText())
+        self.color_swatch.set_colors(c1, c2)
+
+    def _on_aspect_changed(self):
+        self.cached_atmo_key = None
+        self.cached_bg_treated_key = None
+        v_path = self.ent_visual.text().strip()
+        if v_path and os.path.exists(v_path):
+            self.load_visual_cache(v_path)
+        self._update_res_pill()
+        self.update_live_preview()
+
+    def _on_color_changed(self):
+        self._refresh_color_swatch()
+        self.cached_cd_key = None
+        self._sync_timeline()
+        self.update_live_preview()
+
+    def _on_cd_visual_changed(self):
+        self.cached_cd_key = None
+        self.update_live_preview()
+
+    def _on_atmo_changed(self):
+        self.lbl_dim_val.setText(f"{self.sl_dim.value()}%")
+        self.lbl_blur_val.setText(f"{self.sl_blur.value()} px")
+        self.cached_atmo_key = None
+        self.cached_bg_treated_key = None
+        self.update_live_preview()
+
+    def apply_builtin_preset(self, preset_name: str):
+        cfg = BUILT_IN_PRESETS.get(preset_name)
+        if not cfg:
+            return
+        self._suppress_ui_events = True
+        try:
+            self.cb_color.setCurrentText(cfg["wave_color"])
+            self.cb_wave_style.setCurrentText(cfg["wave_style"])
+            self.cb_sub_effect.setCurrentText(cfg["subtitle_effect"])
+            self.cb_sub_backdrop.setCurrentText(cfg["sub_backdrop"])
+            self.sw_glow.setChecked(cfg["enable_glow"])
+            self.sl_dim.setValue(cfg["bg_dim"])
+            self.sl_blur.setValue(cfg["bg_blur"])
+            self.sw_vignette.setChecked(cfg["enable_vignette"])
+            self.sw_scrim.setChecked(cfg["enable_scrim"])
+        finally:
+            self._suppress_ui_events = False
+        self._refresh_color_swatch()
+        self._on_atmo_changed()
+        self.cached_cd_key = None
+        self._sync_timeline()
+        self.update_live_preview()
+        self._set_status(f"✨ 已套用風格模板：{preset_name}", "#22D3EE")
+
+    def _parse_offset(self, text: str) -> int:
+        try:
+            cleaned = text.replace("px", "").replace("(預設)", "").replace("+", "").strip()
+            return int(cleaned)
+        except Exception:
+            return 0
+
+    def _format_offset(self, val: int) -> str:
+        if val == 0:
+            return "0 (預設)"
+        return f"+{val}px" if val > 0 else f"{val}px"
+
+    def _on_offset_ui_changed(self):
+        if self._suppress_ui_events:
+            return
+        self.cd_offset_x_val = self._parse_offset(self.cb_cd_x.currentText())
+        self.cd_offset_y_val = self._parse_offset(self.cb_cd_y.currentText())
+        self.sub_offset_x_val = self._parse_offset(self.cb_sub_x.currentText())
+        self.sub_offset_y_val = self._parse_offset(self.cb_sub_y.currentText())
+        self.pb_offset_x_val = self._parse_offset(self.cb_pb_x.currentText())
+        self.pb_offset_y_val = self._parse_offset(self.cb_pb_y.currentText())
+        self.wave_offset_y_val = self._parse_offset(self.cb_wave_y.currentText())
+        self.update_live_preview()
+
+    def _sync_offset_combos(self):
+        self._suppress_ui_events = True
+        try:
+            self.cb_cd_x.setCurrentText(self._format_offset(self.cd_offset_x_val))
+            self.cb_cd_y.setCurrentText(self._format_offset(self.cd_offset_y_val))
+            self.cb_sub_x.setCurrentText(self._format_offset(self.sub_offset_x_val))
+            self.cb_sub_y.setCurrentText(self._format_offset(self.sub_offset_y_val))
+            self.cb_pb_x.setCurrentText(self._format_offset(self.pb_offset_x_val))
+            self.cb_pb_y.setCurrentText(self._format_offset(self.pb_offset_y_val))
+            self.cb_wave_y.setCurrentText(self._format_offset(self.wave_offset_y_val))
+        finally:
+            self._suppress_ui_events = False
+
+    def reset_all_positions(self):
+        self.cd_offset_x_val = self.cd_offset_y_val = 0
+        self.sub_offset_x_val = self.sub_offset_y_val = 0
+        self.pb_offset_x_val = self.pb_offset_y_val = 0
+        self.wave_offset_y_val = 0
+        self._sync_offset_combos()
+        self.update_live_preview()
+        self._set_status("↺ 已重置主片全部元件位置", "#34D399")
+
+    def _on_short_wave_slider_changed(self, val: int):
+        self.short_wave_offset_y_val = int(val)
+        self.lbl_short_wave_y.setText(f"{val:+d} px" if val != 0 else "0 px")
+        if not self._suppress_ui_events and self.preview_mode == "short":
+            self.update_live_preview()
+
+    def reset_short_positions(self):
+        self.short_cd_offset_x_val = self.short_cd_offset_y_val = 0
+        self.short_sub_offset_x_val = self.short_sub_offset_y_val = 0
+        self.short_pb_offset_x_val = self.short_pb_offset_y_val = 0
+        self.short_wave_offset_y_val = 0
+        self._suppress_ui_events = True
+        try:
+            self.sl_short_wave_y.setValue(0)
+            self.lbl_short_wave_y.setText("0 px")
+        finally:
+            self._suppress_ui_events = False
+        self.update_live_preview()
+        self._set_status("↺ 已重置 9:16 直式短片所有元件位置", "#34D399")
+
+    # ==================== 9:16 短片區間與雙重模式切換 ====================
+    def _parse_time_str(self, val_str: str) -> float:
+        s = str(val_str or "").strip()
+        if not s:
+            return 0.0
+        try:
+            parts = s.split(":")
+            if len(parts) == 2:
+                return max(0.0, int(parts[0]) * 60 + float(parts[1]))
+            if len(parts) == 3:
+                return max(0.0, int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]))
+            return max(0.0, float(s))
+        except Exception:
+            return 0.0
+
+    def _format_mmss_short(self, sec: float) -> str:
+        sec = max(0.0, float(sec))
+        return f"{int(sec // 60):02d}:{sec % 60:04.1f}"
+
+    def _get_short_time_range(self, total_dur: float = 0.0) -> Tuple[float, float]:
+        s_t = self._parse_time_str(self.ent_short_start.text())
+        e_t = self._parse_time_str(self.ent_short_end.text())
+        if total_dur > 0:
+            s_t = min(max(0.0, s_t), max(0.0, total_dur - 1.0))
+            e_t = min(max(s_t + 1.0, e_t), total_dur)
+        elif e_t <= s_t:
+            e_t = s_t + 30.0
+        return round(s_t, 2), round(e_t, 2)
+
+    def _set_short_boundary(self, which: str):
+        cur_t = max(0.0, self.preview_time)
+        txt = self._format_mmss_short(cur_t)
+        if which == "start":
+            self.ent_short_start.setText(txt)
+            e_t = self._parse_time_str(self.ent_short_end.text())
+            if e_t <= cur_t + 1.0:
+                new_e = min(self.audio_duration, cur_t + 30.0) if self.audio_duration > 0 else (cur_t + 30.0)
+                self.ent_short_end.setText(self._format_mmss_short(new_e))
+        else:
+            self.ent_short_end.setText(txt)
+        self._refresh_dual_short_ui()
+
+    def _set_short_duration_from_start(self, add_sec: int):
+        s_t = self._parse_time_str(self.ent_short_start.text())
+        e_t = s_t + float(add_sec)
+        if self.audio_duration > 0:
+            e_t = min(self.audio_duration, e_t)
+        self.ent_short_end.setText(self._format_mmss_short(e_t))
+        self._refresh_dual_short_ui()
+
+    def _refresh_dual_short_ui(self, *_args, sync_tl: bool = True):
+        if self._suppress_ui_events:
+            return
+        s_t, e_t = self._get_short_time_range(self.audio_duration)
+        dur = max(0.0, e_t - s_t)
+        subs, _ = self._get_cached_subtitles()
+        in_range = sum(1 for (ss, ee, _) in subs if ee > s_t and ss < e_t)
+        self.lbl_short_summary.setText(f"切片長度：{dur:.1f} 秒 ｜ 涵蓋 {in_range} 句歌詞")
+
+        if self.sw_dual_short.isChecked():
+            src_note = "自訂直版圖影" if self.ent_short_visual.text().strip() else "智慧裁切主背景"
+            self.lbl_dual_badge.setText(f"📱 雙重輸出：{self._format_mmss_short(s_t)}~{self._format_mmss_short(e_t)} ({src_note})")
+            self.lbl_dual_badge.show()
+        else:
+            self.lbl_dual_badge.hide()
+
+        if sync_tl:
+            self._sync_timeline()
+
+    def _update_res_pill(self):
+        aspect = "9:16 直式 (1080x1920)" if self.preview_mode == "short" else self.cb_aspect.currentText()
+        W, H = get_canvas_size(aspect)
+        self.lbl_res_pill.setText(f"{W} × {H}")
+
+    def set_preview_mode(self, mode: str):
+        mode = "short" if mode == "short" else "main"
+        self.preview_mode = mode
+        if mode == "short":
+            sv = self.ent_short_visual.text().strip()
+            if sv and os.path.exists(sv):
+                self.load_short_visual_cache(sv)
+            s_t, e_t = self._get_short_time_range(self.audio_duration)
+            if self.audio_duration > 0 and (self.preview_time < s_t or self.preview_time > e_t):
+                self.preview_time = s_t
+                self._update_timecode(s_t)
+                if self.audio_player.is_playing:
+                    self.audio_player.play(s_t)
+            self.btn_mon_main.setProperty("active", "")
+            self.btn_mon_short.setProperty("active", "short")
+            self.btn_toggle_short_prev.setText("↩ 切回主片畫布預覽")
+            self._set_status(f"📱 9:16 短片預覽模式（起點 {self._format_mmss_short(s_t)}，可直接拖曳元件與綠框拉桿）", "#34D399")
+        else:
+            self.btn_mon_main.setProperty("active", "main")
+            self.btn_mon_short.setProperty("active", "")
+            self.btn_toggle_short_prev.setText("👁️ 切換 9:16 預覽 (可獨立拖曳)")
+            self._set_status("🖥️ 已切回主片預覽模式", "#22D3EE")
+
+        for b in (self.btn_mon_main, self.btn_mon_short):
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+        self.cached_bg_treated_key = None
+        self.cached_cd_key = None
+        self._update_res_pill()
+        self._sync_timeline()
+        self.update_live_preview()
+
+    # ==================== 畫布直接拖曳元件 & 磁吸對齊 ====================
+    def _get_active_aspect_and_offsets(self):
+        if self.preview_mode == "short":
+            return (
+                "9:16 直式 (1080x1920)",
+                self.short_cd_offset_x_val,
+                self.short_cd_offset_y_val,
+                self.short_pb_offset_x_val,
+                self.short_pb_offset_y_val,
+                self.short_sub_offset_x_val,
+                self.short_sub_offset_y_val,
+                self.short_wave_offset_y_val,
+                self.sw_short_cd.isChecked(),
+                self.sw_short_wave.isChecked(),
+                self.sw_short_pb.isChecked(),
+            )
+        return (
+            self.cb_aspect.currentText(),
+            self.cd_offset_x_val,
+            self.cd_offset_y_val,
+            self.pb_offset_x_val,
+            self.pb_offset_y_val,
+            self.sub_offset_x_val,
+            self.sub_offset_y_val,
+            self.wave_offset_y_val,
+            self.sw_cd.isChecked(),
+            self.sw_wave.isChecked(),
+            self.sw_pb.isChecked(),
+        )
+
+    def _widget_to_canvas_xy(self, wx: int, wy: int) -> Optional[Tuple[int, int]]:
+        rect = self.canvas.get_image_rect()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return None
+        if not rect.contains(wx, wy):
+            return None
+        aspect = self._get_active_aspect_and_offsets()[0]
+        W, H = get_canvas_size(aspect)
+        cx = int(round((wx - rect.x()) * W / rect.width()))
+        cy = int(round((wy - rect.y()) * H / rect.height()))
+        return cx, cy
+
+    def _hit_test(self, cx: int, cy: int) -> Optional[str]:
+        if self.last_sub_bbox:
+            x1, y1, x2, y2 = self.last_sub_bbox
+            if x1 - 16 <= cx <= x2 + 16 and y1 - 14 <= cy <= y2 + 14:
+                return "sub"
+        if self.last_cd_bbox:
+            x1, y1, x2, y2 = self.last_cd_bbox
+            if x1 - 12 <= cx <= x2 + 12 and y1 - 12 <= cy <= y2 + 12:
+                return "cd"
+        if self.last_pb_bbox:
+            x1, y1, x2, y2 = self.last_pb_bbox
+            if x1 - 12 <= cx <= x2 + 12 and y1 - 16 <= cy <= y2 + 16:
+                return "pb"
+        if self.last_wave_bbox:
+            x1, y1, x2, y2 = self.last_wave_bbox
+            if x1 <= cx <= x2 and y1 - 14 <= cy <= y2 + 14:
+                return "wave"
+        return None
+
+    def _update_canvas_guides(self):
+        target = self.dragging_target or self.hover_target
+        bbox = None
+        label = ""
+        color = "#22D3EE"
+        if target == "sub" and self.last_sub_bbox:
+            bbox, label, color = self.last_sub_bbox, "字幕（拖曳調整）", "#38BDF8"
+        elif target == "cd" and self.last_cd_bbox:
+            bbox, label, color = self.last_cd_bbox, "黑膠 CD（拖曳調整）", "#A78BFA"
+        elif target == "pb" and self.last_pb_bbox:
+            bbox, label, color = self.last_pb_bbox, "進度條（拖曳調整）", "#34D399"
+        elif target == "wave" and self.last_wave_bbox:
+            bbox, label, color = self.last_wave_bbox, "動態聲浪（上下拖曳調整）", "#22D3EE"
+        self.canvas.set_guides(bbox, label, color, self.snap_guide_v, self.snap_guide_h)
+
+    def _on_canvas_hover(self, wx: int, wy: int):
+        pt = self._widget_to_canvas_xy(wx, wy)
+        t = self._hit_test(*pt) if pt else None
+        if t != self.hover_target:
+            self.hover_target = t
+            self.canvas.setCursor(QCursor(Qt.CursorShape.OpenHandCursor if t else Qt.CursorShape.ArrowCursor))
+            self._update_canvas_guides()
+
+    def _on_canvas_leave(self):
+        if not self.dragging_target:
+            self.hover_target = None
+            self.canvas.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+            self._update_canvas_guides()
+
+    def _on_canvas_drag_start(self, wx: int, wy: int):
+        pt = self._widget_to_canvas_xy(wx, wy)
+        if not pt:
+            return
+        hit = self._hit_test(*pt)
+        if hit:
+            self.dragging_target = hit
+            self.drag_start_canvas = pt
+            self.canvas.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            self._update_canvas_guides()
+
+    def _on_canvas_drag_move(self, wx: int, wy: int):
+        if not self.dragging_target:
+            return
+        pt = self._widget_to_canvas_xy(wx, wy)
+        if not pt:
+            return
+        dx = pt[0] - self.drag_start_canvas[0]
+        dy = pt[1] - self.drag_start_canvas[1]
+        self.drag_start_canvas = pt
+
+        is_short = self.preview_mode == "short"
+        snap_on = self.sw_snap.isChecked()
+        self.snap_guide_v = False
+        self.snap_guide_h = False
+
+        if self.dragging_target == "sub":
+            if is_short:
+                self.short_sub_offset_x_val += dx
+                self.short_sub_offset_y_val += dy
+                if snap_on and abs(self.short_sub_offset_x_val) <= 14:
+                    self.short_sub_offset_x_val = 0
+                    self.snap_guide_v = True
+            else:
+                self.sub_offset_x_val += dx
+                self.sub_offset_y_val += dy
+                if snap_on and abs(self.sub_offset_x_val) <= 14:
+                    self.sub_offset_x_val = 0
+                    self.snap_guide_v = True
+                self._sync_offset_combos()
+        elif self.dragging_target == "cd":
+            if is_short:
+                self.short_cd_offset_x_val += dx
+                self.short_cd_offset_y_val += dy
+            else:
+                self.cd_offset_x_val += dx
+                self.cd_offset_y_val += dy
+                self._sync_offset_combos()
+        elif self.dragging_target == "pb":
+            if is_short:
+                self.short_pb_offset_x_val += dx
+                self.short_pb_offset_y_val += dy
+            else:
+                self.pb_offset_x_val += dx
+                self.pb_offset_y_val += dy
+                self._sync_offset_combos()
+        elif self.dragging_target == "wave":
+            if is_short:
+                self.short_wave_offset_y_val = max(-650, min(550, self.short_wave_offset_y_val + dy))
+                if snap_on and abs(self.short_wave_offset_y_val) <= 14:
+                    self.short_wave_offset_y_val = 0
+                    self.snap_guide_h = True
+                self._suppress_ui_events = True
+                try:
+                    self.sl_short_wave_y.setValue(self.short_wave_offset_y_val)
+                    v = self.short_wave_offset_y_val
+                    self.lbl_short_wave_y.setText(f"{v:+d} px" if v != 0 else "0 px")
+                finally:
+                    self._suppress_ui_events = False
+            else:
+                self.wave_offset_y_val = max(-450, min(450, self.wave_offset_y_val + dy))
+                if snap_on and abs(self.wave_offset_y_val) <= 14:
+                    self.wave_offset_y_val = 0
+                    self.snap_guide_h = True
+                self._sync_offset_combos()
+
+        self.update_live_preview()
+        self._update_canvas_guides()
+
+    def _on_canvas_drag_stop(self):
+        self.dragging_target = None
+        self.snap_guide_v = False
+        self.snap_guide_h = False
+        self.canvas.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+        self._update_canvas_guides()
+
+    # ==================== 即時影音預覽渲染引擎 (25fps 零幽靈字幕) ====================
+    def _build_word_timing_map(self, cache_list) -> Dict:
+        wmap = {}
+        for item in cache_list or []:
+            key = (round(float(item.get("start", 0.0)), 2), str(item.get("text", "")).strip())
+            if item.get("words"):
+                wmap[key] = item["words"]
+        return wmap
+
+    def _get_cached_font(self, font_path: str, size: int):
+        size = max(10, int(size))
+        key = (font_path or "", size)
+        f = self._font_cache.get(key)
+        if f is None:
+            f = load_font(font_path, size)
+            if len(self._font_cache) > 64:
+                self._font_cache.clear()
+            self._font_cache[key] = f
+        return f
+
+    def _get_cached_subtitles(self):
+        raw_txt = self.txt_lyrics.toPlainText().strip()
+        cache_id = id(self.aligned_lines_cache)
+        if raw_txt != self._cached_subs_text or cache_id != self._cached_subs_cache_id:
+            subs = self.parse_lyrics_text(raw_txt)
+            self._cached_subs = subs
+            # 建立附行號的色塊陣列供底部時間軸顯示
+            with_ln = []
+            if HAS_ALIGNER and raw_txt:
+                lines = self.txt_lyrics.toPlainText().splitlines()
+                line_entries = []
+                for idx_l, ln in enumerate(lines, start=1):
+                    ts = lyrics_aligner.extract_line_timestamp(ln)
+                    if ts is not None:
+                        line_entries.append((round(ts, 2), self._strip_line_timestamp(ln), idx_l))
+                used_idx = set()
+                for s_sec, e_sec, ly_txt in subs:
+                    matched_ln = 1
+                    # 先以「時間＋文字」精準配對，避免亂序或紅字行對應錯行號！
+                    found = False
+                    for j, (lts, ltxt, lno) in enumerate(line_entries):
+                        if j not in used_idx and abs(lts - round(s_sec, 2)) <= 0.06 and ltxt == ly_txt.strip():
+                            matched_ln = lno
+                            used_idx.add(j)
+                            found = True
+                            break
+                    if not found:
+                        for j, (lts, _, lno) in enumerate(line_entries):
+                            if j not in used_idx and abs(lts - round(s_sec, 2)) <= 0.06:
+                                matched_ln = lno
+                                used_idx.add(j)
+                                break
+                    with_ln.append((s_sec, e_sec, ly_txt, matched_ln))
+            else:
+                with_ln = [(s, e, t, i + 1) for i, (s, e, t) in enumerate(subs)]
+            self._cached_subs_with_ln = with_ln
+            self._cached_word_map = self._build_word_timing_map(self.aligned_lines_cache)
+            self._cached_subs_text = raw_txt
+            self._cached_subs_cache_id = cache_id
+        return self._cached_subs, self._cached_word_map
+
+    def _get_preview_video_frame(self, video_path: str, t: float, PW: int, PH: int):
+        try:
+            if self._preview_vid_path != video_path or self._preview_vid_clip is None:
+                self._close_preview_video()
+                self._preview_vid_clip = VideoFileClip(video_path).without_audio()
+                self._preview_vid_dur = max(0.1, float(self._preview_vid_clip.duration or 1.0))
+                self._preview_vid_path = video_path
+                self._preview_vid_last_bucket = -1
+            t_bg = t % self._preview_vid_dur
+            bucket = int(t_bg * 10.0)
+            if bucket != self._preview_vid_last_bucket or self._preview_vid_frame_rgba is None or self._preview_vid_frame_rgba.size != (PW, PH):
+                arr = self._preview_vid_clip.get_frame(t_bg)
+                raw = Image.fromarray(arr).convert("RGBA")
+                self._preview_vid_frame_rgba = cover_resize(raw, PW, PH, resample=Image.BILINEAR)
+                self._preview_vid_last_bucket = bucket
+            return self._preview_vid_frame_rgba
+        except Exception:
+            return None
+
+    def _get_preview_cd_assets(self, disc_diameter: int, accent_rgb):
+        cd_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
+        key = (cd_src, disc_diameter, accent_rgb)
+        if self.cached_cd_key == key and self.cached_cd_assets is not None:
+            return self.cached_cd_assets
+        cover_img = None
+        try:
+            if self.ent_cd_cover.text().strip() and os.path.exists(self.ent_cd_cover.text().strip()):
+                cover_img = Image.open(self.ent_cd_cover.text().strip()).convert("RGBA")
+            elif self.cached_bg_raw is not None:
+                cover_img = self.cached_bg_raw
+        except Exception:
+            cover_img = None
+        self.cached_cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=disc_diameter, accent_rgb=accent_rgb)
+        self.cached_cd_key = key
+        return self.cached_cd_assets
+
+    def update_live_preview(self):
+        try:
+            (
+                aspect_str,
+                off_cd_x,
+                off_cd_y,
+                off_pb_x,
+                off_pb_y,
+                off_sub_x,
+                off_sub_y,
+                off_wave_y,
+                use_cd,
+                use_wave,
+                use_pb,
+            ) = self._get_active_aspect_and_offsets()
+            is_short_prev = self.preview_mode == "short"
+            W, H = get_canvas_size(aspect_str)
+
+            # 根據實際監看視窗大小決定高畫質預覽渲染解析度（兼顧 25fps 流暢與銳利）
+            box_w = max(460, self.canvas.width() - 20)
+            box_h = max(270, self.canvas.height() - 20)
+            disp_scale = min(box_w / W, box_h / H)
+            r_scale = max(disp_scale, 0.36)
+            r_scale = min(r_scale, 0.55)
+            PW = max(160, int(round(W * r_scale)))
+            PH = max(160, int(round(H * r_scale)))
+
+            t = float(self.preview_time)
+            dim_val = self.sl_dim.value()
+            blur_val = self.sl_blur.value()
+            vig_on = self.sw_vignette.isChecked()
+            scrim_on = self.sw_scrim.isChecked()
+            color_label = self.cb_color.currentText()
+            c_primary, _, c_glow = get_theme_colors(color_label)
+
+            atmo_key = (PW, PH, dim_val, vig_on, scrim_on)
+            if self.cached_atmo_key != atmo_key or self.cached_atmo_overlay is None:
+                self.cached_atmo_overlay = build_atmosphere_overlay(PW, PH, bg_dim_pct=dim_val, enable_vignette=vig_on, enable_scrim=scrim_on)
+                self.cached_atmo_key = atmo_key
+
+            # 先計算即時音訊頻譜（讓「節拍低音律動」背景也能同步跟著鼓點呼吸！）
+            num_bars = 72
+            if self.cached_audio_data is not None and len(self.cached_audio_data) > 2048:
+                f_idx = int(t * self.cached_sr)
+                chunk = self.cached_audio_data[f_idx : f_idx + 2048]
+                target_h = compute_log_spectrum(chunk, self.cached_sr, num_bars, scale=1.0)
+                if self.audio_player.is_playing:
+                    current_heights, current_peaks = self.preview_peak_tracker.update(target_h, gravity=0.95)
+                else:
+                    current_heights = target_h
+                    current_peaks = np.clip(target_h + 6.0, 0.0, 100.0)
+            else:
+                xs = np.linspace(0.0, np.pi * 4.0, num_bars)
+                env_demo = np.sin(np.linspace(0.08, np.pi - 0.08, num_bars)) ** 0.7
+                wave_demo = (
+                    38.0
+                    + 28.0 * np.abs(np.sin(xs * 1.15 + t * 2.2))
+                    + 22.0 * np.abs(np.cos(xs * 2.7 - t * 1.4))
+                ) * env_demo
+                current_heights = np.clip(wave_demo, 6.0, 96.0).astype(np.float32)
+                current_peaks = np.clip(current_heights + 10.0, 0.0, 102.0).astype(np.float32)
+            bass_energy = float(np.mean(current_heights[: max(3, num_bars // 8)]))
+
+            # 取得背景來源（支援 .mp4 動態背景 與 靜態圖無縫循環呼吸／節拍／慢搖／星塵！）
+            active_vid_path = None
+            if is_short_prev:
+                sv = self.ent_short_visual.text().strip()
+                if sv and os.path.exists(sv) and sv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                    active_vid_path = sv
+            if active_vid_path is None:
+                mv = self.ent_visual.text().strip()
+                if mv and os.path.exists(mv) and mv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                    if not (is_short_prev and self.cached_short_bg_raw is not None):
+                        active_vid_path = mv
+
+            vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if active_vid_path else None
+            if vid_rgba is not None:
+                blur_scaled = max(0, int(round(blur_val * r_scale)))
+                img = apply_background_treatment(vid_rgba, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
+            else:
+                bg_source = None
+                bg_id = "default"
+                if is_short_prev and self.cached_short_bg_raw is not None:
+                    bg_source = self.cached_short_bg_raw
+                    bg_id = f"short_{id(self.cached_short_bg_raw)}"
+                elif self.cached_bg_raw is not None:
+                    bg_source = self.cached_bg_raw
+                    bg_id = f"main_{id(self.cached_bg_raw)}"
+
+                bg_motion = self.cb_bg_motion.currentText()
+                is_static_only = "靜止" in bg_motion
+                treated_key = (PW, PH, bg_id, blur_val, is_static_only)
+                if self.cached_bg_treated_key != treated_key or self.cached_bg_treated_prev is None:
+                    blur_scaled = max(0, int(round(blur_val * r_scale)))
+                    if bg_source is not None:
+                        raw_src = bg_source
+                    else:
+                        if self.cached_default_bg is None or self.cached_default_bg_size != (PW, PH):
+                            self.cached_default_bg = create_default_studio_backdrop(PW, PH)
+                            self.cached_default_bg_size = (PW, PH)
+                        raw_src = self.cached_default_bg
+                    if is_static_only:
+                        base_fit = cover_resize(raw_src, PW, PH, resample=Image.BILINEAR)
+                        self.cached_bg_treated_prev = apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None)
+                    else:
+                        self.cached_bg_treated_prev = prepare_animated_bg_base(raw_src, PW, PH, blur_radius=blur_scaled, overscan=1.14)
+                    self.cached_bg_treated_key = treated_key
+
+                img = render_animated_bg_frame(
+                    overscan_bg=self.cached_bg_treated_prev,
+                    W=PW,
+                    H=PH,
+                    t=t,
+                    motion_style=bg_motion,
+                    atmosphere_overlay=self.cached_atmo_overlay,
+                    bass_energy=bass_energy,
+                    accent_rgb=c_primary,
+                )
+
+            overlay = Image.new("RGBA", (PW, PH), (0, 0, 0, 0))
+
+            cd_diam_full = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
+            cd_diam_s = max(48, int(round(cd_diam_full * r_scale)))
+            cd_x_f, cd_y_f, pb_x1_f, pb_y_f, pb_w_f, wave_cy_f, wave_bot_y_f = get_default_layout_positions(
+                W, H, off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_wave_y, cd_diameter=cd_diam_full
+            )
+            cd_x = int(round(cd_x_f * r_scale))
+            cd_y = int(round(cd_y_f * r_scale))
+            pb_x1 = int(round(pb_x1_f * r_scale))
+            pb_y = int(round(pb_y_f * r_scale))
+            pb_w = max(60, int(round(pb_w_f * r_scale)))
+            wave_cy = int(round(wave_cy_f * r_scale))
+            wave_bot_y = int(round(wave_bot_y_f * r_scale))
+
+            if use_wave:
+                w_style = self.cb_wave_style.currentText()
+                draw_waveform_on_overlay(
+                    overlay=overlay,
+                    W=PW,
+                    H=PH,
+                    heights=current_heights,
+                    wave_style=w_style,
+                    color_label=color_label,
+                    cd_center_x=cd_x + cd_diam_s // 2,
+                    cd_center_y=cd_y + cd_diam_s // 2,
+                    cd_diameter=cd_diam_s,
+                    enable_cd=use_cd,
+                    wave_cy=wave_cy,
+                    wave_bot_y=wave_bot_y,
+                    peaks=current_peaks,
+                )
+                if w_style == "圍繞 CD 環形聲浪":
+                    self.last_wave_bbox = None
+                elif w_style == "底部頻譜柱形圖":
+                    self.last_wave_bbox = (int(W * 0.05), max(0, wave_bot_y_f - 150), int(W * 0.95), min(H, wave_bot_y_f + 26))
+                else:
+                    self.last_wave_bbox = (int(W * 0.05), max(0, wave_cy_f - 90), int(W * 0.95), min(H, wave_cy_f + 90))
+            else:
+                self.last_wave_bbox = None
+
+            if use_cd:
+                cd_assets = self._get_preview_cd_assets(cd_diam_s, c_primary)
+                s_title = self.ent_song_title.text().strip() or "Dreamer Studio"
+                f_title = self._get_cached_font(self.ent_font.text().strip(), max(11, int(round(26 * r_scale))))
+                cd_bbox_s = draw_cd_on_overlay(
+                    overlay=overlay,
+                    cd_x=cd_x,
+                    cd_y=cd_y,
+                    disc_diameter=cd_diam_s,
+                    t=t,
+                    disc_assets=cd_assets,
+                    song_title=s_title,
+                    font_title=f_title,
+                    accent_rgb=c_primary,
+                )
+                self.last_cd_bbox = tuple(int(round(v / r_scale)) for v in cd_bbox_s)
+            else:
+                self.last_cd_bbox = None
+
+            if use_pb:
+                font_time = self._get_cached_font("arialbd.ttf", max(11, int(round(30 * r_scale))))
+                if is_short_prev:
+                    s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+                    pb_t_show = max(0.0, t - s_rng)
+                    pb_dur_show = max(1.0, e_rng - s_rng)
+                else:
+                    pb_t_show = t if self.audio_duration > 0 else 74.0
+                    pb_dur_show = self.audio_duration if self.audio_duration > 0 else 210.0
+                pb_bbox_s = draw_progress_bar_on_overlay(
+                    overlay=overlay,
+                    pb_x1=pb_x1,
+                    pb_y=pb_y,
+                    pb_w=pb_w,
+                    t=pb_t_show,
+                    duration=pb_dur_show,
+                    color_label=color_label,
+                    font_time=font_time,
+                )
+                self.last_pb_bbox = tuple(int(round(v / r_scale)) for v in pb_bbox_s)
+            else:
+                self.last_pb_bbox = None
+
+            subtitles, word_map = self._get_cached_subtitles()
+            f_sz_txt = self.cb_short_fsize.currentText() if is_short_prev else self.cb_font_size.currentText()
+            f_size_full = int(f_sz_txt.split()[0])
+            f_size_s = max(13, int(round(f_size_full * r_scale)))
+            font_main = self._get_cached_font(self.ent_font.text().strip(), f_size_s)
+            font_sub = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.62))))
+            font_prev = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.72))))
+            use_backdrop = self.cb_short_backdrop.currentText() if is_short_prev else self.cb_sub_backdrop.currentText()
+
+            # 播放中、或已有字幕且時間已離開 0 秒起點時，100% 依真實時間軸顯示（零幽靈字幕！）
+            show_sub_fallback = (not self.audio_player.is_playing) and (not subtitles or t < 0.05)
+
+            sub_bbox_s = draw_subtitle_on_overlay(
+                overlay=overlay,
+                W=PW,
+                H=PH,
+                t=t,
+                subtitles=subtitles,
+                word_timing_map=word_map,
+                font_main=font_main,
+                font_sub=font_sub,
+                font_preview=font_prev,
+                subtitle_effect=self.cb_sub_effect.currentText(),
+                enable_glow=self.sw_glow.isChecked(),
+                accent_rgb=c_primary,
+                sub_offset_x=int(round(off_sub_x * r_scale)),
+                sub_offset_y=int(round(off_sub_y * r_scale)),
+                cache=self.preview_sub_cache,
+                is_live_preview=show_sub_fallback,
+                sub_backdrop=use_backdrop,
+                glow_rgb_override=c_glow,
+            )
+            self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
+
+            composed = Image.alpha_composite(img, overlay).convert("RGB")
+            self.canvas.set_frame_pil(composed, (W, H), is_short_mode=is_short_prev)
+        except Exception:
+            pass
+
+    # ==================== 字幕解析 & 匯出 ====================
+    def parse_lyrics_text(self, text: str) -> List[Tuple[float, float, str]]:
+        if HAS_ALIGNER:
+            parsed = lyrics_aligner.parse_any_subtitles(text)
+            if parsed and self.aligned_lines_cache:
+                # 若使用者已在文字框明確指定了 起-終 區間（例如拖曳縮短／拉長色塊），優先尊重手動長度！
+                explicit_starts = set()
+                for ln in text.splitlines():
+                    s_r, e_r = lyrics_aligner.extract_line_range(ln)
+                    if s_r is not None and e_r is not None:
+                        explicit_starts.add(round(s_r, 2))
+                end_map = {
+                    (round(float(item["start"]), 2), item["text"].strip()): float(item["end"])
+                    for item in self.aligned_lines_cache
+                }
+                refined = []
+                for idx, (s_sec, e_sec, ly_text) in enumerate(parsed):
+                    if round(float(s_sec), 2) not in explicit_starts:
+                        ai_end = end_map.get((round(float(s_sec), 2), ly_text.strip()))
+                        if ai_end is not None:
+                            next_start = parsed[idx + 1][0] if idx + 1 < len(parsed) else ai_end + 0.3
+                            target_end = max(s_sec + 0.2, ai_end + 0.15)
+                            e_sec = min(next_start, target_end) if next_start > s_sec + 0.15 else target_end
+                    refined.append((s_sec, max(s_sec + 0.15, e_sec), ly_text))
+                return refined
+            return parsed
+        return []
+
+    def _build_export_lines(self) -> List[dict]:
+        subs, word_map = self._get_cached_subtitles()
+        out = []
+        for s_sec, e_sec, txt in subs:
+            words = word_map.get((round(float(s_sec), 2), txt.strip()), [])
+            out.append({"start": float(s_sec), "end": float(e_sec), "text": txt, "words": words})
+        return out
+
+    def _get_ass_font_name(self) -> str:
+        fp = self.ent_font.text().strip()
+        if fp and os.path.exists(fp):
+            try:
+                f = ImageFont.truetype(fp, 32)
+                name = f.getname()[0]
+                if name:
+                    return name
+            except Exception:
+                pass
+        return "Microsoft JhengHei"
+
+    def export_subtitles_file(self, fmt: str = "srt"):
+        if not HAS_ALIGNER:
+            QMessageBox.critical(self, "模組缺少", "找不到 lyrics_aligner.py 模組。")
+            return
+        export_lines = self._build_export_lines()
+        if not export_lines:
+            QMessageBox.warning(self, "沒有時間軸", "目前歌詞欄中沒有有效時間軸！請先貼上歌詞並點擊「✨ AI 強制對齊歌詞」。")
+            return
+        default_name = (self.ent_song_title.text().strip() or "lyrics") + f".{fmt}"
+        path, _ = QFileDialog.getSaveFileName(self, f"匯出 {fmt.upper()} 字幕檔", default_name, f"{fmt.upper()} 字幕檔 (*.{fmt})")
+        if not path:
+            return
+        if fmt == "srt":
+            content = lyrics_aligner.format_srt(export_lines)
+        elif fmt == "lrc":
+            content = lyrics_aligner.format_lrc(export_lines)
+        else:
+            W, H = get_canvas_size(self.cb_aspect.currentText())
+            _, _, c_glow = get_theme_colors(self.cb_color.currentText())
+            content = lyrics_aligner.format_ass(
+                export_lines,
+                width=W,
+                height=H,
+                font_name=self._get_ass_font_name(),
+                font_size=int(self.cb_font_size.currentText().split()[0]),
+                accent_rgb=c_glow,
+                enable_glow=self.sw_glow.isChecked(),
+                subtitle_effect=self.cb_sub_effect.currentText(),
+                sub_offset_x=self.sub_offset_x_val,
+                sub_offset_y=self.sub_offset_y_val,
+            )
+        with open(path, "w", encoding="utf-8-sig" if fmt == "ass" else "utf-8") as f:
+            f.write(content)
+        QMessageBox.information(self, "匯出成功", f"已成功匯出 {fmt.upper()} 字幕檔：\n{path}")
+
+    # ==================== AI 強制對齊背景任務 ====================
+    def cancel_current_render(self):
+        if self.is_rendering:
+            self.cancel_render_event.set()
+            self._set_status("⏹ 正在中止渲染任務...", "#F59E0B")
+        if self.is_aligning:
+            self.cancel_align_event.set()
+            self._set_status("⏹ 正在中止 AI 對齊任務...", "#F59E0B")
+
+    def start_ai_align_thread(self):
+        if not HAS_ALIGNER:
+            QMessageBox.critical(self, "模組缺少", "找不到 lyrics_aligner.py 或未安裝 stable-ts。")
+            return
+        if self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        raw_lyrics = self.txt_lyrics.toPlainText().strip()
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請先在左上角選擇音樂檔！")
+            return
+        if not raw_lyrics:
+            QMessageBox.critical(self, "歌詞空白", "請先在歌詞編輯區貼上純文字歌詞（每行一句）！")
+            return
+
+        self.stop_preview_playback()
+        model_size = self.cb_align_model.currentText().split()[0].strip()
+        lang_raw = self.cb_align_lang.currentText().strip()
+        language = "auto" if lang_raw == "自動偵測" else lang_raw.split()[0].strip()
+        only_voice_freq = self.sw_voice_filter.isChecked()
+        vocal_sep = self.sw_vocal_sep.isChecked()
+
+        self.cancel_align_event.clear()
+        self.is_aligning = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「⏹ 取消」）...", "#F59E0B")
+
+        threading.Thread(
+            target=self._run_ai_align,
+            args=(a_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep),
+            daemon=True,
+        ).start()
+
+    def _run_ai_align(self, audio_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep):
+        def _on_prog(pct, msg):
+            self._signals.progress.emit(float(pct), msg, "#F59E0B" if pct < 100 else "#34D399")
+
+        try:
+            res = lyrics_aligner.align_lyrics(
+                media_path=audio_path,
+                raw_lyrics=raw_lyrics,
+                language=language,
+                model_size=model_size,
+                only_voice_freq=only_voice_freq,
+                vocal_separation=vocal_sep,
+                cancel_event=self.cancel_align_event,
+                progress_callback=_on_prog,
+            )
+            self._signals.alignDone.emit(res)
+        except InterruptedError:
+            self._signals.alignCancelled.emit()
+        except Exception as e:
+            self._signals.alignError.emit(str(e))
+        finally:
+            self._signals.workerFinished.emit("align")
+
+    def _on_align_done(self, res: dict):
+        aligned_lines = res["lines"]
+        formatted_text = lyrics_aligner.format_for_app(aligned_lines)
+        self.aligned_lines_cache = aligned_lines
+        self.txt_lyrics.setPlainText(formatted_text)
+        self.progress_bar.setValue(1000)
+        unmatched = res.get("unmatched_indices") or []
+        recovered = bool(res.get("recovered"))
+        self._apply_unmatched_marks(unmatched)
+
+        if unmatched:
+            preview_nums = "、".join(str(n) for n in unmatched[:8])
+            if len(unmatched) > 8:
+                preview_nums += f" 等共 {len(unmatched)} 句"
+            self.txt_lyrics.scroll_to_line(unmatched[0])
+            extra_rec = "（已啟動防斷鏈續接後面全部歌詞）" if recovered else ""
+            status_msg = f"⚠️ 對齊完成！共 {len(aligned_lines)} 句，已用紅字標出 {len(unmatched)} 句疑似未匹配{extra_rec}"
+            detail_msg = (
+                f"✨ 成功對齊 {len(aligned_lines)} 句歌詞（語言：{res['language']}，模型：{res['model']}）！\n\n"
+                f"🔴 系統偵測到第 {preview_nums} 句疑似未匹配，已在歌詞框與底部時間軸用「紅色」標註出來{extra_rec}。\n\n"
+                f"你可以點底部紅色色塊或「⬇ 下個紅字」直接聽音確認：\n"
+                f"  • 多貼／沒唱到 → 點「🗑 刪此行」刪除\n"
+                f"  • 伴奏太重沒對準 → 邊聽邊按「F2」重新打點（自動解除紅字）"
+            )
+            self._set_status(status_msg, "#FDA4AF")
+        else:
+            status_msg = f"✨ AI 完美對齊完成！共 {len(aligned_lines)} 句（點下方色塊或按空白鍵即可確認對軸）"
+            detail_msg = (
+                f"✨ 成功強制對齊 {len(aligned_lines)} 句歌詞（語言：{res['language']}，模型：{res['model']}）！\n\n"
+                f"小技巧：點擊底部時間軸任一字幕色塊、或雙擊左側歌詞行，立刻聽音確認音畫是否對上！"
+            )
+            self._set_status(status_msg, "#34D399")
+        self.save_session_state()
+        self._refresh_dual_short_ui()
+        self.update_live_preview()
+        QMessageBox.information(self, "AI 強制對齊完成", detail_msg)
+
+    def _on_align_cancelled(self):
+        self.progress_bar.setValue(0)
+        self._set_status("⏹ 已取消 AI 強制對齊", "#F59E0B")
+
+    def _on_align_error(self, err: str):
+        self._set_status("AI 對齊失敗", "#F43F5E")
+        QMessageBox.critical(self, "AI 強制對齊失敗", err)
+
+    # ==================== 雙重輸出：FFmpeg 極速燒錄 & MoviePy 完整高畫質合成 ====================
+    def _clean_filename(self, name: str) -> str:
+        for ch in ['\\', '/', ':', '*', '?', '"', '<', '>', '|']:
+            name = name.replace(ch, "")
+        return name.strip() or "MV_Rendered"
+
+    def _slice_subtitles_and_words(self, subtitles, word_map, start_t: float, end_t: float):
+        clip_dur = max(0.5, end_t - start_t)
+        sliced_subs = []
+        sliced_wmap = {}
+        for s_sec, e_sec, ly_text in subtitles:
+            if e_sec <= start_t or s_sec >= end_t:
+                continue
+            ns = round(max(0.0, s_sec - start_t), 2)
+            ne = round(min(clip_dur, e_sec - start_t), 2)
+            if ne <= ns + 0.08:
+                continue
+            sliced_subs.append((ns, ne, ly_text))
+            orig_words = word_map.get((round(float(s_sec), 2), ly_text.strip()))
+            if orig_words:
+                nw = []
+                for w in orig_words:
+                    ws = max(0.0, float(w["start"]) - start_t)
+                    we = min(clip_dur, float(w["end"]) - start_t)
+                    if we > ws + 0.01:
+                        nw.append({"word": w["word"], "start": round(ws, 3), "end": round(we, 3)})
+                if nw:
+                    sliced_wmap[(round(ns, 2), ly_text.strip())] = nw
+        return sliced_subs, sliced_wmap
+
+    def _slice_export_lines_for_range(self, export_lines, start_t: float, end_t: float):
+        clip_dur = max(0.5, end_t - start_t)
+        out = []
+        for item in export_lines:
+            s_t = float(item["start"])
+            e_t = float(item["end"])
+            if e_t <= start_t or s_t >= end_t:
+                continue
+            ns = max(0.0, s_t - start_t)
+            ne = min(clip_dur, e_t - start_t)
+            if ne <= ns + 0.08:
+                continue
+            nw = []
+            for w in item.get("words") or []:
+                ws = max(0.0, float(w["start"]) - start_t)
+                we = min(clip_dur, float(w["end"]) - start_t)
+                if we > ws + 0.01:
+                    nw.append({"word": w["word"], "start": ws, "end": we})
+            out.append({"start": ns, "end": max(ns + 0.15, ne), "text": item["text"], "words": nw})
+        return out
+
+    def _build_short_job_spec(self, main_v_path: str, out_dir: str, clean_title: str, suffix: str = "short") -> dict:
+        sv = self.ent_short_visual.text().strip()
+        short_v = sv if (sv and os.path.exists(sv)) else main_v_path
+        s_t, e_t = self._get_short_time_range(self.audio_duration)
+        tag = f"{int(s_t // 60):02d}m{int(s_t % 60):02d}s-{int(e_t // 60):02d}m{int(e_t % 60):02d}s"
+        return {
+            "visual_path": short_v,
+            "start_sec": s_t,
+            "end_sec": e_t,
+            "output_path": os.path.join(out_dir, f"{clean_title}_{suffix}_{tag}.mp4"),
+            "font_size": int(self.cb_short_fsize.currentText().split()[0]),
+            "sub_backdrop": self.cb_short_backdrop.currentText(),
+            "enable_cd": self.sw_short_cd.isChecked(),
+            "enable_wave": self.sw_short_wave.isChecked(),
+            "enable_pb": self.sw_short_pb.isChecked(),
+            "fade_sec": 0.8 if self.sw_short_fade.isChecked() else 0.0,
+            "cd_offset_x": self.short_cd_offset_x_val,
+            "cd_offset_y": self.short_cd_offset_y_val,
+            "pb_offset_x": self.short_pb_offset_x_val,
+            "pb_offset_y": self.short_pb_offset_y_val,
+            "sub_offset_x": self.short_sub_offset_x_val,
+            "sub_offset_y": self.short_sub_offset_y_val,
+            "wave_offset_y": self.short_wave_offset_y_val,
+        }
+
+    def _collect_render_style_cfg(self) -> dict:
+        fps = int(self.cb_fps.currentText().replace("fps", "").split()[0])
+        return {
+            "aspect_ratio": self.cb_aspect.currentText(),
+            "wave_style": self.cb_wave_style.currentText(),
+            "wave_color": self.cb_color.currentText(),
+            "font_size": int(self.cb_font_size.currentText().split()[0]),
+            "custom_font": self.ent_font.text().strip(),
+            "subtitle_effect": self.cb_sub_effect.currentText(),
+            "sub_backdrop": self.cb_sub_backdrop.currentText(),
+            "enable_glow": self.sw_glow.isChecked(),
+            "enable_gpu": self.sw_gpu.isChecked(),
+            "enable_cd": self.sw_cd.isChecked(),
+            "cd_diameter": CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200),
+            "enable_wave": self.sw_wave.isChecked(),
+            "enable_pb": self.sw_pb.isChecked(),
+            "bg_dim": self.sl_dim.value(),
+            "bg_blur": self.sl_blur.value(),
+            "bg_motion": self.cb_bg_motion.currentText(),
+            "enable_vignette": self.sw_vignette.isChecked(),
+            "enable_scrim": self.sw_scrim.isChecked(),
+            "cd_offset_x": self.cd_offset_x_val,
+            "cd_offset_y": self.cd_offset_y_val,
+            "wave_offset_y": self.wave_offset_y_val,
+            "pb_offset_x": self.pb_offset_x_val,
+            "pb_offset_y": self.pb_offset_y_val,
+            "sub_offset_x": self.sub_offset_x_val,
+            "sub_offset_y": self.sub_offset_y_val,
+            "fps": fps,
+            "quality_mode": self.cb_quality.currentText(),
+            "aligned_lines_cache": list(self.aligned_lines_cache),
+        }
+
+    def _build_short_style_cfg(self, base_cfg: dict, spec: dict) -> dict:
+        sc = dict(base_cfg)
+        sc["aspect_ratio"] = "9:16 直式 (1080x1920)"
+        sc["font_size"] = spec["font_size"]
+        sc["sub_backdrop"] = spec["sub_backdrop"]
+        sc["enable_cd"] = spec["enable_cd"]
+        sc["enable_wave"] = spec["enable_wave"]
+        sc["enable_pb"] = spec["enable_pb"]
+        sc["fade_sec"] = spec.get("fade_sec", 0.0)
+        sc["cd_offset_x"] = spec.get("cd_offset_x", 0)
+        sc["cd_offset_y"] = spec.get("cd_offset_y", 0)
+        sc["wave_offset_y"] = spec.get("wave_offset_y", 0)
+        sc["pb_offset_x"] = spec.get("pb_offset_x", 0)
+        sc["pb_offset_y"] = spec.get("pb_offset_y", 0)
+        sc["sub_offset_x"] = spec.get("sub_offset_x", 0)
+        sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
+        return sc
+
+    def start_fast_burn_thread(self):
+        if not HAS_ALIGNER or self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        v_path = self.ent_visual.text().strip()
+        out_dir = self.ent_output_dir.text().strip()
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請選擇有效的音樂檔案！")
+            return
+        if not v_path or not os.path.exists(v_path):
+            QMessageBox.critical(self, "素材缺少", "請選擇有效的背景影片或圖片！")
+            return
+        export_lines = self._build_export_lines()
+        if not export_lines:
+            QMessageBox.critical(self, "沒有時間軸", "歌詞欄還沒有時間軸！請先按「✨ AI 強制對齊歌詞」。")
+            return
+
+        self.stop_preview_playback()
+        self.save_last_config()
+        W, H = get_canvas_size(self.cb_aspect.currentText())
+        fps = int(self.cb_fps.currentText().replace("fps", "").split()[0])
+        clean_title = self._clean_filename(self.ent_song_title.text().strip() or "MV_Subtitled")
+        output_path = os.path.join(out_dir, f"{clean_title}_fastsub.mp4")
+
+        _, _, c_glow = get_theme_colors(self.cb_color.currentText())
+        ass_content = lyrics_aligner.format_ass(
+            export_lines,
+            width=W,
+            height=H,
+            font_name=self._get_ass_font_name(),
+            font_size=int(self.cb_font_size.currentText().split()[0]),
+            accent_rgb=c_glow,
+            enable_glow=self.sw_glow.isChecked(),
+            subtitle_effect=self.cb_sub_effect.currentText(),
+            sub_offset_x=self.sub_offset_x_val,
+            sub_offset_y=self.sub_offset_y_val,
+        )
+
+        short_fast_job = None
+        if self.sw_dual_short.isChecked():
+            spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short_fastsub")
+            sliced_lines = self._slice_export_lines_for_range(export_lines, spec["start_sec"], spec["end_sec"])
+            short_ass = lyrics_aligner.format_ass(
+                sliced_lines,
+                width=1080,
+                height=1920,
+                font_name=self._get_ass_font_name(),
+                font_size=spec["font_size"],
+                accent_rgb=c_glow,
+                enable_glow=self.sw_glow.isChecked(),
+                subtitle_effect=self.cb_sub_effect.currentText(),
+                sub_offset_x=spec["sub_offset_x"],
+                sub_offset_y=spec["sub_offset_y"],
+            )
+            short_fast_job = {
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "ass_content": short_ass,
+                "start_sec": spec["start_sec"],
+                "clip_dur": max(1.0, spec["end_sec"] - spec["start_sec"]),
+                "fade_sec": spec["fade_sec"],
+            }
+
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self._set_status("🚀 啟動雙重極速燒錄（整首主片 + 9:16 短影音）..." if short_fast_job else "🚀 啟動 FFmpeg 極速燒錄引擎...", "#F59E0B")
+
+        threading.Thread(
+            target=self._run_fast_burn,
+            args=(a_path, v_path, output_path, ass_content, W, H, fps, self.cb_quality.currentText(), self.sw_gpu.isChecked(), self.sl_dim.value(), self.cb_bg_motion.currentText(), short_fast_job),
+            daemon=True,
+        ).start()
+
+    def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None):
+        has_short = short_fast_job is not None
+
+        def _on_main(pct, msg):
+            mapped = pct * 0.65 if has_short else pct
+            prefix = "[1/2 主片] " if has_short else ""
+            self._signals.progress.emit(mapped, f"{prefix}{msg}", "#34D399")
+
+        def _on_short(pct, msg):
+            self._signals.progress.emit(65.0 + pct * 0.35, f"[2/2 9:16短片] {msg}", "#38BDF8")
+
+        try:
+            lyrics_aligner.fast_burn_subtitles_ffmpeg(
+                audio_path=a_path,
+                visual_path=v_path,
+                output_path=output_path,
+                ass_content=ass_content,
+                width=W,
+                height=H,
+                fps=fps,
+                quality_mode=quality_mode,
+                use_gpu=use_gpu,
+                bg_dim_pct=bg_dim,
+                bg_motion=bg_motion,
+                cancel_event=self.cancel_render_event,
+                progress_callback=_on_main,
+            )
+            outputs = [output_path]
+            if short_fast_job:
+                lyrics_aligner.fast_burn_subtitles_ffmpeg(
+                    audio_path=a_path,
+                    visual_path=short_fast_job["visual_path"],
+                    output_path=short_fast_job["output_path"],
+                    ass_content=short_fast_job["ass_content"],
+                    width=1080,
+                    height=1920,
+                    fps=fps,
+                    quality_mode=quality_mode,
+                    use_gpu=use_gpu,
+                    bg_dim_pct=bg_dim,
+                    bg_motion=bg_motion,
+                    start_sec=short_fast_job["start_sec"],
+                    clip_dur=short_fast_job["clip_dur"],
+                    fade_sec=short_fast_job.get("fade_sec", 0.0),
+                    cancel_event=self.cancel_render_event,
+                    progress_callback=_on_short,
+                )
+                outputs.append(short_fast_job["output_path"])
+            title_ok = "雙重極速直壓完成" if len(outputs) > 1 else "極速直壓完成"
+            self._signals.renderDone.emit(title_ok, outputs)
+        except InterruptedError:
+            self._signals.renderCancelled.emit("⏹ 已取消極速壓製")
+        except Exception as e:
+            self._signals.renderError.emit("壓製失敗", str(e))
+        finally:
+            self._signals.workerFinished.emit("render")
+
+    def start_short_only_thread(self):
+        if self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        sv = self.ent_short_visual.text().strip()
+        v_path = sv if (sv and os.path.exists(sv)) else self.ent_visual.text().strip()
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請先選擇音樂檔案！")
+            return
+        if not v_path or not os.path.exists(v_path):
+            QMessageBox.critical(self, "素材缺少", "請上傳短影音直版圖影，或先設定主背景！")
+            return
+
+        self.stop_preview_playback()
+        self.save_last_config()
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self._set_status("📱 啟動 9:16 直式短影音切片渲染...", "#38BDF8")
+
+        s_title = self.ent_song_title.text().strip()
+        out_dir = self.ent_output_dir.text().strip()
+        clean_title = self._clean_filename(s_title if s_title else "MV_Rendered")
+        base_cfg = self._collect_render_style_cfg()
+        spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
+        short_cfg = self._build_short_style_cfg(base_cfg, spec)
+
+        threading.Thread(
+            target=self._process_jobs_worker,
+            args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), [
+                {
+                    "label": "📱 9:16 短影音切片",
+                    "visual_path": spec["visual_path"],
+                    "output_path": spec["output_path"],
+                    "style_cfg": short_cfg,
+                    "start_sec": spec["start_sec"],
+                    "end_sec": spec["end_sec"],
+                    "prog_range": (0.0, 100.0),
+                }
+            ]),
+            daemon=True,
+        ).start()
+
+    def start_processing_thread(self):
+        if self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        v_path = self.ent_visual.text().strip()
+        cd_path = self.ent_cd_cover.text().strip()
+        s_title = self.ent_song_title.text().strip()
+        out_dir = self.ent_output_dir.text().strip()
+        lyrics_text = self.txt_lyrics.toPlainText().strip()
+
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請選擇有效的音樂檔案！")
+            return
+        if not v_path or not os.path.exists(v_path):
+            QMessageBox.critical(self, "素材缺少", "請選擇有效的背景影片或圖片！")
+            return
+
+        self.stop_preview_playback()
+        self.save_last_config()
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+
+        clean_title = self._clean_filename(s_title if s_title else "MV_Rendered")
+        style_cfg = self._collect_render_style_cfg()
+        dual_on = self.sw_dual_short.isChecked()
+
+        jobs = [
+            {
+                "label": "[1/2 整首主片]" if dual_on else "高畫質 MV",
+                "visual_path": v_path,
+                "output_path": os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
+                "style_cfg": style_cfg,
+                "start_sec": 0.0,
+                "end_sec": None,
+                "prog_range": (0.0, 72.0) if dual_on else (0.0, 100.0),
+            }
+        ]
+        if dual_on:
+            spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
+            jobs.append({
+                "label": "[2/2 9:16短片]",
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "style_cfg": self._build_short_style_cfg(style_cfg, spec),
+                "start_sec": spec["start_sec"],
+                "end_sec": spec["end_sec"],
+                "prog_range": (72.0, 100.0),
+            })
+
+        self._set_status("⚡ 啟動雙重高畫質渲染（整首主片 + 9:16 短片）..." if dual_on else "⚡ 啟動高畫質渲染引擎中...", "#F59E0B")
+        threading.Thread(
+            target=self._process_jobs_worker,
+            args=(a_path, cd_path, s_title, lyrics_text, jobs),
+            daemon=True,
+        ).start()
+
+    def _process_jobs_worker(self, audio_path, cd_cover_path, song_title, lyrics_text, jobs):
+        full_subtitles = self.parse_lyrics_text(lyrics_text)
+        outputs = []
+        try:
+            for job in jobs:
+                if self.cancel_render_event.is_set():
+                    raise InterruptedError("使用者已取消合成。")
+                self._render_single_mv(
+                    audio_path=audio_path,
+                    visual_path=job["visual_path"],
+                    cd_cover_path=cd_cover_path,
+                    song_title=song_title,
+                    output_path=job["output_path"],
+                    full_subtitles=full_subtitles,
+                    style_cfg=job["style_cfg"],
+                    start_sec=job["start_sec"],
+                    end_sec=job["end_sec"],
+                    stage_label=job["label"],
+                    prog_range=job["prog_range"],
+                )
+                outputs.append(job["output_path"])
+            title_ok = "雙重輸出合成完成" if len(outputs) > 1 else "影片合成完成"
+            self._signals.renderDone.emit(title_ok, outputs)
+        except InterruptedError:
+            self._signals.renderCancelled.emit("⏹ 已取消高畫質合成")
+        except Exception as e:
+            self._signals.renderError.emit("合成失敗", str(e))
+        finally:
+            self._signals.workerFinished.emit("render")
+
+    def _on_render_done(self, title: str, outputs: list):
+        self.progress_bar.setValue(1000)
+        self._set_status(f"✨ {title}（共 {len(outputs)} 支影片）！", "#34D399")
+        summary = "\n".join(outputs)
+        QMessageBox.information(self, title, f"✨ {title}！\n已儲存至：\n{summary}")
+
+    def _on_render_cancelled(self, msg: str):
+        self.progress_bar.setValue(0)
+        self._set_status(msg, "#F59E0B")
+
+    def _on_render_error(self, title: str, err: str):
+        self._set_status(title, "#F43F5E")
+        QMessageBox.critical(self, title, f"{title}：{err}")
+
+    def _render_single_mv(
+        self,
+        audio_path,
+        visual_path,
+        cd_cover_path,
+        song_title,
+        output_path,
+        full_subtitles,
+        style_cfg,
+        start_sec=0.0,
+        end_sec=None,
+        stage_label="高畫質 MV",
+        prog_range=(0.0, 100.0),
+    ):
+        raw_audio_clip = None
+        audio_clip = None
+        bg_video_clip = None
+        try:
+            clean_title = self._clean_filename(song_title if song_title else "MV_Rendered")
+            try:
+                raw_audio_clip = AudioFileClip(audio_path)
+            except Exception:
+                temp_v = VideoFileClip(audio_path)
+                raw_audio_clip = temp_v.audio
+
+            full_dur = float(raw_audio_clip.duration)
+            full_word_map = self._build_word_timing_map(style_cfg.get("aligned_lines_cache", []))
+
+            if end_sec is not None:
+                s_t = max(0.0, min(float(start_sec), max(0.0, full_dur - 0.5)))
+                e_t = min(full_dur, max(s_t + 0.5, float(end_sec)))
+                audio_clip = raw_audio_clip.subclipped(s_t, e_t) if hasattr(raw_audio_clip, "subclipped") else raw_audio_clip.subclip(s_t, e_t)
+                subtitles, word_timing_map = self._slice_subtitles_and_words(full_subtitles, full_word_map, s_t, e_t)
+                duration = float(e_t - s_t)
+            else:
+                audio_clip = raw_audio_clip
+                subtitles = full_subtitles
+                word_timing_map = full_word_map
+                duration = full_dur
+
+            fade_sec = float(style_cfg.get("fade_sec", 0.0) or 0.0)
+            if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
+                fd = min(fade_sec, duration * 0.25)
+                try:
+                    from moviepy.audio.fx import AudioFadeIn, AudioFadeOut
+                    if hasattr(audio_clip, "with_effects"):
+                        audio_clip = audio_clip.with_effects([AudioFadeIn(fd), AudioFadeOut(fd)])
+                    else:
+                        audio_clip = audio_clip.audio_fadein(fd).audio_fadeout(fd)
+                except Exception:
+                    try:
+                        if hasattr(audio_clip, "audio_fadein"):
+                            audio_clip = audio_clip.audio_fadein(fd).audio_fadeout(fd)
+                    except Exception:
+                        pass
+            else:
+                fd = 0.0
+
+            W, H = get_canvas_size(style_cfg["aspect_ratio"])
+            atmo_overlay = build_atmosphere_overlay(
+                W, H,
+                bg_dim_pct=style_cfg["bg_dim"],
+                enable_vignette=style_cfg["enable_vignette"],
+                enable_scrim=style_cfg["enable_scrim"],
+            )
+
+            is_bg_video = visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
+            bg_motion = style_cfg.get("bg_motion", "呼吸微縮放 (推薦)")
+            bg_static_treated = None
+            bg_overscan_base = None
+            bg_duration = 1.0
+            if is_bg_video:
+                bg_video_clip = VideoFileClip(visual_path).without_audio()
+                bg_duration = max(0.1, float(bg_video_clip.duration))
+            else:
+                img_raw = Image.open(visual_path).convert("RGBA")
+                if "靜止" in bg_motion:
+                    bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
+                    bg_static_treated = apply_background_treatment(bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
+                else:
+                    bg_overscan_base = prepare_animated_bg_base(img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14)
+
+            enable_cd = style_cfg["enable_cd"]
+            enable_wave = style_cfg["enable_wave"]
+            enable_pb = style_cfg["enable_pb"]
+            cd_diam = style_cfg["cd_diameter"]
+
+            cd_x, cd_y, pb_x1, pb_y, pb_w, wave_cy, wave_bot_y = get_default_layout_positions(
+                W, H,
+                style_cfg["cd_offset_x"],
+                style_cfg["cd_offset_y"],
+                style_cfg["pb_offset_x"],
+                style_cfg["pb_offset_y"],
+                style_cfg["wave_offset_y"],
+                cd_diameter=cd_diam,
+            )
+
+            color_label = style_cfg["wave_color"]
+            c_primary, _, c_glow = get_theme_colors(color_label)
+
+            cd_assets = None
+            if enable_cd:
+                if cd_cover_path and os.path.exists(cd_cover_path):
+                    cover_img = Image.open(cd_cover_path).convert("RGBA")
+                elif is_bg_video:
+                    cover_img = Image.fromarray(bg_video_clip.get_frame(0)).convert("RGBA")
+                else:
+                    cover_img = Image.open(visual_path).convert("RGBA")
+                cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=cd_diam, accent_rgb=c_primary)
+
+            sr_vis = 22050
+            num_bars = 84 if W >= H else 60
+            raw_sound_vis = audio_clip.to_soundarray(fps=sr_vis)
+            y_vis = raw_sound_vis.mean(axis=1) if raw_sound_vis.ndim > 1 else raw_sound_vis
+
+            f_size = style_cfg["font_size"]
+            font_main = load_font(style_cfg["custom_font"], f_size)
+            font_sub = load_font(style_cfg["custom_font"], max(22, int(f_size * 0.62)))
+            font_prev = load_font(style_cfg["custom_font"], max(22, int(f_size * 0.72)))
+            font_title = load_font(style_cfg["custom_font"], 26)
+            font_time = load_font("arialbd.ttf", 30)
+
+            render_sub_cache = SubtitleLayerCache(max_items=32)
+            peak_tracker = PeakHoldTracker(num_bars)
+            display_title = song_title if song_title else clean_title
+
+            def make_frame(t):
+                if self.cancel_render_event.is_set():
+                    raise InterruptedError("使用者已取消合成。")
+
+                frame_idx = int(t * sr_vis)
+                chunk = y_vis[frame_idx : frame_idx + 2048]
+                target_heights = compute_log_spectrum(chunk, sr_vis, num_bars, scale=1.0)
+                current_heights, current_peaks = peak_tracker.update(target_heights, gravity=0.95)
+
+                if is_bg_video:
+                    t_bg = t % bg_duration
+                    frame = bg_video_clip.get_frame(t_bg)
+                    raw_bg = Image.fromarray(frame).convert("RGBA")
+                    bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
+                    img = apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
+                elif bg_overscan_base is not None:
+                    bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
+                    img = render_animated_bg_frame(
+                        overscan_bg=bg_overscan_base,
+                        W=W,
+                        H=H,
+                        t=t,
+                        motion_style=bg_motion,
+                        atmosphere_overlay=atmo_overlay,
+                        bass_energy=bass_e,
+                        accent_rgb=c_primary,
+                    )
+                else:
+                    img = bg_static_treated.copy()
+
+                overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+                if enable_wave:
+                    draw_waveform_on_overlay(
+                        overlay=overlay, W=W, H=H, heights=current_heights,
+                        wave_style=style_cfg["wave_style"], color_label=color_label,
+                        cd_center_x=cd_x + cd_diam // 2, cd_center_y=cd_y + cd_diam // 2,
+                        cd_diameter=cd_diam, enable_cd=enable_cd,
+                        wave_cy=wave_cy, wave_bot_y=wave_bot_y, peaks=current_peaks,
+                    )
+                if enable_cd and cd_assets:
+                    draw_cd_on_overlay(
+                        overlay=overlay, cd_x=cd_x, cd_y=cd_y, disc_diameter=cd_diam, t=t,
+                        disc_assets=cd_assets, song_title=display_title, font_title=font_title, accent_rgb=c_primary,
+                    )
+                if enable_pb:
+                    draw_progress_bar_on_overlay(
+                        overlay=overlay, pb_x1=pb_x1, pb_y=pb_y, pb_w=pb_w, t=t,
+                        duration=duration, color_label=color_label, font_time=font_time,
+                    )
+                draw_subtitle_on_overlay(
+                    overlay=overlay, W=W, H=H, t=t, subtitles=subtitles, word_timing_map=word_timing_map,
+                    font_main=font_main, font_sub=font_sub, font_preview=font_prev,
+                    subtitle_effect=style_cfg["subtitle_effect"], enable_glow=style_cfg["enable_glow"],
+                    accent_rgb=c_primary, sub_offset_x=style_cfg["sub_offset_x"], sub_offset_y=style_cfg["sub_offset_y"],
+                    cache=render_sub_cache, is_live_preview=False,
+                    sub_backdrop=style_cfg["sub_backdrop"], glow_rgb_override=c_glow,
+                )
+
+                frame_rgb = np.array(Image.alpha_composite(img, overlay).convert("RGB"))
+                if fd > 0.05:
+                    if t < fd:
+                        frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, t / fd))).astype(np.uint8)
+                    elif t > duration - fd:
+                        frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, (duration - t) / fd))).astype(np.uint8)
+                return frame_rgb
+
+            visualizer_clip = VideoClip(make_frame, duration=duration)
+            final_clip = visualizer_clip.with_audio(audio_clip) if hasattr(visualizer_clip, "with_audio") else visualizer_clip.set_audio(audio_clip)
+
+            p0, p1 = prog_range
+            def _stage_prog(idx_f, tot_f, pct):
+                mapped = p0 + (pct / 100.0) * (p1 - p0)
+                self._signals.progress.emit(mapped, f"⚡ {stage_label} 合成中... {pct:.1f}% (第 {idx_f}/{tot_f} 幀)", "#34D399")
+
+            logger = _GuiLogger(_stage_prog)
+            cpu_threads = max(2, multiprocessing.cpu_count() - 1)
+            selected_codec = "h264_nvenc" if style_cfg["enable_gpu"] else "libx264"
+            is_hq = "高畫質" in style_cfg.get("quality_mode", "高畫質")
+            x264_preset = "veryfast" if is_hq else "ultrafast"
+            x264_params = ["-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] if is_hq else ["-crf", "23", "-pix_fmt", "yuv420p"]
+            nvenc_params = ["-cq", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] if is_hq else ["-cq", "25", "-pix_fmt", "yuv420p"]
+
+            try:
+                final_clip.write_videofile(
+                    output_path, fps=style_cfg["fps"], codec=selected_codec,
+                    audio_codec="aac", audio_bitrate="192k",
+                    preset="p4" if selected_codec == "h264_nvenc" else x264_preset,
+                    ffmpeg_params=nvenc_params if selected_codec == "h264_nvenc" else x264_params,
+                    threads=cpu_threads, logger=logger,
+                )
+            except InterruptedError:
+                raise
+            except Exception:
+                if self.cancel_render_event.is_set():
+                    raise InterruptedError("使用者已取消合成。")
+                final_clip.write_videofile(
+                    output_path, fps=style_cfg["fps"], codec="libx264",
+                    audio_codec="aac", audio_bitrate="192k",
+                    preset=x264_preset, ffmpeg_params=x264_params,
+                    threads=cpu_threads, logger=logger,
+                )
+        finally:
+            try:
+                if audio_clip and audio_clip is not raw_audio_clip:
+                    audio_clip.close()
+                if raw_audio_clip:
+                    raw_audio_clip.close()
+                if bg_video_clip:
+                    bg_video_clip.close()
+            except Exception:
+                pass
+
+    # ==================== 設定與工作進度自動記憶（100% 相容舊檔） ====================
+    def _collect_settings_dict(self) -> dict:
+        return {
+            "aspect_ratio": self.cb_aspect.currentText(),
+            "wave_style": self.cb_wave_style.currentText(),
+            "wave_color": self.cb_color.currentText(),
+            "font_size": self.cb_font_size.currentText(),
+            "custom_font_path": self.ent_font.text().strip(),
+            "subtitle_effect": self.cb_sub_effect.currentText(),
+            "sub_backdrop": self.cb_sub_backdrop.currentText(),
+            "enable_glow": self.sw_glow.isChecked(),
+            "enable_gpu": self.sw_gpu.isChecked(),
+            "enable_cd": self.sw_cd.isChecked(),
+            "cd_size_label": self.cb_cd_size.currentText(),
+            "enable_wave": self.sw_wave.isChecked(),
+            "enable_pb": self.sw_pb.isChecked(),
+            "bg_dim": self.sl_dim.value(),
+            "bg_blur": self.sl_blur.value(),
+            "bg_motion": self.cb_bg_motion.currentText(),
+            "enable_vignette": self.sw_vignette.isChecked(),
+            "enable_scrim": self.sw_scrim.isChecked(),
+            "enable_snap": self.sw_snap.isChecked(),
+            "cd_offset_x": self.cb_cd_x.currentText(),
+            "cd_offset_y": self.cb_cd_y.currentText(),
+            "wave_offset_y": self.cb_wave_y.currentText(),
+            "pb_offset_x": self.cb_pb_x.currentText(),
+            "pb_offset_y": self.cb_pb_y.currentText(),
+            "sub_offset_x": self.cb_sub_x.currentText(),
+            "sub_offset_y": self.cb_sub_y.currentText(),
+            "output_dir": self.ent_output_dir.text().strip(),
+            "output_fps": self.cb_fps.currentText(),
+            "quality_mode": self.cb_quality.currentText(),
+            "align_model": self.cb_align_model.currentText(),
+            "align_lang": self.cb_align_lang.currentText(),
+            "align_voice_filter": self.sw_voice_filter.isChecked(),
+            "align_vocal_sep": self.sw_vocal_sep.isChecked(),
+            "enable_dual_short": self.sw_dual_short.isChecked(),
+            "short_visual_path": self.ent_short_visual.text().strip(),
+            "short_start_str": self.ent_short_start.text().strip(),
+            "short_end_str": self.ent_short_end.text().strip(),
+            "short_font_size": self.cb_short_fsize.currentText(),
+            "short_sub_backdrop": self.cb_short_backdrop.currentText(),
+            "short_enable_cd": self.sw_short_cd.isChecked(),
+            "short_enable_wave": self.sw_short_wave.isChecked(),
+            "short_enable_pb": self.sw_short_pb.isChecked(),
+            "short_enable_fade": self.sw_short_fade.isChecked(),
+            "short_loop_preview": self.sw_short_loop.isChecked(),
+            "short_cd_offset_x_val": self.short_cd_offset_x_val,
+            "short_cd_offset_y_val": self.short_cd_offset_y_val,
+            "short_pb_offset_x_val": self.short_pb_offset_x_val,
+            "short_pb_offset_y_val": self.short_pb_offset_y_val,
+            "short_sub_offset_x_val": self.short_sub_offset_x_val,
+            "short_sub_offset_y_val": self.short_sub_offset_y_val,
+            "short_wave_offset_y_val": self.short_wave_offset_y_val,
+        }
+
+    def _apply_settings_dict(self, data: dict):
+        self._suppress_ui_events = True
+        try:
+            def _set_cb(cb: QComboBox, key: str):
+                if key in data and cb.findText(str(data[key])) >= 0:
+                    cb.setCurrentText(str(data[key]))
+
+            _set_cb(self.cb_aspect, "aspect_ratio")
+            _set_cb(self.cb_wave_style, "wave_style")
+            _set_cb(self.cb_color, "wave_color")
+            _set_cb(self.cb_font_size, "font_size")
+            _set_cb(self.cb_sub_effect, "subtitle_effect")
+            _set_cb(self.cb_sub_backdrop, "sub_backdrop")
+            _set_cb(self.cb_cd_size, "cd_size_label")
+            _set_cb(self.cb_fps, "output_fps")
+            _set_cb(self.cb_quality, "quality_mode")
+            _set_cb(self.cb_align_lang, "align_lang")
+            _set_cb(self.cb_short_fsize, "short_font_size")
+            _set_cb(self.cb_short_backdrop, "short_sub_backdrop")
+            _set_cb(self.cb_bg_motion, "bg_motion")
+
+            if "align_model" in data:
+                saved_key = str(data["align_model"]).split()[0].strip()
+                for i in range(self.cb_align_model.count()):
+                    if self.cb_align_model.itemText(i).startswith(saved_key + " "):
+                        self.cb_align_model.setCurrentIndex(i)
+                        break
+
+            if "custom_font_path" in data:
+                self.ent_font.setText(str(data["custom_font_path"] or ""))
+            if data.get("output_dir") and os.path.isdir(data["output_dir"]):
+                self.ent_output_dir.setText(data["output_dir"])
+            if "short_visual_path" in data and (not data["short_visual_path"] or os.path.exists(data["short_visual_path"])):
+                self.ent_short_visual.setText(str(data["short_visual_path"] or ""))
+            if "short_start_str" in data:
+                self.ent_short_start.setText(str(data["short_start_str"]))
+            if "short_end_str" in data:
+                self.ent_short_end.setText(str(data["short_end_str"]))
+
+            for sw, key in [
+                (self.sw_glow, "enable_glow"),
+                (self.sw_gpu, "enable_gpu"),
+                (self.sw_cd, "enable_cd"),
+                (self.sw_wave, "enable_wave"),
+                (self.sw_pb, "enable_pb"),
+                (self.sw_vignette, "enable_vignette"),
+                (self.sw_scrim, "enable_scrim"),
+                (self.sw_snap, "enable_snap"),
+                (self.sw_voice_filter, "align_voice_filter"),
+                (self.sw_vocal_sep, "align_vocal_sep"),
+                (self.sw_dual_short, "enable_dual_short"),
+                (self.sw_short_cd, "short_enable_cd"),
+                (self.sw_short_wave, "short_enable_wave"),
+                (self.sw_short_pb, "short_enable_pb"),
+                (self.sw_short_fade, "short_enable_fade"),
+                (self.sw_short_loop, "short_loop_preview"),
+            ]:
+                if key in data:
+                    sw.setChecked(bool(data[key]))
+
+            if "bg_dim" in data:
+                self.sl_dim.setValue(int(data["bg_dim"]))
+            if "bg_blur" in data:
+                self.sl_blur.setValue(int(data["bg_blur"]))
+
+            for cb, key in [
+                (self.cb_cd_x, "cd_offset_x"),
+                (self.cb_cd_y, "cd_offset_y"),
+                (self.cb_wave_y, "wave_offset_y"),
+                (self.cb_pb_x, "pb_offset_x"),
+                (self.cb_pb_y, "pb_offset_y"),
+                (self.cb_sub_x, "sub_offset_x"),
+                (self.cb_sub_y, "sub_offset_y"),
+            ]:
+                if key in data:
+                    cb.setCurrentText(str(data[key]))
+
+            for attr in (
+                "short_cd_offset_x_val", "short_cd_offset_y_val",
+                "short_pb_offset_x_val", "short_pb_offset_y_val",
+                "short_sub_offset_x_val", "short_sub_offset_y_val",
+                "short_wave_offset_y_val",
+            ):
+                if attr in data:
+                    setattr(self, attr, int(data[attr]))
+        finally:
+            self._suppress_ui_events = False
+
+        self.cd_offset_x_val = self._parse_offset(self.cb_cd_x.currentText())
+        self.cd_offset_y_val = self._parse_offset(self.cb_cd_y.currentText())
+        self.sub_offset_x_val = self._parse_offset(self.cb_sub_x.currentText())
+        self.sub_offset_y_val = self._parse_offset(self.cb_sub_y.currentText())
+        self.pb_offset_x_val = self._parse_offset(self.cb_pb_x.currentText())
+        self.pb_offset_y_val = self._parse_offset(self.cb_pb_y.currentText())
+        self.wave_offset_y_val = self._parse_offset(self.cb_wave_y.currentText())
+        self.lbl_dim_val.setText(f"{self.sl_dim.value()}%")
+        self.lbl_blur_val.setText(f"{self.sl_blur.value()} px")
+        swy = max(-650, min(550, int(self.short_wave_offset_y_val)))
+        self.sl_short_wave_y.setValue(swy)
+        self.lbl_short_wave_y.setText(f"{swy:+d} px" if swy != 0 else "0 px")
+        self._update_res_pill()
+
+    def save_last_config(self):
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(self._collect_settings_dict(), f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def load_last_config(self):
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    self._apply_settings_dict(json.load(f))
+            except Exception:
+                pass
+
+    def save_session_state(self):
+        try:
+            payload = {
+                "audio_path": self.ent_audio.text().strip(),
+                "visual_path": self.ent_visual.text().strip(),
+                "cd_cover_path": self.ent_cd_cover.text().strip(),
+                "song_title": self.ent_song_title.text().strip(),
+                "lyrics_text": self.txt_lyrics.toPlainText().strip(),
+                "aligned_lines_cache": self.aligned_lines_cache,
+                "unmatched_lines": sorted(self.unmatched_lines),
+            }
+            with open(SESSION_FILE, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def load_session_state(self):
+        if not os.path.exists(SESSION_FILE):
+            return
+        try:
+            with open(SESSION_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("song_title"):
+                self.ent_song_title.setText(data["song_title"])
+            if data.get("cd_cover_path") and os.path.exists(data["cd_cover_path"]):
+                self.ent_cd_cover.setText(data["cd_cover_path"])
+            if data.get("visual_path") and os.path.exists(data["visual_path"]):
+                self.ent_visual.setText(data["visual_path"])
+                self.load_visual_cache(data["visual_path"])
+            if data.get("audio_path") and os.path.exists(data["audio_path"]):
+                self.ent_audio.setText(data["audio_path"])
+                self.load_audio_cache(data["audio_path"])
+            if data.get("aligned_lines_cache"):
+                self.aligned_lines_cache = data["aligned_lines_cache"]
+            if data.get("lyrics_text"):
+                self.txt_lyrics.setPlainText(data["lyrics_text"])
+                if data.get("unmatched_lines"):
+                    self._apply_unmatched_marks(data["unmatched_lines"])
+            sv = self.ent_short_visual.text().strip()
+            if sv and os.path.exists(sv):
+                self.load_short_visual_cache(sv)
+            self._sync_timeline()
+        except Exception:
+            pass
+
+    def save_preset(self):
+        path, _ = QFileDialog.getSaveFileName(self, "儲存風格設定檔", "dreamer_preset.json", "JSON 風格設定檔 (*.json)")
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self._collect_settings_dict(), f, ensure_ascii=False, indent=4)
+            QMessageBox.information(self, "成功", "風格預設集已成功儲存！")
+
+    def load_preset(self):
+        path, _ = QFileDialog.getOpenFileName(self, "載入風格設定檔", "", "JSON 風格設定檔 (*.json)")
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    self._apply_settings_dict(json.load(f))
+                self._refresh_color_swatch()
+                self._on_aspect_changed()
+                self._refresh_dual_short_ui()
+                QMessageBox.information(self, "成功", "風格預設集載入完成！")
+            except Exception as e:
+                QMessageBox.critical(self, "錯誤", f"設定檔載入失敗：{str(e)}")
+
+    def closeEvent(self, event):
+        self.cancel_render_event.set()
+        self.cancel_align_event.set()
+        self.stop_preview_playback()
+        self._close_preview_video()
+        self.audio_player.cleanup()
+        self.save_last_config()
+        self.save_session_state()
+        super().closeEvent(event)
+
+
+def launch_studio_app():
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STUDIO_QSS)
+    win = DreamerStudioWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    launch_studio_app()
