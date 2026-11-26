@@ -774,11 +774,11 @@ class TestV22NewFeatures(unittest.TestCase):
         from core.render_engine import render_mv_video
 
         with tempfile.TemporaryDirectory() as td:
-            # 產生 2.0 秒 44.1kHz 立體聲 WAV 與 640x360 測試背景圖
+            # 產生 2.0 秒 44.1kHz 高響度（模擬 Suno -2dB 大音量母帶）立體聲 WAV 與 640x360 測試背景圖
             sr = 44100
             dur = 2.0
             t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
-            tone = (0.30 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+            tone = (0.78 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
             pcm = (np.clip(np.stack([tone, tone], axis=1), -1.0, 1.0) * 32767.0).astype(np.int16)
             wav_path = os.path.join(td, "song.wav")
             with wave.open(wav_path, "wb") as wf:
@@ -842,12 +842,14 @@ class TestV22NewFeatures(unittest.TestCase):
                 self.assertGreaterEqual(float(vc.duration), 4.2)
                 self.assertLessEqual(float(vc.duration), 4.8)
                 self.assertIsNotNone(vc.audio)
+                arr_crt = vc.audio.to_soundarray(fps=44100)
+                self.assertLess(float(np.max(np.abs(arr_crt))), 0.995)
                 tail_frame = vc.get_frame(4.0)
                 self.assertLess(int(tail_frame.max()), 16)
             finally:
                 vc.close()
 
-            # B. 9:16 短片 + 中心漩渦坍縮 + 即使勾了 enable_end_black_tail 也絕不加 2.5s 黑屏 -> 總長應約 2.0s
+            # B. 9:16 短片 + 中心漩渦坍縮 + 即使勾了 enable_end_black_tail 也絕不加 2.5s 黑屏 -> 總長應約 2.0s 且無爆音
             out_vtx = os.path.join(td, "out_vtx_short.mp4")
             style_vtx = dict(style_crt)
             style_vtx["aspect_ratio"] = "9:16"
@@ -868,6 +870,8 @@ class TestV22NewFeatures(unittest.TestCase):
                 self.assertGreaterEqual(float(vc2.duration), 1.8)
                 self.assertLessEqual(float(vc2.duration), 2.3)
                 self.assertIsNotNone(vc2.audio)
+                arr_vtx = vc2.audio.to_soundarray(fps=44100)
+                self.assertLess(float(np.max(np.abs(arr_vtx))), 0.995)
             finally:
                 vc2.close()
 

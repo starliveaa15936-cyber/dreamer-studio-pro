@@ -570,8 +570,9 @@ def _mux_video_with_audio_and_sfx(
         delay_ms = max(0, int(round(ending_fx_start * 1000.0)))
         fc = (
             f"[1:a:0]{main_chain},aformat=channel_layouts=stereo[amain];"
-            f"[2:a:0]adelay={delay_ms}:all=1,aformat=channel_layouts=stereo,volume=0.95[asfx];"
-            f"[amain][asfx]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[aout]"
+            f"[2:a:0]adelay={delay_ms}:all=1,aformat=channel_layouts=stereo,volume=0.68[asfx];"
+            f"[amain][asfx]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,"
+            f"alimiter=limit=0.95:attack=5:release=50:level=disabled[aout]"
         )
         cmd.extend(["-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]"])
     else:
