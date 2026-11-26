@@ -65,6 +65,33 @@ QMainWindow, #RootShell {
     background-color: #0B0D12;
 }
 
+QDialog, QMessageBox, QInputDialog {
+    background-color: #0E121B;
+    color: #EEF2FF;
+}
+
+QCheckBox {
+    color: #CBD5E1;
+    spacing: 8px;
+}
+
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid #334155;
+    background-color: #131826;
+}
+
+QCheckBox::indicator:hover {
+    border-color: #38BDF8;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #06B6D4;
+    border-color: #22D3EE;
+}
+
 /* 頂部極簡指令列 */
 #TitleBar {
     background-color: #10131B;
@@ -1970,13 +1997,21 @@ class SessionChoiceDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("工作區啟動選項 — Dreamer Studio Pro")
         self.setModal(True)
-        self.setMinimumWidth(470)
+        self.setMinimumWidth(500)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #0E121B;
+                border: 1px solid #26314A;
+            }
+            """
+        )
         self.result_action: str = "new" if last_rendered else "resume"
         self.keep_style: bool = True
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(12)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(14)
 
         hdr = QLabel("✦ 歡迎回到 Dreamer Studio Pro")
         hdr.setStyleSheet("color: #F8FAFC; font-size: 16px; font-weight: 700;")
@@ -2036,10 +2071,16 @@ class SessionChoiceDialog(QDialog):
         c_lay.addWidget(lbl_tip)
         lay.addWidget(card)
 
-        self.chk_keep_style = QCheckBox("開啟全新工作區時保留我的視覺風格與排版設定（字體、色系、CD 與字幕位置）")
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(10)
+        self.chk_keep_style = ToggleSwitch()
         self.chk_keep_style.setChecked(True)
-        self.chk_keep_style.setStyleSheet("color: #CBD5E1; font-size: 11.5px;")
-        lay.addWidget(self.chk_keep_style)
+        opt_row.addWidget(self.chk_keep_style)
+        lbl_keep = QLabel("開啟全新工作區時保留我的視覺風格與排版設定（字體、色系、CD 與字幕位置）")
+        lbl_keep.setStyleSheet("color: #CBD5E1; font-size: 11.5px;")
+        lbl_keep.setWordWrap(True)
+        opt_row.addWidget(lbl_keep, 1)
+        lay.addLayout(opt_row)
 
         btns = QHBoxLayout()
         btns.setSpacing(10)
@@ -2056,13 +2097,11 @@ class SessionChoiceDialog(QDialog):
         btn_new.clicked.connect(self._choose_new)
 
         if last_rendered:
-            btn_resume.setProperty("variant", "ghost")
             btn_new.setProperty("variant", "cyan")
             btn_new.setDefault(True)
             btns.addWidget(btn_resume)
             btns.addWidget(btn_new)
         else:
-            btn_new.setProperty("variant", "ghost")
             btn_resume.setProperty("variant", "indigo")
             btn_resume.setDefault(True)
             btns.addWidget(btn_new)
