@@ -278,6 +278,7 @@ class DreamerStudioWindow(QMainWindow):
         self._cached_subs_with_ln: List[Tuple[float, float, str, int]] = []
         self._cached_word_map: Dict = {}
         self.unmatched_lines: Set[int] = set()
+        self.supplemented_lines: Set[int] = set()
         self.last_highlighted_line: Optional[int] = None
 
         # 主片與 9:16 短片獨立偏移座標
@@ -709,18 +710,18 @@ class DreamerStudioWindow(QMainWindow):
 
         # AI 模型參數列
         ai_row1 = QHBoxLayout()
-        ai_row1.setSpacing(6)
+        ai_row1.setSpacing(5)
         self.cb_align_model = QComboBox()
         self.cb_align_model.addItems(self._build_model_choices())
         idx_small = next((i for i in range(self.cb_align_model.count()) if self.cb_align_model.itemText(i).startswith("small")), 0)
         self.cb_align_model.setCurrentIndex(idx_small)
-        self.cb_align_model.setMinimumWidth(148)
+        self.cb_align_model.setMinimumWidth(116)
         self.cb_align_model.currentIndexChanged.connect(self._refresh_align_device_badge)
-        ai_row1.addWidget(self.cb_align_model)
+        ai_row1.addWidget(self.cb_align_model, 1)
 
         self.cb_align_lang = QComboBox()
         self.cb_align_lang.addItems(["自動偵測", "zh (中文)", "en (英文)", "ja (日文)", "ko (韓文)"])
-        self.cb_align_lang.setFixedWidth(108)
+        self.cb_align_lang.setFixedWidth(92)
         ai_row1.addWidget(self.cb_align_lang)
 
         self.sw_voice_filter = ToggleSwitch("濾波", accent="#06B6D4")
@@ -728,11 +729,18 @@ class DreamerStudioWindow(QMainWindow):
         self.sw_voice_filter.setToolTip("只保留人聲頻段進行對齊")
         ai_row1.addWidget(self.sw_voice_filter)
 
-        self.sw_vocal_sep = ToggleSwitch("🎤 分離", accent="#F59E0B")
+        self.sw_vocal_sep = ToggleSwitch("分離", accent="#F59E0B")
         self.sw_vocal_sep.setChecked(False)
         self.sw_vocal_sep.setToolTip("使用 HTDemucs AI 剝離重鼓點與重金屬伴奏（對齊更準，多耗約 15~30 秒）")
         ai_row1.addWidget(self.sw_vocal_sep)
-        ai_row1.addStretch()
+
+        self.sw_auto_missing = ToggleSwitch("掃漏詞", accent="#2DD4BF")
+        self.sw_auto_missing.setChecked(True)
+        self.sw_auto_missing.setToolTip(
+            "對齊後共用同一個 AI 模型自動掃描空白時段人聲，把漏唱歌詞以青綠色標註進編輯框與時間軸供審核（歌詞框留空時自動全曲聽寫）"
+        )
+        self.sw_auto_missing.toggled.connect(self._sync_align_button_label)
+        ai_row1.addWidget(self.sw_auto_missing)
         l_lay.addLayout(ai_row1)
 
         # 硬體推論裝置徽章列（清楚告知目前跑 GPU CUDA 或 CPU 防呆）
@@ -745,27 +753,20 @@ class DreamerStudioWindow(QMainWindow):
         l_lay.addLayout(dev_row)
         self._refresh_align_device_badge()
 
-        # 主動作列（拆為兩排避免非最大化時按鈕文字擠壓）
+        # 主動作列（合一「AI 對齊＆掃漏詞」+ Gemini 雲端助理，拆兩排不擠壓）
         ai_row2 = QHBoxLayout()
         ai_row2.setSpacing(6)
-        self.btn_ai_align = QPushButton("✨ AI 強制對齊")
+        self.btn_ai_align = QPushButton("✨ AI 對齊＆掃漏詞")
         self.btn_ai_align.setProperty("variant", "cyan")
-        self.btn_ai_align.setStyleSheet("padding: 5px 8px; font-size: 11.5px;")
+        self.btn_ai_align.setStyleSheet("padding: 5px 10px; font-size: 11.5px;")
+        self.btn_ai_align.setToolTip("一鍵對齊歌詞並自動掃描空白段落漏唱人聲（補入句以青綠色標註供保留或刪除；歌詞框留空時自動全曲 AI 聽寫）")
         self.btn_ai_align.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_ai_align.clicked.connect(self.start_ai_align_thread)
-        ai_row2.addWidget(self.btn_ai_align, 1)
-
-        self.btn_ai_missing = QPushButton("🎙️ AI 補漏詞")
-        self.btn_ai_missing.setProperty("variant", "indigo")
-        self.btn_ai_missing.setStyleSheet("padding: 5px 8px; font-size: 11.5px;")
-        self.btn_ai_missing.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_ai_missing.setToolTip("掃描空白時段人聲並辨識漏掉的歌詞（若歌詞欄為空則整首 AI 聽寫，自動轉繁體並支援試聽修改）")
-        self.btn_ai_missing.clicked.connect(lambda: self.start_missing_lyrics_thread(time_window=None))
-        ai_row2.addWidget(self.btn_ai_missing, 1)
+        ai_row2.addWidget(self.btn_ai_align, 2)
 
         btn_gemini_lrc = QPushButton("✨ Gemini 助理")
         btn_gemini_lrc.setProperty("variant", "indigo")
-        btn_gemini_lrc.setStyleSheet("padding: 5px 8px; font-size: 11.5px;")
+        btn_gemini_lrc.setStyleSheet("padding: 5px 10px; font-size: 11.5px;")
         btn_gemini_lrc.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_gemini_lrc.setToolTip("開啟 Gemini AI 助理（雙語翻譯 / 聽歌校字 / 雲端聽寫 / 生成視覺圖 / YouTube 文案）")
         btn_gemini_lrc.clicked.connect(lambda: self.open_gemini_studio_dialog(0))
@@ -857,6 +858,34 @@ class DreamerStudioWindow(QMainWindow):
             ub_lay.addWidget(b)
         self.unmatched_bar.hide()
         l_lay.addWidget(self.unmatched_bar)
+
+        # 青綠字 AI 補詞審核列（有 AI 自動補入的候選句時自動顯示，邊聽歌邊一鍵保留或刪除）
+        self.supplemented_bar = QFrame()
+        self.supplemented_bar.setObjectName("SupplementedBar")
+        sb_l_lay = QHBoxLayout(self.supplemented_bar)
+        sb_l_lay.setContentsMargins(8, 4, 8, 4)
+        sb_l_lay.setSpacing(4)
+        self.lbl_supplemented_info = QLabel("✨ AI 補詞：0 句")
+        self.lbl_supplemented_info.setStyleSheet("color: #5EEAD4; font-weight: 700; font-size: 11px;")
+        sb_l_lay.addWidget(self.lbl_supplemented_info)
+        sb_l_lay.addStretch()
+
+        for text, variant, tip, fn in [
+            ("⬇ 下個", "indigo", "跳轉至下一句 AI 補詞並即時播放試聽", self.jump_next_supplemented),
+            ("✔ 保留", "teal", "確認保留目前游標所在的 AI 補詞（解除青綠標記）", self.accept_cursor_supplemented_line),
+            ("🗑 刪除", "danger", "刪除目前游標所在的 AI 補詞", self.delete_cursor_supplemented_line),
+            ("✔ 全留", "teal", "一次確認保留全部 AI 補詞", self.accept_all_supplemented_lines),
+            ("🗑 全刪", "danger", "一次刪除全部尚未確認的 AI 補詞", self.delete_all_supplemented_lines),
+        ]:
+            b = QPushButton(text)
+            b.setProperty("variant", variant)
+            b.setStyleSheet("padding: 3px 6px; font-size: 10.5px;")
+            b.setToolTip(tip)
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(fn)
+            sb_l_lay.addWidget(b)
+        self.supplemented_bar.hide()
+        l_lay.addWidget(self.supplemented_bar)
 
         # 專業附行號歌詞編輯器
         self.txt_lyrics = LyricsCodeEditor()
@@ -1748,9 +1777,18 @@ class DreamerStudioWindow(QMainWindow):
         self.lbl_status.setText(text)
         self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px;")
 
+    def _align_btn_idle_label(self) -> str:
+        if hasattr(self, "sw_auto_missing") and self.sw_auto_missing.isChecked():
+            return "✨ AI 對齊＆掃漏詞"
+        return "✨ AI 強制對齊"
+
+    def _sync_align_button_label(self, *_args):
+        if hasattr(self, "btn_ai_align") and not self.is_aligning:
+            self.btn_ai_align.setText(self._align_btn_idle_label())
+
     def _set_busy(self, busy: bool):
         self.btn_ai_align.setEnabled(not busy)
-        self.btn_ai_align.setText("⏳ AI 處理中..." if self.is_aligning else "✨ AI 強制對齊")
+        self.btn_ai_align.setText("⏳ AI 處理中..." if self.is_aligning else self._align_btn_idle_label())
         if hasattr(self, "btn_ai_missing"):
             self.btn_ai_missing.setEnabled(not busy)
         self.btn_convert.setEnabled(not busy)
@@ -1803,6 +1841,7 @@ class DreamerStudioWindow(QMainWindow):
             self.session_rendered = False
             self.aligned_lines_cache = []
             self._apply_unmatched_marks([])
+            self._apply_supplemented_marks([])
             self.txt_lyrics.setPlainText(dlg.selected_lyrics)
             if not self.ent_song_title.text().strip() and dlg.selected_title:
                 self.ent_song_title.setText(dlg.selected_title)
@@ -1947,6 +1986,7 @@ class DreamerStudioWindow(QMainWindow):
             envelope=self.cached_wave_envelope,
             subtitles=self._cached_subs_with_ln,
             unmatched_lines=self.unmatched_lines,
+            supplemented_lines=self.supplemented_lines,
             c1=c1,
             c2=c2,
             show_short_band=show_short,
@@ -2164,13 +2204,20 @@ class DreamerStudioWindow(QMainWindow):
         if best_line == self.last_highlighted_line:
             return
         self.last_highlighted_line = best_line
-        self.txt_lyrics.set_highlights(best_line, self.unmatched_lines)
+        self.txt_lyrics.set_highlights(best_line, self.unmatched_lines, self.supplemented_lines)
 
     def _apply_unmatched_marks(self, line_numbers: List[int]):
         total = self.txt_lyrics.blockCount()
         self.unmatched_lines = {int(n) for n in (line_numbers or []) if 1 <= int(n) <= total}
-        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
         self._refresh_unmatched_bar()
+        self._sync_timeline()
+
+    def _apply_supplemented_marks(self, line_numbers: List[int]):
+        total = self.txt_lyrics.blockCount()
+        self.supplemented_lines = {int(n) for n in (line_numbers or []) if 1 <= int(n) <= total}
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
+        self._refresh_supplemented_bar()
         self._sync_timeline()
 
     def _refresh_unmatched_bar(self):
@@ -2180,6 +2227,96 @@ class DreamerStudioWindow(QMainWindow):
             self.unmatched_bar.show()
         else:
             self.unmatched_bar.hide()
+
+    def _refresh_supplemented_bar(self):
+        cnt = len(self.supplemented_lines)
+        if cnt > 0:
+            self.lbl_supplemented_info.setText(f"✨ AI 補詞：{cnt} 句")
+            self.supplemented_bar.show()
+        else:
+            self.supplemented_bar.hide()
+
+    def jump_next_supplemented(self):
+        if not self.supplemented_lines:
+            self._refresh_supplemented_bar()
+            return
+        cur_ln = self.txt_lyrics.textCursor().blockNumber() + 1
+        sorted_s = sorted(self.supplemented_lines)
+        target = next((n for n in sorted_s if n > cur_ln), sorted_s[0])
+        self.txt_lyrics.scroll_to_line(target)
+        blk = self.txt_lyrics.document().findBlockByNumber(target - 1)
+        if blk.isValid() and HAS_ALIGNER:
+            ts = lyrics_aligner.extract_line_timestamp(blk.text())
+            if ts is not None:
+                self.seek_to(max(0.0, ts - 0.30))
+                if self.audio_duration > 0 and not self.audio_player.is_playing:
+                    self.start_preview_playback()
+                self._set_status(f"✨ 試聽審核 AI 補詞第 {target} 行 ({lyrics_aligner.format_timestamp_mmss(ts, True)})", "#5EEAD4")
+
+    def accept_cursor_supplemented_line(self):
+        ln = self.txt_lyrics.textCursor().blockNumber() + 1
+        if ln not in self.supplemented_lines:
+            if self.supplemented_lines:
+                self.jump_next_supplemented()
+            return
+        self.supplemented_lines.discard(ln)
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
+        self._refresh_supplemented_bar()
+        self._sync_timeline()
+        self.save_session_state()
+        rem = len(self.supplemented_lines)
+        if rem > 0:
+            self._set_status(f"✔ 已保留第 {ln} 行 AI 補詞（尚有 {rem} 句待審）", "#34D399")
+            self.jump_next_supplemented()
+        else:
+            self._set_status(f"✔ 已保留第 {ln} 行，全部 AI 補詞審核完成！", "#34D399")
+
+    def delete_cursor_supplemented_line(self):
+        ln = self.txt_lyrics.textCursor().blockNumber() + 1
+        if ln not in self.supplemented_lines:
+            if self.supplemented_lines:
+                self.jump_next_supplemented()
+            return
+        self.delete_cursor_lyric_line()
+        self.save_session_state()
+
+    def accept_all_supplemented_lines(self):
+        if not self.supplemented_lines:
+            return
+        cnt = len(self.supplemented_lines)
+        self.supplemented_lines.clear()
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
+        self._refresh_supplemented_bar()
+        self._sync_timeline()
+        self.save_session_state()
+        self._set_status(f"✔ 已一次保留全部 {cnt} 句 AI 補詞！", "#34D399")
+
+    def delete_all_supplemented_lines(self):
+        if not self.supplemented_lines:
+            return
+        cnt = len(self.supplemented_lines)
+        ans = QMessageBox.question(self, "刪除全部 AI 補詞", f"確定要一次刪除全部 {cnt} 句尚未確認的青綠字 AI 補詞嗎？")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        kept: List[str] = []
+        new_unmatched: Set[int] = set()
+        for i, l in enumerate(lines, start=1):
+            if i in self.supplemented_lines:
+                continue
+            kept.append(l)
+            if i in self.unmatched_lines:
+                new_unmatched.add(len(kept))
+        self.txt_lyrics.setPlainText("\n".join(kept))
+        self.unmatched_lines = new_unmatched
+        self.supplemented_lines.clear()
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
+        self._refresh_unmatched_bar()
+        self._refresh_supplemented_bar()
+        self._sync_timeline()
+        self.update_live_preview()
+        self.save_session_state()
+        self._set_status(f"🗑 已一次刪除 {cnt} 句 AI 補詞", "#F59E0B")
 
     def jump_next_unmatched(self):
         if not self.unmatched_lines:
@@ -2202,7 +2339,7 @@ class DreamerStudioWindow(QMainWindow):
         ln = self.txt_lyrics.textCursor().blockNumber() + 1
         if ln in self.unmatched_lines:
             self.unmatched_lines.discard(ln)
-            self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+            self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
             self._refresh_unmatched_bar()
             self._sync_timeline()
             self._set_status(f"✔ 已將第 {ln} 行標記為正常字幕", "#34D399")
@@ -2214,16 +2351,14 @@ class DreamerStudioWindow(QMainWindow):
         if not (1 <= ln <= len(lines)):
             return
         del lines[ln - 1]
-        new_unmatched = set()
-        for u in self.unmatched_lines:
-            if u < ln:
-                new_unmatched.add(u)
-            elif u > ln:
-                new_unmatched.add(u - 1)
+        new_unmatched = {(u - 1 if u > ln else u) for u in self.unmatched_lines if u != ln}
+        new_supp = {(s - 1 if s > ln else s) for s in self.supplemented_lines if s != ln}
         self.txt_lyrics.setPlainText("\n".join(lines))
         self.unmatched_lines = new_unmatched
-        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self.supplemented_lines = new_supp
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
         self._refresh_unmatched_bar()
+        self._refresh_supplemented_bar()
         self._sync_timeline()
         self.update_live_preview()
         self._set_status(f"🗑 已刪除第 {ln} 行歌詞", "#F59E0B")
@@ -2236,17 +2371,52 @@ class DreamerStudioWindow(QMainWindow):
         if ans != QMessageBox.StandardButton.Yes:
             return
         lines = self.txt_lyrics.toPlainText().splitlines()
-        kept = [l for i, l in enumerate(lines, start=1) if i not in self.unmatched_lines]
+        kept: List[str] = []
+        new_supp: Set[int] = set()
+        for i, l in enumerate(lines, start=1):
+            if i in self.unmatched_lines:
+                continue
+            kept.append(l)
+            if i in self.supplemented_lines:
+                new_supp.add(len(kept))
         self.txt_lyrics.setPlainText("\n".join(kept))
         self.unmatched_lines.clear()
-        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self.supplemented_lines = new_supp
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
         self._refresh_unmatched_bar()
+        self._refresh_supplemented_bar()
         self._sync_timeline()
         self.update_live_preview()
         self._set_status(f"🗑 已一次刪除 {cnt} 句未匹配歌詞", "#34D399")
 
     def _strip_line_timestamp(self, line: str) -> str:
         return strip_line_timestamp(line)
+
+    def _sort_lyrics_with_marks(
+        self,
+        lines: List[str],
+        unmatched_set: Set[int],
+        supplemented_set: Set[int],
+        focus_idx_0: Optional[int] = None,
+    ) -> Tuple[List[str], Set[int], Set[int], Optional[int]]:
+        """依時間軸先後重排歌詞行，同步維護紅字未匹配與青綠 AI 補詞行號，回傳焦點行新 1-based 行號。"""
+        entries = []
+        for idx0, txt in enumerate(lines):
+            ts = lyrics_aligner.extract_line_timestamp(txt) if HAS_ALIGNER else None
+            sort_key = (0, ts, idx0) if ts is not None else (1, 1e9, idx0)
+            entries.append((
+                sort_key,
+                txt,
+                (idx0 + 1) in unmatched_set,
+                (idx0 + 1) in supplemented_set,
+                idx0 == focus_idx_0,
+            ))
+        entries.sort(key=lambda e: e[0])
+        new_lines = [e[1] for e in entries]
+        new_unmatched = {i + 1 for i, e in enumerate(entries) if e[2]}
+        new_supp = {i + 1 for i, e in enumerate(entries) if e[3] and (i + 1) not in new_unmatched}
+        new_focus = next((i + 1 for i, e in enumerate(entries) if e[4]), None)
+        return new_lines, new_unmatched, new_supp, new_focus
 
     def _sort_lyrics_chronologically(
         self,
@@ -2255,15 +2425,9 @@ class DreamerStudioWindow(QMainWindow):
         focus_idx_0: Optional[int] = None,
     ) -> Tuple[List[str], Set[int], Optional[int]]:
         """依時間軸先後重排歌詞行，同步維護紅字未匹配行號並回傳焦點行的新 1-based 行號。"""
-        entries = []
-        for idx0, txt in enumerate(lines):
-            ts = lyrics_aligner.extract_line_timestamp(txt) if HAS_ALIGNER else None
-            sort_key = (0, ts, idx0) if ts is not None else (1, 1e9, idx0)
-            entries.append((sort_key, txt, (idx0 + 1) in unmatched_set, idx0 == focus_idx_0))
-        entries.sort(key=lambda e: e[0])
-        new_lines = [e[1] for e in entries]
-        new_unmatched = {i + 1 for i, e in enumerate(entries) if e[2]}
-        new_focus = next((i + 1 for i, e in enumerate(entries) if e[3]), None)
+        new_lines, new_unmatched, _, new_focus = self._sort_lyrics_with_marks(
+            lines, unmatched_set, set(), focus_idx_0=focus_idx_0
+        )
         return new_lines, new_unmatched, new_focus
 
     def _apply_lines_and_refresh(
@@ -2273,14 +2437,18 @@ class DreamerStudioWindow(QMainWindow):
         focus_line_1: Optional[int] = None,
         status_msg: str = "",
         status_col: str = "#34D399",
+        supplemented_set: Optional[Set[int]] = None,
     ):
         self.txt_lyrics.setPlainText("\n".join(lines))
         self.unmatched_lines = set(unmatched_set)
+        if supplemented_set is not None:
+            self.supplemented_lines = set(supplemented_set) - self.unmatched_lines
         self._cached_subs_text = None
         if focus_line_1 is not None and 1 <= focus_line_1 <= len(lines):
             self.txt_lyrics.scroll_to_line(focus_line_1)
-        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
         self._refresh_unmatched_bar()
+        self._refresh_supplemented_bar()
         self._sync_timeline()
         self._refresh_dual_short_ui(sync_tl=False)
         self.update_live_preview()
@@ -2323,10 +2491,13 @@ class DreamerStudioWindow(QMainWindow):
                 lines[ln_no - 1] = lyrics_aligner.set_line_timestamp(lines[ln_no - 1], parsed_t)
                 new_u = set(self.unmatched_lines)
                 new_u.discard(ln_no)
-                sorted_lines, sorted_u, new_ln = self._sort_lyrics_chronologically(lines, new_u, focus_idx_0=ln_no - 1)
+                sorted_lines, sorted_u, sorted_s, new_ln = self._sort_lyrics_with_marks(
+                    lines, new_u, set(self.supplemented_lines), focus_idx_0=ln_no - 1
+                )
                 self._apply_lines_and_refresh(
                     sorted_lines, sorted_u, focus_line_1=new_ln,
                     status_msg=f"📌 已將歌詞移至 {ts_formatted}（第 {new_ln} 行）並自動排好順序！",
+                    supplemented_set=sorted_s,
                 )
                 self.seek_to(parsed_t + 0.12)
         else:
@@ -2335,10 +2506,13 @@ class DreamerStudioWindow(QMainWindow):
                 return
             new_line = f"{ts_formatted}, {new_txt}"
             lines.append(new_line)
-            sorted_lines, sorted_u, new_ln = self._sort_lyrics_chronologically(lines, set(self.unmatched_lines), focus_idx_0=len(lines) - 1)
+            sorted_lines, sorted_u, sorted_s, new_ln = self._sort_lyrics_with_marks(
+                lines, set(self.unmatched_lines), set(self.supplemented_lines), focus_idx_0=len(lines) - 1
+            )
             self._apply_lines_and_refresh(
                 sorted_lines, sorted_u, focus_line_1=new_ln,
                 status_msg=f"➕ 已在 {ts_formatted} 插入歌詞「{new_txt[:18]}」（第 {new_ln} 行）！",
+                supplemented_set=sorted_s,
             )
             self.seek_to(parsed_t + 0.12)
 
@@ -2387,7 +2561,9 @@ class DreamerStudioWindow(QMainWindow):
 
         new_u = set(self.unmatched_lines)
         new_u.discard(line_no)
-        sorted_lines, sorted_u, new_ln = self._sort_lyrics_chronologically(lines, new_u, focus_idx_0=line_no - 1)
+        sorted_lines, sorted_u, sorted_s, new_ln = self._sort_lyrics_with_marks(
+            lines, new_u, set(self.supplemented_lines), focus_idx_0=line_no - 1
+        )
         s_str = lyrics_aligner.format_timestamp_mmss(new_s, True)
         e_str = lyrics_aligner.format_timestamp_mmss(new_e, True)
         act_lbl = {"left": "調整開頭", "right": "縮短／拉長結尾", "body": "移動位置"}.get(mode, "調整時間")
@@ -2395,6 +2571,7 @@ class DreamerStudioWindow(QMainWindow):
             sorted_lines, sorted_u, focus_line_1=new_ln,
             status_msg=f"🎯 第 {new_ln} 行已{act_lbl}：{s_str} → {e_str}（{new_e - new_s:.1f}s）",
             status_col="#22D3EE",
+            supplemented_set=sorted_s,
         )
         # 拉右緣時預覽結尾附近，其餘預覽開頭附近
         preview_t = max(new_s + 0.12, new_e - 0.15) if mode == "right" else (new_s + 0.12)
@@ -2411,11 +2588,14 @@ class DreamerStudioWindow(QMainWindow):
         lines[ln - 1] = lyrics_aligner.set_line_timestamp(lines[ln - 1], target_sec)
         new_u = set(self.unmatched_lines)
         new_u.discard(ln)
-        sorted_lines, sorted_u, new_ln = self._sort_lyrics_chronologically(lines, new_u, focus_idx_0=ln - 1)
+        sorted_lines, sorted_u, sorted_s, new_ln = self._sort_lyrics_with_marks(
+            lines, new_u, set(self.supplemented_lines), focus_idx_0=ln - 1
+        )
         ts_str = lyrics_aligner.format_timestamp_mmss(target_sec, True)
         self._apply_lines_and_refresh(
             sorted_lines, sorted_u, focus_line_1=new_ln,
             status_msg=f"📍 已將游標行移至 {ts_str}（第 {new_ln} 行）",
+            supplemented_set=sorted_s,
         )
         self.seek_to(target_sec + 0.12)
 
@@ -2436,6 +2616,7 @@ class DreamerStudioWindow(QMainWindow):
         self._apply_lines_and_refresh(
             lines, self.unmatched_lines, focus_line_1=line_no,
             status_msg=f"✏️ 已更新第 {line_no} 行歌詞文字",
+            supplemented_set=self.supplemented_lines,
         )
 
     def _delete_lyric_line_by_no(self, line_no: int):
@@ -2443,16 +2624,13 @@ class DreamerStudioWindow(QMainWindow):
         if not (1 <= line_no <= len(lines)):
             return
         del lines[line_no - 1]
-        new_u = set()
-        for u in self.unmatched_lines:
-            if u < line_no:
-                new_u.add(u)
-            elif u > line_no:
-                new_u.add(u - 1)
+        new_u = {(u - 1 if u > line_no else u) for u in self.unmatched_lines if u != line_no}
+        new_s = {(s - 1 if s > line_no else s) for s in self.supplemented_lines if s != line_no}
         self._apply_lines_and_refresh(
             lines, new_u, focus_line_1=min(len(lines), line_no) if lines else None,
             status_msg=f"🗑 已刪除第 {line_no} 行歌詞",
             status_col="#F59E0B",
+            supplemented_set=new_s,
         )
 
     def stamp_cursor_line_time(self):
@@ -2470,7 +2648,7 @@ class DreamerStudioWindow(QMainWindow):
         self.txt_lyrics.setPlainText("\n".join(lines))
         next_ln = min(len(lines), ln + 1)
         self.txt_lyrics.scroll_to_line(next_ln)
-        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
         self._refresh_unmatched_bar()
         self._sync_timeline()
         self.update_live_preview()
@@ -2490,7 +2668,7 @@ class DreamerStudioWindow(QMainWindow):
             for w in item.get("words") or []:
                 w["start"] = max(0.0, float(w["start"]) + delta)
                 w["end"] = max(w["start"] + 0.02, float(w["end"]) + delta)
-        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines)
+        self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
         self._sync_timeline()
         self.update_live_preview()
         sign = "+" if delta > 0 else ""
@@ -2526,7 +2704,9 @@ class DreamerStudioWindow(QMainWindow):
                 self.aligned_lines_cache = lines_obj
         self.txt_lyrics.setPlainText(content)
         self.unmatched_lines.clear()
+        self.supplemented_lines.clear()
         self._refresh_unmatched_bar()
+        self._refresh_supplemented_bar()
         self._sync_timeline()
         self.update_live_preview()
         self._set_status(f"📂 已匯入歌詞：{os.path.basename(path)}", "#34D399")
@@ -3848,8 +4028,13 @@ class DreamerStudioWindow(QMainWindow):
         if not a_path or not os.path.exists(a_path):
             QMessageBox.critical(self, "素材缺少", "請先在左上角選擇音樂檔！")
             return
-        if not raw_lyrics:
-            QMessageBox.critical(self, "歌詞空白", "請先在歌詞編輯區貼上純文字歌詞（每行一句）！")
+        auto_missing = self.sw_auto_missing.isChecked() if hasattr(self, "sw_auto_missing") else False
+        if not raw_lyrics and not auto_missing:
+            QMessageBox.critical(
+                self,
+                "歌詞空白",
+                "請先在歌詞編輯區貼上純文字歌詞（每行一句），或開啟上方「掃漏詞」開關讓 AI 直接全曲聽寫！",
+            )
             return
 
         self.stop_preview_playback()
@@ -3863,15 +4048,20 @@ class DreamerStudioWindow(QMainWindow):
         self.is_aligning = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
-        self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「⏹ 取消」）...", "#F59E0B")
+        if not raw_lyrics and auto_missing:
+            self._set_status("🎙️ 歌詞欄空白，啟動 AI 全曲人聲聽寫（可隨時點「⏹ 取消」）...", "#2DD4BF")
+        elif auto_missing:
+            self._set_status("✨ 啟動 AI 強制對齊＋同步掃描漏詞（可隨時點「⏹ 取消」）...", "#F59E0B")
+        else:
+            self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「⏹ 取消」）...", "#F59E0B")
 
         threading.Thread(
             target=self._run_ai_align,
-            args=(a_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep),
+            args=(a_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep, auto_missing),
             daemon=True,
         ).start()
 
-    def _run_ai_align(self, audio_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep):
+    def _run_ai_align(self, audio_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep, auto_missing=False):
         def _on_prog(pct, msg):
             self._signals.progress.emit(float(pct), msg, "#F59E0B" if pct < 100 else "#34D399")
 
@@ -3883,6 +4073,7 @@ class DreamerStudioWindow(QMainWindow):
                 model_size=model_size,
                 only_voice_freq=only_voice_freq,
                 vocal_separation=vocal_sep,
+                detect_missing=bool(auto_missing),
                 cancel_event=self.cancel_align_event,
                 progress_callback=_on_prog,
             )
@@ -3902,35 +4093,58 @@ class DreamerStudioWindow(QMainWindow):
         self.txt_lyrics.setPlainText(formatted_text)
         self.progress_bar.setValue(1000)
         unmatched = res.get("unmatched_indices") or []
+        supplemented = res.get("supplemented_indices") or []
         recovered = bool(res.get("recovered"))
         self._apply_unmatched_marks(unmatched)
+        self._apply_supplemented_marks(supplemented)
 
+        detail_blocks = [
+            f"✨ 完成歌詞處理共 {len(aligned_lines)} 句（語言：{res['language']}，模型：{res['model']}）！"
+        ]
+        if supplemented:
+            s_nums = "、".join(str(n) for n in supplemented[:8])
+            if len(supplemented) > 8:
+                s_nums += f" 等共 {len(supplemented)} 句"
+            detail_blocks.append(
+                f"🟦 【AI 自動補詞 {len(supplemented)} 句】第 {s_nums} 行已在歌詞框與時間軸以「青綠色」標註：\n"
+                f"  • 點上方「⬇ 下個」或雙擊該行即可直接試聽原音\n"
+                f"  • 正確要留 → 點「✔ 保留」或「✔ 全留」\n"
+                f"  • 誤辨／雜音 → 點「🗑 刪除」或「🗑 全刪」"
+            )
         if unmatched:
-            preview_nums = "、".join(str(n) for n in unmatched[:8])
+            u_nums = "、".join(str(n) for n in unmatched[:8])
             if len(unmatched) > 8:
-                preview_nums += f" 等共 {len(unmatched)} 句"
+                u_nums += f" 等共 {len(unmatched)} 句"
+            extra_rec = "（已啟動防斷鏈續接後面全部歌詞）" if recovered else ""
+            detail_blocks.append(
+                f"🔴 【疑似未匹配 {len(unmatched)} 句】第 {u_nums} 行以「紅色」標註{extra_rec}：\n"
+                f"  • 多貼／沒唱到 → 點「🗑 刪此行」\n"
+                f"  • 伴奏太重沒對準 → 邊聽邊按「F2」重新打點"
+            )
+        if not supplemented and not unmatched:
+            detail_blocks.append("小技巧：點擊底部時間軸任一字幕色塊、或雙擊左側歌詞行，立刻聽音確認音畫是否對上！")
+
+        if supplemented:
+            self.txt_lyrics.scroll_to_line(supplemented[0])
+            self._set_status(
+                f"✨ 對齊完成共 {len(aligned_lines)} 句 · 🟦 AI 補詞 {len(supplemented)} 句待審（點上方「⬇ 下個」試聽確認）"
+                + (f" · 🔴 紅字 {len(unmatched)} 句" if unmatched else ""),
+                "#5EEAD4",
+            )
+        elif unmatched:
             self.txt_lyrics.scroll_to_line(unmatched[0])
             extra_rec = "（已啟動防斷鏈續接後面全部歌詞）" if recovered else ""
-            status_msg = f"⚠️ 對齊完成！共 {len(aligned_lines)} 句，已用紅字標出 {len(unmatched)} 句疑似未匹配{extra_rec}"
-            detail_msg = (
-                f"✨ 成功對齊 {len(aligned_lines)} 句歌詞（語言：{res['language']}，模型：{res['model']}）！\n\n"
-                f"🔴 系統偵測到第 {preview_nums} 句疑似未匹配，已在歌詞框與底部時間軸用「紅色」標註出來{extra_rec}。\n\n"
-                f"你可以點底部紅色色塊或「⬇ 下個紅字」直接聽音確認：\n"
-                f"  • 多貼／沒唱到 → 點「🗑 刪此行」刪除\n"
-                f"  • 伴奏太重沒對準 → 邊聽邊按「F2」重新打點（自動解除紅字）"
+            self._set_status(
+                f"⚠️ 對齊完成！共 {len(aligned_lines)} 句，已用紅字標出 {len(unmatched)} 句疑似未匹配{extra_rec}",
+                "#FDA4AF",
             )
-            self._set_status(status_msg, "#FDA4AF")
         else:
-            status_msg = f"✨ AI 完美對齊完成！共 {len(aligned_lines)} 句（點下方色塊或按空白鍵即可確認對軸）"
-            detail_msg = (
-                f"✨ 成功強制對齊 {len(aligned_lines)} 句歌詞（語言：{res['language']}，模型：{res['model']}）！\n\n"
-                f"小技巧：點擊底部時間軸任一字幕色塊、或雙擊左側歌詞行，立刻聽音確認音畫是否對上！"
-            )
-            self._set_status(status_msg, "#34D399")
+            self._set_status(f"✨ AI 完美對齊完成！共 {len(aligned_lines)} 句（點下方色塊或按空白鍵即可確認對軸）", "#34D399")
+
         self.save_session_state()
         self._refresh_dual_short_ui()
         self.update_live_preview()
-        QMessageBox.information(self, "AI 強制對齊完成", detail_msg)
+        QMessageBox.information(self, "AI 對齊＆掃漏詞完成", "\n\n".join(detail_blocks))
 
     def _on_align_cancelled(self):
         self.progress_bar.setValue(0)
@@ -4059,20 +4273,29 @@ class DreamerStudioWindow(QMainWindow):
         self.start_preview_playback()
         self._set_status(f"🎧 試聽 AI 辨識句（{self._format_mmss_short(s_t)} ~ {self._format_mmss_short(e_t)}）", "#34D399")
 
-    def _insert_detected_missing_lyrics(self, chosen_items: List[dict], mark_as_review: bool = True):
-        """將使用者確認後的漏詞依時間順序寫入歌詞框，精準保留空白行前的既有紅字標記並更新逐字快取。"""
+    def _insert_detected_missing_lyrics(
+        self,
+        chosen_items: List[dict],
+        mark_as_review: bool = True,
+        mark_as_supplemented: bool = False,
+    ):
+        """將 AI 辨識漏詞依時間順序寫入歌詞框，精準保留既有紅字與青綠補詞標記並更新逐字快取。"""
         if not chosen_items:
             return
 
         orig_all = self.txt_lyrics.toPlainText().splitlines()
         raw_lines: List[str] = []
         existing_unmatched: Set[int] = set()
+        existing_supp: Set[int] = set()
         for old_ln, ln in enumerate(orig_all, start=1):
             if ln.strip():
                 raw_lines.append(ln)
                 if old_ln in self.unmatched_lines:
                     existing_unmatched.add(len(raw_lines))
-        new_marker_set: Set[int] = set()
+                if old_ln in self.supplemented_lines:
+                    existing_supp.add(len(raw_lines))
+        new_unmatched_set: Set[int] = set()
+        new_supp_set: Set[int] = set()
 
         new_cache_entries: List[dict] = list(self.aligned_lines_cache or [])
         for it in chosen_items:
@@ -4085,62 +4308,64 @@ class DreamerStudioWindow(QMainWindow):
             ts_e = lyrics_aligner.format_timestamp_mmss(e_t, with_ms=True)
             raw_lines.append(f"{ts_s}-{ts_e}, {txt}")
             new_ln_no = len(raw_lines)
-            if mark_as_review:
-                new_marker_set.add(new_ln_no)
+            if mark_as_supplemented:
+                new_supp_set.add(new_ln_no)
+            elif mark_as_review:
+                new_unmatched_set.add(new_ln_no)
             new_cache_entries.append({
                 "start": round(s_t, 2),
                 "end": round(e_t, 2),
                 "text": txt,
                 "words": list(it.get("words") or []),
-                "unmatched": mark_as_review,
+                "unmatched": bool(mark_as_review and not mark_as_supplemented),
+                "supplemented": bool(mark_as_supplemented),
             })
 
-        combined_unmatched = existing_unmatched | new_marker_set
-        sorted_lines, remapped_unmatched = sort_lyrics_chronologically(raw_lines, combined_unmatched)
+        combined_unmatched = existing_unmatched | new_unmatched_set
+        combined_supp = existing_supp | new_supp_set
+        sorted_lines, remapped_unmatched, remapped_supp, _ = self._sort_lyrics_with_marks(
+            raw_lines, combined_unmatched, combined_supp
+        )
         new_cache_entries.sort(key=lambda x: float(x.get("start", 0.0)))
 
         self.aligned_lines_cache = new_cache_entries
         self.session_rendered = False
         self.txt_lyrics.setPlainText("\n".join(sorted_lines))
         self._apply_unmatched_marks(sorted(remapped_unmatched))
+        self._apply_supplemented_marks(sorted(remapped_supp))
         self._sync_timeline()
         self.save_session_state()
         self._refresh_dual_short_ui(sync_tl=False)
         self.update_live_preview()
 
-        if mark_as_review and remapped_unmatched:
-            first_new = min(remapped_unmatched)
+        if mark_as_supplemented and remapped_supp:
+            first_new = min(remapped_supp)
             self.txt_lyrics.scroll_to_line(first_new)
-        self._set_status(f"🎙️ 已成功補入 {len(chosen_items)} 句 AI 辨識歌詞並依時間排序！", "#34D399")
+            self._set_status(f"✨ 已直接補入 {len(chosen_items)} 句青綠標註 AI 補詞（點上方「⬇ 下個」試聽保留或刪除）", "#5EEAD4")
+        else:
+            if mark_as_review and remapped_unmatched:
+                first_new = min(remapped_unmatched)
+                self.txt_lyrics.scroll_to_line(first_new)
+            self._set_status(f"🎙️ 已成功補入 {len(chosen_items)} 句 AI 辨識歌詞並依時間排序！", "#34D399")
 
     def _on_missing_lyrics_done(self, res: dict):
         self.progress_bar.setValue(1000)
         candidates = res.get("candidates") or []
-        mode = str(res.get("mode") or "gaps")
         if not candidates:
             self._set_status("🎙️ 掃描完成：沒有在空白段落偵測到漏掉的人聲歌詞", "#34D399")
             QMessageBox.information(
                 self,
                 "沒有偵測到漏詞",
                 "AI 已掃描空白時段，未偵測到漏掉的人聲歌詞！\n\n"
-                "若確定某段有歌聲但伴奏太重沒聽清楚，建議勾選「🎚️ 人聲分離 (Demucs)」或改用 medium / large-v3-turbo 模型再掃描一次。",
+                "若確定某段有歌聲但伴奏太重沒聽清楚，建議開啟「分離 (Demucs)」或改用 medium / large-v3-turbo 模型再掃描一次。",
             )
             return
 
-        meta = f"語言：{res.get('language', 'auto')} · 模型：{res.get('model', 'small')}"
-        dlg = MissingLyricsDialog(
-            candidates=candidates,
-            mode=mode,
-            meta_text=meta,
-            preview_cb=self._preview_missing_lyric_snippet,
-            parent=self,
-        )
-        res_code = dlg.exec()
-        self.stop_preview_playback()
-        if res_code == dlg.DialogCode.Accepted and dlg.selected_items:
-            self._insert_detected_missing_lyrics(dlg.selected_items, mark_as_review=dlg.mark_as_review)
-        else:
-            self._set_status("已取消寫入 AI 辨識漏詞", "#94A3B8")
+        # 方式 B：不跳視窗打斷，直接依時間順序插入編輯框與時間軸並標上「青綠色 AI 補詞」供即時試聽保留／刪除！
+        self._insert_detected_missing_lyrics(candidates, mark_as_review=False, mark_as_supplemented=True)
+        first_s = float(candidates[0].get("start", 0.0))
+        if self.audio_duration > 0:
+            self.seek_to(max(0.0, first_s - 0.30))
 
     def _on_missing_lyrics_error(self, err: str):
         self._set_status("AI 補漏詞失敗", "#F43F5E")
@@ -4891,6 +5116,7 @@ class DreamerStudioWindow(QMainWindow):
             "align_lang": self.cb_align_lang.currentText(),
             "align_voice_filter": self.sw_voice_filter.isChecked(),
             "align_vocal_sep": self.sw_vocal_sep.isChecked(),
+            "align_auto_missing": self.sw_auto_missing.isChecked(),
             "enable_dual_short": self.sw_dual_short.isChecked(),
             "export_extras": self.sw_export_extras.isChecked(),
             "short_visual_path": self.ent_short_visual.text().strip(),
@@ -4999,6 +5225,7 @@ class DreamerStudioWindow(QMainWindow):
                 (self.sw_snap, "enable_snap"),
                 (self.sw_voice_filter, "align_voice_filter"),
                 (self.sw_vocal_sep, "align_vocal_sep"),
+                (self.sw_auto_missing, "align_auto_missing"),
                 (self.sw_dual_short, "enable_dual_short"),
                 (self.sw_export_extras, "export_extras"),
                 (self.sw_short_cd, "short_enable_cd"),
@@ -5207,10 +5434,12 @@ class DreamerStudioWindow(QMainWindow):
         self._cached_subs_with_ln = []
         self._cached_word_map = {}
         self.unmatched_lines = set()
+        self.supplemented_lines = set()
         self.last_highlighted_line = None
         self.session_rendered = False
         self.session_rendered_at = ""
         self._apply_unmatched_marks([])
+        self._apply_supplemented_marks([])
         self.audio_player.set_audio_data("", None, self.cached_sr, 0.0)
 
         if not keep_style:
@@ -5237,6 +5466,7 @@ class DreamerStudioWindow(QMainWindow):
             "lyrics_text": self.txt_lyrics.toPlainText().strip(),
             "aligned_lines_cache": self.aligned_lines_cache,
             "unmatched_lines": sorted(self.unmatched_lines),
+            "supplemented_lines": sorted(self.supplemented_lines),
             "last_rendered": bool(self.session_rendered),
             "last_rendered_at": self.session_rendered_at,
             "storyboard_paths": list(self.storyboard_paths),
@@ -5269,6 +5499,8 @@ class DreamerStudioWindow(QMainWindow):
                     self.txt_lyrics.setPlainText(data["lyrics_text"])
                     if data.get("unmatched_lines"):
                         self._apply_unmatched_marks(data["unmatched_lines"])
+                    if data.get("supplemented_lines"):
+                        self._apply_supplemented_marks(data["supplemented_lines"])
                 sv = self.ent_short_visual.text().strip()
                 if sv and os.path.exists(sv):
                     self.load_short_visual_cache(sv)

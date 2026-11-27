@@ -1627,11 +1627,15 @@ def align_lyrics(
     only_voice_freq: bool = True,
     vocal_separation: bool = False,
     offset_sec: float = 0.0,
+    detect_missing: bool = False,
     cancel_event=None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict:
     """
     使用 stable-ts 進行 AI 強制對齊（離線秒載快取 + 極速串流防斷鏈語音錨點續接 + 隨時取消）：
+    - detect_missing=True 時，對齊完成後直接共用已載入的模型與音訊，自動掃描空白時段人聲，
+      將漏唱歌詞依時間順序併入結果並回傳 supplemented_indices（1-based）供介面標亮審核。
+    - 若 raw_lyrics 空白且 detect_missing=True，直接進入全曲 AI 聽寫模式並將結果標註於 supplemented_indices。
     """
     global _CUDA_DISABLED
     def _report(pct: float, msg: str):
@@ -1642,11 +1646,14 @@ def align_lyrics(
                 logger.warning("進度回呼執行異常", exc_info=True)
 
     full_lines = clean_lyrics_for_alignment(raw_lyrics)
-    if not full_lines:
+    if not full_lines and not detect_missing:
         raise ValueError("沒有偵測到有效歌詞！請先在歌詞欄貼上純文字歌詞（每行一句）。")
 
     primary_lines = [strip_climax_marker(split_bilingual(ln)[0] or ln)[0] or ln for ln in full_lines]
-    lang = detect_lyrics_language(primary_lines) if language in ("auto", "自動偵測", "", None) else language
+    if full_lines:
+        lang = detect_lyrics_language(primary_lines) if language in ("auto", "自動偵測", "", None) else language
+    else:
+        lang = None if language in ("auto", "自動偵測", "", None) else str(language).split()[0].strip()
 
     if vocal_separation:
         audio_16k = separate_vocals_demucs(media_path, progress_callback=_report, cancel_event=cancel_event)
@@ -1665,6 +1672,50 @@ def align_lyrics(
 
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("使用者已取消對齊。")
+
+    # 若歌詞框為空且啟用自動掃漏詞，直接執行全曲 AI 人聲聽寫，全部標為待審補詞
+    if not full_lines and detect_missing:
+        cands, det_lang = _transcribe_gaps_with_model(
+            model=model,
+            audio_16k=audio_16k,
+            duration=duration,
+            existing_subtitles=[],
+            scan_gaps=[(0.0, duration)],
+            lang_param=lang,
+            model_size=model_size,
+            backend=backend,
+            mode="full",
+            prompt_hint="",
+            cancel_event=cancel_event,
+            report_fn=_report,
+            pct_start=20.0,
+            pct_span=78.0,
+        )
+        cleaned_lines = [
+            {
+                "start": round(float(c["start"]), 2),
+                "end": round(float(c["end"]), 2),
+                "text": str(c["text"]),
+                "words": list(c.get("words") or []),
+                "unmatched": False,
+                "supplemented": True,
+            }
+            for c in cands
+        ]
+        if offset_sec != 0.0:
+            cleaned_lines = shift_aligned_cache(cleaned_lines, offset_sec)
+        supp_indices = list(range(1, len(cleaned_lines) + 1))
+        _report(100.0, f"🎙️ AI 全曲聽寫完成！共辨識 {len(cleaned_lines)} 句（已標註為 AI 補詞供審核）")
+        return {
+            "lines": cleaned_lines,
+            "duration": round(duration, 2),
+            "language": det_lang or "auto",
+            "model": model_size,
+            "device": _LAST_ALIGN_DEVICE,
+            "recovered": False,
+            "unmatched_indices": [],
+            "supplemented_indices": supp_indices,
+        }
 
     joined_text = "\n".join(primary_lines)
 
@@ -1893,17 +1944,73 @@ def align_lyrics(
             "text": item["text"],
             "words": item.get("words", []),
             "unmatched": (idx + 1) in unmatched_set,
+            "supplemented": False,
         })
 
     unmatched_indices = sorted(unmatched_set)
+    supplemented_indices: List[int] = []
+
+    # 共用同一份模型與音訊自動掃描空白時段漏唱人聲（零重複載入成本！）
+    if detect_missing:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("使用者已取消對齊。")
+        existing_tuples = [(c["start"], c["end"], c["text"]) for c in cleaned_lines]
+        scan_gaps = find_uncovered_time_gaps(existing_tuples, duration, min_gap_sec=2.0)
+        if scan_gaps:
+            _report(94.0, f"🔍 正在共用模型掃描 {len(scan_gaps)} 個空白段落有無漏唱人聲...")
+            try:
+                cands, _ = _transcribe_gaps_with_model(
+                    model=model,
+                    audio_16k=audio_16k,
+                    duration=duration,
+                    existing_subtitles=existing_tuples,
+                    scan_gaps=scan_gaps,
+                    lang_param=lang,
+                    model_size=model_size,
+                    backend=backend,
+                    mode="gaps",
+                    prompt_hint="",
+                    cancel_event=cancel_event,
+                    report_fn=_report,
+                    pct_start=94.0,
+                    pct_span=5.0,
+                )
+            except InterruptedError:
+                raise
+            except Exception:
+                logger.warning("同步掃描漏詞階段發生異常，保留主對齊結果", exc_info=True)
+                cands = []
+
+            if cands:
+                merged_entries = [(float(c["start"]), 0, idx_o, c) for idx_o, c in enumerate(cleaned_lines)]
+                for idx_c, cand in enumerate(cands):
+                    merged_entries.append((
+                        float(cand["start"]),
+                        1,
+                        idx_c,
+                        {
+                            "start": round(float(cand["start"]), 2),
+                            "end": round(float(cand["end"]), 2),
+                            "text": str(cand["text"]),
+                            "words": list(cand.get("words") or []),
+                            "unmatched": False,
+                            "supplemented": True,
+                        },
+                    ))
+                merged_entries.sort(key=lambda e: (e[0], e[1], e[2]))
+                cleaned_lines = [e[3] for e in merged_entries]
+                unmatched_indices = [i + 1 for i, c in enumerate(cleaned_lines) if c.get("unmatched")]
+                supplemented_indices = [i + 1 for i, c in enumerate(cleaned_lines) if c.get("supplemented")]
 
     if offset_sec != 0.0:
         cleaned_lines = shift_aligned_cache(cleaned_lines, offset_sec)
 
+    summary_parts = [f"共 {len(cleaned_lines)} 句"]
+    if supplemented_indices:
+        summary_parts.append(f"AI 補詞 {len(supplemented_indices)} 句待審")
     if unmatched_indices:
-        _report(100.0, f"AI 對齊完成！共 {len(cleaned_lines)} 句（紅字標註 {len(unmatched_indices)} 句疑似未匹配）")
-    else:
-        _report(100.0, f"AI 強制對齊完成！共對齊 {len(cleaned_lines)} 句歌詞")
+        summary_parts.append(f"紅字未匹配 {len(unmatched_indices)} 句")
+    _report(100.0, f"✨ AI 對齊完成（{' · '.join(summary_parts)}）")
 
     return {
         "lines": cleaned_lines,
@@ -1913,6 +2020,7 @@ def align_lyrics(
         "device": _LAST_ALIGN_DEVICE,
         "recovered": recovered,
         "unmatched_indices": unmatched_indices,
+        "supplemented_indices": supplemented_indices,
     }
 
 
@@ -2097,90 +2205,34 @@ def _split_segment_into_singable_lines(
     return out
 
 
-def detect_missing_lyrics(
-    media_path: str,
-    existing_subtitles: Optional[Sequence[Tuple[float, float, str]]] = None,
-    language: str = "auto",
-    model_size: str = "small",
-    backend: str = "faster-whisper",
-    vocal_separation: bool = False,
-    time_window: Optional[Tuple[float, float]] = None,
+def _transcribe_gaps_with_model(
+    *,
+    model,
+    audio_16k: np.ndarray,
+    duration: float,
+    existing_subtitles: Sequence[Tuple[float, float, str]],
+    scan_gaps: Sequence[Tuple[float, float]],
+    lang_param: Optional[str],
+    model_size: str,
+    backend: str,
+    mode: str,
     prompt_hint: str = "",
     cancel_event=None,
-    progress_callback: Optional[Callable[[float, str], None]] = None,
-) -> Dict:
+    report_fn: Optional[Callable[[float, str], None]] = None,
+    pct_start: float = 22.0,
+    pct_span: float = 72.0,
+) -> Tuple[List[Dict], str]:
     """
-    AI 人聲辨識補漏詞引擎：
-      - time_window=(s, e)：局部區段聽寫（時間軸右鍵快速掃描單一空檔）。
-      - existing_subtitles 非空且無 time_window：自動偵測所有空白時段並只辨識有歌聲的漏詞段落。
-      - existing_subtitles 為空且無 time_window：全曲 AI 人聲聽寫產出帶時間軸初稿歌詞。
-    自動將中文輸出轉為台灣繁體，並濾除純間奏 Whisper 幻覺字幕與既有重疊句。
+    共用已載入的 Whisper 模型與 16kHz 音訊，對指定的空白區段執行人聲聽寫、繁體化、幻覺過濾與去重。
+    同時供 align_lyrics(detect_missing=True) 與獨立 detect_missing_lyrics() 呼叫，避免重複載入模型與音訊。
     """
     global _CUDA_DISABLED
-
-    def _report(pct: float, msg: str):
-        if progress_callback:
-            try:
-                progress_callback(pct, msg)
-            except Exception:
-                logger.warning("補漏詞進度回呼異常", exc_info=True)
-
-    if cancel_event is not None and cancel_event.is_set():
-        raise InterruptedError("使用者已取消 AI 補漏詞。")
-
     existing = list(existing_subtitles or [])
 
-    if vocal_separation:
-        audio_16k = separate_vocals_demucs(media_path, progress_callback=_report, cancel_event=cancel_event)
-    else:
-        _report(5.0, "正在解碼音訊軌（16kHz）...")
-        audio_16k = load_audio_16k(media_path, sr=16000)
+    def _report(pct: float, msg: str):
+        if report_fn:
+            report_fn(pct, msg)
 
-    if cancel_event is not None and cancel_event.is_set():
-        raise InterruptedError("使用者已取消 AI 補漏詞。")
-
-    duration = float(len(audio_16k)) / 16000.0
-    if duration <= 0.1:
-        raise ValueError("音訊長度過短或無法讀取音軌。")
-
-    # 決定語言提示（若使用者選自動偵測且已有歌詞，直接沿用既有歌詞語系！）
-    raw_lang = (language or "auto").strip()
-    if raw_lang in ("auto", "自動偵測", ""):
-        if existing:
-            lang_param: Optional[str] = detect_lyrics_language([split_bilingual(x[2])[0] or x[2] for x in existing])
-        else:
-            lang_param = None
-    else:
-        lang_param = raw_lang.split()[0].strip()
-
-    # 決定要掃描的時間區間清單
-    if time_window is not None:
-        mode = "window"
-        ws = max(0.0, min(duration - 0.3, float(time_window[0])))
-        we = min(duration, max(ws + 0.5, float(time_window[1])))
-        scan_gaps = [(ws, we)]
-    elif existing:
-        mode = "gaps"
-        scan_gaps = find_uncovered_time_gaps(existing, duration, min_gap_sec=1.6)
-        if not scan_gaps:
-            _report(100.0, "所有時段均已有歌詞覆蓋，沒有空白空檔需要補詞。")
-            return {
-                "mode": mode,
-                "candidates": [],
-                "gaps_scanned": 0,
-                "language": lang_param or "auto",
-                "model": model_size,
-                "device": _LAST_ALIGN_DEVICE,
-            }
-    else:
-        mode = "full"
-        scan_gaps = [(0.0, duration)]
-
-    model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report)
-    if cancel_event is not None and cancel_event.is_set():
-        raise InterruptedError("使用者已取消 AI 補漏詞。")
-
-    # 組合上下文詞彙提示（讓 Whisper 更了解這首歌的語言與風格用字，中文自動給繁體風格提示）
     hint_parts: List[str] = []
     if prompt_hint:
         hint_parts.append(prompt_hint.strip())
@@ -2267,7 +2319,6 @@ def detect_missing_lyrics(
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("使用者已取消 AI 補漏詞。")
 
-        # 略過純靜音區段（RMS 能量過低），省時且避免幻覺
         s_samp = max(0, int(gs * 16000))
         e_samp = min(len(audio_16k), int(ge * 16000))
         slice_audio = audio_16k[s_samp:e_samp]
@@ -2279,10 +2330,10 @@ def detect_missing_lyrics(
             done_dur += max(0.1, ge - gs)
             continue
 
-        pct_now = 22.0 + (done_dur / total_gap_dur) * 72.0
+        pct_now = pct_start + (done_dur / total_gap_dur) * pct_span
         _report(
             pct_now,
-            f"🎙️ AI 辨識人聲中（第 {g_idx}/{len(scan_gaps)} 段：{format_timestamp_mmss(gs, False)} ~ {format_timestamp_mmss(ge, False)}）...",
+            f"🎙️ AI 掃描漏詞人聲中（第 {g_idx}/{len(scan_gaps)} 段：{format_timestamp_mmss(gs, False)} ~ {format_timestamp_mmss(ge, False)}）...",
         )
 
         try:
@@ -2308,7 +2359,6 @@ def detect_missing_lyrics(
         for s0, e0, txt0, w0 in raw_segs:
             split_items = _split_segment_into_singable_lines(s0, e0, txt0, w0, to_trad=to_trad)
             for item in split_items:
-                # 嚴格夾限在掃描區段範圍 [gs, ge] 並避開既有字幕重疊（右鍵局部指定模式放寬時間重疊門檻以免誤濾）
                 clamped_s = max(gs, float(item["start"]))
                 clamped_e = min(ge, float(item["end"]))
                 if clamped_e - clamped_s < 0.15:
@@ -2324,7 +2374,6 @@ def detect_missing_lyrics(
 
         done_dur += max(0.1, ge - gs)
 
-    # 依時間排序並去除彼此高度重疊的重複候選
     candidates.sort(key=lambda x: (x["start"], x["end"]))
     deduped: List[Dict] = []
     for c in candidates:
@@ -2333,6 +2382,105 @@ def detect_missing_lyrics(
             if c["start"] < prev["end"] - 0.15 and _normalize_for_match(c["text"]) == _normalize_for_match(prev["text"]):
                 continue
         deduped.append(c)
+
+    return deduped, detected_lang
+
+
+def detect_missing_lyrics(
+    media_path: str,
+    existing_subtitles: Optional[Sequence[Tuple[float, float, str]]] = None,
+    language: str = "auto",
+    model_size: str = "small",
+    backend: str = "faster-whisper",
+    vocal_separation: bool = False,
+    time_window: Optional[Tuple[float, float]] = None,
+    prompt_hint: str = "",
+    cancel_event=None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict:
+    """
+    AI 人聲辨識補漏詞引擎：
+      - time_window=(s, e)：局部區段聽寫（時間軸右鍵快速掃描單一空檔）。
+      - existing_subtitles 非空且無 time_window：自動偵測所有空白時段並只辨識有歌聲的漏詞段落。
+      - existing_subtitles 為空且無 time_window：全曲 AI 人聲聽寫產出帶時間軸初稿歌詞。
+    自動將中文輸出轉為台灣繁體，並濾除純間奏 Whisper 幻覺字幕與既有重疊句。
+    """
+    def _report(pct: float, msg: str):
+        if progress_callback:
+            try:
+                progress_callback(pct, msg)
+            except Exception:
+                logger.warning("補漏詞進度回呼異常", exc_info=True)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消 AI 補漏詞。")
+
+    existing = list(existing_subtitles or [])
+
+    if vocal_separation:
+        audio_16k = separate_vocals_demucs(media_path, progress_callback=_report, cancel_event=cancel_event)
+    else:
+        _report(5.0, "正在解碼音訊軌（16kHz）...")
+        audio_16k = load_audio_16k(media_path, sr=16000)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消 AI 補漏詞。")
+
+    duration = float(len(audio_16k)) / 16000.0
+    if duration <= 0.1:
+        raise ValueError("音訊長度過短或無法讀取音軌。")
+
+    raw_lang = (language or "auto").strip()
+    if raw_lang in ("auto", "自動偵測", ""):
+        if existing:
+            lang_param: Optional[str] = detect_lyrics_language([split_bilingual(x[2])[0] or x[2] for x in existing])
+        else:
+            lang_param = None
+    else:
+        lang_param = raw_lang.split()[0].strip()
+
+    if time_window is not None:
+        mode = "window"
+        ws = max(0.0, min(duration - 0.3, float(time_window[0])))
+        we = min(duration, max(ws + 0.5, float(time_window[1])))
+        scan_gaps = [(ws, we)]
+    elif existing:
+        mode = "gaps"
+        scan_gaps = find_uncovered_time_gaps(existing, duration, min_gap_sec=1.6)
+        if not scan_gaps:
+            _report(100.0, "所有時段均已有歌詞覆蓋，沒有空白空檔需要補詞。")
+            return {
+                "mode": mode,
+                "candidates": [],
+                "gaps_scanned": 0,
+                "language": lang_param or "auto",
+                "model": model_size,
+                "device": _LAST_ALIGN_DEVICE,
+            }
+    else:
+        mode = "full"
+        scan_gaps = [(0.0, duration)]
+
+    model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消 AI 補漏詞。")
+
+    deduped, detected_lang = _transcribe_gaps_with_model(
+        model=model,
+        audio_16k=audio_16k,
+        duration=duration,
+        existing_subtitles=existing,
+        scan_gaps=scan_gaps,
+        lang_param=lang_param,
+        model_size=model_size,
+        backend=backend,
+        mode=mode,
+        prompt_hint=prompt_hint,
+        cancel_event=cancel_event,
+        report_fn=_report,
+        pct_start=22.0,
+        pct_span=72.0,
+    )
 
     if deduped:
         _report(100.0, f"🎙️ AI 人聲辨識完成！共找到 {len(deduped)} 句待確認歌詞")

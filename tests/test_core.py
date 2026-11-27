@@ -1365,6 +1365,143 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertEqual(dlg.tabs.count(), 4)
         dlg.close()
 
+    def test_unified_align_and_auto_missing_supplemented_review_workflow(self):
+        """驗證合一「AI 對齊＆掃漏詞」共用模型併入候選句，以及方式 B 編輯框青綠標註與審核列操作。"""
+        import lyrics_aligner
+
+        sr = 16000
+        dur = 22.0
+        t_arr = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        dummy_audio = (0.15 * np.sin(2.0 * np.pi * 440.0 * t_arr)).astype(np.float32)
+
+        class _FakeWord:
+            def __init__(self, word, start, end, prob=0.92):
+                self.word = word
+                self.start = start
+                self.end = end
+                self.probability = prob
+
+        class _FakeSeg:
+            def __init__(self, text, start, end, words, no_speech_prob=0.05):
+                self.text = text
+                self.start = start
+                self.end = end
+                self.words = words
+                self.no_speech_prob = no_speech_prob
+
+        class _FakeAlignRes:
+            def __init__(self, segments):
+                self.segments = segments
+
+        class _FakeInfo:
+            language = "zh"
+
+        class _FakeUnifiedModel:
+            def __init__(self):
+                self.align_calls = 0
+                self.transcribe_calls = 0
+
+            def align(self, audio, text, **kwargs):
+                self.align_calls += 1
+                return _FakeAlignRes([
+                    _FakeSeg("第一句原本歌詞", 1.0, 4.5, [_FakeWord("第一句原本歌詞", 1.0, 4.5)]),
+                    _FakeSeg("第三句原本歌詞", 15.0, 19.0, [_FakeWord("第三句原本歌詞", 15.0, 19.0)]),
+                ])
+
+            def transcribe_original(self, slice_audio, **kwargs):
+                self.transcribe_calls += 1
+                sec = len(slice_audio) / 16000.0
+                if sec >= 8.0:
+                    # 模擬在中間空白段落 (4.5~15.0s) 抓到 1 句漏唱
+                    segs = [
+                        _FakeSeg(
+                            "夜空中漏唱的副歌",
+                            2.0,
+                            5.2,
+                            [_FakeWord("夜空中漏唱的副歌", 2.0, 5.2)],
+                        )
+                    ]
+                    return iter(segs), _FakeInfo()
+                return iter([]), _FakeInfo()
+
+        fake_mdl = _FakeUnifiedModel()
+        with mock.patch.object(lyrics_aligner, "load_audio_16k", return_value=dummy_audio), \
+             mock.patch.object(lyrics_aligner, "_load_alignment_model", return_value=fake_mdl) as m_load:
+            res = lyrics_aligner.align_lyrics(
+                media_path="fake.mp3",
+                raw_lyrics="第一句原本歌詞\n第三句原本歌詞",
+                language="zh",
+                model_size="small",
+                detect_missing=True,
+            )
+            # 確認只載入一次模型即可同時完成強制對齊與掃漏詞
+            self.assertEqual(m_load.call_count, 1)
+            self.assertEqual(fake_mdl.align_calls, 1)
+            self.assertGreaterEqual(fake_mdl.transcribe_calls, 1)
+
+        self.assertEqual(len(res["lines"]), 3)
+        self.assertEqual(res["lines"][0]["text"], "第一句原本歌詞")
+        self.assertEqual(res["lines"][1]["text"], "夜空中漏唱的副歌")
+        self.assertEqual(res["lines"][2]["text"], "第三句原本歌詞")
+        self.assertEqual(res["supplemented_indices"], [2])
+        self.assertEqual(res["unmatched_indices"], [])
+
+        # 空歌詞框 + detect_missing=True -> 全曲自動聽寫並全標為補詞
+        with mock.patch.object(lyrics_aligner, "load_audio_16k", return_value=dummy_audio), \
+             mock.patch.object(lyrics_aligner, "_load_alignment_model", return_value=fake_mdl):
+            full_res = lyrics_aligner.align_lyrics(
+                media_path="fake.mp3",
+                raw_lyrics="",
+                language="zh",
+                model_size="small",
+                detect_missing=True,
+            )
+        self.assertEqual(len(full_res["lines"]), 1)
+        self.assertEqual(full_res["supplemented_indices"], [1])
+
+        # 驗證方式 B 主視窗編輯框青綠標註、時間軸標記與審核列（保留／刪除／全留）
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication, QMessageBox
+        from studio_app import DreamerStudioWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            with mock.patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok):
+                win._on_align_done(res)
+            self.assertEqual(win.supplemented_lines, {2})
+            self.assertFalse(win.supplemented_bar.isHidden())
+            self.assertEqual(win.txt_lyrics._supplemented_lines, {2})
+            self.assertEqual(win.timeline._supplemented_lines, {2})
+
+            # 測試「保留」解除青綠標記並自動隱藏審核列
+            win.txt_lyrics.scroll_to_line(2)
+            win.accept_cursor_supplemented_line()
+            self.assertEqual(win.supplemented_lines, set())
+            self.assertTrue(win.supplemented_bar.isHidden())
+
+            # 測試多句待審 + 刪除第 1 句補詞時正確重新編號既有紅字與其餘補詞
+            win.txt_lyrics.setPlainText(
+                "00:01.00-00:04.00, 第一句\n"
+                "00:05.00-00:08.00, AI補句A\n"
+                "00:10.00-00:13.00, 紅字原句\n"
+                "00:15.00-00:18.00, AI補句B"
+            )
+            win._apply_unmatched_marks([3])
+            win._apply_supplemented_marks([2, 4])
+            win.txt_lyrics.scroll_to_line(2)
+            win.delete_cursor_supplemented_line()
+            self.assertEqual(win.unmatched_lines, {2})
+            self.assertEqual(win.supplemented_lines, {3})
+
+            win.accept_all_supplemented_lines()
+            self.assertEqual(win.supplemented_lines, set())
+            self.assertTrue(win.supplemented_bar.isHidden())
+        finally:
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

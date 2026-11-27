@@ -566,6 +566,13 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     border-radius: 8px;
 }
 
+/* 青綠字 AI 補詞審核列 */
+#SupplementedBar {
+    background-color: #09262E;
+    border: 1px solid #0E7490;
+    border-radius: 8px;
+}
+
 /* 雙重輸出啟用膠囊 */
 #DualBadge {
     background-color: #082F26;
@@ -1044,6 +1051,7 @@ class StudioTimelineWidget(QWidget):
         # subtitles: list of (start, end, text, line_num)
         self._subtitles: List[Tuple[float, float, str, int]] = []
         self._unmatched_lines: Set[int] = set()
+        self._supplemented_lines: Set[int] = set()
         self._theme_c1: Tuple[int, int, int] = (34, 211, 238)
         self._theme_c2: Tuple[int, int, int] = (124, 107, 245)
 
@@ -1088,12 +1096,14 @@ class StudioTimelineWidget(QWidget):
         show_short_band: bool,
         short_start: float,
         short_end: float,
+        supplemented_lines: Optional[Set[int]] = None,
     ):
         self._duration = max(0.0, float(duration))
         self._cur_time = max(0.0, float(cur_time))
         self._envelope = envelope
         self._subtitles = subtitles
         self._unmatched_lines = set(unmatched_lines or ())
+        self._supplemented_lines = set(supplemented_lines or ())
         self._theme_c1 = c1
         self._theme_c2 = c2
         self._show_short_band = show_short_band
@@ -1682,6 +1692,7 @@ class StudioTimelineWidget(QWidget):
                 cw = cx2 - cx1
                 is_active = draw_s <= self._cur_time < draw_e
                 is_unmatched = ln_no in self._unmatched_lines
+                is_supplemented = ln_no in self._supplemented_lines
                 is_hover = idx == self._hover_clip_idx
                 is_selected = ln_no == self._selected_clip_ln
 
@@ -1693,6 +1704,10 @@ class StudioTimelineWidget(QWidget):
                     fill = QColor("#9F1239" if (is_active or is_selected) else "#7F1D3A")
                     border = QColor("#FFFFFF" if is_selected else "#FB7185")
                     txt_col = QColor("#FFE4E6")
+                elif is_supplemented:
+                    fill = QColor("#0F766E" if (is_active or is_selected) else "#115E59")
+                    border = QColor("#FFFFFF" if is_selected else "#2DD4BF")
+                    txt_col = QColor("#CCFBF1")
                 elif is_selected:
                     fill = QColor("#1D3B63")
                     border = QColor("#38BDF8")
@@ -1711,7 +1726,7 @@ class StudioTimelineWidget(QWidget):
                     txt_col = QColor("#CBD5E1")
 
                 rect = QRectF(cx1, clip_y, cw, clip_h)
-                p.setPen(QPen(border, 1.8 if (is_dragging or is_selected) else (1.4 if (is_active or is_hover or is_unmatched) else 0.9)))
+                p.setPen(QPen(border, 1.8 if (is_dragging or is_selected) else (1.5 if (is_active or is_hover or is_unmatched or is_supplemented) else 0.9)))
                 p.setBrush(QBrush(fill))
                 p.drawRoundedRect(rect, 5, 5)
 
@@ -1730,6 +1745,8 @@ class StudioTimelineWidget(QWidget):
 
                 if cw >= 28:
                     clean_txt = txt.split("||")[0].strip()
+                    if is_supplemented and cw >= 54:
+                        clean_txt = f"✨ {clean_txt}"
                     p.setPen(txt_col)
                     elided = p.fontMetrics().elidedText(clean_txt, Qt.TextElideMode.ElideRight, int(cw - 14))
                     p.drawText(QRectF(cx1 + 7, clip_y, cw - 14, clip_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
@@ -1805,6 +1822,7 @@ class LyricsCodeEditor(QPlainTextEdit):
         self._line_area = _LineNumberArea(self)
         self._active_line: Optional[int] = None
         self._unmatched_lines: Set[int] = set()
+        self._supplemented_lines: Set[int] = set()
 
         self.setFont(QFont("Microsoft JhengHei UI", 10))
         self.setStyleSheet(
@@ -1865,7 +1883,11 @@ class LyricsCodeEditor(QPlainTextEdit):
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
                 if block_num in self._unmatched_lines:
+                    p.fillRect(0, top + 1, 3, max(1, bottom - top - 2), QColor("#FB7185"))
                     p.setPen(QColor("#FB7185"))
+                elif block_num in self._supplemented_lines:
+                    p.fillRect(0, top + 1, 3, max(1, bottom - top - 2), QColor("#2DD4BF"))
+                    p.setPen(QColor("#2DD4BF"))
                 elif block_num == self._active_line:
                     p.setPen(QColor("#22D3EE"))
                 else:
@@ -1876,16 +1898,23 @@ class LyricsCodeEditor(QPlainTextEdit):
             bottom = top + int(self.blockBoundingRect(block).height())
             block_num += 1
 
-    def set_highlights(self, active_line: Optional[int], unmatched_lines: Set[int]):
+    def set_highlights(
+        self,
+        active_line: Optional[int],
+        unmatched_lines: Set[int],
+        supplemented_lines: Optional[Set[int]] = None,
+    ):
         self._active_line = active_line
         self._unmatched_lines = set(unmatched_lines or ())
+        if supplemented_lines is not None:
+            self._supplemented_lines = set(supplemented_lines or ())
         self._refresh_extra_selections()
         self._line_area.update()
 
     def _refresh_extra_selections(self):
         selections = []
         doc = self.document()
-        # 1. 紅字未匹配行
+        # 1. 紅字未匹配行（原本歌詞有貼，但歌裡沒唱到／沒對到）
         for ln in sorted(self._unmatched_lines):
             blk = doc.findBlockByNumber(ln - 1)
             if not blk.isValid():
@@ -1902,14 +1931,34 @@ class LyricsCodeEditor(QPlainTextEdit):
             sel.cursor = cur
             selections.append(sel)
 
-        # 2. 正在播放的歌詞行（層級高於未匹配行背景，確保動態追蹤清楚）
+        # 2. 青綠字 AI 補詞候選行（歌裡有唱、原本沒貼到，由 AI 自動補入待審核）
+        for ln in sorted(self._supplemented_lines):
+            if ln in self._unmatched_lines:
+                continue
+            blk = doc.findBlockByNumber(ln - 1)
+            if not blk.isValid():
+                continue
+            sel = QTextEdit.ExtraSelection()
+            fmt = QTextCharFormat()
+            fmt.setBackground(QColor("#0B2E36"))
+            fmt.setForeground(QColor("#5EEAD4"))
+            fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            sel.format = fmt
+            cur = self.textCursor()
+            cur.setPosition(blk.position())
+            cur.movePosition(cur.MoveOperation.EndOfBlock, cur.MoveMode.KeepAnchor)
+            sel.cursor = cur
+            selections.append(sel)
+
+        # 3. 正在播放的歌詞行（層級高於背景，確保動態追蹤清楚）
         if self._active_line is not None:
             blk = doc.findBlockByNumber(self._active_line - 1)
             if blk.isValid():
                 sel = QTextEdit.ExtraSelection()
                 fmt = QTextCharFormat()
-                fmt.setBackground(QColor("#142C3D"))
-                fmt.setForeground(QColor("#38BDF8"))
+                is_supp = self._active_line in self._supplemented_lines
+                fmt.setBackground(QColor("#11474E" if is_supp else "#142C3D"))
+                fmt.setForeground(QColor("#99F6E4" if is_supp else "#38BDF8"))
                 fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
                 sel.format = fmt
                 cur = self.textCursor()
