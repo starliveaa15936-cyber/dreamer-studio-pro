@@ -9,8 +9,10 @@ Dreamer Studio Pro — 設定結構、英文內部鍵值（Enum / Key）與向�
 4. 拖曳座標以畫布實際像素範圍邊界限制，避免任何元件被拖出畫面外找不到。
 """
 
+import ctypes
 import json
 import os
+import sys
 import tempfile
 from enum import Enum
 from typing import Any, Dict, Optional, Tuple
@@ -486,6 +488,64 @@ def migrate_config_for_ui(raw_dict: Dict[str, Any]) -> Dict[str, Any]:
             out[k] = format_offset_px(parse_offset_px(raw_dict[k]))
 
     return out
+
+
+def get_default_desktop_dir() -> str:
+    """
+    取得系統真實桌面資料夾（完整支援 Windows OneDrive 重新導向桌面，如 OneDrive\\桌面）。
+    若桌面不存在則自動退回使用者家目錄，確保回傳的資料夾一定存在且可寫入。
+    """
+    if sys.platform == "win32":
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            # CSIDL_DESKTOPDIRECTORY = 0x0010
+            if ctypes.windll.shell32.SHGetFolderPathW(0, 0x0010, 0, 0, buf) == 0:
+                win_desktop = (buf.value or "").strip()
+                if win_desktop and os.path.isdir(win_desktop):
+                    return win_desktop
+        except Exception:
+            logger.warning("查詢 Windows 真實桌面路徑失敗，改用候選目錄偵測", exc_info=True)
+
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, "OneDrive", "桌面"),
+        os.path.join(home, "OneDrive", "Desktop"),
+        os.path.join(home, "Desktop"),
+        os.path.join(home, "桌面"),
+    ]
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return cand
+    return home
+
+
+def resolve_valid_output_dir(path: str, create_if_missing: bool = False) -> str:
+    """
+    確保輸出資料夾有效：
+    - 若 path 已存在，直接沿用；
+    - 若 path 是不存在的舊版預設 ~/Desktop（例如 Windows 開啟 OneDrive 桌面備份），
+      自動修正為真實系統桌面，避免把影片存進不存在或使用者找不到的資料夾；
+    - 其他自訂路徑若 create_if_missing=True 則自動建立，建立失敗時退回系統真實桌面。
+    """
+    raw = (path or "").strip()
+    if not raw:
+        return get_default_desktop_dir()
+    if os.path.isdir(raw):
+        return raw
+
+    legacy_desktop = os.path.normcase(os.path.normpath(os.path.join(os.path.expanduser("~"), "Desktop")))
+    if os.path.normcase(os.path.normpath(raw)) == legacy_desktop:
+        return get_default_desktop_dir()
+
+    if create_if_missing:
+        try:
+            os.makedirs(raw, exist_ok=True)
+            if os.path.isdir(raw):
+                return raw
+        except Exception:
+            logger.warning("無法建立指定輸出資料夾 %s，自動改用系統桌面", raw, exc_info=True)
+
+    return get_default_desktop_dir()
 
 
 def get_config_paths(base_dir: Optional[str] = None) -> Tuple[str, str]:

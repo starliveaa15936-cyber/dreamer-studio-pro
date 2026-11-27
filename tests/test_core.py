@@ -267,6 +267,23 @@ class TestCoreConfigAndRendererKeys(unittest.TestCase):
         self.assertGreater(cx2, -1900)
         self.assertLess(cy2, 500)
 
+    def test_default_desktop_and_output_dir_resolution(self):
+        real_desktop = cfg_mod.get_default_desktop_dir()
+        self.assertTrue(os.path.isdir(real_desktop), f"Default desktop should exist: {real_desktop}")
+        self.assertEqual(cfg_mod.resolve_valid_output_dir(""), real_desktop)
+
+        # 若舊版設定指向不存在的 ~/Desktop（例如 Windows OneDrive 桌面），應自動導正至真實桌面
+        legacy_desk = os.path.join(os.path.expanduser("~"), "Desktop")
+        if not os.path.isdir(legacy_desk):
+            self.assertEqual(cfg_mod.resolve_valid_output_dir(legacy_desk, create_if_missing=True), real_desktop)
+
+        with tempfile.TemporaryDirectory() as td:
+            nested = os.path.join(td, "custom_mv_out")
+            self.assertFalse(os.path.isdir(nested))
+            resolved = cfg_mod.resolve_valid_output_dir(nested, create_if_missing=True)
+            self.assertEqual(resolved, nested)
+            self.assertTrue(os.path.isdir(nested))
+
     def test_atomic_compact_json_and_isolated_test_log_dir(self):
         with tempfile.TemporaryDirectory() as td:
             p = os.path.join(td, "session.json")

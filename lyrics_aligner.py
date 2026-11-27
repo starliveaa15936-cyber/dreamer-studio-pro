@@ -761,6 +761,9 @@ def fast_burn_subtitles_ffmpeg(
     """
     使用 FFmpeg 直接將 ASS 字幕燒錄到影片/圖片並合併音軌（支援整首或指定時間軸區間切片與靜態圖循環運鏡）。
     """
+    out_parent = os.path.dirname(os.path.abspath(output_path))
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
     ffmpeg_exe = get_ffmpeg_exe()
     full_duration = _probe_media_duration(audio_path)
     duration = float(clip_dur) if (clip_dur is not None and clip_dur > 0) else full_duration

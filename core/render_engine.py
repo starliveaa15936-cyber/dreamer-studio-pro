@@ -566,6 +566,9 @@ def _mux_video_with_audio_and_sfx(
       - 若有片尾 SFX 檔（自訂或內建合成），精準延遲至 effect_start 以 amix 混入
       - 若有 16:9 片尾純黑資訊卡緩衝，自動 apad 靜音對齊總長度
     """
+    out_parent = os.path.dirname(os.path.abspath(output_path))
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
     ffmpeg = get_ffmpeg_exe()
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", *video_input_args]
     if start_sec > 0.0:
@@ -697,6 +700,9 @@ def render_mv_video(
     work_dir = None
 
     try:
+        out_parent = os.path.dirname(os.path.abspath(output_path))
+        if out_parent:
+            os.makedirs(out_parent, exist_ok=True)
         clean_title = clean_filename(song_title if song_title else "MV_Rendered")
         display_title = song_title if song_title else clean_title
 

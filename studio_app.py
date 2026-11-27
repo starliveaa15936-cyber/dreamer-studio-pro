@@ -139,10 +139,12 @@ from core.config import (
     clamp_element_offset,
     format_offset_px,
     get_config_paths,
+    get_default_desktop_dir,
     is_bg_motion_static,
     label_to_key,
     load_json_safe,
     match_font_size_label,
+    resolve_valid_output_dir,
     migrate_config_for_ui,
     normalize_aspect_key,
     normalize_bg_motion_key,
@@ -1645,7 +1647,7 @@ class DreamerStudioWindow(QMainWindow):
         lbl_out.setObjectName("FieldLabel")
         cfg_row.addWidget(lbl_out)
 
-        desktop_dir = os.path.join(os.path.expanduser("~"), "Desktop")
+        desktop_dir = get_default_desktop_dir()
         self.ent_output_dir = QLineEdit(desktop_dir)
         self.ent_output_dir.setReadOnly(True)
         self.ent_output_dir.setFixedHeight(27)
@@ -2872,13 +2874,22 @@ class DreamerStudioWindow(QMainWindow):
             self._suppress_ui_events = False
         self.update_live_preview()
 
+    def _get_valid_output_dir(self, create_if_missing: bool = True) -> str:
+        """取得有效輸出資料夾；若為舊版不存在的 ~/Desktop 則自動修復為系統真實桌面並同步更新欄位。"""
+        raw = self.ent_output_dir.text().strip()
+        resolved = resolve_valid_output_dir(raw, create_if_missing=create_if_missing)
+        if resolved and resolved != raw:
+            self.ent_output_dir.setText(resolved)
+        return resolved
+
     def browse_output_dir(self):
-        folder = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", self.ent_output_dir.text())
+        cur_dir = self._get_valid_output_dir(create_if_missing=False)
+        folder = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", cur_dir)
         if folder:
             self.ent_output_dir.setText(folder)
 
     def open_output_dir(self):
-        out_dir = self.ent_output_dir.text().strip()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
         if out_dir and os.path.isdir(out_dir):
             if sys.platform == "win32":
                 os.startfile(out_dir)
@@ -4745,7 +4756,7 @@ class DreamerStudioWindow(QMainWindow):
             return
         a_path = self.ent_audio.text().strip()
         v_path = self.ent_visual.text().strip()
-        out_dir = self.ent_output_dir.text().strip()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
         if self._run_preflight_and_confirm(include_main=True, include_short=self.sw_dual_short.isChecked(), fast_burn=True) != "proceed":
             return
         export_lines = self._build_export_lines()
@@ -4900,7 +4911,7 @@ class DreamerStudioWindow(QMainWindow):
         self._set_status("📱 啟動 9:16 直式短影音切片渲染...", "#38BDF8")
 
         s_title = self.ent_song_title.text().strip()
-        out_dir = self.ent_output_dir.text().strip()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
         clean_title = self._clean_filename(s_title if s_title else "MV_Rendered")
         base_cfg = self._collect_render_style_cfg()
         spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
@@ -4930,7 +4941,7 @@ class DreamerStudioWindow(QMainWindow):
         v_path = self.ent_visual.text().strip()
         cd_path = self.ent_cd_cover.text().strip()
         s_title = self.ent_song_title.text().strip()
-        out_dir = self.ent_output_dir.text().strip()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
         lyrics_text = self.txt_lyrics.toPlainText().strip()
         dual_on = self.sw_dual_short.isChecked()
 
@@ -5273,8 +5284,10 @@ class DreamerStudioWindow(QMainWindow):
                 self.ent_font.setText(str(data["custom_font_path"] or ""))
             if "ending_sfx_path" in data and (not data["ending_sfx_path"] or os.path.exists(data["ending_sfx_path"])):
                 self.ent_ending_sfx.setText(str(data["ending_sfx_path"] or ""))
-            if data.get("output_dir") and os.path.isdir(data["output_dir"]):
-                self.ent_output_dir.setText(data["output_dir"])
+            if "output_dir" in data:
+                self.ent_output_dir.setText(resolve_valid_output_dir(str(data.get("output_dir") or ""), create_if_missing=False))
+            else:
+                self.ent_output_dir.setText(get_default_desktop_dir())
             if "short_visual_path" in data and (not data["short_visual_path"] or os.path.exists(data["short_visual_path"])):
                 self.ent_short_visual.setText(str(data["short_visual_path"] or ""))
             if "short_start_str" in data:
