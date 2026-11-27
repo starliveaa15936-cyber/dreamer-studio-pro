@@ -1058,14 +1058,14 @@ class TestV22NewFeatures(unittest.TestCase):
         # 1. 設定鍵值正規化與往返遷移
         raw = {
             "short_cta_style": "🔴 YouTube 經典紅白",
-            "short_cta_timing": "僅在結尾提示 (最後 7 秒)",
+            "short_cta_timing": "僅在結尾提示 (最後 4 秒)",
         }
         v2 = cfg_mod.normalize_config_for_save(raw)
         self.assertEqual(v2["short_cta_style"], "youtube_red")
         self.assertEqual(v2["short_cta_timing"], "ending")
         restored = cfg_mod.migrate_config_for_ui(v2)
         self.assertEqual(restored["short_cta_style"], "🔴 YouTube 經典紅白")
-        self.assertEqual(restored["short_cta_timing"], "僅在結尾提示 (最後 7 秒)")
+        self.assertEqual(restored["short_cta_timing"], "僅在結尾提示 (最後 4 秒)")
 
         # 2. 邊界限制檢查（不可拖出 9:16 畫布外，按讚與訂閱各自獨立）
         for tgt in ("cta_like", "cta_sub"):
@@ -1084,10 +1084,10 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertIsNone(res_169)
         self.assertEqual(int(np.array(ov_169)[:, :, 3].max()), 0)
 
-        # 4. 9:16 結尾 7 秒時機：輸出模式下前段不顯示，暫停預覽模式前段仍可見並回傳雙點命中框
+        # 4. 9:16 結尾 4 秒時機：輸出模式下前段（含倒數第 5 秒）不顯示，最後 4 秒與暫停預覽模式可見並回傳雙點命中框
         ov_early = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
         self.assertIsNone(mv_renderer.draw_short_cta_on_overlay(
-            ov_early, 540, 960, t=5.0, duration=30.0, font_cta=font_cta,
+            ov_early, 540, 960, t=25.0, duration=30.0, font_cta=font_cta,
             cta_style="youtube_red", cta_timing="ending", is_live_preview=False,
         ))
         ov_preview = Image.new("RGBA", (540, 960), (0, 0, 0, 0))

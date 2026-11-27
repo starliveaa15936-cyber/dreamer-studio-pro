@@ -139,7 +139,7 @@ SHORT_CTA_STYLE_KEY_TO_LABEL: Dict[str, str] = {
 }
 
 SHORT_CTA_TIMING_KEY_TO_LABEL: Dict[str, str] = {
-    "ending": "僅在結尾提示 (最後 7 秒)",
+    "ending": "僅在結尾提示 (最後 4 秒)",
     "periodic": "週期柔順滑入",
     "always": "全程常駐",
 }
@@ -481,7 +481,7 @@ def migrate_config_for_ui(raw_dict: Dict[str, Any]) -> Dict[str, Any]:
         "align_lang": "自動偵測",
         "ending_effect": "無 (自然淡出)",
         "short_cta_style": "🔴 YouTube 經典紅白",
-        "short_cta_timing": "僅在結尾提示 (最後 7 秒)",
+        "short_cta_timing": "僅在結尾提示 (最後 4 秒)",
     }
     for field, dlabel in default_labels.items():
         if field in raw_dict:

@@ -99,7 +99,7 @@ SHORT_CTA_STYLES = [
 ]
 
 SHORT_CTA_TIMINGS = [
-    "僅在結尾提示 (最後 7 秒)",
+    "僅在結尾提示 (最後 4 秒)",
     "週期柔順滑入",
     "全程常駐",
 ]
@@ -1694,7 +1694,7 @@ def _compute_short_cta_motion(
 ) -> Tuple[float, float]:
     """
     計算右側「訂閱／按讚」引導的 (alpha, slide_x_norm)：
-      - ending（預設）：於短片最後 7 秒平滑滑入提醒；若在 9:16 暫停預覽則保持可見以便拖曳排版。
+      - ending（預設）：於短片最後 4 秒平滑滑入提醒；若在 9:16 暫停預覽則保持可見以便拖曳排版。
       - periodic：開頭亮相一次，之後每隔約 10.5 秒滑入顯示 4.5 秒。
       - always：開場 0.2s 後滑入並全程常駐。
     """
@@ -1738,8 +1738,8 @@ def _compute_short_cta_motion(
             return best_a, best_sx
         return (0.92, 0.0) if is_live_preview else (0.0, 1.0)
 
-    # 預設 ending：短片最後 7 秒滑入（若短片不足 8.5 秒則取最後 75% 區段）
-    show_len = 7.0 if dur >= 8.5 else max(2.0, dur * 0.75)
+    # 預設 ending：短片最後 4 秒滑入（若短片不足 5.5 秒則取最後 72% 區段）
+    show_len = 4.0 if dur >= 5.5 else max(2.0, dur * 0.72)
     start_t = max(0.0, dur - show_len)
     if t_now >= start_t:
         a, sx = _window_env(t_now - start_t, dur - start_t + 0.5, fade_in=0.48, fade_out=0.0)
