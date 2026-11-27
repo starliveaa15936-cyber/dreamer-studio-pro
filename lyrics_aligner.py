@@ -2055,21 +2055,29 @@ _ASR_NOISE_EXACT = {
     "music", "singing", "instrumental", "lyrics", "chorus",
 }
 
-# 結構化演職員表行頭（例如「作詞：XXX」「作曲：XXX」「作詞？ ...」「詞曲 XXX」「原唱：XXX」），
-# 不以子字串全域封殺，避免正常歌詞出現「為你作曲」「不想翻唱」「這段純音樂」被誤刪
+# 結構化演職員表行頭：
+#   - 任何演職員職稱（含原唱／翻唱）接明確分隔符（冒號／問號／斜線／連字號／數字）或單獨成行 → 過濾
+#   - 技術製作標籤（作詞／作曲／詞曲／編曲／混音／監製／製作人）接空白 → 過濾；「原唱／翻唱」接空白不封殺（避免誤刪「原唱 你的歌」）
 _ASR_CREDIT_HEADER_RE = re.compile(
-    r"^\s*[\[\(【（]?\s*(?:作詞|作词|作曲|詞曲|词曲|編曲|编曲|原唱|翻唱|演唱者|混音|監製|监制|製作人|制作人)"
-    r"\s*(?:[:：?？/／、\-\s0-9０-９]|$)"
+    r"^\s*[\[\(【（]?\s*(?:"
+    r"(?:作詞|作词|作曲|詞曲|词曲|編曲|编曲|原唱|翻唱|演唱者|混音|監製|监制|製作人|制作人)\s*(?:[:：?？/／\-—0-9０-９]|$)"
+    r"|(?:作詞|作词|作曲|詞曲|词曲|編曲|编曲|混音|監製|监制|製作人|制作人)\s+"
+    r")"
 )
+
+_HAN_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_WORD_RE = re.compile(r"[a-z]{2,}")
 
 
 def _is_hallucinated_asr_line(text: str) -> bool:
     """
-    過濾 Whisper 在純間奏、伴奏或低能量段落常產生的幻覺字幕：
+    過濾 Whisper / Gemini 在純間奏、伴奏或低能量段落常產生的幻覺字幕：
       - YouTube / 字幕組常見套話與版權聲明（謝謝觀看／請訂閱／未經許可／字幕志願者等）
       - 結構化演職員表行頭（如「作詞：...」「作曲：...」「原唱：...」）與整行純元資料詞（如「詞曲」「純音樂」「唱歌」）
-      - 單字元、單詞或短語異常鬼打牆重複（例如同一人名／詞組重複 3 次以上或低字元多樣性）
-    注意：不寫死特定人名，也不以全域子字串封殺「作曲／原唱／翻唱／純音樂」，避免誤殺正常歌詞。
+      - 異常單字元洗版、長段高重複詞彙迴圈（如同一詞重複 5 次以上）與中文長段低字元多樣性
+    注意：
+      - 英文／拉丁字母僅有 26 字元，絕不對英文套用字元多樣性或 2–3 字母 n-gram 計數，避免誤刪正常英文長句！
+      - 允許副歌正常重複 2~3 次（如「我愛你 我愛你 我愛你」「Yeah yeah yeah yeah」）。
     """
     raw = (text or "").strip()
     if not raw:
@@ -2086,38 +2094,40 @@ def _is_hallucinated_asr_line(text: str) -> bool:
         if pat in low:
             return True
 
-    # 1. 單字元異常重複（例如「啊啊啊啊啊啊」或長串同字鬼打牆）
+    # 1. 單一字元異常洗版（例如「啊啊啊啊啊啊」或單字佔比 >= 60%）
     if len(stripped) >= 6:
-        most_freq = max(stripped.count(ch) for ch in set(stripped))
-        if most_freq / float(len(stripped)) >= 0.55:
+        most_freq = max(stripped.lower().count(ch) for ch in set(stripped.lower()))
+        if most_freq / float(len(stripped)) >= 0.60:
             return True
 
-    # 2. 長句字元多樣性過低（攔截「寇 關 寇 見 寇 哭 寇 寇 寇...」「詞曲 琥珀 詞曲 琥珀...」）
-    if len(stripped) >= 8:
-        uniq_ratio = len(set(stripped)) / float(len(stripped))
-        if uniq_ratio < 0.42:
-            return True
+    # 2. 連續完全相同片段鬼打牆重複 5 次以上（不誤殺副歌重複 2~4 次）
+    if len(stripped) >= 10 and re.search(r"(.{2,10})\1{4,}", stripped.lower()):
+        return True
 
-    # 3. 空白／標點切詞後的詞彙重複迴圈（例如「李宗盛 李宗盛 李宗盛」）
-    tokens = [t for t in re.split(r"[\s,，。\.!！?？:：;；、]+", raw) if t]
-    if len(tokens) >= 4:
+    # 3. 空白／標點切詞後的異常詞彙重複迴圈（僅攔截 5 次以上，或 6+ 詞中重複 >= 4 次且佔比 >= 55%）
+    tokens = [t.lower() for t in re.split(r"[\s,，。\.!！?？:：;；、]+", raw) if t]
+    if len(tokens) >= 5:
         tok_counts: Dict[str, int] = {}
         for t in tokens:
             tok_counts[t] = tok_counts.get(t, 0) + 1
         max_tok = max(tok_counts.values())
-        if max_tok >= 3 or (max_tok >= 2 and max_tok / float(len(tokens)) >= 0.45):
+        if max_tok >= 5 or (len(tokens) >= 6 and max_tok >= 4 and max_tok / float(len(tokens)) >= 0.55):
             return True
 
-    # 4. 連續／近似短語 n-gram 重複 3 次以上（無空白中文迴圈）
-    if len(stripped) >= 6:
+    # 4. 漢字專屬長句字元多樣性與 n-gram 迴圈偵測（漢字字集大，絕不套用在僅 26 字母的英文／拼音！）
+    han_str = "".join(_HAN_CHAR_RE.findall(stripped))
+    if len(han_str) >= 12:
+        if (len(set(han_str)) / float(len(han_str))) < 0.32:
+            return True
+    if len(han_str) >= 14:
         for n in (2, 3, 4, 5, 6):
-            if len(stripped) < n * 3:
+            if len(han_str) < n * 4:
                 continue
             seen_ng: Dict[str, int] = {}
-            for i in range(0, len(stripped) - n + 1):
-                ng = stripped[i : i + n]
+            for i in range(0, len(han_str) - n + 1):
+                ng = han_str[i : i + n]
                 seen_ng[ng] = seen_ng.get(ng, 0) + 1
-                if seen_ng[ng] >= 3:
+                if seen_ng[ng] >= 4:
                     return True
 
     return False
@@ -2182,26 +2192,45 @@ def _is_duplicate_of_nearby_line(
     e_t: float,
     existing_subtitles: Sequence[Tuple[float, float, str]],
 ) -> bool:
-    """若辨識句緊鄰某既有歌詞（±4.0s 內）且文字高度重疊或高度相似（含同音誤聽），判定為重複而非漏詞。"""
+    """
+    若辨識句緊鄰某既有歌詞（±4.0s 內）且文字高度重疊或高度相似，判定為重複而非漏詞：
+      - 中文（漢字）：以漢字 multiset 重疊率（>= 50% 且 >= 4 漢字）攔截同音誤聽（如「紅眼掉起萬雷山河」vs「紅顏釣起萬里山河」）。
+      - 英文／拉丁語系：改以「單詞層級」比對（>= 65% 且 >= 3 個相同單詞），絕不用單一字母重疊率比對 26 字母語系！
+    """
     norm_new = _normalize_for_match(text)
     if not norm_new:
         return True
+    han_new = "".join(_HAN_CHAR_RE.findall(norm_new))
+    words_new = _LATIN_WORD_RE.findall((text or "").lower())
+
     for es, ee, etxt in existing_subtitles:
         if ee < s_t - 4.0 or es > e_t + 4.0:
             continue
-        norm_old = _normalize_for_match(split_bilingual(etxt)[0] or etxt)
+        old_primary = split_bilingual(etxt)[0] or etxt
+        norm_old = _normalize_for_match(old_primary)
         if not norm_old:
             continue
-        if norm_new in norm_old or norm_old in norm_new:
+        shorter_norm = min(len(norm_new), len(norm_old))
+        if shorter_norm >= 4 and (norm_new in norm_old or norm_old in norm_new):
             return True
         sim = difflib.SequenceMatcher(None, norm_new, norm_old).ratio()
-        if sim >= 0.55:
+        if sim >= 0.65:
             return True
-        # 攔截長句中有多個相同字詞的同音誤聽重疊（如「紅眼掉起萬雷山河」vs「紅顏釣起萬里山河」）
-        common_chars = sum((min(norm_new.count(ch), norm_old.count(ch)) for ch in set(norm_new)))
-        shorter = max(1, min(len(norm_new), len(norm_old)))
-        if common_chars >= 4 and (common_chars / float(shorter)) >= 0.45:
-            return True
+
+        # 漢字同音誤聽重疊檢查（僅限漢字，避免拉丁 26 字母或假名誤判）
+        han_old = "".join(_HAN_CHAR_RE.findall(norm_old))
+        if len(han_new) >= 5 and len(han_old) >= 5:
+            common_han = sum(min(han_new.count(ch), han_old.count(ch)) for ch in set(han_new))
+            if common_han >= 4 and (common_han / float(min(len(han_new), len(han_old)))) >= 0.50:
+                return True
+
+        # 英文／拉丁語系改用單詞重疊檢查
+        if len(words_new) >= 3:
+            words_old = _LATIN_WORD_RE.findall((old_primary or "").lower())
+            if len(words_old) >= 3:
+                common_w = sum(min(words_new.count(w), words_old.count(w)) for w in set(words_new))
+                if common_w >= 3 and (common_w / float(min(len(words_new), len(words_old)))) >= 0.65:
+                    return True
     return False
 
 

@@ -1148,25 +1148,31 @@ class TestV22NewFeatures(unittest.TestCase):
             )
         self.assertFalse(lyrics_aligner._is_hallucinated_asr_line("繁星點亮這片夜空"))
         self.assertFalse(lyrics_aligner._is_hallucinated_asr_line("黑夜裡閃爍著星光"))
-        # 驗證不以子字串誤殺正常歌詞中的「作曲／原唱／翻唱／純音樂」與人名
+        # 驗證不以子字串或英文字母計數誤殺正常中／英文歌詞與副歌重複句
         for valid_lyric in (
             "為你寫下這首作曲的旋律",
             "不願只做別人的原唱或翻唱",
+            "原唱 你的歌",
             "這段純音樂陪我走過黑夜",
             "深夜聽著李宗盛唱起舊情歌",
+            "我愛你 我愛你 我愛你",
+            "I can see the stars tonight shining in your eyes",
+            "Hold me close and never let me go",
+            "I will always be there for you",
+            "Yeah yeah yeah yeah",
         ):
             self.assertFalse(
                 lyrics_aligner._is_hallucinated_asr_line(valid_lyric),
                 f"Normal lyric should NOT be filtered: {valid_lyric}",
             )
         # 整行純元資料詞與結構化演職員表行頭仍應攔截
-        for credit_line in ("純音樂", "[純音樂]", "作曲：周杰倫", "原唱：某某"):
+        for credit_line in ("純音樂", "[純音樂]", "作曲：周杰倫", "原唱：某某", "作詞 琥珀"):
             self.assertTrue(
                 lyrics_aligner._is_hallucinated_asr_line(credit_line),
                 f"Credit/metadata line should be filtered: {credit_line}",
             )
 
-        # 同音誤聽緊鄰既有歌詞（±4s 內）應判定為重複而非漏詞
+        # 同音誤聽緊鄰既有中文歌詞（±4s 內）應判定為重複而非漏詞；但兩句不同英文歌詞絕不可誤判重複！
         self.assertTrue(
             lyrics_aligner._is_duplicate_of_nearby_line(
                 "紅眼掉起 萬雷山河 誰敢笑我",
@@ -1181,6 +1187,22 @@ class TestV22NewFeatures(unittest.TestCase):
                 89.3,
                 91.5,
                 [(91.89, 95.0, "紅顏釣起萬里山河，誰敢與我爭這一篇！")],
+            )
+        )
+        self.assertFalse(
+            lyrics_aligner._is_duplicate_of_nearby_line(
+                "I will always be there for you",
+                12.5,
+                15.5,
+                [(9.0, 12.0, "Hold me close and never let me go")],
+            )
+        )
+        self.assertTrue(
+            lyrics_aligner._is_duplicate_of_nearby_line(
+                "Hold me closer and never let me go",
+                12.5,
+                15.5,
+                [(9.0, 12.0, "Hold me close and never let me go")],
             )
         )
 
@@ -1368,8 +1390,11 @@ class TestV22NewFeatures(unittest.TestCase):
                             {"start_sec": 1.2, "end_sec": 4.3, "text": "繁星點亮這片夜空"},
                             # 緊鄰同音誤聽重複句（應被自動去重）
                             {"start_sec": 5.1, "end_sec": 7.8, "text": "你的聲音在風中"},
-                            # 真正漏詞（應保留）
+                            # 真正中文漏詞（應保留）
                             {"start_sec": 12.2, "end_sec": 15.8, "text": "我們在星海裡相遇"},
+                            # 真正英文長句漏詞（絕不可被幻覺或字母重疊誤殺）
+                            {"start_sec": 16.2, "end_sec": 19.5, "text": "I can see the stars tonight shining in your eyes"},
+                            {"start_sec": 20.0, "end_sec": 23.0, "text": "I will always be there for you"},
                         ],
                     }))
                 if "titles" in props:
@@ -1407,18 +1432,25 @@ class TestV22NewFeatures(unittest.TestCase):
                 self.assertIn("00:01.00-00:04.50, 繁星點亮這片夜空 || Stars illuminate the night sky", fixed_txt)
                 self.assertIn("files/test123", fake_client.files.deleted)
 
-                # 3. Gemini 聽歌補漏詞（驗證自動與既有歌詞去重，只保留真正漏詞）
+                # 3. Gemini 聽歌補漏詞（驗證自動與既有歌詞去重，且完整保留英文長句與不同英文鄰近句）
                 asr_res = gs.transcribe_lyrics_with_gemini(
                     audio_path=fake_mp3,
                     api_key="k",
                     existing_subtitles=[
                         (1.0, 4.5, "繁星點亮這片夜空"),
                         (5.0, 8.5, "你的身影在風中"),
+                        (19.6, 20.2, "Hold me close and never let me go"),
                     ],
                 )
                 self.assertEqual(asr_res["mode"], "gaps")
-                self.assertEqual(len(asr_res["candidates"]), 1)
-                self.assertEqual(asr_res["candidates"][0]["text"], "我們在星海裡相遇")
+                self.assertEqual(
+                    [c["text"] for c in asr_res["candidates"]],
+                    [
+                        "我們在星海裡相遇",
+                        "I can see the stars tonight shining in your eyes",
+                        "I will always be there for you",
+                    ],
+                )
 
                 # 4. Nano Banana 2.1 生成 9:16 視覺圖
                 art_path, used_p = gs.generate_mv_artwork(
