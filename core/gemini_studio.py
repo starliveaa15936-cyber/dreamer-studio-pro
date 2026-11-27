@@ -29,7 +29,7 @@ logger = get_logger("gemini_studio")
 
 DEFAULT_GCP_PROJECT = "pixel-office"
 DEFAULT_GCP_LOCATION = "global"
-GCP_LOCATION_CHOICES: Tuple[str, ...] = ("global", "us-central1", "asia-northeast1")
+GCP_LOCATION_CHOICES: Tuple[str, ...] = ("global", "us", "eu")
 
 TEXT_MODEL = "gemini-4-hydrogen"
 TEXT_FALLBACK_MODELS: Tuple[str, ...] = (
