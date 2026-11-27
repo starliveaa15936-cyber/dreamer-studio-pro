@@ -1605,16 +1605,16 @@ class TestV22NewFeatures(unittest.TestCase):
             self.assertEqual(win.cb_short_wave_style.currentText(), "絲綢霓虹雙波")
             self.assertFalse(win.sw_preset_keep_layout.isChecked())
 
-            # 4. 驗證「字幕底框風格」與「主字幕字級大小」在 16:9 與 9:16 雙向即時同步
+            # 4. 驗證「字幕底框風格」與「主字幕字級大小」在 16:9 與 9:16 保持各自獨立可調整
             win.cb_sub_backdrop.setCurrentText("無底框 (純淨柔光)")
-            self.assertEqual(win.cb_short_backdrop.currentText(), "無底框 (純淨柔光)")
-            win.cb_short_backdrop.setCurrentText("電影漸層底條")
-            self.assertEqual(win.cb_sub_backdrop.currentText(), "電影漸層底條")
+            win.cb_short_backdrop.setCurrentText("微霧膠囊底框")
+            self.assertEqual(win.cb_sub_backdrop.currentText(), "無底框 (純淨柔光)")
+            self.assertEqual(win.cb_short_backdrop.currentText(), "微霧膠囊底框")
 
             win.cb_font_size.setCurrentText("68 (特大)")
-            self.assertEqual(win.cb_short_fsize.currentText(), "68 (特大)")
             win.cb_short_fsize.setCurrentText("42 (適中)")
-            self.assertEqual(win.cb_font_size.currentText(), "42 (適中)")
+            self.assertEqual(win.cb_font_size.currentText(), "68 (特大)")
+            self.assertEqual(win.cb_short_fsize.currentText(), "42 (適中)")
         finally:
             win.close()
 
