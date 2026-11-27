@@ -13,9 +13,10 @@ import warnings
 import wave
 from unittest import mock
 
-# 在匯入任何專案模組之前先指定獨立暫存日誌目錄，確保測試假錯誤絕不寫進專案 dreamer.log！
+# 在匯入任何專案模組之前先指定獨立暫存日誌與設定目錄，確保測試絕不污染專案 dreamer.log / dreamer_config.json / dreamer_session.json！
 _TEST_LOG_DIR = tempfile.mkdtemp(prefix="dreamer_test_logs_")
 os.environ["DREAMER_LOG_DIR"] = _TEST_LOG_DIR
+os.environ["DREAMER_CONFIG_DIR"] = _TEST_LOG_DIR
 
 import numpy as np
 from PIL import Image
@@ -1188,17 +1189,23 @@ class TestV22NewFeatures(unittest.TestCase):
         dlg.close()
 
         win = DreamerStudioWindow(prompt_session=False)
-        # 故意在既有歌詞之間插入空白行並標記第 3 行為紅字，驗證補詞後紅字映射不位移
-        win.txt_lyrics.setPlainText("00:02.00-00:06.00, 第一句原本就有\n\n00:16.00-00:20.00, 第三句原本就有")
-        win._apply_unmatched_marks([3])
-        win._insert_detected_missing_lyrics(dlg.selected_items, mark_as_review=True)
-        lines_after = [ln.strip() for ln in win.txt_lyrics.toPlainText().splitlines() if ln.strip()]
-        self.assertEqual(len(lines_after), 3)
-        self.assertIn("第一句原本就有", lines_after[0])
-        self.assertIn("黑夜裡閃爍著微光", lines_after[1])
-        self.assertIn("第三句原本就有", lines_after[2])
-        self.assertEqual(win.unmatched_lines, {2, 3})
-        win.close()
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            win.aligned_lines_cache = []
+            # 故意在既有歌詞之間插入空白行並標記第 3 行為紅字，驗證補詞後紅字映射不位移
+            win.txt_lyrics.setPlainText("00:02.00-00:06.00, 第一句原本就有\n\n00:16.00-00:20.00, 第三句原本就有")
+            win._apply_unmatched_marks([3])
+            win._insert_detected_missing_lyrics(dlg.selected_items, mark_as_review=True)
+            lines_after = [ln.strip() for ln in win.txt_lyrics.toPlainText().splitlines() if ln.strip()]
+            self.assertEqual(len(lines_after), 3)
+            self.assertIn("第一句原本就有", lines_after[0])
+            self.assertIn("黑夜裡閃爍著微光", lines_after[1])
+            self.assertIn("第三句原本就有", lines_after[2])
+            self.assertEqual(win.unmatched_lines, {2, 3})
+            self.assertEqual(len(win.aligned_lines_cache), 1)
+        finally:
+            win.close()
 
 
 if __name__ == "__main__":

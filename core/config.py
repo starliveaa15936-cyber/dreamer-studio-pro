@@ -489,7 +489,11 @@ def migrate_config_for_ui(raw_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def get_config_paths(base_dir: Optional[str] = None) -> Tuple[str, str]:
-    """回傳可寫入的 (config_path, session_path)。"""
+    """回傳可寫入的 (config_path, session_path)。若設定 DREAMER_CONFIG_DIR 則強制隔離至指定目錄。"""
+    env_dir = os.environ.get("DREAMER_CONFIG_DIR", "").strip()
+    if env_dir:
+        os.makedirs(env_dir, exist_ok=True)
+        return os.path.join(env_dir, "dreamer_config.json"), os.path.join(env_dir, "dreamer_session.json")
     d = get_writable_app_dir(base_dir)
     return os.path.join(d, "dreamer_config.json"), os.path.join(d, "dreamer_session.json")
 

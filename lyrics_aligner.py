@@ -2308,7 +2308,13 @@ def detect_missing_lyrics(
         for s0, e0, txt0, w0 in raw_segs:
             split_items = _split_segment_into_singable_lines(s0, e0, txt0, w0, to_trad=to_trad)
             for item in split_items:
-                # 嚴格夾限在掃描區段範圍並避開既有字幕重疊（右鍵局部指定模式放寬時間重疊門檻以免誤濾）
+                # 嚴格夾限在掃描區段範圍 [gs, ge] 並避開既有字幕重疊（右鍵局部指定模式放寬時間重疊門檻以免誤濾）
+                clamped_s = max(gs, float(item["start"]))
+                clamped_e = min(ge, float(item["end"]))
+                if clamped_e - clamped_s < 0.15:
+                    continue
+                item["start"] = round(clamped_s, 2)
+                item["end"] = round(max(clamped_s + 0.25, clamped_e), 2)
                 if existing:
                     if _interval_overlap_ratio(item["start"], item["end"], existing) >= ov_limit:
                         continue
