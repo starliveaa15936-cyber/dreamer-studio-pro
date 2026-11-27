@@ -9,6 +9,14 @@ import multiprocessing
 import os
 import sys
 
+# Windows pythonw.exe 無主控台時 sys.stdout / sys.stderr 會是 None，
+# 會導致 huggingface_hub / stable-ts 內部的 tqdm 進度條拋出
+# AttributeError: 'NoneType' object has no attribute 'write'！
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 from core.logging_utils import get_log_file_path, get_logger, setup_logging
 
 

@@ -19,6 +19,11 @@ from core.lyrics_ops import strip_climax_marker
 logger = get_logger("lyrics_aligner")
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+# 防呆：Windows pythonw.exe 無主控台時 sys.stdout/stderr 為 None，確保 tqdm / stable-ts 不會報 NoneType.write
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
 def get_ffmpeg_exe() -> str:
