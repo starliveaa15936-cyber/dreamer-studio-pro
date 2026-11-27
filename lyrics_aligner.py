@@ -2034,29 +2034,78 @@ def align_lyrics(
 _ASR_HALLUCINATION_PATTERNS = (
     "謝謝觀看", "感谢观看", "謝謝收看", "感谢收看", "感謝大家的收看", "感谢大家的收看",
     "請訂閱", "请订阅", "訂閱我的頻道", "订阅我的频道", "按讚訂閱", "点赞订阅",
-    "字幕由", "中文字幕", "字幕製作", "字幕制作", "amara.org", "www.", "http",
+    "請不吝點讚", "请不吝点赞", "打賞支持", "打赏支持", "支持明鏡", "支持明镜", "明鏡與點點", "明镜与点点",
+    "字幕由", "中文字幕", "字幕製作", "字幕制作", "字幕志願者", "字幕志愿者", "字幕組", "字幕组", "字幕提供",
+    "未經許可", "未经许可", "不得翻唱", "不得使用", "版權所有", "版权所有",
+    "作詞", "作词", "作曲", "詞曲", "词曲", "編曲", "编曲", "原唱", "翻唱", "演唱者",
+    "李宗盛", "楊棟樑", "杨栋梁", "優優獨播", "优优独播", "純音樂", "纯音乐",
+    "amara.org", "www.", "http",
     "thank you for watching", "thanks for watching", "please subscribe", "like and subscribe",
     "subtitles by", "captioned by", "ご視聴ありがとう", "チャンネル登録", "시청해 주셔서",
 )
 
+_ASR_NOISE_EXACT = {
+    "音樂", "音乐", "唱歌", "歌聲", "歌声", "間奏", "间奏", "前奏", "尾奏", "伴奏",
+    "歌曲", "歌詞", "歌词", "副歌", "主歌", "演唱",
+    "啊", "哦", "嗯", "哼", "哈", "唉", "哎", "喂", "喔", "呃", "唔", "呀", "啦",
+    "music", "singing", "instrumental", "lyrics", "chorus",
+}
+
 
 def _is_hallucinated_asr_line(text: str) -> bool:
-    """過濾 Whisper 在純間奏或低能量段落常產生的幻覺字幕（如「謝謝觀看」「請訂閱」等）。"""
+    """
+    過濾 Whisper 在純間奏、伴奏或低能量段落常產生的幻覺字幕：
+      - YouTube MV 片頭／片尾演職員表與版權聲明（作詞／作曲／詞曲／李宗盛／未經許可／字幕志願者等）
+      - 單字語氣雜訊與純元資料詞（啊／唱歌／詞曲／音樂等）
+      - 單字元、單詞或短語異常鬼打牆重複（例如「李宗盛 李宗盛...」「詞曲 琥珀 詞曲 琥珀...」「寇 寇 寇...」）
+    """
     raw = (text or "").strip()
     if not raw:
         return True
-    stripped = re.sub(r"[\s♪♫♬♩★☆\[\]()（）【】「」『』,，。\.!！?？~～\-—_]+", "", raw)
+    stripped = re.sub(r"[\s♪♫♬♩★☆\[\]()（）【】「」『』,，。\.!！?？~～\-—_:：;；0-9０-９]+", "", raw)
     if not stripped:
         return True
     low = raw.lower()
+    if stripped.lower() in _ASR_NOISE_EXACT or low in _ASR_NOISE_EXACT:
+        return True
     for pat in _ASR_HALLUCINATION_PATTERNS:
         if pat in low:
             return True
-    # 單字元異常重複（例如「啊啊啊啊啊啊」長吟雜訊）
+
+    # 1. 單字元異常重複（例如「啊啊啊啊啊啊」或長串同字鬼打牆）
     if len(stripped) >= 6:
         most_freq = max(stripped.count(ch) for ch in set(stripped))
-        if most_freq / float(len(stripped)) >= 0.75:
+        if most_freq / float(len(stripped)) >= 0.55:
             return True
+
+    # 2. 長句字元多樣性過低（攔截「寇 關 寇 見 寇 哭 寇 寇 寇...」「詞曲 琥珀 詞曲 琥珀...」）
+    if len(stripped) >= 8:
+        uniq_ratio = len(set(stripped)) / float(len(stripped))
+        if uniq_ratio < 0.42:
+            return True
+
+    # 3. 空白／標點切詞後的詞彙重複迴圈（例如「李宗盛 李宗盛 李宗盛」）
+    tokens = [t for t in re.split(r"[\s,，。\.!！?？:：;；、]+", raw) if t]
+    if len(tokens) >= 4:
+        tok_counts: Dict[str, int] = {}
+        for t in tokens:
+            tok_counts[t] = tok_counts.get(t, 0) + 1
+        max_tok = max(tok_counts.values())
+        if max_tok >= 3 or (max_tok >= 2 and max_tok / float(len(tokens)) >= 0.45):
+            return True
+
+    # 4. 連續／近似短語 n-gram 重複 3 次以上（無空白中文迴圈）
+    if len(stripped) >= 6:
+        for n in (2, 3, 4, 5, 6):
+            if len(stripped) < n * 3:
+                continue
+            seen_ng: Dict[str, int] = {}
+            for i in range(0, len(stripped) - n + 1):
+                ng = stripped[i : i + n]
+                seen_ng[ng] = seen_ng.get(ng, 0) + 1
+                if seen_ng[ng] >= 3:
+                    return True
+
     return False
 
 
@@ -2119,19 +2168,25 @@ def _is_duplicate_of_nearby_line(
     e_t: float,
     existing_subtitles: Sequence[Tuple[float, float, str]],
 ) -> bool:
-    """若辨識句緊鄰某既有歌詞（±1.6s 內）且文字高度重疊，判定為重複而非漏詞。"""
+    """若辨識句緊鄰某既有歌詞（±4.0s 內）且文字高度重疊或高度相似（含同音誤聽），判定為重複而非漏詞。"""
     norm_new = _normalize_for_match(text)
     if not norm_new:
         return True
     for es, ee, etxt in existing_subtitles:
-        if ee < s_t - 1.6 or es > e_t + 1.6:
+        if ee < s_t - 4.0 or es > e_t + 4.0:
             continue
         norm_old = _normalize_for_match(split_bilingual(etxt)[0] or etxt)
         if not norm_old:
             continue
         if norm_new in norm_old or norm_old in norm_new:
             return True
-        if difflib.SequenceMatcher(None, norm_new, norm_old).ratio() >= 0.72:
+        sim = difflib.SequenceMatcher(None, norm_new, norm_old).ratio()
+        if sim >= 0.55:
+            return True
+        # 攔截長句中有多個相同字詞的同音誤聽重疊（如「紅眼掉起萬雷山河」vs「紅顏釣起萬里山河」）
+        common_chars = sum((min(norm_new.count(ch), norm_old.count(ch)) for ch in set(norm_new)))
+        shorter = max(1, min(len(norm_new), len(norm_old)))
+        if common_chars >= 4 and (common_chars / float(shorter)) >= 0.45:
             return True
     return False
 
@@ -2238,36 +2293,53 @@ def _transcribe_gaps_with_model(
         if report_fn:
             report_fn(pct, msg)
 
-    hint_parts: List[str] = []
-    if prompt_hint:
-        hint_parts.append(prompt_hint.strip())
-    elif existing:
-        hint_parts.append(" ".join((split_bilingual(x[2])[0] or x[2]).strip() for x in existing[:10]))
-    if lang_param == "zh":
-        hint_parts.insert(0, "以下是繁體中文歌曲歌詞：")
-    initial_prompt = " ".join(p for p in hint_parts if p)[:220] or None
+    # 重要防呆：切勿把既有歌詞或「以下是繁體中文歌曲歌詞：」塞進 initial_prompt，
+    # 否則 Whisper 在純間奏段極易回吐 prompt 裡的詞彙並觸發 MV 演職員表幻覺（作詞／詞曲／李宗盛等）！
+    # 簡轉繁改由後段 OpenCC s2tw 決定性處理，因此僅在使用者明確傳入 prompt_hint 時才帶入。
+    initial_prompt = (prompt_hint or "").strip()[:160] or None
 
     def _transcribe_slice(mdl, slice_audio: np.ndarray, origin_sec: float) -> Tuple[List[Tuple[float, float, str, List[Dict]]], Optional[str]]:
         out_segs: List[Tuple[float, float, str, List[Dict]]] = []
         det_lang = lang_param
         if hasattr(mdl, "transcribe_original"):
-            segs_gen, info = mdl.transcribe_original(
-                slice_audio,
+            call_kw = dict(
                 language=lang_param,
                 beam_size=3,
                 best_of=1,
                 word_timestamps=True,
-                vad_filter=False,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 400, "threshold": 0.45},
                 condition_on_previous_text=False,
-                no_speech_threshold=0.68,
+                repetition_penalty=1.18,
+                no_repeat_ngram_size=3,
+                compression_ratio_threshold=2.0,
+                log_prob_threshold=-0.85,
+                no_speech_threshold=0.55,
+                hallucination_silence_threshold=1.5,
                 initial_prompt=initial_prompt,
             )
+            try:
+                segs_gen, info = mdl.transcribe_original(slice_audio, **call_kw)
+            except Exception as vad_exc:
+                # 若環境缺少 onnxruntime / silero VAD 模型則自動退回無 VAD 呼叫，不影響主流程
+                if any(k in str(vad_exc).lower() for k in ("onnx", "silero", "vad")):
+                    call_kw["vad_filter"] = False
+                    call_kw.pop("vad_parameters", None)
+                    segs_gen, info = mdl.transcribe_original(slice_audio, **call_kw)
+                else:
+                    raise
             if not det_lang and info is not None:
                 det_lang = getattr(info, "language", None) or det_lang
             for seg in segs_gen:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("使用者已取消 AI 補漏詞。")
-                if float(getattr(seg, "no_speech_prob", 0.0) or 0.0) >= 0.82:
+                if float(getattr(seg, "no_speech_prob", 0.0) or 0.0) >= 0.60:
+                    continue
+                avg_lp = getattr(seg, "avg_logprob", None)
+                if avg_lp is not None and float(avg_lp) < -0.85:
+                    continue
+                comp_r = getattr(seg, "compression_ratio", None)
+                if comp_r is not None and float(comp_r) >= 2.1:
                     continue
                 s0 = origin_sec + max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
                 e0 = origin_sec + max(float(getattr(seg, "start", 0.0) or 0.0) + 0.05, float(getattr(seg, "end", 0.0) or 0.0))
@@ -2361,6 +2433,7 @@ def _transcribe_gaps_with_model(
 
         to_trad = (detected_lang != "ja")
         ov_limit = 0.85 if mode == "window" else 0.45
+        min_conf = 0.25 if mode == "window" else 0.38
         for s0, e0, txt0, w0 in raw_segs:
             split_items = _split_segment_into_singable_lines(s0, e0, txt0, w0, to_trad=to_trad)
             for item in split_items:
@@ -2368,6 +2441,12 @@ def _transcribe_gaps_with_model(
                 clamped_e = min(ge, float(item["end"]))
                 if clamped_e - clamped_s < 0.15:
                     continue
+                if float(item.get("confidence", 0.5)) < min_conf:
+                    continue
+                if mode == "gaps":
+                    clean_chk = re.sub(r"[\s,，。\.!！?？~～\-—_:：;；]+", "", str(item.get("text") or ""))
+                    if len(clean_chk) < 2:
+                        continue
                 item["start"] = round(clamped_s, 2)
                 item["end"] = round(max(clamped_s + 0.25, clamped_e), 2)
                 if existing:

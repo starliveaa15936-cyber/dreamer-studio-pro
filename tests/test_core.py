@@ -1099,14 +1099,47 @@ class TestV22NewFeatures(unittest.TestCase):
         gaps = lyrics_aligner.find_uncovered_time_gaps(existing, duration=28.0, min_gap_sec=1.6)
         self.assertEqual(gaps, [(0.0, 2.0), (6.0, 16.0), (20.0, 28.0)])
 
-        # 2. 繁體轉換與幻覺過濾
+        # 2. 繁體轉換與幻覺過濾（含 MV 演職員表、版權聲明、重複鬼打牆與同音誤聽去重）
         self.assertEqual(lyrics_aligner.to_traditional_zh("黑夜里闪烁着星光"), "黑夜裡閃爍著星光")
-        self.assertTrue(lyrics_aligner._is_hallucinated_asr_line("謝謝觀看請訂閱"))
-        self.assertTrue(lyrics_aligner._is_hallucinated_asr_line("Thank you for watching"))
-        self.assertTrue(lyrics_aligner._is_hallucinated_asr_line("啊啊啊啊啊啊啊"))
+        for bad_line in (
+            "謝謝觀看請訂閱",
+            "Thank you for watching",
+            "啊啊啊啊啊啊啊",
+            "作詞： 琥珀 詞曲 琥珀 詞曲 琥珀 詞曲 琥珀",
+            "作詞？ 李宗盛 李宗盛 李宗盛 李宗盛 李宗盛",
+            "未經許可,不得翻唱或使用",
+            "字幕志願者 楊棟樑",
+            "讓你願意在過 翁 禁 賭光 寇 關 寇 見 寇 哭 寇 寇 寇",
+            "詞曲",
+            "唱歌",
+            "啊",
+        ):
+            self.assertTrue(
+                lyrics_aligner._is_hallucinated_asr_line(bad_line),
+                f"Expected hallucination filter to reject: {bad_line}",
+            )
         self.assertFalse(lyrics_aligner._is_hallucinated_asr_line("繁星點亮這片夜空"))
+        self.assertFalse(lyrics_aligner._is_hallucinated_asr_line("黑夜裡閃爍著星光"))
 
-        # 3. 模擬 Whisper 模型進行空檔掃描補詞（驗證繁轉、幻覺過濾與去重）
+        # 同音誤聽緊鄰既有歌詞（±4s 內）應判定為重複而非漏詞
+        self.assertTrue(
+            lyrics_aligner._is_duplicate_of_nearby_line(
+                "紅眼掉起 萬雷山河 誰敢笑我",
+                89.3,
+                91.5,
+                [(91.89, 95.0, "紅顏釣起萬里山河，誰敢與我爭這一篇！")],
+            )
+        )
+        self.assertFalse(
+            lyrics_aligner._is_duplicate_of_nearby_line(
+                "繁星點亮這片夜空",
+                89.3,
+                91.5,
+                [(91.89, 95.0, "紅顏釣起萬里山河，誰敢與我爭這一篇！")],
+            )
+        )
+
+        # 3. 模擬 Whisper 模型進行空檔掃描補詞（驗證不塞 prompt、VAD 參數、繁轉、幻覺／低信心／高壓縮過濾與去重）
         class _FakeWord:
             def __init__(self, word, start, end, prob=0.88):
                 self.word = word
@@ -1115,12 +1148,14 @@ class TestV22NewFeatures(unittest.TestCase):
                 self.probability = prob
 
         class _FakeSeg:
-            def __init__(self, start, end, text, words, no_speech_prob=0.05):
+            def __init__(self, start, end, text, words, no_speech_prob=0.05, avg_logprob=-0.25, compression_ratio=1.1):
                 self.start = start
                 self.end = end
                 self.text = text
                 self.words = words
                 self.no_speech_prob = no_speech_prob
+                self.avg_logprob = avg_logprob
+                self.compression_ratio = compression_ratio
 
         class _FakeInfo:
             language = "zh"
@@ -1128,18 +1163,24 @@ class TestV22NewFeatures(unittest.TestCase):
         class _FakeModel:
             def __init__(self):
                 self.calls = 0
+                self.seen_kwargs = []
 
             def transcribe_original(self, audio_slice, **kwargs):
                 self.calls += 1
+                self.seen_kwargs.append(dict(kwargs))
                 dur_s = len(audio_slice) / 16000.0
                 if dur_s >= 9.0:
-                    # 中間 6.0~16.0s 空檔：一段真實漏詞（簡體）+ 一段幻覺
+                    # 中間 6.0~16.0s 空檔：一段真實漏詞（簡體）+ 多段幻覺／低信心／高壓縮比干擾
                     segs = [
                         _FakeSeg(
                             1.5, 4.8, "黑夜里闪烁着星光",
                             [_FakeWord("黑夜里", 1.5, 2.6), _FakeWord("闪烁着星光", 2.7, 4.8)],
                         ),
-                        _FakeSeg(6.0, 8.0, "谢谢观看请订阅", [_FakeWord("谢谢观看", 6.0, 8.0)]),
+                        _FakeSeg(5.2, 6.2, "谢谢观看请订阅", [_FakeWord("谢谢观看", 5.2, 6.2)]),
+                        _FakeSeg(6.4, 7.2, "作词 李宗盛 李宗盛 李宗盛", [_FakeWord("作词", 6.4, 7.2)]),
+                        _FakeSeg(7.3, 8.0, "低信心雜訊句", [_FakeWord("低信心雜訊句", 7.3, 8.0, prob=0.20)]),
+                        _FakeSeg(8.1, 8.8, "高壓縮比幻覺", [_FakeWord("高壓縮比幻覺", 8.1, 8.8)], compression_ratio=2.6),
+                        _FakeSeg(8.9, 9.5, "低對數機率幻覺", [_FakeWord("低對數機率幻覺", 8.9, 9.5)], avg_logprob=-1.35),
                     ]
                     return iter(segs), _FakeInfo()
                 return iter([]), _FakeInfo()
@@ -1159,6 +1200,9 @@ class TestV22NewFeatures(unittest.TestCase):
             )
         self.assertEqual(res["mode"], "gaps")
         self.assertEqual(res["gaps_scanned"], 3)
+        self.assertTrue(all(kw.get("initial_prompt") is None for kw in fake_mdl.seen_kwargs))
+        self.assertTrue(all(kw.get("vad_filter") is True for kw in fake_mdl.seen_kwargs))
+        self.assertTrue(all(kw.get("no_repeat_ngram_size") == 3 for kw in fake_mdl.seen_kwargs))
         self.assertEqual(len(res["candidates"]), 1)
         cand = res["candidates"][0]
         self.assertEqual(cand["text"], "黑夜裡閃爍著星光")
