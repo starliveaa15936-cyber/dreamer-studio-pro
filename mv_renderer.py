@@ -1365,6 +1365,9 @@ class SubtitleLayerCache:
         while len(self._cache) > self.max_items:
             self._cache.popitem(last=False)
 
+    def clear(self):
+        self._cache.clear()
+
 
 def _render_styled_text_patch(
     lines: List[str],

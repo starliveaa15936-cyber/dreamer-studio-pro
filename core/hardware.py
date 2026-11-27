@@ -23,12 +23,15 @@ _DLL_DIRS_ADDED = False
 
 
 def _register_nvidia_pip_dll_dirs() -> None:
-    """若環境中有透過 pip 安裝 nvidia-cublas-cu12 / nvidia-cudnn-cu12，將其 bin 目錄加入 DLL 路徑。"""
+    """若環境中有透過 pip 安裝 nvidia-cublas-cu12 / nvidia-cudnn-cu12，將其 bin 目錄加入 DLL 與 PATH 搜尋路徑。"""
     global _DLL_DIRS_ADDED
     if _DLL_DIRS_ADDED or os.name != "nt" or not hasattr(os, "add_dll_directory"):
         return
     _DLL_DIRS_ADDED = True
-    for mod_name in ("nvidia.cublas", "nvidia.cudnn", "nvidia.cuda_runtime"):
+    path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    path_lower = {os.path.normcase(p) for p in path_entries}
+    added_bins = []
+    for mod_name in ("nvidia.cublas", "nvidia.cudnn", "nvidia.cuda_runtime", "nvidia.cuda_nvrtc"):
         try:
             spec = importlib.util.find_spec(mod_name)
             if spec and spec.submodule_search_locations:
@@ -36,8 +39,14 @@ def _register_nvidia_pip_dll_dirs() -> None:
                     bin_dir = os.path.join(base, "bin")
                     if os.path.isdir(bin_dir):
                         os.add_dll_directory(bin_dir)
+                        norm_b = os.path.normcase(bin_dir)
+                        if norm_b not in path_lower:
+                            added_bins.append(bin_dir)
+                            path_lower.add(norm_b)
         except Exception:
             pass
+    if added_bins:
+        os.environ["PATH"] = os.pathsep.join(added_bins + path_entries)
 
 
 def _probe_cuda_runtime_dlls() -> bool:

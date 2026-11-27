@@ -1003,7 +1003,7 @@ class DreamerStudioWindow(QMainWindow):
         ls2.setObjectName("FieldLabel")
         self.cb_sub_backdrop = QComboBox()
         self.cb_sub_backdrop.addItems(SUBTITLE_BACKDROPS)
-        self.cb_sub_backdrop.currentTextChanged.connect(lambda: self.update_live_preview())
+        self.cb_sub_backdrop.currentTextChanged.connect(lambda txt: self._on_sub_backdrop_changed(txt, source="main"))
         g2.addWidget(ls2, 0, 1)
         g2.addWidget(self.cb_sub_backdrop, 1, 1)
 
@@ -1012,7 +1012,7 @@ class DreamerStudioWindow(QMainWindow):
         self.cb_font_size = QComboBox()
         self.cb_font_size.addItems(["34 (小)", "42 (適中)", "50 (標準)", "56 (大)", "68 (特大)"])
         self.cb_font_size.setCurrentText("50 (標準)")
-        self.cb_font_size.currentTextChanged.connect(lambda: self.update_live_preview())
+        self.cb_font_size.currentTextChanged.connect(lambda txt: self._on_font_size_changed(txt, source="main"))
         g2.addWidget(ls3, 2, 0)
         g2.addWidget(self.cb_font_size, 3, 0)
 
@@ -1418,21 +1418,21 @@ class DreamerStudioWindow(QMainWindow):
 
         sg = QGridLayout()
         sg.setHorizontalSpacing(10)
-        lsf = QLabel("直式字幕字級")
+        lsf = QLabel("直式字幕字級（與視覺頁同步）")
         lsf.setObjectName("FieldLabel")
         self.cb_short_fsize = QComboBox()
-        self.cb_short_fsize.addItems(["42 (適中)", "50 (標準)", "56 (大)", "64 (特大)"])
-        self.cb_short_fsize.setCurrentText("56 (大)")
-        self.cb_short_fsize.currentTextChanged.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
+        self.cb_short_fsize.addItems(["34 (小)", "42 (適中)", "50 (標準)", "56 (大)", "68 (特大)"])
+        self.cb_short_fsize.setCurrentText("50 (標準)")
+        self.cb_short_fsize.currentTextChanged.connect(lambda txt: self._on_font_size_changed(txt, source="short"))
         sg.addWidget(lsf, 0, 0)
         sg.addWidget(self.cb_short_fsize, 1, 0)
 
-        lsb = QLabel("直式字幕底框")
+        lsb = QLabel("直式字幕底框（與視覺頁同步）")
         lsb.setObjectName("FieldLabel")
         self.cb_short_backdrop = QComboBox()
         self.cb_short_backdrop.addItems(SUBTITLE_BACKDROPS)
-        self.cb_short_backdrop.setCurrentText("微霧膠囊底框")
-        self.cb_short_backdrop.currentTextChanged.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
+        self.cb_short_backdrop.setCurrentText(self.cb_sub_backdrop.currentText())
+        self.cb_short_backdrop.currentTextChanged.connect(lambda txt: self._on_sub_backdrop_changed(txt, source="short"))
         sg.addWidget(lsb, 0, 1)
         sg.addWidget(self.cb_short_backdrop, 1, 1)
         st_lay.addLayout(sg)
@@ -3010,6 +3010,38 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_bg_treated_key = None
         self.update_live_preview()
 
+    def _on_sub_backdrop_changed(self, text: str, source: str = "main"):
+        if self._suppress_ui_events:
+            return
+        self._suppress_ui_events = True
+        try:
+            if source == "main" and hasattr(self, "cb_short_backdrop"):
+                if self.cb_short_backdrop.findText(text) >= 0:
+                    self.cb_short_backdrop.setCurrentText(text)
+            elif source == "short" and hasattr(self, "cb_sub_backdrop"):
+                if self.cb_sub_backdrop.findText(text) >= 0:
+                    self.cb_sub_backdrop.setCurrentText(text)
+        finally:
+            self._suppress_ui_events = False
+        self.preview_sub_cache.clear()
+        self.update_live_preview()
+
+    def _on_font_size_changed(self, text: str, source: str = "main"):
+        if self._suppress_ui_events:
+            return
+        self._suppress_ui_events = True
+        try:
+            if source == "main" and hasattr(self, "cb_short_fsize"):
+                if self.cb_short_fsize.findText(text) >= 0:
+                    self.cb_short_fsize.setCurrentText(text)
+            elif source == "short" and hasattr(self, "cb_font_size"):
+                if self.cb_font_size.findText(text) >= 0:
+                    self.cb_font_size.setCurrentText(text)
+        finally:
+            self._suppress_ui_events = False
+        self.preview_sub_cache.clear()
+        self.update_live_preview()
+
     def _get_effective_wave_style_key(self, is_short: bool = False) -> str:
         """取得目前作用中的聲浪樣式 key（9:16 若已指定獨立樣式則優先採用，否則跟隨主片）。"""
         if is_short and hasattr(self, "cb_short_wave_style"):
@@ -3030,10 +3062,12 @@ class DreamerStudioWindow(QMainWindow):
         aspect_changed = False
         self._suppress_ui_events = True
         try:
-            # 配色、字幕特效、底框、背景氛圍與動態效果一律套用
+            # 配色、字幕特效、底框、背景氛圍與動態效果一律套用（並同步 9:16 底框）
             self.cb_color.setCurrentText(cfg["wave_color"])
             self.cb_sub_effect.setCurrentText(cfg["subtitle_effect"])
             self.cb_sub_backdrop.setCurrentText(cfg["sub_backdrop"])
+            if hasattr(self, "cb_short_backdrop") and self.cb_short_backdrop.findText(cfg["sub_backdrop"]) >= 0:
+                self.cb_short_backdrop.setCurrentText(cfg["sub_backdrop"])
             if "bg_motion" in cfg and self.cb_bg_motion.findText(cfg["bg_motion"]) >= 0:
                 self.cb_bg_motion.setCurrentText(cfg["bg_motion"])
             self.sw_glow.setChecked(bool(cfg.get("enable_glow", True)))
@@ -3058,6 +3092,8 @@ class DreamerStudioWindow(QMainWindow):
                     matched_f = match_font_size_label(f_int, labels)
                     if self.cb_font_size.findText(matched_f) >= 0:
                         self.cb_font_size.setCurrentText(matched_f)
+                        if hasattr(self, "cb_short_fsize") and self.cb_short_fsize.findText(matched_f) >= 0:
+                            self.cb_short_fsize.setCurrentText(matched_f)
                 if "cd_size_label" in cfg and self.cb_cd_size.findText(cfg["cd_size_label"]) >= 0:
                     self.cb_cd_size.setCurrentText(cfg["cd_size_label"])
                 self.sw_cd.setChecked(bool(cfg.get("enable_cd", True)))
