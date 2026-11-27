@@ -1207,6 +1207,145 @@ class TestV22NewFeatures(unittest.TestCase):
         finally:
             win.close()
 
+    def test_gemini_studio_backend_mocked_and_dialog_ui(self):
+        import base64
+        import io
+        import json
+        from core import gemini_studio as gs
+
+        # 建立最小有效 1x1 PNG 供模擬 Nano Banana 2.1 回傳
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 9), (20, 40, 80)).save(buf, format="PNG")
+        png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        class _FakeUploaded:
+            name = "files/test123"
+            uri = "https://generativelanguage.googleapis.com/v1beta/files/test123"
+            mime_type = "audio/mpeg"
+            state = "ACTIVE"
+
+        class _FakeImgPart:
+            data = png_b64
+            mime_type = "image/png"
+
+        class _FakeResp:
+            def __init__(self, text="", image=None):
+                self.output_text = text
+                self.output_image = image
+
+        class _FakeFiles:
+            def __init__(self):
+                self.deleted = []
+
+            def upload(self, file):
+                return _FakeUploaded()
+
+            def get(self, name):
+                return _FakeUploaded()
+
+            def delete(self, name):
+                self.deleted.append(name)
+
+        class _FakeInteractions:
+            def __init__(self):
+                self.calls = []
+
+            def create(self, **kwargs):
+                self.calls.append(kwargs)
+                mdl = kwargs.get("model", "")
+                rf = kwargs.get("response_format") or {}
+                if mdl == gs.IMAGE_MODEL:
+                    return _FakeResp(image=_FakeImgPart())
+                schema = rf.get("schema") or {}
+                props = schema.get("properties") or {}
+                if "translations" in props:
+                    return _FakeResp(text=json.dumps({
+                        "translations": [
+                            {"index": 0, "translated": "Stars illuminate the night sky"},
+                            {"index": 1, "translated": "Your shadow fades in the wind"},
+                        ]
+                    }))
+                if "corrections" in props:
+                    return _FakeResp(text=json.dumps({
+                        "corrections": [
+                            {"index": 0, "corrected": "繁星點亮這片夜空", "reason": "簡體轉繁體"},
+                        ]
+                    }))
+                if "lines" in props:
+                    return _FakeResp(text=json.dumps({
+                        "language": "zh",
+                        "lines": [{"start_sec": 12.2, "end_sec": 15.8, "text": "我們在星海裡相遇"}],
+                    }))
+                if "titles" in props:
+                    return _FakeResp(text=json.dumps({
+                        "titles": ["繁星夜空｜聽完瞬間眼眶濕了", "原創療癒神曲｜繁星夜空", "深夜循環｜繁星夜空"],
+                        "description": "獻給每個在夜裡仰望星空的人。",
+                        "hashtags": ["#原創音樂", "#歌詞MV", "#Shorts"],
+                        "pinned_comment": "哪一句歌詞最打中你？留言告訴我！",
+                    }))
+                return _FakeResp(text="A moody cinematic starry night sky over a quiet ocean, no text")
+
+        class _FakeClient:
+            def __init__(self):
+                self.files = _FakeFiles()
+                self.interactions = _FakeInteractions()
+
+        fake_client = _FakeClient()
+        sample_lyrics = "00:01.00-00:04.50, 繁星点亮这片夜空\n00:05.00-00:08.50, [!] 你的身影在風中"
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_mp3 = os.path.join(td, "song.mp3")
+            with open(fake_mp3, "wb") as f:
+                f.write(b"fake")
+
+            with mock.patch.object(gs, "_create_client", return_value=fake_client):
+                # 1. 雙語翻譯保留時間軸與高潮標記
+                bi_txt, bi_cnt = gs.translate_lyrics_bilingual(sample_lyrics, target_label="英文 (English)", api_key="k")
+                self.assertEqual(bi_cnt, 2)
+                self.assertIn("00:01.00-00:04.50, 繁星点亮这片夜空 || Stars illuminate the night sky", bi_txt)
+                self.assertIn("00:05.00-00:08.50, [!] 你的身影在風中 || Your shadow fades in the wind", bi_txt)
+
+                # 2. 智慧校對（含音訊上傳與清理）
+                fixed_txt, changes = gs.proofread_lyrics_with_gemini(bi_txt, api_key="k", audio_path=fake_mp3)
+                self.assertEqual(len(changes), 1)
+                self.assertIn("00:01.00-00:04.50, 繁星點亮這片夜空 || Stars illuminate the night sky", fixed_txt)
+                self.assertIn("files/test123", fake_client.files.deleted)
+
+                # 3. Gemini 聽歌補漏詞
+                asr_res = gs.transcribe_lyrics_with_gemini(
+                    audio_path=fake_mp3, api_key="k", existing_subtitles=[(1.0, 4.5, "繁星點亮這片夜空")],
+                )
+                self.assertEqual(asr_res["mode"], "gaps")
+                self.assertEqual(len(asr_res["candidates"]), 1)
+                self.assertEqual(asr_res["candidates"][0]["text"], "我們在星海裡相遇")
+
+                # 4. Nano Banana 2.1 生成 9:16 視覺圖
+                art_path, used_p = gs.generate_mv_artwork(
+                    song_title="繁星夜空", raw_lyrics=fixed_txt, aspect_ratio="9:16", output_dir=td, api_key="k",
+                )
+                self.assertTrue(os.path.isfile(art_path))
+                self.assertIn("starry night", used_p)
+
+                # 5. YouTube / Shorts 發布文案
+                yt_meta = gs.generate_youtube_metadata("繁星夜空", fixed_txt, api_key="k")
+                self.assertEqual(len(yt_meta["titles"]), 3)
+                self.assertIn("#Shorts", yt_meta["hashtags"])
+
+        # 6. 驗證 GeminiStudioDialog 可正常建立與切換分頁
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from ui_widgets import GeminiStudioDialog
+
+        app = QApplication.instance() or QApplication([])
+        dlg = GeminiStudioDialog(
+            api_key="",
+            song_title="繁星夜空",
+            raw_lyrics=sample_lyrics,
+            audio_path="",
+        )
+        self.assertEqual(dlg.tabs.count(), 4)
+        dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

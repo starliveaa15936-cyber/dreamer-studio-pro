@@ -111,6 +111,7 @@ from ui_widgets import (
     CinemaPreviewCanvas,
     ColorSwatchWidget,
     DropLineEdit,
+    GeminiStudioDialog,
     InsertLyricDialog,
     LrclibSearchDialog,
     LyricsCodeEditor,
@@ -322,6 +323,7 @@ class DreamerStudioWindow(QMainWindow):
         self.cancel_align_event = threading.Event()
         self._scrub_was_playing = False
         self._snippet_stop_at: Optional[float] = None
+        self.gemini_api_key: str = ""
         self._suppress_ui_events = False
         self.session_rendered: bool = False
         self.session_rendered_at: str = ""
@@ -446,6 +448,14 @@ class DreamerStudioWindow(QMainWindow):
         lay.addWidget(audio_pill)
 
         lay.addStretch()
+
+        # Gemini AI 雲端創作助理（翻譯 / 聽歌補詞 / 校字 / 生成背景圖 / YouTube 文案）
+        btn_gemini_top = QPushButton("✨ Gemini AI")
+        btn_gemini_top.setProperty("variant", "indigo")
+        btn_gemini_top.setToolTip("開啟 Google Gemini AI 創作助理：雙語翻譯、聽歌補詞、智慧校字、生成 MV 視覺圖與 YouTube 文案")
+        btn_gemini_top.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_gemini_top.clicked.connect(lambda: self.open_gemini_studio_dialog(0))
+        lay.addWidget(btn_gemini_top)
 
         # 一鍵開啟全新工作區（保留風格、清空歌曲與歌詞）
         btn_new_ws = QPushButton("✨ 新專案")
@@ -746,6 +756,13 @@ class DreamerStudioWindow(QMainWindow):
         self.btn_ai_missing.setToolTip("掃描空白時段人聲並辨識漏掉的歌詞（若歌詞欄為空則整首 AI 聽寫，自動轉繁體並支援試聽修改）")
         self.btn_ai_missing.clicked.connect(lambda: self.start_missing_lyrics_thread(time_window=None))
         ai_row2.addWidget(self.btn_ai_missing)
+
+        btn_gemini_lrc = QPushButton("✨ Gemini")
+        btn_gemini_lrc.setProperty("variant", "ghost")
+        btn_gemini_lrc.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_gemini_lrc.setToolTip("開啟 Gemini AI 助理（雙語翻譯 / 聽歌校字 / 雲端聽寫 / 生成視覺圖 / YouTube 文案）")
+        btn_gemini_lrc.clicked.connect(lambda: self.open_gemini_studio_dialog(0))
+        ai_row2.addWidget(btn_gemini_lrc)
 
         btn_lrclib = QPushButton("🌐 抓歌詞")
         btn_lrclib.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -4102,6 +4119,65 @@ class DreamerStudioWindow(QMainWindow):
         self._set_status("AI 補漏詞失敗", "#F43F5E")
         QMessageBox.critical(self, "AI 補漏詞失敗", err)
 
+    # ==================== Google Gemini API 雲端創作助理整合 ====================
+    def open_gemini_studio_dialog(self, initial_tab: int = 0):
+        """開啟 Gemini AI 創作助理對話框（翻譯、校詞、雲端聽歌補詞、生成 MV 視覺圖與 YouTube 文案）。"""
+        self.stop_preview_playback()
+        existing_subs, _ = self._get_cached_subtitles()
+        lang_raw = self.cb_align_lang.currentText().strip()
+        lang_hint = "auto" if lang_raw == "自動偵測" else lang_raw.split()[0].strip()
+
+        def _on_key_changed(new_key: str):
+            self.gemini_api_key = new_key
+
+        def _on_apply_lyrics(new_text: str, label: str):
+            self.session_rendered = False
+            self.txt_lyrics.setPlainText(new_text)
+            self._sync_timeline()
+            self.save_session_state()
+            self._refresh_dual_short_ui(sync_tl=False)
+            self.update_live_preview()
+            self._set_status(f"✨ 已套用 Gemini {label}至歌詞編輯框", "#34D399")
+
+        def _on_apply_artwork(img_path: str, aspect_tag: str):
+            if aspect_tag == "9:16":
+                self._on_short_visual_selected(img_path)
+                self.set_preview_mode("short")
+            elif aspect_tag == "1:1":
+                self.ent_cd_cover.setText(img_path)
+                self.cached_cd_key = None
+                self.update_live_preview()
+            else:
+                self._on_visual_selected(img_path)
+                self.set_preview_mode("main")
+            try:
+                with Image.open(img_path) as im:
+                    sug = suggest_theme_from_image(im)
+                if sug and sug.get("theme_label") and self.cb_color.findText(sug["theme_label"]) >= 0:
+                    self.cb_color.setCurrentText(sug["theme_label"])
+            except Exception:
+                pass
+            self.save_session_state()
+            self._set_status(f"🎨 已套用 Gemini 生成視覺圖（{aspect_tag}）：{os.path.basename(img_path)}", "#34D399")
+
+        dlg = GeminiStudioDialog(
+            api_key=self.gemini_api_key,
+            song_title=self.ent_song_title.text().strip(),
+            raw_lyrics=self.txt_lyrics.toPlainText(),
+            audio_path=self.ent_audio.text().strip(),
+            existing_subtitles=list(existing_subs),
+            output_dir=self.ent_output_dir.text().strip(),
+            language_hint=lang_hint,
+            on_key_changed=_on_key_changed,
+            on_apply_lyrics=_on_apply_lyrics,
+            on_transcribe_ready=self._on_missing_lyrics_done,
+            on_apply_artwork=_on_apply_artwork,
+            initial_tab=initial_tab,
+            parent=self,
+        )
+        dlg.exec()
+        self.save_last_config()
+
     # ==================== 雙重輸出：FFmpeg 極速燒錄 & MoviePy 完整高畫質合成 ====================
     def _clean_filename(self, name: str) -> str:
         return clean_filename(name)
@@ -4815,6 +4891,7 @@ class DreamerStudioWindow(QMainWindow):
             "short_cta_offset_y_val": self.short_cta_offset_y_val,
             "short_cta_sub_offset_x_val": self.short_cta_sub_offset_x_val,
             "short_cta_sub_offset_y_val": self.short_cta_sub_offset_y_val,
+            "gemini_api_key": self.gemini_api_key,
         }
 
     def _apply_settings_dict(self, data: dict):
@@ -4876,6 +4953,8 @@ class DreamerStudioWindow(QMainWindow):
                 self.ent_short_start.setText(str(data["short_start_str"]))
             if "short_end_str" in data:
                 self.ent_short_end.setText(str(data["short_end_str"]))
+            if "gemini_api_key" in data:
+                self.gemini_api_key = str(data.get("gemini_api_key") or "").strip()
 
             for sw, key in [
                 (self.sw_glow, "enable_glow"),
@@ -5197,6 +5276,8 @@ class DreamerStudioWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "儲存風格設定檔", "dreamer_preset.json", "JSON 風格設定檔 (*.json)")
         if path:
             cfg_v2 = normalize_config_for_save(self._collect_settings_dict())
+            # 匯出可分享的風格預設集時，嚴格剔除本機私密 API Key，避免外洩！
+            cfg_v2.pop("gemini_api_key", None)
             if save_json_atomic(path, cfg_v2, compact=False):
                 QMessageBox.information(self, "成功", "風格預設集已成功儲存！")
             else:
@@ -5209,6 +5290,8 @@ class DreamerStudioWindow(QMainWindow):
                 data = load_json_safe(path)
                 if not data:
                     raise ValueError("無法解析 JSON 設定檔內容")
+                # 匯入外部風格檔時絕不覆寫本機自己的 Gemini API Key
+                data.pop("gemini_api_key", None)
                 self._apply_settings_dict(data)
                 self._refresh_color_swatch()
                 self._on_aspect_changed()
