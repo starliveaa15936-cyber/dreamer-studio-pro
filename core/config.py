@@ -9,6 +9,7 @@ Dreamer Studio Pro — 設定結構、英文內部鍵值（Enum / Key）與向�
 4. 拖曳座標以畫布實際像素範圍邊界限制，避免任何元件被拖出畫面外找不到。
 """
 
+import base64
 import ctypes
 import json
 import os
@@ -452,6 +453,9 @@ def normalize_config_for_save(ui_dict: Dict[str, Any]) -> Dict[str, Any]:
         if k in ui_dict:
             out[k] = parse_offset_px(ui_dict[k])
 
+    # 安全防呆：絕不把明文 API Key 寫進專案目錄的 dreamer_config.json（避免 OneDrive / 雲端硬碟同步外洩）
+    out.pop("gemini_api_key", None)
+
     return out
 
 
@@ -546,6 +550,116 @@ def resolve_valid_output_dir(path: str, create_if_missing: bool = False) -> str:
             logger.warning("無法建立指定輸出資料夾 %s，自動改用系統桌面", raw, exc_info=True)
 
     return get_default_desktop_dir()
+
+
+def get_local_secrets_path() -> str:
+    """
+    回傳本機機密設定檔路徑（強制位於 OneDrive / 專案資料夾之外，如 %LOCALAPPDATA%\\DreamerStudioPro\\secrets.json）。
+    若測試環境設定 DREAMER_CONFIG_DIR，則隔離至該暫存目錄。
+    """
+    env_dir = os.environ.get("DREAMER_CONFIG_DIR", "").strip()
+    if env_dir:
+        os.makedirs(env_dir, exist_ok=True)
+        return os.path.join(env_dir, "dreamer_secrets.json")
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        sec_dir = os.path.join(base, "DreamerStudioPro")
+    else:
+        sec_dir = os.path.join(os.path.expanduser("~"), ".config", "DreamerStudioPro")
+    os.makedirs(sec_dir, exist_ok=True)
+    return os.path.join(sec_dir, "secrets.json")
+
+
+class _DPAPI_DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _protect_secret_str(plaintext: str) -> str:
+    """在 Windows 以目前使用者的 DPAPI (CryptProtectData) 加密字串；非 Windows 退回本地 0600 檔案存放。"""
+    text = (plaintext or "").strip()
+    if not text:
+        return ""
+    raw = text.encode("utf-8")
+    if sys.platform == "win32":
+        try:
+            crypt32 = ctypes.windll.crypt32
+            kernel32 = ctypes.windll.kernel32
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            in_blob = _DPAPI_DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+            out_blob = _DPAPI_DATA_BLOB()
+            # CRYPTPROTECT_UI_FORBIDDEN = 0x01
+            if crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
+                try:
+                    enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                finally:
+                    kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
+                return "dpapi:" + base64.b64encode(enc).decode("ascii")
+        except Exception:
+            logger.warning("DPAPI 加密失敗，退回本機專屬憑證檔存放", exc_info=True)
+    return "b64:" + base64.b64encode(raw).decode("ascii")
+
+
+def _unprotect_secret_str(encoded: str) -> str:
+    """還原由 _protect_secret_str 加密的字串。"""
+    val = (encoded or "").strip()
+    if not val:
+        return ""
+    if val.startswith("dpapi:") and sys.platform == "win32":
+        try:
+            raw = base64.b64decode(val[6:].encode("ascii"))
+            crypt32 = ctypes.windll.crypt32
+            kernel32 = ctypes.windll.kernel32
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            in_blob = _DPAPI_DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+            out_blob = _DPAPI_DATA_BLOB()
+            if crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
+                try:
+                    dec = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                finally:
+                    kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
+                return dec.decode("utf-8", errors="ignore").strip()
+        except Exception:
+            logger.warning("DPAPI 解密失敗（可能跨帳號或憑證損毀）", exc_info=True)
+            return ""
+    if val.startswith("b64:"):
+        try:
+            return base64.b64decode(val[4:].encode("ascii")).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            return ""
+    return val
+
+
+def save_gemini_api_key_secret(api_key: str) -> bool:
+    """將 Gemini API Key 加密儲存在 OneDrive 之外的本機專屬機密檔（%LOCALAPPDATA%\\DreamerStudioPro\\secrets.json）。"""
+    path = get_local_secrets_path()
+    data = load_json_safe(path) or {}
+    clean = (api_key or "").strip()
+    if clean:
+        data["gemini_api_key_enc"] = _protect_secret_str(clean)
+    else:
+        data.pop("gemini_api_key_enc", None)
+    data.pop("gemini_api_key", None)
+    ok = save_json_atomic(path, data, compact=False)
+    if ok and sys.platform != "win32":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return ok
+
+
+def load_gemini_api_key_secret() -> str:
+    """從本機加密機密檔讀取 Gemini API Key。"""
+    path = get_local_secrets_path()
+    data = load_json_safe(path)
+    if not data:
+        return ""
+    enc = str(data.get("gemini_api_key_enc") or "").strip()
+    if enc:
+        return _unprotect_secret_str(enc)
+    return str(data.get("gemini_api_key") or "").strip()
 
 
 def get_config_paths(base_dir: Optional[str] = None) -> Tuple[str, str]:

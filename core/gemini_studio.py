@@ -27,7 +27,7 @@ from core.lyrics_ops import clean_filename
 
 logger = get_logger("gemini_studio")
 
-DEFAULT_GCP_PROJECT = "pixel-office"
+DEFAULT_GCP_PROJECT = ""
 DEFAULT_GCP_LOCATION = "global"
 GCP_LOCATION_CHOICES: Tuple[str, ...] = ("global", "us", "eu")
 
@@ -170,8 +170,8 @@ def resolve_gcp_project(explicit_project: str = "") -> str:
       1. 使用者明確指定（UI 輸入）
       2. 環境變數 GOOGLE_CLOUD_PROJECT / GCLOUD_PROJECT / GCP_PROJECT
       3. 本機 gcloud 目前登入的預設專案（config_default / gcloud config get-value project）
-      4. ADC 憑證內的 quota_project_id
-      5. 預設專案 pixel-office
+      4. ADC 憑證內的 quota_project_id / project_id
+      5. 若皆偵測不到則回傳空字串（絕不寫死特定專案 ID）
     """
     for cand in (
         explicit_project,
@@ -238,6 +238,11 @@ def _create_client(
 
     if use_vertexai:
         proj = resolve_gcp_project(gcp_project)
+        if not proj:
+            raise ValueError(
+                "尚未偵測到 GCP 專案 ID！請在上方「GCP 專案」欄輸入您的專案 ID，"
+                "或在終端機執行 `gcloud config set project <你的專案ID>` 後再重試。"
+            )
         loc = resolve_gcp_location(gcp_location)
         # 明確指定 vertexai=True + project + location 且不傳 api_key，
         # 強制走 GCP Vertex AI + ADC 抵免額，徹底繞開本機 GEMINI_API_KEY 的 AI Studio 預付池！
@@ -794,6 +799,20 @@ def transcribe_lyrics_with_gemini(
             store=False,
         )
         data = _parse_json_output(interaction.output_text)
+        # 與 Whisper 路徑共用相同的幻覺過濾、時間區間重疊率與 ±4s 鄰近去重規則，避免重複句混入補詞列表
+        try:
+            from lyrics_aligner import (
+                _interval_overlap_ratio,
+                _is_duplicate_of_nearby_line,
+                _is_hallucinated_asr_line,
+                _normalize_for_match,
+            )
+        except Exception:
+            _interval_overlap_ratio = None
+            _is_duplicate_of_nearby_line = None
+            _is_hallucinated_asr_line = None
+            _normalize_for_match = None
+
         candidates: List[Dict] = []
         for it in data.get("lines") or []:
             if not isinstance(it, dict):
@@ -801,8 +820,15 @@ def transcribe_lyrics_with_gemini(
             txt = str(it.get("text") or "").strip()
             if not txt:
                 continue
+            if _is_hallucinated_asr_line is not None and _is_hallucinated_asr_line(txt):
+                continue
             s_t = max(0.0, float(it.get("start_sec", 0.0)))
             e_t = max(s_t + 0.35, float(it.get("end_sec", s_t + 2.5)))
+            if existing:
+                if _interval_overlap_ratio is not None and _interval_overlap_ratio(s_t, e_t, existing) >= 0.45:
+                    continue
+                if _is_duplicate_of_nearby_line is not None and _is_duplicate_of_nearby_line(txt, s_t, e_t, existing):
+                    continue
             candidates.append({
                 "start": round(s_t, 2),
                 "end": round(e_t, 2),
@@ -812,9 +838,23 @@ def transcribe_lyrics_with_gemini(
             })
         candidates.sort(key=lambda x: (x["start"], x["end"]))
 
+        # 過濾 Gemini 自身輸出中的重疊重複句
+        deduped: List[Dict] = []
+        for c in candidates:
+            if deduped:
+                prev = deduped[-1]
+                same_txt = (
+                    _normalize_for_match(c["text"]) == _normalize_for_match(prev["text"])
+                    if _normalize_for_match is not None
+                    else c["text"] == prev["text"]
+                )
+                if c["start"] < prev["end"] - 0.15 and same_txt:
+                    continue
+            deduped.append(c)
+
         return {
             "mode": mode,
-            "candidates": candidates,
+            "candidates": deduped,
             "gaps_scanned": 1,
             "language": str(data.get("language") or language_hint or "auto"),
             "model": used_model,

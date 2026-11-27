@@ -142,9 +142,11 @@ from core.config import (
     get_default_desktop_dir,
     is_bg_motion_static,
     label_to_key,
+    load_gemini_api_key_secret,
     load_json_safe,
     match_font_size_label,
     resolve_valid_output_dir,
+    save_gemini_api_key_secret,
     migrate_config_for_ui,
     normalize_aspect_key,
     normalize_bg_motion_key,
@@ -5218,7 +5220,6 @@ class DreamerStudioWindow(QMainWindow):
             "short_cta_offset_y_val": self.short_cta_offset_y_val,
             "short_cta_sub_offset_x_val": self.short_cta_sub_offset_x_val,
             "short_cta_sub_offset_y_val": self.short_cta_sub_offset_y_val,
-            "gemini_api_key": self.gemini_api_key,
             "gemini_use_vertexai": bool(self.gemini_use_vertexai),
             "gemini_gcp_project": self.gemini_gcp_project,
             "gemini_gcp_location": self.gemini_gcp_location,
@@ -5410,14 +5411,33 @@ class DreamerStudioWindow(QMainWindow):
     def save_last_config(self):
         cfg_v2 = normalize_config_for_save(self._collect_settings_dict())
         save_json_atomic(CONFIG_FILE, cfg_v2, compact=False)
+        # API Key 一律以 Windows DPAPI 加密存於 OneDrive 之外的 %LOCALAPPDATA%\DreamerStudioPro\secrets.json
+        save_gemini_api_key_secret(self.gemini_api_key)
 
     def load_last_config(self):
         data = load_json_safe(CONFIG_FILE)
+        had_legacy_plain_key = False
+        legacy_plain_key = ""
         if data:
+            if "gemini_api_key" in data:
+                had_legacy_plain_key = True
+                legacy_plain_key = str(data.get("gemini_api_key") or "").strip()
             try:
                 self._apply_settings_dict(data)
             except Exception:
                 logger.exception("套用設定檔失敗：%s", CONFIG_FILE)
+
+        # 優先從本機加密機密檔載入 API Key；若偵測到舊版明文 Key 殘留在 dreamer_config.json，立即遷移並抹除
+        sec_key = load_gemini_api_key_secret()
+        if sec_key:
+            self.gemini_api_key = sec_key
+        elif legacy_plain_key:
+            self.gemini_api_key = legacy_plain_key
+            save_gemini_api_key_secret(legacy_plain_key)
+
+        if had_legacy_plain_key and data is not None:
+            cleaned = normalize_config_for_save(data)
+            save_json_atomic(CONFIG_FILE, cleaned, compact=False)
 
     def _has_meaningful_session(self, data: Optional[dict]) -> bool:
         if not isinstance(data, dict):

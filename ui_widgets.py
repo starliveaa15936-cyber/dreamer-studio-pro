@@ -3186,7 +3186,7 @@ class GeminiStudioDialog(QDialog):
 
         eff_proj = (gcp_project or "").strip() or resolve_gcp_project("")
         self.ent_gcp_project = QLineEdit(eff_proj)
-        self.ent_gcp_project.setPlaceholderText("留空自動抓 gcloud 預設專案（或 pixel-office）")
+        self.ent_gcp_project.setPlaceholderText("留空自動偵測 gcloud 預設專案（例：my-gcp-project）")
         self.ent_gcp_project.setFixedHeight(30)
         self.ent_gcp_project.textChanged.connect(self._on_vertex_edited)
         v_row.addWidget(self.ent_gcp_project, 1)
@@ -3487,9 +3487,12 @@ class GeminiStudioDialog(QDialog):
         if self._is_vertex_mode():
             has_adc, _ = has_gcp_adc_credentials()
             proj = resolve_gcp_project(self._current_gcp_project())
-            if has_adc:
+            if has_adc and proj:
                 self.lbl_key_badge.setText(f"☁️ ADC 就緒 ({proj}・尚未測試)")
                 self.lbl_key_badge.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 700; border: none;")
+            elif has_adc:
+                self.lbl_key_badge.setText("⚠️ 請填入 GCP 專案 ID")
+                self.lbl_key_badge.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 700; border: none;")
             else:
                 self.lbl_key_badge.setText("⚠️ 尚未 gcloud ADC 登入")
                 self.lbl_key_badge.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 700; border: none;")

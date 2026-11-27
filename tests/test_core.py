@@ -284,6 +284,17 @@ class TestCoreConfigAndRendererKeys(unittest.TestCase):
             self.assertEqual(resolved, nested)
             self.assertTrue(os.path.isdir(nested))
 
+            # 驗證 API Key 絕不寫入 dreamer_config.json，且本機機密檔加解密往返一致
+            saved_cfg = cfg_mod.normalize_config_for_save({"aspect_ratio": "16:9", "gemini_api_key": "AIzaSySecretTestKey123"})
+            self.assertNotIn("gemini_api_key", saved_cfg)
+            with mock.patch.dict(os.environ, {"DREAMER_CONFIG_DIR": td}, clear=False):
+                self.assertTrue(cfg_mod.save_gemini_api_key_secret("AIzaSySecretTestKey123"))
+                sec_file = cfg_mod.get_local_secrets_path()
+                with open(sec_file, "r", encoding="utf-8") as sf:
+                    raw_sec = sf.read()
+                self.assertNotIn("AIzaSySecretTestKey123", raw_sec)
+                self.assertEqual(cfg_mod.load_gemini_api_key_secret(), "AIzaSySecretTestKey123")
+
     def test_atomic_compact_json_and_isolated_test_log_dir(self):
         with tempfile.TemporaryDirectory() as td:
             p = os.path.join(td, "session.json")
@@ -1137,6 +1148,23 @@ class TestV22NewFeatures(unittest.TestCase):
             )
         self.assertFalse(lyrics_aligner._is_hallucinated_asr_line("繁星點亮這片夜空"))
         self.assertFalse(lyrics_aligner._is_hallucinated_asr_line("黑夜裡閃爍著星光"))
+        # 驗證不以子字串誤殺正常歌詞中的「作曲／原唱／翻唱／純音樂」與人名
+        for valid_lyric in (
+            "為你寫下這首作曲的旋律",
+            "不願只做別人的原唱或翻唱",
+            "這段純音樂陪我走過黑夜",
+            "深夜聽著李宗盛唱起舊情歌",
+        ):
+            self.assertFalse(
+                lyrics_aligner._is_hallucinated_asr_line(valid_lyric),
+                f"Normal lyric should NOT be filtered: {valid_lyric}",
+            )
+        # 整行純元資料詞與結構化演職員表行頭仍應攔截
+        for credit_line in ("純音樂", "[純音樂]", "作曲：周杰倫", "原唱：某某"):
+            self.assertTrue(
+                lyrics_aligner._is_hallucinated_asr_line(credit_line),
+                f"Credit/metadata line should be filtered: {credit_line}",
+            )
 
         # 同音誤聽緊鄰既有歌詞（±4s 內）應判定為重複而非漏詞
         self.assertTrue(
@@ -1335,7 +1363,14 @@ class TestV22NewFeatures(unittest.TestCase):
                 if "lines" in props:
                     return _FakeResp(text=json.dumps({
                         "language": "zh",
-                        "lines": [{"start_sec": 12.2, "end_sec": 15.8, "text": "我們在星海裡相遇"}],
+                        "lines": [
+                            # 既有區間重疊重複句（應被自動去重）
+                            {"start_sec": 1.2, "end_sec": 4.3, "text": "繁星點亮這片夜空"},
+                            # 緊鄰同音誤聽重複句（應被自動去重）
+                            {"start_sec": 5.1, "end_sec": 7.8, "text": "你的聲音在風中"},
+                            # 真正漏詞（應保留）
+                            {"start_sec": 12.2, "end_sec": 15.8, "text": "我們在星海裡相遇"},
+                        ],
                     }))
                 if "titles" in props:
                     return _FakeResp(text=json.dumps({
@@ -1372,9 +1407,14 @@ class TestV22NewFeatures(unittest.TestCase):
                 self.assertIn("00:01.00-00:04.50, 繁星點亮這片夜空 || Stars illuminate the night sky", fixed_txt)
                 self.assertIn("files/test123", fake_client.files.deleted)
 
-                # 3. Gemini 聽歌補漏詞
+                # 3. Gemini 聽歌補漏詞（驗證自動與既有歌詞去重，只保留真正漏詞）
                 asr_res = gs.transcribe_lyrics_with_gemini(
-                    audio_path=fake_mp3, api_key="k", existing_subtitles=[(1.0, 4.5, "繁星點亮這片夜空")],
+                    audio_path=fake_mp3,
+                    api_key="k",
+                    existing_subtitles=[
+                        (1.0, 4.5, "繁星點亮這片夜空"),
+                        (5.0, 8.5, "你的身影在風中"),
+                    ],
                 )
                 self.assertEqual(asr_res["mode"], "gaps")
                 self.assertEqual(len(asr_res["candidates"]), 1)
@@ -1411,6 +1451,14 @@ class TestV22NewFeatures(unittest.TestCase):
                     self.assertIn("gemini-3.5-flash-lite", msg_fb)
                 fake_client.interactions.create = orig_create
 
+            # 5.6 驗證不寫死預設 GCP 專案 ID（偵測不到時回傳空字串，建立 Vertex client 給明確提示而非送往他人專案）
+            with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "", "GCLOUD_PROJECT": "", "GCP_PROJECT": ""}, clear=False), \
+                 mock.patch.object(gs, "_read_gcloud_active_project", return_value=""), \
+                 mock.patch.object(gs, "has_gcp_adc_credentials", return_value=(False, "")):
+                self.assertEqual(gs.resolve_gcp_project(""), "")
+                with self.assertRaises(ValueError):
+                    gs._create_client(use_vertexai=True, gcp_project="")
+
         # 6. 驗證 GeminiStudioDialog 可正常建立與切換分頁
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PyQt6.QtWidgets import QApplication
@@ -1432,13 +1480,15 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertEqual(dlg._current_gcp_location(), "global")
         dlg.close()
 
-        # 7. 驗證 Vertex AI 預設專案偵測 (pixel-office fallback)、vertexai=True 客戶端建立與 inline base64 音訊
+        # 7. 驗證 Vertex AI 專案偵測（偵測不到時不寫死預設專案，回傳空字串並給明確錯誤）、vertexai=True 客戶端建立與 inline base64 音訊
         with mock.patch.dict(os.environ, {}, clear=False):
             for k in ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GCP_PROJECT"):
                 os.environ.pop(k, None)
             with mock.patch.object(gs, "_read_gcloud_active_project", return_value=""), \
                  mock.patch.object(gs, "has_gcp_adc_credentials", return_value=(False, "")):
-                self.assertEqual(gs.resolve_gcp_project(""), "pixel-office")
+                self.assertEqual(gs.resolve_gcp_project(""), "")
+                with self.assertRaises(ValueError):
+                    gs._create_client(use_vertexai=True, gcp_project="")
             with mock.patch.object(gs, "_read_gcloud_active_project", return_value="my-gcloud-proj"):
                 self.assertEqual(gs.resolve_gcp_project(""), "my-gcloud-proj")
 
