@@ -116,7 +116,8 @@ def _read_gcloud_active_project() -> str:
     active_file = os.path.join(gdir, "active_config")
     if os.path.isfile(active_file):
         try:
-            nm = open(active_file, "r", encoding="utf-8", errors="ignore").read().strip()
+            with open(active_file, "r", encoding="utf-8", errors="ignore") as f:
+                nm = f.read().strip()
             if nm:
                 active_name = nm
         except Exception:
@@ -882,23 +883,60 @@ def generate_mv_artwork(
     if progress_callback:
         progress_callback(f"🎨 正在呼叫 {IMAGE_MODEL} 生成 {ar} 高質感視覺圖...")
 
-    img_res, _ = _create_interaction_with_fallback(
-        client,
-        IMAGE_FALLBACK_MODELS,
-        progress_callback=progress_callback,
-        input=visual_prompt,
-        response_format={
-            "type": "image",
-            "aspect_ratio": ar,
-            "image_size": "2K",
-        },
-        store=False,
-    )
-    out_img = getattr(img_res, "output_image", None)
-    if out_img is None or not getattr(out_img, "data", None):
-        raise RuntimeError("Gemini 未回傳圖片資料，請調整提示詞或稍後再試。")
+    img_bytes: Optional[bytes] = None
+    if _is_vertex_client(client):
+        from google.genai import types
+        last_img_exc: Optional[Exception] = None
+        for idx_m, mdl in enumerate(IMAGE_FALLBACK_MODELS):
+            try:
+                img_cfg = types.ImageConfig(aspect_ratio=ar, image_size="2K")
+                resp = client.models.generate_content(
+                    model=mdl,
+                    contents=visual_prompt,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                        image_config=img_cfg,
+                    ),
+                )
+                cands = getattr(resp, "candidates", None) or []
+                parts = getattr(cands[0].content, "parts", None) or [] if (cands and getattr(cands[0], "content", None)) else []
+                for p in parts:
+                    in_data = getattr(p, "inline_data", None)
+                    raw_d = getattr(in_data, "data", None) if in_data is not None else None
+                    if raw_d:
+                        img_bytes = raw_d if isinstance(raw_d, (bytes, bytearray)) else base64.b64decode(raw_d)
+                        break
+                if img_bytes:
+                    break
+            except Exception as exc:
+                last_img_exc = exc
+                if idx_m + 1 < len(IMAGE_FALLBACK_MODELS):
+                    logger.warning("Vertex AI 生圖模型 %s 失敗 (%s)，切換備援模型 %s", mdl, exc, IMAGE_FALLBACK_MODELS[idx_m + 1])
+                    continue
+                raise
+        if not img_bytes:
+            if last_img_exc is not None:
+                raise last_img_exc
+            raise RuntimeError("Vertex AI 未回傳圖片資料，請調整提示詞或稍後再試。")
+    else:
+        img_res, _ = _create_interaction_with_fallback(
+            client,
+            IMAGE_FALLBACK_MODELS,
+            progress_callback=progress_callback,
+            input=visual_prompt,
+            response_format={
+                "type": "image",
+                "aspect_ratio": ar,
+                "image_size": "2K",
+            },
+            store=False,
+        )
+        out_img = getattr(img_res, "output_image", None)
+        if out_img is None or not getattr(out_img, "data", None):
+            raise RuntimeError("Gemini 未回傳圖片資料，請調整提示詞或稍後再試。")
+        raw_d = out_img.data
+        img_bytes = raw_d if isinstance(raw_d, (bytes, bytearray)) else base64.b64decode(raw_d)
 
-    img_bytes = base64.b64decode(out_img.data)
     base_dir = output_dir if (output_dir and os.path.isdir(output_dir)) else tempfile.gettempdir()
     assets_dir = os.path.join(base_dir, "Dreamer_Gemini_Assets")
     os.makedirs(assets_dir, exist_ok=True)
