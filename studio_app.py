@@ -325,6 +325,9 @@ class DreamerStudioWindow(QMainWindow):
         self._scrub_was_playing = False
         self._snippet_stop_at: Optional[float] = None
         self.gemini_api_key: str = ""
+        self.gemini_use_vertexai: bool = True
+        self.gemini_gcp_project: str = ""
+        self.gemini_gcp_location: str = "global"
         self._suppress_ui_events = False
         self.session_rendered: bool = False
         self.session_rendered_at: str = ""
@@ -4382,6 +4385,11 @@ class DreamerStudioWindow(QMainWindow):
         def _on_key_changed(new_key: str):
             self.gemini_api_key = new_key
 
+        def _on_vertex_changed(use_vx: bool, proj: str, loc: str):
+            self.gemini_use_vertexai = bool(use_vx)
+            self.gemini_gcp_project = proj.strip()
+            self.gemini_gcp_location = loc.strip() or "global"
+
         def _on_apply_lyrics(new_text: str, label: str):
             self.session_rendered = False
             self.txt_lyrics.setPlainText(new_text)
@@ -4414,6 +4422,9 @@ class DreamerStudioWindow(QMainWindow):
 
         dlg = GeminiStudioDialog(
             api_key=self.gemini_api_key,
+            use_vertexai=self.gemini_use_vertexai,
+            gcp_project=self.gemini_gcp_project,
+            gcp_location=self.gemini_gcp_location,
             song_title=self.ent_song_title.text().strip(),
             raw_lyrics=self.txt_lyrics.toPlainText(),
             audio_path=self.ent_audio.text().strip(),
@@ -4421,6 +4432,7 @@ class DreamerStudioWindow(QMainWindow):
             output_dir=self.ent_output_dir.text().strip(),
             language_hint=lang_hint,
             on_key_changed=_on_key_changed,
+            on_vertex_changed=_on_vertex_changed,
             on_apply_lyrics=_on_apply_lyrics,
             on_transcribe_ready=self._on_missing_lyrics_done,
             on_apply_artwork=_on_apply_artwork,
@@ -5145,6 +5157,9 @@ class DreamerStudioWindow(QMainWindow):
             "short_cta_sub_offset_x_val": self.short_cta_sub_offset_x_val,
             "short_cta_sub_offset_y_val": self.short_cta_sub_offset_y_val,
             "gemini_api_key": self.gemini_api_key,
+            "gemini_use_vertexai": bool(self.gemini_use_vertexai),
+            "gemini_gcp_project": self.gemini_gcp_project,
+            "gemini_gcp_location": self.gemini_gcp_location,
         }
 
     def _apply_settings_dict(self, data: dict):
@@ -5208,6 +5223,12 @@ class DreamerStudioWindow(QMainWindow):
                 self.ent_short_end.setText(str(data["short_end_str"]))
             if "gemini_api_key" in data:
                 self.gemini_api_key = str(data.get("gemini_api_key") or "").strip()
+            if "gemini_use_vertexai" in data:
+                self.gemini_use_vertexai = bool(data.get("gemini_use_vertexai"))
+            if "gemini_gcp_project" in data:
+                self.gemini_gcp_project = str(data.get("gemini_gcp_project") or "").strip()
+            if "gemini_gcp_location" in data:
+                self.gemini_gcp_location = str(data.get("gemini_gcp_location") or "global").strip() or "global"
 
             for sw, key in [
                 (self.sw_glow, "enable_glow"),

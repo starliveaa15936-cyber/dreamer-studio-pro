@@ -3052,6 +3052,9 @@ class GeminiStudioDialog(QDialog):
         self,
         *,
         api_key: str = "",
+        use_vertexai: bool = True,
+        gcp_project: str = "",
+        gcp_location: str = "global",
         song_title: str = "",
         raw_lyrics: str = "",
         audio_path: str = "",
@@ -3059,6 +3062,7 @@ class GeminiStudioDialog(QDialog):
         output_dir: str = "",
         language_hint: str = "auto",
         on_key_changed: Optional[Callable[[str], None]] = None,
+        on_vertex_changed: Optional[Callable[[bool, str, str], None]] = None,
         on_apply_lyrics: Optional[Callable[[str, str], None]] = None,
         on_transcribe_ready: Optional[Callable[[dict], None]] = None,
         on_apply_artwork: Optional[Callable[[str, str], None]] = None,
@@ -3106,7 +3110,13 @@ class GeminiStudioDialog(QDialog):
         )
 
         import threading
-        from core.gemini_studio import ART_STYLE_PRESETS, BILINGUAL_TARGETS, resolve_gemini_api_key
+        from core.gemini_studio import (
+            ART_STYLE_PRESETS,
+            BILINGUAL_TARGETS,
+            GCP_LOCATION_CHOICES,
+            resolve_gcp_location,
+            resolve_gcp_project,
+        )
 
         self._threading = threading
         self._song_title = song_title or ""
@@ -3116,6 +3126,7 @@ class GeminiStudioDialog(QDialog):
         self._output_dir = output_dir or ""
         self._language_hint = language_hint or "auto"
         self._on_key_changed = on_key_changed
+        self._on_vertex_changed = on_vertex_changed
         self._on_apply_lyrics = on_apply_lyrics
         self._on_transcribe_ready = on_transcribe_ready
         self._on_apply_artwork = on_apply_artwork
@@ -3133,30 +3144,86 @@ class GeminiStudioDialog(QDialog):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
-        # ==================== 1. API Key 管理列 ====================
+        # ==================== 1. 雲端端點與認證管理列（預設 Vertex AI 吃 GCP 抵免額） ====================
         key_card = QFrame()
         key_card.setStyleSheet(
             "QFrame { background-color: #141926; border: 1px solid #25304A; border-radius: 10px; }"
         )
         kl = QVBoxLayout(key_card)
         kl.setContentsMargins(12, 10, 12, 10)
-        kl.setSpacing(6)
+        kl.setSpacing(7)
 
         k_hdr = QHBoxLayout()
-        lbl_k = QLabel("🔑 Gemini API Key（僅存本機設定檔，未填不影響任何離線功能）")
-        lbl_k.setStyleSheet("color: #E2E8F0; font-size: 11.5px; font-weight: 700; border: none;")
-        k_hdr.addWidget(lbl_k)
+        k_hdr.setSpacing(8)
+        lbl_mode = QLabel("☁️ 連線端點")
+        lbl_mode.setStyleSheet("color: #E2E8F0; font-size: 11.5px; font-weight: 700; border: none;")
+        k_hdr.addWidget(lbl_mode)
+
+        self.cb_auth_mode = QComboBox()
+        self.cb_auth_mode.addItems([
+            "Vertex AI (GCP 抵免額 · gcloud ADC)",
+            "AI Studio API Key (預付池 / 免費層)",
+        ])
+        self.cb_auth_mode.setCurrentIndex(0 if use_vertexai else 1)
+        self.cb_auth_mode.currentIndexChanged.connect(self._on_auth_mode_changed)
+        k_hdr.addWidget(self.cb_auth_mode)
         k_hdr.addStretch()
 
         self.lbl_key_badge = QLabel("")
         k_hdr.addWidget(self.lbl_key_badge)
         kl.addLayout(k_hdr)
-        self._refresh_key_badge(api_key or "")
 
-        k_row = QHBoxLayout()
+        # Row A: Vertex AI 專案與區域列
+        self.vertex_row_widget = QWidget()
+        self.vertex_row_widget.setStyleSheet("background: transparent; border: none;")
+        v_row = QHBoxLayout(self.vertex_row_widget)
+        v_row.setContentsMargins(0, 0, 0, 0)
+        v_row.setSpacing(6)
+
+        lbl_p = QLabel("GCP 專案")
+        lbl_p.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
+        v_row.addWidget(lbl_p)
+
+        eff_proj = (gcp_project or "").strip() or resolve_gcp_project("")
+        self.ent_gcp_project = QLineEdit(eff_proj)
+        self.ent_gcp_project.setPlaceholderText("留空自動抓 gcloud 預設專案（或 pixel-office）")
+        self.ent_gcp_project.setFixedHeight(30)
+        self.ent_gcp_project.textChanged.connect(self._on_vertex_edited)
+        v_row.addWidget(self.ent_gcp_project, 1)
+
+        lbl_loc = QLabel("區域")
+        lbl_loc.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
+        v_row.addWidget(lbl_loc)
+
+        self.cb_gcp_location = QComboBox()
+        self.cb_gcp_location.setEditable(True)
+        self.cb_gcp_location.addItems(list(GCP_LOCATION_CHOICES))
+        eff_loc = resolve_gcp_location(gcp_location)
+        if self.cb_gcp_location.findText(eff_loc) >= 0:
+            self.cb_gcp_location.setCurrentText(eff_loc)
+        else:
+            self.cb_gcp_location.setEditText(eff_loc)
+        self.cb_gcp_location.setFixedWidth(128)
+        self.cb_gcp_location.setFixedHeight(30)
+        self.cb_gcp_location.currentTextChanged.connect(self._on_vertex_edited)
+        v_row.addWidget(self.cb_gcp_location)
+
+        self.btn_test_vertex = QPushButton("🔌 測試連線")
+        self.btn_test_vertex.setProperty("variant", "indigo")
+        self.btn_test_vertex.setFixedHeight(30)
+        self.btn_test_vertex.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_test_vertex.clicked.connect(self._start_test_connection)
+        v_row.addWidget(self.btn_test_vertex)
+        kl.addWidget(self.vertex_row_widget)
+
+        # Row B: 傳統 AI Studio API Key 輸入列
+        self.apikey_row_widget = QWidget()
+        self.apikey_row_widget.setStyleSheet("background: transparent; border: none;")
+        k_row = QHBoxLayout(self.apikey_row_widget)
+        k_row.setContentsMargins(0, 0, 0, 0)
         k_row.setSpacing(6)
         self.ent_api_key = QLineEdit(api_key or "")
-        self.ent_api_key.setPlaceholderText("貼上 Google AI Studio API Key (AIza...)，或留空自動讀取環境變數 GEMINI_API_KEY")
+        self.ent_api_key.setPlaceholderText("貼上 Google AI Studio API Key，或留空自動讀取環境變數 GEMINI_API_KEY")
         self.ent_api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ent_api_key.setFixedHeight(30)
         self.ent_api_key.textChanged.connect(self._on_key_edited)
@@ -3175,7 +3242,10 @@ class GeminiStudioDialog(QDialog):
         self.btn_test_key.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_test_key.clicked.connect(self._start_test_connection)
         k_row.addWidget(self.btn_test_key)
-        kl.addLayout(k_row)
+        kl.addWidget(self.apikey_row_widget)
+
+        self._sync_auth_mode_visibility()
+        self._refresh_key_badge(api_key or "")
         lay.addWidget(key_card)
 
         # ==================== 2. 四大 AI 創作分頁 ====================
@@ -3368,20 +3438,66 @@ class GeminiStudioDialog(QDialog):
         foot.addWidget(btn_close)
         lay.addLayout(foot)
 
+    def _is_vertex_mode(self) -> bool:
+        return self.cb_auth_mode.currentIndex() == 0
+
     def _current_key(self) -> str:
         return self.ent_api_key.text().strip()
 
+    def _current_gcp_project(self) -> str:
+        return self.ent_gcp_project.text().strip()
+
+    def _current_gcp_location(self) -> str:
+        return self.cb_gcp_location.currentText().strip() or "global"
+
+    def _auth_kwargs(self) -> dict:
+        return {
+            "use_vertexai": self._is_vertex_mode(),
+            "gcp_project": self._current_gcp_project(),
+            "gcp_location": self._current_gcp_location(),
+        }
+
+    def _sync_auth_mode_visibility(self):
+        vx = self._is_vertex_mode()
+        self.vertex_row_widget.setVisible(vx)
+        self.apikey_row_widget.setVisible(not vx)
+
+    def _on_auth_mode_changed(self, _idx: int):
+        self._sync_auth_mode_visibility()
+        self._refresh_key_badge(self._current_key(), verified=None)
+        if self._on_vertex_changed is not None:
+            self._on_vertex_changed(self._is_vertex_mode(), self._current_gcp_project(), self._current_gcp_location())
+
+    def _on_vertex_edited(self, *_args):
+        self._refresh_key_badge(self._current_key(), verified=None)
+        if self._on_vertex_changed is not None:
+            self._on_vertex_changed(self._is_vertex_mode(), self._current_gcp_project(), self._current_gcp_location())
+
     def _refresh_key_badge(self, raw_txt: str, verified: Optional[bool] = None):
-        from core.gemini_studio import resolve_gemini_api_key
-        typed = (raw_txt or "").strip()
-        eff = resolve_gemini_api_key(typed)
+        from core.gemini_studio import has_gcp_adc_credentials, resolve_gcp_project, resolve_gemini_api_key
         if verified is True:
             self.lbl_key_badge.setText("✅ 已連線驗證")
             self.lbl_key_badge.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 700; border: none;")
-        elif verified is False:
+            return
+        if verified is False:
             self.lbl_key_badge.setText("❌ 連線失敗")
             self.lbl_key_badge.setStyleSheet("color: #FB7185; font-size: 11px; font-weight: 700; border: none;")
-        elif typed:
+            return
+
+        if self._is_vertex_mode():
+            has_adc, _ = has_gcp_adc_credentials()
+            proj = resolve_gcp_project(self._current_gcp_project())
+            if has_adc:
+                self.lbl_key_badge.setText(f"☁️ ADC 就緒 ({proj}・尚未測試)")
+                self.lbl_key_badge.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 700; border: none;")
+            else:
+                self.lbl_key_badge.setText("⚠️ 尚未 gcloud ADC 登入")
+                self.lbl_key_badge.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 700; border: none;")
+            return
+
+        typed = (raw_txt or "").strip()
+        eff = resolve_gemini_api_key(typed)
+        if typed:
             self.lbl_key_badge.setText("🔑 已填入 Key（尚未測試）")
             self.lbl_key_badge.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 700; border: none;")
         elif eff:
@@ -3409,6 +3525,7 @@ class GeminiStudioDialog(QDialog):
     def _set_busy(self, busy: bool):
         self._busy = busy
         for b in (
+            self.btn_test_vertex,
             self.btn_test_key,
             self.btn_translate,
             self.btn_proofread,
@@ -3437,12 +3554,15 @@ class GeminiStudioDialog(QDialog):
     def _start_test_connection(self):
         from core.gemini_studio import test_gemini_connection
         key = self._current_key()
-        self._set_status("🔌 正在測試 Gemini API 連線...", "#38BDF8")
-        self._run_bg("test", lambda: test_gemini_connection(key))
+        akw = self._auth_kwargs()
+        ep_txt = "Vertex AI (GCP)" if akw["use_vertexai"] else "Gemini API Key"
+        self._set_status(f"🔌 正在測試 {ep_txt} 連線...", "#38BDF8")
+        self._run_bg("test", lambda: test_gemini_connection(key, **akw))
 
     def _start_translate(self):
         from core.gemini_studio import translate_lyrics_bilingual
         key = self._current_key()
+        akw = self._auth_kwargs()
         target = self.cb_bi_lang.currentText()
         self._run_bg(
             "translate",
@@ -3452,12 +3572,14 @@ class GeminiStudioDialog(QDialog):
                 api_key=key,
                 song_title=self._song_title,
                 progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
+                **akw,
             ),
         )
 
     def _start_proofread(self):
         from core.gemini_studio import proofread_lyrics_with_gemini
         key = self._current_key()
+        akw = self._auth_kwargs()
         aud = self._audio_path if self.chk_proof_audio.isChecked() else ""
         self._run_bg(
             "proofread",
@@ -3467,12 +3589,14 @@ class GeminiStudioDialog(QDialog):
                 audio_path=aud,
                 song_title=self._song_title,
                 progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
+                **akw,
             ),
         )
 
     def _start_gemini_transcribe(self):
         from core.gemini_studio import transcribe_lyrics_with_gemini
         key = self._current_key()
+        akw = self._auth_kwargs()
         self._run_bg(
             "transcribe",
             lambda: transcribe_lyrics_with_gemini(
@@ -3482,12 +3606,14 @@ class GeminiStudioDialog(QDialog):
                 song_title=self._song_title,
                 language_hint=self._language_hint,
                 progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
+                **akw,
             ),
         )
 
     def _start_generate_art(self):
         from core.gemini_studio import generate_mv_artwork
         key = self._current_key()
+        akw = self._auth_kwargs()
         tgt_txt = self.cb_art_target.currentText()
         ar = "9:16" if "9:16" in tgt_txt else ("1:1" if "1:1" in tgt_txt else "16:9")
         self._generated_art_target = ar
@@ -3504,12 +3630,14 @@ class GeminiStudioDialog(QDialog):
                 output_dir=self._output_dir,
                 api_key=key,
                 progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
+                **akw,
             ),
         )
 
     def _start_generate_yt(self):
         from core.gemini_studio import generate_youtube_metadata
         key = self._current_key()
+        akw = self._auth_kwargs()
         self._run_bg(
             "yt",
             lambda: generate_youtube_metadata(
@@ -3517,6 +3645,7 @@ class GeminiStudioDialog(QDialog):
                 raw_lyrics=self._raw_lyrics,
                 api_key=key,
                 progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
+                **akw,
             ),
         )
 

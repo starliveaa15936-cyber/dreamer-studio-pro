@@ -1358,12 +1358,56 @@ class TestV22NewFeatures(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         dlg = GeminiStudioDialog(
             api_key="",
+            use_vertexai=True,
+            gcp_project="pixel-office",
+            gcp_location="global",
             song_title="繁星夜空",
             raw_lyrics=sample_lyrics,
             audio_path="",
         )
         self.assertEqual(dlg.tabs.count(), 4)
+        self.assertTrue(dlg._is_vertex_mode())
+        self.assertEqual(dlg._current_gcp_project(), "pixel-office")
+        self.assertEqual(dlg._current_gcp_location(), "global")
         dlg.close()
+
+        # 7. 驗證 Vertex AI 預設專案偵測 (pixel-office fallback)、vertexai=True 客戶端建立與 inline base64 音訊
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GCP_PROJECT"):
+                os.environ.pop(k, None)
+            with mock.patch.object(gs, "_read_gcloud_active_project", return_value=""), \
+                 mock.patch.object(gs, "has_gcp_adc_credentials", return_value=(False, "")):
+                self.assertEqual(gs.resolve_gcp_project(""), "pixel-office")
+            with mock.patch.object(gs, "_read_gcloud_active_project", return_value="my-gcloud-proj"):
+                self.assertEqual(gs.resolve_gcp_project(""), "my-gcloud-proj")
+
+        captured_client_kwargs = {}
+
+        class _FakeClient:
+            def __init__(self, **kw):
+                captured_client_kwargs.update(kw)
+
+        with mock.patch("google.genai.Client", _FakeClient):
+            gs._create_client(use_vertexai=True, gcp_project="pixel-office", gcp_location="global")
+        self.assertTrue(captured_client_kwargs.get("vertexai"))
+        self.assertEqual(captured_client_kwargs.get("project"), "pixel-office")
+        self.assertEqual(captured_client_kwargs.get("location"), "global")
+        self.assertNotIn("api_key", captured_client_kwargs)
+
+        # 驗證 Vertex AI client 使用 inline base64 AudioContent 而非 Files API
+        class _FakeVertexClient:
+            class _api_client:
+                vertexai = True
+
+        with tempfile.TemporaryDirectory() as td_v:
+            aud_v = os.path.join(td_v, "mini.mp3")
+            with open(aud_v, "wb") as f:
+                f.write(b"ID3testaudio")
+            blk, up_ref = gs._prepare_audio_input(_FakeVertexClient(), aud_v)
+            self.assertIsNone(up_ref)
+            self.assertEqual(blk["type"], "audio")
+            self.assertEqual(blk["mime_type"], "audio/mp3")
+            self.assertEqual(base64.b64decode(blk["data"]), b"ID3testaudio")
 
     def test_unified_align_and_auto_missing_supplemented_review_workflow(self):
         """驗證合一「AI 對齊＆掃漏詞」共用模型併入候選句，以及方式 B 編輯框青綠標註與審核列操作。"""

@@ -1,16 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-Dreamer Studio Pro — Gemini API 雲端 AI 創作助理後端（純後端，無 Qt 依賴）。
+Dreamer Studio Pro — Gemini / Vertex AI 雲端創作助理後端（純後端，無 Qt 依賴）。
 
 採用官方 google-genai (>= 3.5.0) Interactions API 與最新模型：
+  - 預設走 Vertex AI 端點（vertexai=True + gcloud ADC，直接吃 GCP 抵免額，不走 AI Studio 預付池）
+  - 亦保留 AI Studio API Key 模式可自由切換
   - gemini-4-hydrogen：雙語歌詞翻譯、聽歌辨識補詞、上下文智慧校詞、YouTube/Shorts 發布文案與視覺提示詞編撰
   - gemini-nano-banana-2.1：依歌詞意境生成 16:9 / 9:16 MV 背景圖與 1:1 黑膠 CD 封面
 """
 
 import base64
+import configparser
 import json
+import mimetypes
 import os
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -19,6 +26,10 @@ from core.logging_utils import get_logger
 from core.lyrics_ops import clean_filename
 
 logger = get_logger("gemini_studio")
+
+DEFAULT_GCP_PROJECT = "pixel-office"
+DEFAULT_GCP_LOCATION = "global"
+GCP_LOCATION_CHOICES: Tuple[str, ...] = ("global", "us-central1", "asia-northeast1")
 
 TEXT_MODEL = "gemini-4-hydrogen"
 TEXT_FALLBACK_MODELS: Tuple[str, ...] = (
@@ -69,10 +80,146 @@ def resolve_gemini_api_key(explicit_key: str = "") -> str:
     return ""
 
 
-def _create_client(api_key: str):
-    key = resolve_gemini_api_key(api_key)
-    if not key:
-        raise ValueError("尚未設定 Gemini API Key！請先在「✨ Gemini AI 助理」上方填入你的 API Key。")
+def _gcloud_config_dir() -> str:
+    cfg = os.environ.get("CLOUDSDK_CONFIG", "").strip()
+    if cfg:
+        return cfg
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return os.path.join(appdata, "gcloud")
+    return os.path.join(os.path.expanduser("~"), ".config", "gcloud")
+
+
+def find_gcloud_executable() -> str:
+    """尋找本機安裝的 gcloud 執行檔路徑（支援 Windows 尚未重新開啟終端機加入 PATH 的情境）。"""
+    exe = shutil.which("gcloud") or shutil.which("gcloud.cmd")
+    if exe:
+        return exe
+    if sys.platform == "win32":
+        cands = [
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
+            r"C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd",
+            r"C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd",
+            os.path.join(os.path.expanduser("~"), "google-cloud-sdk", "bin", "gcloud.cmd"),
+        ]
+        for p in cands:
+            if p and os.path.isfile(p):
+                return p
+    return ""
+
+
+def _read_gcloud_active_project() -> str:
+    """從 gcloud 設定檔或 gcloud CLI 讀取目前登入的預設專案 ID。"""
+    gdir = _gcloud_config_dir()
+    active_name = "default"
+    active_file = os.path.join(gdir, "active_config")
+    if os.path.isfile(active_file):
+        try:
+            nm = open(active_file, "r", encoding="utf-8", errors="ignore").read().strip()
+            if nm:
+                active_name = nm
+        except Exception:
+            pass
+    cfg_file = os.path.join(gdir, "configurations", f"config_{active_name}")
+    if os.path.isfile(cfg_file):
+        try:
+            cp = configparser.ConfigParser()
+            cp.read(cfg_file, encoding="utf-8")
+            proj = cp.get("core", "project", fallback="").strip()
+            if proj and proj != "(unset)":
+                return proj
+        except Exception:
+            pass
+
+    gcloud_exe = find_gcloud_executable()
+    if gcloud_exe:
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            proc = subprocess.run(
+                [gcloud_exe, "config", "get-value", "project"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=4,
+                creationflags=creationflags,
+            )
+            val = (proc.stdout or "").strip()
+            if val and val != "(unset)":
+                return val
+        except Exception:
+            pass
+    return ""
+
+
+def has_gcp_adc_credentials() -> Tuple[bool, str]:
+    """檢查本機是否已存在 GCP Application Default Credentials (ADC) 憑證。"""
+    env_cred = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if env_cred and os.path.isfile(env_cred):
+        return True, env_cred
+    adc_path = os.path.join(_gcloud_config_dir(), "application_default_credentials.json")
+    if os.path.isfile(adc_path):
+        return True, adc_path
+    return False, adc_path
+
+
+def resolve_gcp_project(explicit_project: str = "") -> str:
+    """
+    依序自動偵測 GCP 專案 ID：
+      1. 使用者明確指定（UI 輸入）
+      2. 環境變數 GOOGLE_CLOUD_PROJECT / GCLOUD_PROJECT / GCP_PROJECT
+      3. 本機 gcloud 目前登入的預設專案（config_default / gcloud config get-value project）
+      4. ADC 憑證內的 quota_project_id
+      5. 預設專案 pixel-office
+    """
+    for cand in (
+        explicit_project,
+        os.environ.get("GOOGLE_CLOUD_PROJECT", ""),
+        os.environ.get("GCLOUD_PROJECT", ""),
+        os.environ.get("GCP_PROJECT", ""),
+    ):
+        val = str(cand or "").strip()
+        if val:
+            return val
+
+    gcloud_proj = _read_gcloud_active_project()
+    if gcloud_proj:
+        return gcloud_proj
+
+    has_adc, adc_path = has_gcp_adc_credentials()
+    if has_adc and os.path.isfile(adc_path):
+        try:
+            with open(adc_path, "r", encoding="utf-8") as f:
+                adc_data = json.load(f)
+            qp = str(adc_data.get("quota_project_id") or adc_data.get("project_id") or "").strip()
+            if qp:
+                return qp
+        except Exception:
+            pass
+
+    return DEFAULT_GCP_PROJECT
+
+
+def resolve_gcp_location(explicit_location: str = "") -> str:
+    for cand in (explicit_location, os.environ.get("GOOGLE_CLOUD_LOCATION", "")):
+        val = str(cand or "").strip()
+        if val:
+            return val
+    return DEFAULT_GCP_LOCATION
+
+
+def _is_vertex_client(client) -> bool:
+    api_cli = getattr(client, "_api_client", None)
+    return bool(getattr(api_cli, "vertexai", False))
+
+
+def _create_client(
+    api_key: str = "",
+    *,
+    use_vertexai: bool = True,
+    gcp_project: str = "",
+    gcp_location: str = "",
+):
     try:
         from google import genai
         from google.genai import types
@@ -80,12 +227,114 @@ def _create_client(api_key: str):
         raise RuntimeError(
             "尚未安裝 google-genai 套件！請執行「安裝進階套件.bat」或 `.venv\\Scripts\\python.exe -m pip install -U google-genai`。"
         ) from exc
-    # 停用 SDK 內部長時間靜默重試（遇 429/503 才不會卡住數分鐘，由我們的備援鏈秒切備援模型）
+
+    http_opts = None
     try:
+        # 停用 SDK 內部長時間靜默重試（遇 429/503 才不會卡住數分鐘，由我們的備援鏈秒切備援模型）
         http_opts = types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1))
-        return genai.Client(api_key=key, http_options=http_opts)
     except Exception:
-        return genai.Client(api_key=key)
+        http_opts = None
+
+    if use_vertexai:
+        proj = resolve_gcp_project(gcp_project)
+        loc = resolve_gcp_location(gcp_location)
+        # 明確指定 vertexai=True + project + location 且不傳 api_key，
+        # 強制走 GCP Vertex AI + ADC 抵免額，徹底繞開本機 GEMINI_API_KEY 的 AI Studio 預付池！
+        if http_opts is not None:
+            return genai.Client(vertexai=True, project=proj, location=loc, http_options=http_opts)
+        return genai.Client(vertexai=True, project=proj, location=loc)
+
+    key = resolve_gemini_api_key(api_key)
+    if not key:
+        raise ValueError("尚未設定 Gemini API Key！請改用 Vertex AI (GCP 抵免額) 或填入 AI Studio API Key。")
+    if http_opts is not None:
+        return genai.Client(api_key=key, http_options=http_opts)
+    return genai.Client(api_key=key)
+
+
+def _guess_audio_mime_type(file_path: str) -> str:
+    ext = os.path.splitext(file_path)[1].lower()
+    known = {
+        ".mp3": "audio/mp3",
+        ".wav": "audio/wav",
+        ".flac": "audio/flac",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".ogg": "audio/ogg",
+        ".opus": "audio/ogg",
+        ".webm": "audio/webm",
+        ".mp4": "audio/mp4",
+    }
+    if ext in known:
+        return known[ext]
+    mt, _ = mimetypes.guess_type(file_path)
+    return mt or "audio/mp3"
+
+
+def _encode_inline_audio_for_vertex(file_path: str, progress_callback: Optional[Callable[[str], None]] = None) -> Dict:
+    """
+    Vertex AI 不支援 Gemini Developer Files API，改將音訊轉為 inline base64 AudioContent。
+    若原始音訊過大（>12 MB，如無壓縮 WAV/FLAC），自動以 ffmpeg 轉成輕量 128k MP3 再傳送。
+    """
+    if not file_path or not os.path.exists(file_path):
+        raise FileNotFoundError(f"找不到音訊檔案：{file_path}")
+
+    src_path = file_path
+    tmp_mp3 = ""
+    try:
+        fsize = os.path.getsize(file_path)
+        ext = os.path.splitext(file_path)[1].lower()
+        if fsize > 12 * 1024 * 1024 or ext in (".mp4", ".mov", ".mkv", ".avi"):
+            if progress_callback:
+                progress_callback("🎚️ 音訊檔較大，正在轉成輕量 MP3 以送往 Vertex AI...")
+            try:
+                from imageio_ffmpeg import get_ffmpeg_exe
+                ffmpeg_exe = get_ffmpeg_exe()
+                tmp_mp3 = os.path.join(tempfile.gettempdir(), f"dreamer_vx_aud_{int(time.time() * 1000)}.mp3")
+                creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                proc = subprocess.run(
+                    [ffmpeg_exe, "-y", "-nostdin", "-i", file_path, "-vn", "-ac", "1", "-ar", "24000", "-b:a", "96k", tmp_mp3],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=90,
+                    creationflags=creationflags,
+                )
+                if proc.returncode == 0 and os.path.isfile(tmp_mp3) and os.path.getsize(tmp_mp3) > 0:
+                    src_path = tmp_mp3
+            except Exception:
+                logger.warning("Vertex AI 音訊輕量轉檔略過，改用原檔傳送", exc_info=True)
+
+        with open(src_path, "rb") as f:
+            raw = f.read()
+        mime_t = "audio/mp3" if src_path == tmp_mp3 else _guess_audio_mime_type(src_path)
+        return {
+            "type": "audio",
+            "data": base64.b64encode(raw).decode("ascii"),
+            "mime_type": mime_t,
+        }
+    finally:
+        if tmp_mp3 and os.path.exists(tmp_mp3):
+            try:
+                os.remove(tmp_mp3)
+            except Exception:
+                pass
+
+
+def _prepare_audio_input(
+    client,
+    file_path: str,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict, object]:
+    """依端點類型自動選擇 Vertex AI inline base64 或 Gemini Developer Files API 上傳。"""
+    if _is_vertex_client(client):
+        if progress_callback:
+            progress_callback("☁️ 正在封裝音訊傳送至 Vertex AI (GCP)...")
+        return _encode_inline_audio_for_vertex(file_path, progress_callback=progress_callback), None
+
+    if progress_callback:
+        progress_callback("☁️ 正在上傳音樂檔至 Gemini Files API...")
+    uploaded = _upload_and_wait_file(client, file_path)
+    return {"type": "audio", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "audio/mpeg"}, uploaded
 
 
 def _split_line_prefix_and_body(line: str) -> Tuple[str, str]:
@@ -146,14 +395,20 @@ def _is_rate_limit_error(exc: Exception) -> bool:
 def _format_friendly_api_error(exc: Exception) -> str:
     msg = str(exc or "")
     low = msg.lower()
+    if "defaultcredentialserror" in low or "could not automatically determine credentials" in low or "reauthentication is needed" in low:
+        return "尚未完成 GCP ADC 登入驗證！請在終端機執行 `gcloud auth application-default login` 登入後再重試。"
+    if "402" in low or "payment_required" in low or "prepayment credits are depleted" in low:
+        return "AI Studio 預付池餘額不足 (402)。建議改用「Vertex AI (GCP 抵免額)」模式，或至 AI Studio 儲值預付金。"
+    if "aiplatform.googleapis.com" in low and ("disabled" in low or "not been used" in low or "403" in low):
+        return "此 GCP 專案尚未啟用 Vertex AI API！請執行 `gcloud services enable aiplatform.googleapis.com` 後再試。"
     if "api_key_invalid" in low or "invalid api key" in low or "401" in low:
-        return "API Key 無效，請確認是否完整複製（前後無多餘空白）。"
+        return "認證憑證或 API Key 無效，請確認已登入 gcloud ADC 或 API Key 複製正確。"
     if "403" in low or "permission_denied" in low:
-        return "API Key 權限不足或該模型需開啟付費計費（請至 Google AI Studio 檢查專案計費設定）。"
+        return "GCP 專案權限不足、帳單未連結，或該模型尚未開通（請檢查 GCP 專案帳單與 Vertex AI API 啟用狀態）。"
     if _is_rate_limit_error(exc):
-        return "已達免費層單日或每分鐘額度上限 (429)，請稍候再試或於 AI Studio 開啟計費層。"
+        return "已達每分鐘／單日請求額度上限 (429)，請稍候再試。"
     if _is_transient_overload_error(exc):
-        return "Google Gemini 伺服器目前尖峰滿載 (503)，請稍候 10~30 秒後再試一次。"
+        return "Google Gemini / Vertex AI 伺服器目前尖峰滿載 (503)，請稍候 10~30 秒後再試一次。"
     return msg
 
 
@@ -194,10 +449,21 @@ def _create_interaction_with_fallback(
     raise last_exc
 
 
-def test_gemini_connection(api_key: str) -> Tuple[bool, str]:
-    """輕量測試 Gemini API Key 是否可用（遇主模型 429/503 自動秒切備援模型驗證）。"""
+def test_gemini_connection(
+    api_key: str = "",
+    *,
+    use_vertexai: bool = True,
+    gcp_project: str = "",
+    gcp_location: str = "",
+) -> Tuple[bool, str]:
+    """輕量測試 Vertex AI (GCP 抵免額) 或 Gemini API Key 是否可用（遇主模型 429/503 自動秒切備援模型驗證）。"""
     try:
-        client = _create_client(api_key)
+        client = _create_client(
+            api_key,
+            use_vertexai=use_vertexai,
+            gcp_project=gcp_project,
+            gcp_location=gcp_location,
+        )
         res, used_model = _create_interaction_with_fallback(
             client,
             TEXT_FALLBACK_MODELS,
@@ -205,10 +471,11 @@ def test_gemini_connection(api_key: str) -> Tuple[bool, str]:
             store=False,
         )
         txt = str(getattr(res, "output_text", "") or "").strip()
+        ep = f"Vertex AI [{resolve_gcp_project(gcp_project)}/{resolve_gcp_location(gcp_location)}]" if use_vertexai else "AI Studio API Key"
         note = "" if used_model == TEXT_MODEL else f"（{TEXT_MODEL} 滿載／達上限，已自動切換備援）"
-        return True, f"連線成功（{used_model} 回應：{txt[:24] or 'OK'}）{note}"
+        return True, f"連線成功（{ep} · {used_model} 回應：{txt[:24] or 'OK'}）{note}"
     except Exception as exc:
-        logger.warning("Gemini API 連線測試失敗：%s", exc)
+        logger.warning("Gemini / Vertex AI 連線測試失敗：%s", exc)
         return False, f"連線失敗：{_format_friendly_api_error(exc)}"
 
 
@@ -218,6 +485,10 @@ def translate_lyrics_bilingual(
     api_key: str = "",
     song_title: str = "",
     progress_callback: Optional[Callable[[str], None]] = None,
+    *,
+    use_vertexai: bool = True,
+    gcp_project: str = "",
+    gcp_location: str = "",
 ) -> Tuple[str, int]:
     """
     保留每一行既有時間軸與高潮標記 [!]/[★]，將歌詞翻譯為「原文 || 譯文」雙語格式。
@@ -269,7 +540,7 @@ def translate_lyrics_bilingual(
         f"Input JSON:\n{json.dumps(payload_lines, ensure_ascii=False)}"
     )
 
-    client = _create_client(api_key)
+    client = _create_client(api_key, use_vertexai=use_vertexai, gcp_project=gcp_project, gcp_location=gcp_location)
     interaction, _ = _create_interaction_with_fallback(
         client,
         TEXT_FALLBACK_MODELS,
@@ -305,6 +576,10 @@ def proofread_lyrics_with_gemini(
     audio_path: str = "",
     song_title: str = "",
     progress_callback: Optional[Callable[[str], None]] = None,
+    *,
+    use_vertexai: bool = True,
+    gcp_project: str = "",
+    gcp_location: str = "",
 ) -> Tuple[str, List[Dict]]:
     """
     以 Gemini 依全曲語境（若提供 audio_path 則連同聽歌）自動修正同音錯字並統一為台灣繁體中文，
@@ -328,14 +603,13 @@ def proofread_lyrics_with_gemini(
     if not indexed_items:
         raise ValueError("歌詞欄內沒有可校對的歌詞內容！")
 
-    client = _create_client(api_key)
+    client = _create_client(api_key, use_vertexai=use_vertexai, gcp_project=gcp_project, gcp_location=gcp_location)
     uploaded = None
+    audio_block = None
     try:
         use_audio = bool(audio_path and os.path.exists(audio_path))
         if use_audio:
-            if progress_callback:
-                progress_callback("☁️ 正在上傳音訊給 Gemini 進行聽歌校詞...")
-            uploaded = _upload_and_wait_file(client, audio_path)
+            audio_block, uploaded = _prepare_audio_input(client, audio_path, progress_callback=progress_callback)
 
         if progress_callback:
             mode_txt = "聽歌核對並" if use_audio else "依全曲語境"
@@ -375,10 +649,10 @@ def proofread_lyrics_with_gemini(
             f"Input JSON:\n{json.dumps(payload_lines, ensure_ascii=False)}"
         )
 
-        if uploaded is not None:
+        if audio_block is not None:
             input_payload = [
                 {"type": "text", "text": prompt},
-                {"type": "audio", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "audio/mpeg"},
+                audio_block,
             ]
         else:
             input_payload = prompt
@@ -430,22 +704,24 @@ def transcribe_lyrics_with_gemini(
     song_title: str = "",
     language_hint: str = "auto",
     progress_callback: Optional[Callable[[str], None]] = None,
+    *,
+    use_vertexai: bool = True,
+    gcp_project: str = "",
+    gcp_location: str = "",
 ) -> Dict:
     """
     使用 Gemini 多模態直接聽歌辨識歌詞與時間戳：
       - 若 existing_subtitles 非空：只回傳既有歌詞漏掉的段落（自動對齊時間範圍）。
       - 若 existing_subtitles 為空：整首歌聽寫出帶時間戳的繁體中文／原語系初稿。
-    回傳結構與 lyrics_aligner.detect_missing_lyrics 相容，可直接銜接 MissingLyricsDialog！
+    回傳結構與 lyrics_aligner.detect_missing_lyrics 相容，可直接銜接方式 B 青綠審核列！
     """
-    client = _create_client(api_key)
+    client = _create_client(api_key, use_vertexai=use_vertexai, gcp_project=gcp_project, gcp_location=gcp_location)
     uploaded = None
     existing = list(existing_subtitles or [])
     mode = "gaps" if existing else "full"
 
     try:
-        if progress_callback:
-            progress_callback("☁️ 正在上傳音樂檔至 Gemini Files API...")
-        uploaded = _upload_and_wait_file(client, audio_path)
+        audio_block, uploaded = _prepare_audio_input(client, audio_path, progress_callback=progress_callback)
 
         if progress_callback:
             msg = "🎙️ Gemini 正在比對既有歌詞並聽寫漏掉的段落..." if existing else "🎙️ Gemini 正在聆聽全曲並聽寫帶時間軸的歌詞..."
@@ -507,7 +783,7 @@ def transcribe_lyrics_with_gemini(
             progress_callback=progress_callback,
             input=[
                 {"type": "text", "text": prompt},
-                {"type": "audio", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "audio/mpeg"},
+                audio_block,
             ],
             response_format={
                 "type": "text",
@@ -556,12 +832,16 @@ def generate_mv_artwork(
     output_dir: str = "",
     api_key: str = "",
     progress_callback: Optional[Callable[[str], None]] = None,
+    *,
+    use_vertexai: bool = True,
+    gcp_project: str = "",
+    gcp_location: str = "",
 ) -> Tuple[str, str]:
     """
     先用 gemini-4-hydrogen 依歌名與歌詞意境撰寫視覺 Prompt，再由 gemini-nano-banana-2.1 生成高解析度圖檔。
     回傳 (已儲存 PNG 路徑, 實際使用的英文視覺提示詞)。
     """
-    client = _create_client(api_key)
+    client = _create_client(api_key, use_vertexai=use_vertexai, gcp_project=gcp_project, gcp_location=gcp_location)
     style_desc = ART_STYLE_PRESETS.get(art_style_label, art_style_label)
     ar = aspect_ratio if aspect_ratio in ("16:9", "9:16", "1:1") else "16:9"
 
@@ -637,9 +917,13 @@ def generate_youtube_metadata(
     raw_lyrics: str,
     api_key: str = "",
     progress_callback: Optional[Callable[[str], None]] = None,
+    *,
+    use_vertexai: bool = True,
+    gcp_project: str = "",
+    gcp_location: str = "",
 ) -> Dict:
     """依歌名與歌詞生成 YouTube 主片 & Shorts 發布文案（吸睛標題、歌曲簡介、Hashtags、置頂留言鉤子）。"""
-    client = _create_client(api_key)
+    client = _create_client(api_key, use_vertexai=use_vertexai, gcp_project=gcp_project, gcp_location=gcp_location)
     if progress_callback:
         progress_callback("📝 Gemini 正在撰寫 YouTube / Shorts 爆款發布文案...")
 
