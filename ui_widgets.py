@@ -189,8 +189,8 @@ QPushButton[tabBtn="true"] {
     color: #8B96B2;
     border: none;
     border-radius: 7px;
-    padding: 7px 10px;
-    font-size: 12px;
+    padding: 6px 4px;
+    font-size: 11.5px;
     font-weight: 600;
 }
 
@@ -218,7 +218,7 @@ QPushButton[segBtn="true"] {
     color: #8B96B2;
     border: none;
     border-radius: 7px;
-    padding: 4px 12px;
+    padding: 4px 9px;
     font-size: 11px;
     font-weight: 700;
 }
@@ -3099,15 +3099,10 @@ class GeminiStudioDialog(QDialog):
         k_hdr.addWidget(lbl_k)
         k_hdr.addStretch()
 
-        eff_key = resolve_gemini_api_key(api_key)
-        self.lbl_key_badge = QLabel("✅ 已設定 Key" if eff_key else "⚠️ 尚未設定 Key")
-        self.lbl_key_badge.setStyleSheet(
-            "color: #34D399; font-size: 11px; font-weight: 700; border: none;"
-            if eff_key
-            else "color: #FBBF24; font-size: 11px; font-weight: 700; border: none;"
-        )
+        self.lbl_key_badge = QLabel("")
         k_hdr.addWidget(self.lbl_key_badge)
         kl.addLayout(k_hdr)
+        self._refresh_key_badge(api_key or "")
 
         k_row = QHBoxLayout()
         k_row.setSpacing(6)
@@ -3327,15 +3322,28 @@ class GeminiStudioDialog(QDialog):
     def _current_key(self) -> str:
         return self.ent_api_key.text().strip()
 
-    def _on_key_edited(self, txt: str):
+    def _refresh_key_badge(self, raw_txt: str, verified: Optional[bool] = None):
         from core.gemini_studio import resolve_gemini_api_key
-        eff = resolve_gemini_api_key(txt)
-        if eff:
-            self.lbl_key_badge.setText("✅ 已設定 Key")
+        typed = (raw_txt or "").strip()
+        eff = resolve_gemini_api_key(typed)
+        if verified is True:
+            self.lbl_key_badge.setText("✅ 已連線驗證")
             self.lbl_key_badge.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 700; border: none;")
+        elif verified is False:
+            self.lbl_key_badge.setText("❌ 連線失敗")
+            self.lbl_key_badge.setStyleSheet("color: #FB7185; font-size: 11px; font-weight: 700; border: none;")
+        elif typed:
+            self.lbl_key_badge.setText("🔑 已填入 Key（尚未測試）")
+            self.lbl_key_badge.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 700; border: none;")
+        elif eff:
+            self.lbl_key_badge.setText("🔑 偵測到環境變數 Key（尚未測試）")
+            self.lbl_key_badge.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 700; border: none;")
         else:
             self.lbl_key_badge.setText("⚠️ 尚未設定 Key")
             self.lbl_key_badge.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 700; border: none;")
+
+    def _on_key_edited(self, txt: str):
+        self._refresh_key_badge(txt, verified=None)
         if self._on_key_changed is not None:
             self._on_key_changed(txt.strip())
 
@@ -3467,6 +3475,7 @@ class GeminiStudioDialog(QDialog):
         self._set_busy(False)
         if kind == "test":
             ok, msg = payload
+            self._refresh_key_badge(self._current_key(), verified=bool(ok))
             self._set_status(f"✅ {msg}" if ok else f"❌ {msg}", "#34D399" if ok else "#FB7185")
         elif kind == "translate":
             new_text, cnt = payload
