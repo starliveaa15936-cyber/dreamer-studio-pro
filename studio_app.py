@@ -76,6 +76,8 @@ from mv_renderer import (
     CD_SIZE_MAP,
     COLOR_THEMES,
     ENDING_EFFECTS,
+    SHORT_CTA_STYLES,
+    SHORT_CTA_TIMINGS,
     SUBTITLE_BACKDROPS,
     SUBTITLE_EFFECTS,
     WAVE_STYLES,
@@ -93,6 +95,7 @@ from mv_renderer import (
     draw_cinema_letterbox_on_overlay,
     draw_intro_title_card_on_overlay,
     draw_progress_bar_on_overlay,
+    draw_short_cta_on_overlay,
     draw_subtitle_on_overlay,
     draw_waveform_on_overlay,
     get_canvas_size,
@@ -111,6 +114,7 @@ from ui_widgets import (
     InsertLyricDialog,
     LrclibSearchDialog,
     LyricsCodeEditor,
+    MissingLyricsDialog,
     PreflightDialog,
     SessionChoiceDialog,
     StoryboardEditorDialog,
@@ -144,6 +148,8 @@ from core.config import (
     normalize_color_key,
     normalize_config_for_save,
     normalize_ending_effect_key,
+    normalize_short_cta_style_key,
+    normalize_short_cta_timing_key,
     normalize_sub_backdrop_key,
     normalize_subtitle_effect_key,
     normalize_wave_style_key,
@@ -162,6 +168,7 @@ from core.lyrics_ops import (
     parse_time_str,
     slice_export_lines_for_range,
     slice_subtitles_and_words,
+    sort_lyrics_chronologically,
     strip_line_timestamp,
 )
 from core.render_engine import render_mv_video
@@ -190,6 +197,8 @@ class _WorkerSignals(QObject):
     alignDone = pyqtSignal(dict)
     alignError = pyqtSignal(str)
     alignCancelled = pyqtSignal()
+    missingLyricsDone = pyqtSignal(dict)
+    missingLyricsError = pyqtSignal(str)
     renderDone = pyqtSignal(str, list)  # title, outputs
     renderError = pyqtSignal(str, str)  # title, err
     renderCancelled = pyqtSignal(str)
@@ -286,11 +295,17 @@ class DreamerStudioWindow(QMainWindow):
         self.short_pb_offset_y_val = 0
         self.short_sub_offset_x_val = 0
         self.short_sub_offset_y_val = 0
+        self.short_cta_offset_x_val = 0
+        self.short_cta_offset_y_val = 0
+        self.short_cta_sub_offset_x_val = 0
+        self.short_cta_sub_offset_y_val = 0
 
         self.last_sub_bbox = None
         self.last_cd_bbox = None
         self.last_pb_bbox = None
         self.last_wave_bbox = None
+        self.last_cta_like_bbox = None
+        self.last_cta_sub_bbox = None
         self.dragging_target: Optional[str] = None
         self.hover_target: Optional[str] = None
         self.drag_start_canvas = (0, 0)
@@ -306,6 +321,7 @@ class DreamerStudioWindow(QMainWindow):
         self.cancel_render_event = threading.Event()
         self.cancel_align_event = threading.Event()
         self._scrub_was_playing = False
+        self._snippet_stop_at: Optional[float] = None
         self._suppress_ui_events = False
         self.session_rendered: bool = False
         self.session_rendered_at: str = ""
@@ -377,6 +393,7 @@ class DreamerStudioWindow(QMainWindow):
         self.timeline.lyricClipRangeChanged.connect(self._on_timeline_clip_range_changed)
         self.timeline.contextInsertRequested.connect(self.open_insert_lyric_dialog)
         self.timeline.contextStampCursorRequested.connect(self._stamp_cursor_line_to_time)
+        self.timeline.contextDetectMissingRequested.connect(self.start_missing_lyrics_at_time)
         self.timeline.contextEditClipRequested.connect(self._edit_lyric_line_text)
         self.timeline.contextDeleteClipRequested.connect(self._delete_lyric_line_by_no)
         self.timeline.shortRangeChanged.connect(self._on_timeline_short_range_dragged)
@@ -722,6 +739,13 @@ class DreamerStudioWindow(QMainWindow):
         self.btn_ai_align.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_ai_align.clicked.connect(self.start_ai_align_thread)
         ai_row2.addWidget(self.btn_ai_align)
+
+        self.btn_ai_missing = QPushButton("🎙️ AI 補漏詞")
+        self.btn_ai_missing.setProperty("variant", "indigo")
+        self.btn_ai_missing.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_ai_missing.setToolTip("掃描空白時段人聲並辨識漏掉的歌詞（若歌詞欄為空則整首 AI 聽寫，自動轉繁體並支援試聽修改）")
+        self.btn_ai_missing.clicked.connect(lambda: self.start_missing_lyrics_thread(time_window=None))
+        ai_row2.addWidget(self.btn_ai_missing)
 
         btn_lrclib = QPushButton("🌐 抓歌詞")
         btn_lrclib.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -1279,6 +1303,44 @@ class DreamerStudioWindow(QMainWindow):
         t2.addStretch()
         st_lay.addLayout(t2)
 
+        # 右側按讚＋左下訂閱動態引導設定（對應 YT Shorts 手機版按鈕位置，支援畫布各自拖曳微調）
+        cta_row_sw = QHBoxLayout()
+        cta_row_sw.setSpacing(8)
+        self.sw_short_cta = ToggleSwitch("👍 YT 手機版按讚＋訂閱引導", accent="#F43F5E")
+        self.sw_short_cta.setToolTip("對應 YouTube Shorts 手機版按鈕位置：右側「👍 按讚 »」指原生讚鈕、左下「🔔 訂閱頻道 ⌄」指左下訂閱鈕，兩者皆可獨立拖曳")
+        self.sw_short_cta.setChecked(True)
+        self.sw_short_cta.toggled.connect(lambda: self.update_live_preview() if (self.preview_mode == "short" or normalize_aspect_key(self.cb_aspect.currentText()) == "9:16") else None)
+        self.sw_short_yt_guide = ToggleSwitch("📐 預覽按鈕參考框", accent="#38BDF8")
+        self.sw_short_yt_guide.setToolTip("於 9:16 預覽畫布顯示半透明 YouTube Shorts 手機介面按鈕位置（僅預覽參考，絕不輸出到影片）")
+        self.sw_short_yt_guide.setChecked(True)
+        self.sw_short_yt_guide.toggled.connect(lambda checked: self.canvas.set_yt_shorts_guide(checked) if hasattr(self, "canvas") else None)
+        cta_row_sw.addWidget(self.sw_short_cta)
+        cta_row_sw.addWidget(self.sw_short_yt_guide)
+        cta_row_sw.addStretch()
+        st_lay.addLayout(cta_row_sw)
+
+        cta_grid = QGridLayout()
+        cta_grid.setHorizontalSpacing(10)
+        l_cs = QLabel("引導視覺風格")
+        l_cs.setObjectName("FieldLabel")
+        self.cb_short_cta_style = QComboBox()
+        self.cb_short_cta_style.addItems(SHORT_CTA_STYLES)
+        self.cb_short_cta_style.setCurrentText("🔴 YouTube 經典紅白")
+        self.cb_short_cta_style.currentTextChanged.connect(lambda: self.update_live_preview() if (self.preview_mode == "short" or normalize_aspect_key(self.cb_aspect.currentText()) == "9:16") else None)
+        cta_grid.addWidget(l_cs, 0, 0)
+        cta_grid.addWidget(self.cb_short_cta_style, 1, 0)
+
+        l_ct = QLabel("引導出現時機")
+        l_ct.setObjectName("FieldLabel")
+        self.cb_short_cta_timing = QComboBox()
+        self.cb_short_cta_timing.addItems(SHORT_CTA_TIMINGS)
+        self.cb_short_cta_timing.setCurrentText("僅在結尾提示 (最後 7 秒)")
+        self.cb_short_cta_timing.setToolTip("結尾 7 秒提示在暫停預覽時仍會顯示方便拖曳排版，按下播放或輸出影片時依實際時機平滑滑入")
+        self.cb_short_cta_timing.currentTextChanged.connect(lambda: self.update_live_preview() if (self.preview_mode == "short" or normalize_aspect_key(self.cb_aspect.currentText()) == "9:16") else None)
+        cta_grid.addWidget(l_ct, 0, 1)
+        cta_grid.addWidget(self.cb_short_cta_timing, 1, 1)
+        st_lay.addLayout(cta_grid)
+
         sg = QGridLayout()
         sg.setHorizontalSpacing(10)
         lsf = QLabel("直式字幕字級")
@@ -1631,6 +1693,8 @@ class DreamerStudioWindow(QMainWindow):
         self._signals.alignDone.connect(self._on_align_done)
         self._signals.alignError.connect(self._on_align_error)
         self._signals.alignCancelled.connect(self._on_align_cancelled)
+        self._signals.missingLyricsDone.connect(self._on_missing_lyrics_done)
+        self._signals.missingLyricsError.connect(self._on_missing_lyrics_error)
         self._signals.renderDone.connect(self._on_render_done)
         self._signals.renderError.connect(self._on_render_error)
         self._signals.renderCancelled.connect(self._on_render_cancelled)
@@ -1642,7 +1706,9 @@ class DreamerStudioWindow(QMainWindow):
 
     def _set_busy(self, busy: bool):
         self.btn_ai_align.setEnabled(not busy)
-        self.btn_ai_align.setText("⏳ AI 對齊中..." if self.is_aligning else "✨ AI 強制對齊歌詞")
+        self.btn_ai_align.setText("⏳ AI 處理中..." if self.is_aligning else "✨ AI 強制對齊")
+        if hasattr(self, "btn_ai_missing"):
+            self.btn_ai_missing.setEnabled(not busy)
         self.btn_convert.setEnabled(not busy)
         if hasattr(self, "btn_preview_10s"):
             self.btn_preview_10s.setEnabled(not busy)
@@ -1886,6 +1952,7 @@ class DreamerStudioWindow(QMainWindow):
 
     def stop_preview_playback(self):
         self._play_timer.stop()
+        self._snippet_stop_at = None
         if self.audio_player.is_playing:
             cur_t = self.audio_player.current_time()
             self.audio_player.stop()
@@ -1903,7 +1970,15 @@ class DreamerStudioWindow(QMainWindow):
             self._play_timer.stop()
             return
         cur_t = self.audio_player.current_time()
-        if self.preview_mode == "short" and self.sw_short_loop.isChecked():
+        if self._snippet_stop_at is not None:
+            if cur_t >= self._snippet_stop_at:
+                self.preview_time = self._snippet_stop_at
+                self._update_timecode(self.preview_time)
+                self.timeline.set_current_time(self.preview_time)
+                self.update_live_preview()
+                self.stop_preview_playback()
+                return
+        elif self.preview_mode == "short" and self.sw_short_loop.isChecked():
             s_rng, e_rng = self._get_short_time_range(self.audio_duration)
             if cur_t >= e_rng - 0.06:
                 self.audio_player.play(s_rng)
@@ -2793,6 +2868,8 @@ class DreamerStudioWindow(QMainWindow):
         self.short_sub_offset_x_val = self.short_sub_offset_y_val = 0
         self.short_pb_offset_x_val = self.short_pb_offset_y_val = 0
         self.short_wave_offset_y_val = 0
+        self.short_cta_offset_x_val = self.short_cta_offset_y_val = 0
+        self.short_cta_sub_offset_x_val = self.short_cta_sub_offset_y_val = 0
         self._suppress_ui_events = True
         try:
             self.sl_short_wave_y.setValue(0)
@@ -2952,6 +3029,14 @@ class DreamerStudioWindow(QMainWindow):
             x1, y1, x2, y2 = self.last_pb_bbox
             if x1 - 12 <= cx <= x2 + 12 and y1 - 16 <= cy <= y2 + 16:
                 return "pb"
+        if self.last_cta_like_bbox:
+            x1, y1, x2, y2 = self.last_cta_like_bbox
+            if x1 - 12 <= cx <= x2 + 12 and y1 - 12 <= cy <= y2 + 12:
+                return "cta_like"
+        if self.last_cta_sub_bbox:
+            x1, y1, x2, y2 = self.last_cta_sub_bbox
+            if x1 - 12 <= cx <= x2 + 12 and y1 - 12 <= cy <= y2 + 12:
+                return "cta_sub"
         if self.last_wave_bbox:
             x1, y1, x2, y2 = self.last_wave_bbox
             if x1 <= cx <= x2 and y1 - 14 <= cy <= y2 + 14:
@@ -2969,9 +3054,16 @@ class DreamerStudioWindow(QMainWindow):
             bbox, label, color = self.last_cd_bbox, "黑膠 CD（拖曳調整）", "#A78BFA"
         elif target == "pb" and self.last_pb_bbox:
             bbox, label, color = self.last_pb_bbox, "進度條（拖曳調整）", "#34D399"
+        elif target == "cta_like" and self.last_cta_like_bbox:
+            bbox, label, color = self.last_cta_like_bbox, "右側按讚引導（拖曳調整）", "#FB7185"
+        elif target == "cta_sub" and self.last_cta_sub_bbox:
+            bbox, label, color = self.last_cta_sub_bbox, "左下訂閱引導（拖曳調整）", "#F43F5E"
         elif target == "wave" and self.last_wave_bbox:
             bbox, label, color = self.last_wave_bbox, "動態聲浪（上下拖曳調整）", "#22D3EE"
-        self.canvas.set_guides(bbox, label, color, self.snap_guide_v, self.snap_guide_h)
+        self.canvas.set_guides(
+            bbox, label, color, self.snap_guide_v, self.snap_guide_h,
+            is_dragging=bool(self.dragging_target),
+        )
 
     def _on_canvas_hover(self, wx: int, wy: int):
         pt = self._widget_to_canvas_xy(wx, wy)
@@ -3017,43 +3109,86 @@ class DreamerStudioWindow(QMainWindow):
         W, H = get_canvas_size(canvas_aspect)
         cd_diam = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
 
+        snap_tol = 16 if snap_on else 3
+
+        def _snap_to_center(cur_offset: int, base_center: int, target_center: int) -> Tuple[int, bool]:
+            dist = (base_center + cur_offset) - target_center
+            if abs(dist) <= snap_tol:
+                return (target_center - base_center if snap_on else cur_offset), True
+            return cur_offset, False
+
         if self.dragging_target == "sub":
+            sub_base_y = int(H * (0.61 if H > W else (0.76 if H == W else 0.80)))
             if is_short:
                 nx, ny = clamp_element_offset("sub", W, H, self.short_sub_offset_x_val + dx, self.short_sub_offset_y_val + dy, cd_diam)
+                nx, self.snap_guide_v = _snap_to_center(nx, W // 2, W // 2)
+                ny, self.snap_guide_h = _snap_to_center(ny, sub_base_y, H // 2)
                 self.short_sub_offset_x_val, self.short_sub_offset_y_val = nx, ny
-                if snap_on and abs(self.short_sub_offset_x_val) <= 14:
-                    self.short_sub_offset_x_val = 0
-                    self.snap_guide_v = True
             else:
                 nx, ny = clamp_element_offset("sub", W, H, self.sub_offset_x_val + dx, self.sub_offset_y_val + dy, cd_diam)
+                nx, self.snap_guide_v = _snap_to_center(nx, W // 2, W // 2)
+                ny, self.snap_guide_h = _snap_to_center(ny, sub_base_y, H // 2)
                 self.sub_offset_x_val, self.sub_offset_y_val = nx, ny
-                if snap_on and abs(self.sub_offset_x_val) <= 14:
-                    self.sub_offset_x_val = 0
-                    self.snap_guide_v = True
                 self._sync_offset_combos()
         elif self.dragging_target == "cd":
+            b_cd_x, b_cd_y, *_ = get_default_layout_positions(W, H, 0, 0, 0, 0, 0, cd_diameter=cd_diam)
+            cd_base_cx = b_cd_x + cd_diam // 2
+            cd_base_cy = b_cd_y + cd_diam // 2
             if is_short:
                 nx, ny = clamp_element_offset("cd", W, H, self.short_cd_offset_x_val + dx, self.short_cd_offset_y_val + dy, cd_diam)
+                nx, self.snap_guide_v = _snap_to_center(nx, cd_base_cx, W // 2)
+                ny, self.snap_guide_h = _snap_to_center(ny, cd_base_cy, H // 2)
                 self.short_cd_offset_x_val, self.short_cd_offset_y_val = nx, ny
             else:
                 nx, ny = clamp_element_offset("cd", W, H, self.cd_offset_x_val + dx, self.cd_offset_y_val + dy, cd_diam)
+                nx, self.snap_guide_v = _snap_to_center(nx, cd_base_cx, W // 2)
+                ny, self.snap_guide_h = _snap_to_center(ny, cd_base_cy, H // 2)
                 self.cd_offset_x_val, self.cd_offset_y_val = nx, ny
                 self._sync_offset_combos()
         elif self.dragging_target == "pb":
+            _, _, b_pb_x1, b_pb_y, b_pb_w, _, _ = get_default_layout_positions(W, H, 0, 0, 0, 0, 0, cd_diameter=cd_diam)
+            pb_base_cx = b_pb_x1 + b_pb_w // 2
             if is_short:
                 nx, ny = clamp_element_offset("pb", W, H, self.short_pb_offset_x_val + dx, self.short_pb_offset_y_val + dy, cd_diam)
+                nx, self.snap_guide_v = _snap_to_center(nx, pb_base_cx, W // 2)
+                ny, self.snap_guide_h = _snap_to_center(ny, b_pb_y, H // 2)
                 self.short_pb_offset_x_val, self.short_pb_offset_y_val = nx, ny
             else:
                 nx, ny = clamp_element_offset("pb", W, H, self.pb_offset_x_val + dx, self.pb_offset_y_val + dy, cd_diam)
+                nx, self.snap_guide_v = _snap_to_center(nx, pb_base_cx, W // 2)
+                ny, self.snap_guide_h = _snap_to_center(ny, b_pb_y, H // 2)
                 self.pb_offset_x_val, self.pb_offset_y_val = nx, ny
                 self._sync_offset_combos()
+        elif self.dragging_target == "cta_like":
+            nx, ny = clamp_element_offset(
+                "cta_like", W, H, self.short_cta_offset_x_val + dx, self.short_cta_offset_y_val + dy, cd_diam
+            )
+            like_base_cx = W - int(round(272 * (min(W, H) / 1080.0)))
+            like_base_cy = int(round(H * 0.52))
+            nx, self.snap_guide_v = _snap_to_center(nx, like_base_cx, W // 2)
+            ny, self.snap_guide_h = _snap_to_center(ny, like_base_cy, H // 2)
+            if (not self.snap_guide_v) and snap_on and abs(nx) <= 10:
+                nx = 0
+            self.short_cta_offset_x_val, self.short_cta_offset_y_val = nx, ny
+        elif self.dragging_target == "cta_sub":
+            nx, ny = clamp_element_offset(
+                "cta_sub", W, H, self.short_cta_sub_offset_x_val + dx, self.short_cta_sub_offset_y_val + dy, cd_diam
+            )
+            sub_cta_base_cx = int(round(W * 0.35))
+            sub_cta_base_cy = int(round(H * 0.755))
+            nx, self.snap_guide_v = _snap_to_center(nx, sub_cta_base_cx, W // 2)
+            ny, self.snap_guide_h = _snap_to_center(ny, sub_cta_base_cy, H // 2)
+            if (not self.snap_guide_v) and snap_on and abs(nx) <= 10:
+                nx = 0
+            self.short_cta_sub_offset_x_val, self.short_cta_sub_offset_y_val = nx, ny
         elif self.dragging_target == "wave":
+            _, _, _, _, _, b_wave_cy, b_wave_bot_y = get_default_layout_positions(W, H, 0, 0, 0, 0, 0, cd_diameter=cd_diam)
+            w_key = normalize_wave_style_key(self.cb_wave_style.currentText())
+            wave_ref_cy = (b_wave_bot_y - 60) if w_key == "bottom_spectrum" else b_wave_cy
             if is_short:
                 _, ny = clamp_element_offset("wave", W, H, 0, self.short_wave_offset_y_val + dy, cd_diam)
+                ny, self.snap_guide_h = _snap_to_center(ny, wave_ref_cy, H // 2)
                 self.short_wave_offset_y_val = max(-650, min(550, ny))
-                if snap_on and abs(self.short_wave_offset_y_val) <= 14:
-                    self.short_wave_offset_y_val = 0
-                    self.snap_guide_h = True
                 self._suppress_ui_events = True
                 try:
                     self.sl_short_wave_y.setValue(self.short_wave_offset_y_val)
@@ -3063,10 +3198,8 @@ class DreamerStudioWindow(QMainWindow):
                     self._suppress_ui_events = False
             else:
                 _, ny = clamp_element_offset("wave", W, H, 0, self.wave_offset_y_val + dy, cd_diam)
+                ny, self.snap_guide_h = _snap_to_center(ny, wave_ref_cy, H // 2)
                 self.wave_offset_y_val = max(-450, min(450, ny))
-                if snap_on and abs(self.wave_offset_y_val) <= 14:
-                    self.wave_offset_y_val = 0
-                    self.snap_guide_h = True
                 self._sync_offset_combos()
 
         self.update_live_preview()
@@ -3459,6 +3592,44 @@ class DreamerStudioWindow(QMainWindow):
         )
         self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
 
+        # 9:16 直式右側「訂閱／按讚」動態引導（暫停預覽時一律顯示以便拖曳排版；播放時依實際時機平滑滑入）
+        if H > W and hasattr(self, "sw_short_cta") and self.sw_short_cta.isChecked():
+            if is_short_prev:
+                s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+                cta_t = max(0.0, t - s_rng)
+                cta_dur = max(1.0, e_rng - s_rng)
+            else:
+                cta_t = t
+                cta_dur = self.audio_duration if self.audio_duration > 0 else 30.0
+            font_cta = self._get_cached_font(self.ent_font.text().strip(), max(11, int(round(28 * r_scale))))
+            cta_bboxes_s = draw_short_cta_on_overlay(
+                overlay=overlay,
+                W=PW,
+                H=PH,
+                t=cta_t,
+                duration=cta_dur,
+                font_cta=font_cta,
+                cta_style=normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
+                cta_timing=normalize_short_cta_timing_key(self.cb_short_cta_timing.currentText()),
+                accent_rgb=c_primary,
+                glow_rgb=c_glow,
+                offset_x=int(round(self.short_cta_offset_x_val * r_scale)),
+                offset_y=int(round(self.short_cta_offset_y_val * r_scale)),
+                sub_offset_x=int(round(self.short_cta_sub_offset_x_val * r_scale)),
+                sub_offset_y=int(round(self.short_cta_sub_offset_y_val * r_scale)),
+                beat_pulse=beat_pulse,
+                is_live_preview=(not self.audio_player.is_playing),
+            )
+            if cta_bboxes_s:
+                self.last_cta_like_bbox = tuple(int(round(v / r_scale)) for v in cta_bboxes_s["like"])
+                self.last_cta_sub_bbox = tuple(int(round(v / r_scale)) for v in cta_bboxes_s["sub"])
+            else:
+                self.last_cta_like_bbox = None
+                self.last_cta_sub_bbox = None
+        else:
+            self.last_cta_like_bbox = None
+            self.last_cta_sub_bbox = None
+
     def update_live_preview(self):
         try:
             (
@@ -3725,6 +3896,212 @@ class DreamerStudioWindow(QMainWindow):
         self._set_status("AI 對齊失敗", "#F43F5E")
         QMessageBox.critical(self, "AI 強制對齊失敗", err)
 
+    # ==================== AI 人聲辨識補漏詞 / 空檔聽寫任務 ====================
+    def start_missing_lyrics_at_time(self, t_click: float):
+        """從底部時間軸右鍵觸發：自動找出點擊處所屬的空白區段並進行高速局部人聲辨識。"""
+        if self.audio_duration <= 0.2:
+            QMessageBox.warning(self, "尚未載入音訊", "請先載入音樂檔，再使用時間軸 AI 局部補詞。")
+            return
+        subs, _ = self._get_cached_subtitles()
+        dur = float(self.audio_duration)
+        t_c = max(0.0, min(dur, float(t_click)))
+
+        # 找出包圍 t_c 的相鄰歌詞空檔 [prev_e, next_s]
+        prev_e = 0.0
+        next_s = dur
+        for s_t, e_t, _ in subs:
+            if e_t <= t_c + 0.15:
+                prev_e = max(prev_e, float(e_t))
+            elif s_t >= t_c - 0.15:
+                next_s = min(next_s, float(s_t))
+                break
+
+        if next_s - prev_e >= 1.2:
+            ws = max(0.0, prev_e - 0.25)
+            we = min(dur, next_s + 0.25)
+            # 若空檔很長（例如 > 25s），以點擊點為中心取 20s 範圍保持高速回應
+            if we - ws > 24.0:
+                ws = max(ws, t_c - 8.0)
+                we = min(we, t_c + 12.0)
+        else:
+            ws = max(0.0, t_c - 5.0)
+            we = min(dur, t_c + 9.0)
+
+        self.start_missing_lyrics_thread(time_window=(round(ws, 2), round(we, 2)))
+
+    def start_missing_lyrics_thread(self, time_window: Optional[Tuple[float, float]] = None):
+        if not HAS_ALIGNER:
+            QMessageBox.critical(self, "模組缺少", "找不到 lyrics_aligner.py 或未安裝 stable-ts。")
+            return
+        if self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請先在左上角選擇音樂檔！")
+            return
+
+        raw_lyrics = self.txt_lyrics.toPlainText().strip()
+        existing_subs, _ = self._get_cached_subtitles()
+
+        # 若使用者貼了純文字歌詞但還沒跑過時間軸對齊，提示先執行強制對齊再掃漏詞
+        if time_window is None and raw_lyrics and not existing_subs:
+            QMessageBox.information(
+                self,
+                "請先產生時間軸",
+                "目前歌詞框內有純文字歌詞但尚未對齊時間軸。\n\n"
+                "• 建議先點擊「✨ AI 強制對齊」，對齊完成後再按「🎙️ AI 補漏詞」掃描空白漏掉的段落。\n"
+                "• 若想直接整首歌由 AI 從零聽寫歌詞，請先清空歌詞框後再按「🎙️ AI 補漏詞」。",
+            )
+            return
+
+        self.stop_preview_playback()
+        model_size = self.cb_align_model.currentText().split()[0].strip()
+        lang_raw = self.cb_align_lang.currentText().strip()
+        language = "auto" if lang_raw == "自動偵測" else lang_raw.split()[0].strip()
+        vocal_sep = self.sw_vocal_sep.isChecked()
+
+        self.cancel_align_event.clear()
+        self.is_aligning = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        if time_window is not None:
+            self._set_status(
+                f"🎙️ 啟動 AI 局部人聲補漏詞（{self._format_mmss_short(time_window[0])} ~ {self._format_mmss_short(time_window[1])}）...",
+                "#38BDF8",
+            )
+        elif existing_subs:
+            self._set_status("🎙️ 正在掃描空白段落人聲並辨識漏掉的歌詞（可隨時按取消）...", "#38BDF8")
+        else:
+            self._set_status("🎙️ 歌詞欄空白，啟動全曲 AI 人聲聽寫模式（可隨時按取消）...", "#38BDF8")
+
+        threading.Thread(
+            target=self._run_missing_lyrics_detect,
+            args=(a_path, list(existing_subs), language, model_size, vocal_sep, time_window),
+            daemon=True,
+        ).start()
+
+    def _run_missing_lyrics_detect(self, audio_path, existing_subs, language, model_size, vocal_sep, time_window):
+        def _on_prog(pct, msg):
+            self._signals.progress.emit(float(pct), msg, "#38BDF8" if pct < 100 else "#34D399")
+
+        try:
+            res = lyrics_aligner.detect_missing_lyrics(
+                media_path=audio_path,
+                existing_subtitles=existing_subs,
+                language=language,
+                model_size=model_size,
+                vocal_separation=vocal_sep,
+                time_window=time_window,
+                cancel_event=self.cancel_align_event,
+                progress_callback=_on_prog,
+            )
+            self._signals.missingLyricsDone.emit(res)
+        except InterruptedError:
+            self._signals.alignCancelled.emit()
+        except Exception as e:
+            logger.exception("AI 人聲補漏詞執行緒發生錯誤")
+            self._signals.missingLyricsError.emit(str(e))
+        finally:
+            self._signals.workerFinished.emit("align")
+
+    def _preview_missing_lyric_snippet(self, s_t: float, e_t: float):
+        """供 MissingLyricsDialog 內按「▶ 試聽」即時定位並播放該段原音核對（不與 9:16 循環衝突，播完自動停）。"""
+        if self.audio_duration <= 0 or not self.ent_audio.text().strip():
+            return
+        pre = max(0.0, float(s_t) - 0.25)
+        stop_at = min(float(self.audio_duration), max(pre + 0.6, float(e_t) + 0.35))
+        self.seek_to(pre)
+        self._snippet_stop_at = stop_at
+        self.start_preview_playback()
+        self._set_status(f"🎧 試聽 AI 辨識句（{self._format_mmss_short(s_t)} ~ {self._format_mmss_short(e_t)}）", "#34D399")
+
+    def _insert_detected_missing_lyrics(self, chosen_items: List[dict], mark_as_review: bool = True):
+        """將使用者確認後的漏詞依時間順序寫入歌詞框，精準保留空白行前的既有紅字標記並更新逐字快取。"""
+        if not chosen_items:
+            return
+
+        orig_all = self.txt_lyrics.toPlainText().splitlines()
+        raw_lines: List[str] = []
+        existing_unmatched: Set[int] = set()
+        for old_ln, ln in enumerate(orig_all, start=1):
+            if ln.strip():
+                raw_lines.append(ln)
+                if old_ln in self.unmatched_lines:
+                    existing_unmatched.add(len(raw_lines))
+        new_marker_set: Set[int] = set()
+
+        new_cache_entries: List[dict] = list(self.aligned_lines_cache or [])
+        for it in chosen_items:
+            s_t = max(0.0, float(it["start"]))
+            e_t = max(s_t + 0.25, float(it["end"]))
+            txt = str(it["text"]).strip()
+            if not txt:
+                continue
+            ts_s = lyrics_aligner.format_timestamp_mmss(s_t, with_ms=True)
+            ts_e = lyrics_aligner.format_timestamp_mmss(e_t, with_ms=True)
+            raw_lines.append(f"{ts_s}-{ts_e}, {txt}")
+            new_ln_no = len(raw_lines)
+            if mark_as_review:
+                new_marker_set.add(new_ln_no)
+            new_cache_entries.append({
+                "start": round(s_t, 2),
+                "end": round(e_t, 2),
+                "text": txt,
+                "words": list(it.get("words") or []),
+                "unmatched": mark_as_review,
+            })
+
+        combined_unmatched = existing_unmatched | new_marker_set
+        sorted_lines, remapped_unmatched = sort_lyrics_chronologically(raw_lines, combined_unmatched)
+        new_cache_entries.sort(key=lambda x: float(x.get("start", 0.0)))
+
+        self.aligned_lines_cache = new_cache_entries
+        self.session_rendered = False
+        self.txt_lyrics.setPlainText("\n".join(sorted_lines))
+        self._apply_unmatched_marks(sorted(remapped_unmatched))
+        self._sync_timeline()
+        self.save_session_state()
+        self._refresh_dual_short_ui(sync_tl=False)
+        self.update_live_preview()
+
+        if mark_as_review and remapped_unmatched:
+            first_new = min(remapped_unmatched)
+            self.txt_lyrics.scroll_to_line(first_new)
+        self._set_status(f"🎙️ 已成功補入 {len(chosen_items)} 句 AI 辨識歌詞並依時間排序！", "#34D399")
+
+    def _on_missing_lyrics_done(self, res: dict):
+        self.progress_bar.setValue(1000)
+        candidates = res.get("candidates") or []
+        mode = str(res.get("mode") or "gaps")
+        if not candidates:
+            self._set_status("🎙️ 掃描完成：沒有在空白段落偵測到漏掉的人聲歌詞", "#34D399")
+            QMessageBox.information(
+                self,
+                "沒有偵測到漏詞",
+                "AI 已掃描空白時段，未偵測到漏掉的人聲歌詞！\n\n"
+                "若確定某段有歌聲但伴奏太重沒聽清楚，建議勾選「🎚️ 人聲分離 (Demucs)」或改用 medium / large-v3-turbo 模型再掃描一次。",
+            )
+            return
+
+        meta = f"語言：{res.get('language', 'auto')} · 模型：{res.get('model', 'small')}"
+        dlg = MissingLyricsDialog(
+            candidates=candidates,
+            mode=mode,
+            meta_text=meta,
+            preview_cb=self._preview_missing_lyric_snippet,
+            parent=self,
+        )
+        res_code = dlg.exec()
+        self.stop_preview_playback()
+        if res_code == dlg.DialogCode.Accepted and dlg.selected_items:
+            self._insert_detected_missing_lyrics(dlg.selected_items, mark_as_review=dlg.mark_as_review)
+        else:
+            self._set_status("已取消寫入 AI 辨識漏詞", "#94A3B8")
+
+    def _on_missing_lyrics_error(self, err: str):
+        self._set_status("AI 補漏詞失敗", "#F43F5E")
+        QMessageBox.critical(self, "AI 補漏詞失敗", err)
+
     # ==================== 雙重輸出：FFmpeg 極速燒錄 & MoviePy 完整高畫質合成 ====================
     def _clean_filename(self, name: str) -> str:
         return clean_filename(name)
@@ -3750,6 +4127,13 @@ class DreamerStudioWindow(QMainWindow):
             "enable_cd": self.sw_short_cd.isChecked(),
             "enable_wave": self.sw_short_wave.isChecked(),
             "enable_pb": self.sw_short_pb.isChecked(),
+            "enable_short_cta": self.sw_short_cta.isChecked(),
+            "short_cta_style": normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
+            "short_cta_timing": normalize_short_cta_timing_key(self.cb_short_cta_timing.currentText()),
+            "short_cta_offset_x": self.short_cta_offset_x_val,
+            "short_cta_offset_y": self.short_cta_offset_y_val,
+            "short_cta_sub_offset_x": self.short_cta_sub_offset_x_val,
+            "short_cta_sub_offset_y": self.short_cta_sub_offset_y_val,
             "fade_sec": 0.8 if self.sw_short_fade.isChecked() else 0.0,
             "cd_offset_x": self.short_cd_offset_x_val,
             "cd_offset_y": self.short_cd_offset_y_val,
@@ -3776,6 +4160,13 @@ class DreamerStudioWindow(QMainWindow):
             "cd_diameter": CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200),
             "enable_wave": self.sw_wave.isChecked(),
             "enable_pb": self.sw_pb.isChecked(),
+            "enable_short_cta": self.sw_short_cta.isChecked(),
+            "short_cta_style": normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
+            "short_cta_timing": normalize_short_cta_timing_key(self.cb_short_cta_timing.currentText()),
+            "short_cta_offset_x": self.short_cta_offset_x_val,
+            "short_cta_offset_y": self.short_cta_offset_y_val,
+            "short_cta_sub_offset_x": self.short_cta_sub_offset_x_val,
+            "short_cta_sub_offset_y": self.short_cta_sub_offset_y_val,
             "bg_dim": self.sl_dim.value(),
             "bg_blur": self.sl_blur.value(),
             "bg_motion": normalize_bg_motion_key(self.cb_bg_motion.currentText()),
@@ -3810,6 +4201,13 @@ class DreamerStudioWindow(QMainWindow):
         sc["enable_cd"] = spec["enable_cd"]
         sc["enable_wave"] = spec["enable_wave"]
         sc["enable_pb"] = spec["enable_pb"]
+        sc["enable_short_cta"] = spec.get("enable_short_cta", True)
+        sc["short_cta_style"] = spec.get("short_cta_style", "youtube_red")
+        sc["short_cta_timing"] = spec.get("short_cta_timing", "ending")
+        sc["short_cta_offset_x"] = spec.get("short_cta_offset_x", 0)
+        sc["short_cta_offset_y"] = spec.get("short_cta_offset_y", 0)
+        sc["short_cta_sub_offset_x"] = spec.get("short_cta_sub_offset_x", 0)
+        sc["short_cta_sub_offset_y"] = spec.get("short_cta_sub_offset_y", 0)
         sc["fade_sec"] = spec.get("fade_sec", 0.0)
         sc["cd_offset_x"] = spec.get("cd_offset_x", 0)
         sc["cd_offset_y"] = spec.get("cd_offset_y", 0)
@@ -4402,6 +4800,10 @@ class DreamerStudioWindow(QMainWindow):
             "short_enable_pb": self.sw_short_pb.isChecked(),
             "short_enable_fade": self.sw_short_fade.isChecked(),
             "short_loop_preview": self.sw_short_loop.isChecked(),
+            "short_enable_cta": self.sw_short_cta.isChecked(),
+            "short_show_yt_guide": self.sw_short_yt_guide.isChecked(),
+            "short_cta_style": self.cb_short_cta_style.currentText(),
+            "short_cta_timing": self.cb_short_cta_timing.currentText(),
             "short_cd_offset_x_val": self.short_cd_offset_x_val,
             "short_cd_offset_y_val": self.short_cd_offset_y_val,
             "short_pb_offset_x_val": self.short_pb_offset_x_val,
@@ -4409,6 +4811,10 @@ class DreamerStudioWindow(QMainWindow):
             "short_sub_offset_x_val": self.short_sub_offset_x_val,
             "short_sub_offset_y_val": self.short_sub_offset_y_val,
             "short_wave_offset_y_val": self.short_wave_offset_y_val,
+            "short_cta_offset_x_val": self.short_cta_offset_x_val,
+            "short_cta_offset_y_val": self.short_cta_offset_y_val,
+            "short_cta_sub_offset_x_val": self.short_cta_sub_offset_x_val,
+            "short_cta_sub_offset_y_val": self.short_cta_sub_offset_y_val,
         }
 
     def _apply_settings_dict(self, data: dict):
@@ -4444,6 +4850,8 @@ class DreamerStudioWindow(QMainWindow):
             _set_cb(self.cb_align_lang, "align_lang")
             _set_font_cb(self.cb_short_fsize, "short_font_size")
             _set_cb(self.cb_short_backdrop, "short_sub_backdrop")
+            _set_cb(self.cb_short_cta_style, "short_cta_style")
+            _set_cb(self.cb_short_cta_timing, "short_cta_timing")
             _set_cb(self.cb_bg_motion, "bg_motion")
             _set_cb(self.cb_ending_effect, "ending_effect")
             if hasattr(self, "cb_short_ending_effect"):
@@ -4492,6 +4900,8 @@ class DreamerStudioWindow(QMainWindow):
                 (self.sw_short_pb, "short_enable_pb"),
                 (self.sw_short_fade, "short_enable_fade"),
                 (self.sw_short_loop, "short_loop_preview"),
+                (self.sw_short_cta, "short_enable_cta"),
+                (self.sw_short_yt_guide, "short_show_yt_guide"),
             ]:
                 if key in data:
                     sw.setChecked(bool(data[key]))
@@ -4518,6 +4928,8 @@ class DreamerStudioWindow(QMainWindow):
                 "short_pb_offset_x_val", "short_pb_offset_y_val",
                 "short_sub_offset_x_val", "short_sub_offset_y_val",
                 "short_wave_offset_y_val",
+                "short_cta_offset_x_val", "short_cta_offset_y_val",
+                "short_cta_sub_offset_x_val", "short_cta_sub_offset_y_val",
             ):
                 if attr in data:
                     setattr(self, attr, int(data[attr]))
@@ -4551,6 +4963,14 @@ class DreamerStudioWindow(QMainWindow):
         )
         _, raw_swy = clamp_element_offset("wave", 1080, 1920, 0, self.short_wave_offset_y_val, cd_diam)
         self.short_wave_offset_y_val = max(-650, min(550, raw_swy))
+        self.short_cta_offset_x_val, self.short_cta_offset_y_val = clamp_element_offset(
+            "cta_like", 1080, 1920, self.short_cta_offset_x_val, self.short_cta_offset_y_val, cd_diam
+        )
+        self.short_cta_sub_offset_x_val, self.short_cta_sub_offset_y_val = clamp_element_offset(
+            "cta_sub", 1080, 1920, self.short_cta_sub_offset_x_val, self.short_cta_sub_offset_y_val, cd_diam
+        )
+        if hasattr(self, "canvas") and hasattr(self, "sw_short_yt_guide"):
+            self.canvas.set_yt_shorts_guide(self.sw_short_yt_guide.isChecked())
 
         self.lbl_dim_val.setText(f"{self.sl_dim.value()}%")
         self.lbl_blur_val.setText(f"{self.sl_blur.value()} px")

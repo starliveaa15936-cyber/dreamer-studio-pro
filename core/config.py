@@ -129,6 +129,18 @@ ENDING_EFFECT_KEY_TO_LABEL: Dict[str, str] = {
     "vortex_collapse": "🌀 中心漩渦坍縮 (0.60s)",
 }
 
+SHORT_CTA_STYLE_KEY_TO_LABEL: Dict[str, str] = {
+    "youtube_red": "🔴 YouTube 經典紅白",
+    "neon_glass": "✨ 霓虹毛玻璃",
+    "minimal_glow": "🌟 極簡懸浮發光",
+}
+
+SHORT_CTA_TIMING_KEY_TO_LABEL: Dict[str, str] = {
+    "ending": "僅在結尾提示 (最後 7 秒)",
+    "periodic": "週期柔順滑入",
+    "always": "全程常駐",
+}
+
 _REGISTRIES: Dict[str, Dict[str, str]] = {
     "aspect_ratio": ASPECT_KEY_TO_LABEL,
     "wave_style": WAVE_STYLE_KEY_TO_LABEL,
@@ -142,6 +154,8 @@ _REGISTRIES: Dict[str, Dict[str, str]] = {
     "output_fps": FPS_KEY_TO_LABEL,
     "align_lang": ALIGN_LANG_KEY_TO_LABEL,
     "ending_effect": ENDING_EFFECT_KEY_TO_LABEL,
+    "short_cta_style": SHORT_CTA_STYLE_KEY_TO_LABEL,
+    "short_cta_timing": SHORT_CTA_TIMING_KEY_TO_LABEL,
 }
 
 _REVERSE_REGISTRIES: Dict[str, Dict[str, str]] = {
@@ -204,6 +218,20 @@ def label_to_key(category: str, value: Any, default_key: str) -> str:
         if "vortex" in sl or "漩渦" in s or "坍縮" in s:
             return "vortex_collapse"
         return "none"
+    elif category == "short_cta_style":
+        sl = s.lower()
+        if "neon" in sl or "毛玻璃" in s or "霓虹" in s:
+            return "neon_glass"
+        if "minimal" in sl or "極簡" in s or "懸浮" in s:
+            return "minimal_glow"
+        return "youtube_red"
+    elif category == "short_cta_timing":
+        sl = s.lower()
+        if "always" in sl or "常駐" in s or "全程" in s:
+            return "always"
+        if "periodic" in sl or "週期" in s or "滑入" in s:
+            return "periodic"
+        return "ending"
 
     return default_key
 
@@ -258,6 +286,14 @@ def normalize_color_key(value: Any) -> str:
 
 def normalize_ending_effect_key(value: Any) -> str:
     return label_to_key("ending_effect", value, "none")
+
+
+def normalize_short_cta_style_key(value: Any) -> str:
+    return label_to_key("short_cta_style", value, "youtube_red")
+
+
+def normalize_short_cta_timing_key(value: Any) -> str:
+    return label_to_key("short_cta_timing", value, "ending")
 
 
 def is_high_quality_mode(value: Any) -> bool:
@@ -356,6 +392,26 @@ def clamp_element_offset(
         max_y = int(H * 0.92) - base_wave_cy
         return 0, max(min_y, min(max_y, int(oy)))
 
+    if target in ("cta", "cta_like"):
+        # 9:16 YT 手機版右側按讚引導基準位置：原生按讚鈕左方 x≈808、y≈0.52*H
+        base_cx = W - 272
+        base_cy = int(H * 0.52)
+        min_x = 110 - base_cx
+        max_x = (W - 110) - base_cx
+        min_y = int(H * 0.12) - base_cy
+        max_y = int(H * 0.86) - base_cy
+        return max(min_x, min(max_x, int(ox))), max(min_y, min(max_y, int(oy)))
+
+    if target == "cta_sub":
+        # 9:16 YT 手機版左下訂閱引導基準位置：原生訂閱鈕正上方 x≈0.35*W、y≈0.755*H
+        base_cx = int(W * 0.35)
+        base_cy = int(H * 0.755)
+        min_x = 120 - base_cx
+        max_x = (W - 120) - base_cx
+        min_y = int(H * 0.14) - base_cy
+        max_y = int(H * 0.88) - base_cy
+        return max(min_x, min(max_x, int(ox))), max(min_y, min(max_y, int(oy)))
+
     return int(ox), int(oy)
 
 
@@ -376,6 +432,8 @@ def normalize_config_for_save(ui_dict: Dict[str, Any]) -> Dict[str, Any]:
         "output_fps": "30",
         "align_lang": "auto",
         "ending_effect": "none",
+        "short_cta_style": "youtube_red",
+        "short_cta_timing": "ending",
     }
     for field, dkey in defaults.items():
         if field in ui_dict:
@@ -416,6 +474,8 @@ def migrate_config_for_ui(raw_dict: Dict[str, Any]) -> Dict[str, Any]:
         "output_fps": "30fps (推薦)",
         "align_lang": "自動偵測",
         "ending_effect": "無 (自然淡出)",
+        "short_cta_style": "🔴 YouTube 經典紅白",
+        "short_cta_timing": "僅在結尾提示 (最後 7 秒)",
     }
     for field, dlabel in default_labels.items():
         if field in raw_dict:

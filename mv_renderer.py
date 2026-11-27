@@ -23,6 +23,8 @@ from core.config import (
     key_to_label,
     normalize_bg_motion_key,
     normalize_ending_effect_key,
+    normalize_short_cta_style_key,
+    normalize_short_cta_timing_key,
     normalize_sub_backdrop_key,
     normalize_subtitle_effect_key,
     normalize_wave_style_key,
@@ -88,6 +90,18 @@ ENDING_EFFECTS = [
     "無 (自然淡出)",
     "📺 CRT 電視關機 (0.45s)",
     "🌀 中心漩渦坍縮 (0.60s)",
+]
+
+SHORT_CTA_STYLES = [
+    "🔴 YouTube 經典紅白",
+    "✨ 霓虹毛玻璃",
+    "🌟 極簡懸浮發光",
+]
+
+SHORT_CTA_TIMINGS = [
+    "僅在結尾提示 (最後 7 秒)",
+    "週期柔順滑入",
+    "全程常駐",
 ]
 
 CD_SIZE_MAP = {
@@ -1558,6 +1572,471 @@ def draw_intro_title_card_on_overlay(
         )
 
     overlay.alpha_composite(card)
+
+
+# ==================== 9:16 短影音右側「訂閱／按讚」動態引導引擎 ====================
+_CTA_ICON_CACHE: "OrderedDict[tuple, Image.Image]" = OrderedDict()
+
+
+def _get_cached_cta_icon(kind: str, size_px: int, color_rgb: Tuple[int, int, int]) -> Image.Image:
+    """以 3x 超取樣繪製高質感抗鋸齒向量圖示（thumbs_up / heart / bell），避免 Windows PIL Emoji 缺字。"""
+    sz = max(14, int(size_px))
+    key = (kind, sz, tuple(int(c) for c in color_rgb))
+    cached = _CTA_ICON_CACHE.get(key)
+    if cached is not None:
+        _CTA_ICON_CACHE.move_to_end(key)
+        return cached
+
+    S = sz * 3
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    fill = (int(color_rgb[0]), int(color_rgb[1]), int(color_rgb[2]), 255)
+
+    if kind == "thumbs_up":
+        # 精緻現代圓角按讚手勢（左側袖口 + 上舉大拇指 + 圓潤四指）
+        cuff = [int(S * 0.11), int(S * 0.45), int(S * 0.27), int(S * 0.86)]
+        d.rounded_rectangle(cuff, radius=max(2, int(S * 0.045)), fill=fill)
+
+        # 手掌與大拇指輪廓
+        palm_poly = [
+            (int(S * 0.32), int(S * 0.46)),
+            (int(S * 0.47), int(S * 0.20)),
+            (int(S * 0.54), int(S * 0.13)),
+            (int(S * 0.62), int(S * 0.17)),
+            (int(S * 0.61), int(S * 0.29)),
+            (int(S * 0.56), int(S * 0.41)),
+            (int(S * 0.80), int(S * 0.41)),
+            (int(S * 0.87), int(S * 0.48)),
+            (int(S * 0.83), int(S * 0.78)),
+            (int(S * 0.75), int(S * 0.86)),
+            (int(S * 0.35), int(S * 0.86)),
+            (int(S * 0.32), int(S * 0.80)),
+        ]
+        d.polygon(palm_poly, fill=fill)
+        # 拇指頂端與指尖柔圓補角
+        r_th = max(2, int(S * 0.065))
+        d.ellipse([int(S * 0.55) - r_th, int(S * 0.18) - r_th, int(S * 0.55) + r_th, int(S * 0.18) + r_th], fill=fill)
+        d.rounded_rectangle(
+            [int(S * 0.32), int(S * 0.41), int(S * 0.87), int(S * 0.86)],
+            radius=max(3, int(S * 0.11)),
+            fill=fill,
+        )
+        # 拇指與手掌自然轉折斜切圓角
+        d.polygon(
+            [
+                (int(S * 0.32), int(S * 0.48)),
+                (int(S * 0.49), int(S * 0.17)),
+                (int(S * 0.61), int(S * 0.19)),
+                (int(S * 0.56), int(S * 0.45)),
+            ],
+            fill=fill,
+        )
+
+    elif kind == "heart":
+        # 飽滿對稱愛心（雙圓 + 圓潤底部尖角）
+        r = int(S * 0.22)
+        cy_top = int(S * 0.38)
+        cx_l = int(S * 0.34)
+        cx_r = int(S * 0.66)
+        d.ellipse([cx_l - r, cy_top - r, cx_l + r, cy_top + r], fill=fill)
+        d.ellipse([cx_r - r, cy_top - r, cx_r + r, cy_top + r], fill=fill)
+        d.polygon(
+            [
+                (int(S * 0.145), int(S * 0.46)),
+                (int(S * 0.855), int(S * 0.46)),
+                (int(S * 0.50), int(S * 0.88)),
+            ],
+            fill=fill,
+        )
+
+    elif kind == "bell":
+        # YouTube 經典通知鈴鐺（頂部圓鈕 + 鐘身穹頂 + 寬下擺 + 底部鈴舌）
+        # 頂部圓鈕
+        r_top = max(2, int(S * 0.065))
+        d.ellipse([S // 2 - r_top, int(S * 0.13) - r_top, S // 2 + r_top, int(S * 0.13) + r_top], fill=fill)
+        # 鈴鐺上圓頂
+        d.pieslice([int(S * 0.25), int(S * 0.18), int(S * 0.75), int(S * 0.68)], start=180, end=360, fill=fill)
+        # 鈴鐺中段與微張下擺
+        d.polygon(
+            [
+                (int(S * 0.25), int(S * 0.43)),
+                (int(S * 0.75), int(S * 0.43)),
+                (int(S * 0.81), int(S * 0.69)),
+                (int(S * 0.19), int(S * 0.69)),
+            ],
+            fill=fill,
+        )
+        # 下擺圓角橫條
+        d.rounded_rectangle(
+            [int(S * 0.15), int(S * 0.65), int(S * 0.85), int(S * 0.76)],
+            radius=max(2, int(S * 0.055)),
+            fill=fill,
+        )
+        # 底部鈴舌半圓
+        r_cl = max(2, int(S * 0.095))
+        d.pieslice([S // 2 - r_cl, int(S * 0.77) - r_cl, S // 2 + r_cl, int(S * 0.77) + r_cl], start=0, end=180, fill=fill)
+
+    out = img.resize((sz, sz), Image.Resampling.LANCZOS)
+    if len(_CTA_ICON_CACHE) >= 64:
+        _CTA_ICON_CACHE.popitem(last=False)
+    _CTA_ICON_CACHE[key] = out
+    return out
+
+
+def _compute_short_cta_motion(
+    t: float,
+    duration: float,
+    timing_key: str,
+    is_live_preview: bool = False,
+) -> Tuple[float, float]:
+    """
+    計算右側「訂閱／按讚」引導的 (alpha, slide_x_norm)：
+      - ending（預設）：於短片最後 7 秒平滑滑入提醒；若在 9:16 暫停預覽則保持可見以便拖曳排版。
+      - periodic：開頭亮相一次，之後每隔約 10.5 秒滑入顯示 4.5 秒。
+      - always：開場 0.2s 後滑入並全程常駐。
+    """
+    dur = max(1.0, float(duration or 30.0))
+    t_now = max(0.0, float(t))
+
+    def _window_env(local_t: float, win_len: float, fade_in: float = 0.45, fade_out: float = 0.38) -> Tuple[float, float]:
+        if local_t < 0.0 or local_t > win_len:
+            return 0.0, 1.0
+        if local_t < fade_in:
+            u = max(0.0, min(1.0, local_t / max(0.05, fade_in)))
+            ease = 1.0 - (1.0 - u) ** 3
+            return ease, 1.0 - ease
+        if fade_out > 0.01 and local_t > win_len - fade_out:
+            u = max(0.0, min(1.0, (win_len - local_t) / max(0.05, fade_out)))
+            return u * u * (3.0 - 2.0 * u), (1.0 - u) * 0.35
+        return 1.0, 0.0
+
+    if timing_key == "always":
+        if t_now < 0.18:
+            return (0.94, 0.0) if is_live_preview else (0.0, 1.0)
+        u = min(1.0, (t_now - 0.18) / 0.48)
+        ease = 1.0 - (1.0 - u) ** 3
+        return ease, 1.0 - ease
+
+    if timing_key == "periodic":
+        best_a, best_sx = 0.0, 1.0
+        # 每 10.5 秒出現 4.5 秒（0.8~5.3, 11.3~15.8, 21.8~26.3...）
+        if t_now >= 0.8:
+            cyc = (t_now - 0.8) % 10.5
+            a_c, sx_c = _window_env(cyc, 4.5, fade_in=0.42, fade_out=0.38)
+            if a_c > best_a:
+                best_a, best_sx = a_c, sx_c
+        # 結尾最後 4.5 秒補上一次收尾提醒（與週期視窗無縫取最大值，不閃爍）
+        tail_start = max(0.0, dur - 4.5)
+        if t_now >= tail_start:
+            a_t, sx_t = _window_env(t_now - tail_start, dur - tail_start + 0.2, fade_in=0.42, fade_out=0.0)
+            if a_t > best_a:
+                best_a, best_sx = a_t, sx_t
+        if best_a > 0.01:
+            return best_a, best_sx
+        return (0.92, 0.0) if is_live_preview else (0.0, 1.0)
+
+    # 預設 ending：短片最後 7 秒滑入（若短片不足 8.5 秒則取最後 75% 區段）
+    show_len = 7.0 if dur >= 8.5 else max(2.0, dur * 0.75)
+    start_t = max(0.0, dur - show_len)
+    if t_now >= start_t:
+        a, sx = _window_env(t_now - start_t, dur - start_t + 0.5, fade_in=0.48, fade_out=0.0)
+        return a, sx
+    return (0.92, 0.0) if is_live_preview else (0.0, 1.0)
+
+
+def _draw_bouncing_chevrons(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    scale: float,
+    t: float,
+    rgb: Tuple[int, int, int],
+    alpha: float,
+) -> None:
+    """繪製朝右輕快彈跳的雙箭頭 »，精準指向 YouTube Shorts 手機版右側按讚鈕。"""
+    bounce = math.sin(t * 5.2) * 4.5 * scale
+    arm = max(4.5, 8.2 * scale)
+    lw = max(2, int(round(3.2 * scale)))
+    gap = max(6.0, 11.0 * scale)
+    for idx in range(2):
+        phase = 0.58 + 0.42 * math.sin(t * 5.2 - idx * 0.95)
+        a_i = int(max(0, min(255, 250 * alpha * phase)))
+        ox = cx + bounce + (idx - 0.5) * gap
+        pts = [
+            (ox - arm * 0.50, cy - arm * 0.72),
+            (ox + arm * 0.45, cy),
+            (ox - arm * 0.50, cy + arm * 0.72),
+        ]
+        draw.line(pts, fill=(rgb[0], rgb[1], rgb[2], a_i), width=lw, joint="curve")
+
+
+def _draw_bouncing_down_chevrons(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    scale: float,
+    t: float,
+    rgb: Tuple[int, int, int],
+    alpha: float,
+) -> None:
+    """繪製朝下輕快彈跳的雙箭頭 ⌄，精準指向 YouTube Shorts 手機版左下角訂閱鈕。"""
+    bounce = math.sin(t * 5.2) * 4.5 * scale
+    arm = max(5.0, 9.0 * scale)
+    lw = max(2, int(round(3.4 * scale)))
+    gap = max(6.5, 11.5 * scale)
+    for idx in range(2):
+        phase = 0.58 + 0.42 * math.sin(t * 5.2 - idx * 0.95)
+        a_i = int(max(0, min(255, 252 * alpha * phase)))
+        oy = cy + bounce + (idx - 0.5) * gap
+        pts = [
+            (cx - arm * 0.78, oy - arm * 0.45),
+            (cx, oy + arm * 0.48),
+            (cx + arm * 0.78, oy - arm * 0.45),
+        ]
+        draw.line(pts, fill=(rgb[0], rgb[1], rgb[2], a_i), width=lw, joint="curve")
+
+
+def draw_short_cta_on_overlay(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    t: float,
+    duration: float,
+    font_cta: ImageFont.ImageFont,
+    cta_style: str = "youtube_red",
+    cta_timing: str = "ending",
+    accent_rgb: Tuple[int, int, int] = (34, 211, 238),
+    glow_rgb: Tuple[int, int, int] = (129, 140, 248),
+    offset_x: int = 0,
+    offset_y: int = 0,
+    sub_offset_x: int = 0,
+    sub_offset_y: int = 0,
+    beat_pulse: float = 0.0,
+    is_live_preview: bool = False,
+) -> Optional[Dict[str, Tuple[int, int, int, int]]]:
+    """
+    在 9:16 直式短影音繪製「YouTube Shorts 手機版雙點精準指向」動態引導元件（僅套用於直式 H > W）：
+      1. 右側「👍 按讚 »」膠囊：位於手機版原生按讚鈕正左方 (x≈708..908, y≈0.52*H)，箭頭朝右指按讚鈕。
+      2. 左下「🔔 訂閱 ⌄」膠囊：位於手機版左下角原生訂閱鈕正上方 (x≈262..494, y≈0.755*H)，箭頭朝下指訂閱鈕。
+    兩顆引導膠囊皆回傳獨立互動命中框 {"like": bbox, "sub": bbox}，可在 9:16 預覽畫布各自拖曳微調！
+    """
+    if H <= W:
+        return None
+
+    style_key = normalize_short_cta_style_key(cta_style)
+    timing_key = normalize_short_cta_timing_key(cta_timing)
+    alpha, slide_norm = _compute_short_cta_motion(t, duration, timing_key, is_live_preview=is_live_preview)
+    if alpha <= 0.02:
+        return None
+
+    s = min(W, H) / 1080.0
+    pad = max(14, int(round(34 * s)))
+    icon_base = max(18, int(round(40 * s)))
+    rad = max(14, int(round(36 * s)))
+
+    # 動態呼吸、愛心脈動與鈴鐺週期輕搖
+    like_pulse = 1.0 + 0.055 * (0.5 + 0.5 * math.sin(t * 4.4)) + 0.045 * max(0.0, float(beat_pulse))
+    ripple_u = (t * 0.65) % 1.0
+    bell_cyc = t % 2.4
+    bell_ringing = bell_cyc < 0.58
+    if bell_ringing:
+        bu = bell_cyc / 0.58
+        bell_deg = math.sin(bu * math.pi * 6.0) * (1.0 - bu) * 12.0
+    else:
+        bell_deg = 0.0
+
+    yt_red = (238, 20, 48)
+    yt_coral = (255, 74, 106)
+
+    def _draw_text_vcenter(d_obj: ImageDraw.ImageDraw, text: str, tx_center: int, ty_center: int, fill_rgba, stroke_rgba=(8, 10, 18, 225)):
+        tb = d_obj.textbbox((0, 0), text, font=font_cta)
+        tw = tb[2] - tb[0]
+        th = tb[3] - tb[1]
+        tx = tx_center - tw // 2 - tb[0]
+        ty = ty_center - th // 2 - tb[1]
+        sh = max(1, int(round(1.5 * s)))
+        d_obj.text((tx + sh, ty + sh), text, font=font_cta, fill=(0, 0, 0, 160))
+        d_obj.text((tx, ty), text, font=font_cta, fill=fill_rgba, stroke_width=max(1, int(round(1.8 * s))), stroke_fill=stroke_rgba)
+
+    # ==================== 1. 右側「👍 按讚 »」引導（對應 YT 手機版右側按讚鈕） ====================
+    like_w = max(84, int(round(200 * s)))
+    like_h = max(34, int(round(78 * s)))
+    like_base_cx = W - int(round(272 * s))
+    like_base_cy = int(round(H * 0.52))
+    like_cx = like_base_cx + int(round(offset_x)) - int(round(slide_norm * 54.0 * s))
+    like_cy = like_base_cy + int(round(offset_y))
+    lx1 = like_cx - like_w // 2
+    ly1 = like_cy - like_h // 2
+    lx2 = lx1 + like_w
+    ly2 = ly1 + like_h
+
+    lpw, lph = like_w + pad * 2, like_h + pad * 2
+    l_patch = Image.new("RGBA", (lpw, lph), (0, 0, 0, 0))
+    l_draw = ImageDraw.Draw(l_patch)
+    bx0, by0, bx1, by1 = pad, pad, pad + like_w, pad + like_h
+    mid_y = pad + like_h // 2
+
+    if style_key == "youtube_red":
+        gl = Image.new("RGBA", (lpw, lph), (0, 0, 0, 0))
+        ImageDraw.Draw(gl).rounded_rectangle([bx0 - 2, by0 - 2, bx1 + 2, by1 + 2], radius=rad, fill=(255, 72, 104, 88))
+        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.0 * s)))
+        l_patch = Image.alpha_composite(l_patch, gl)
+        l_draw = ImageDraw.Draw(l_patch)
+        l_draw.rounded_rectangle(
+            [bx0, by0, bx1, by1],
+            radius=rad,
+            fill=(14, 16, 26, 214),
+            outline=(255, 86, 114, 200),
+            width=max(1, int(round(2.2 * s))),
+        )
+        l_draw.line([(bx0 + rad, by0 + 1), (bx1 - rad, by0 + 1)], fill=(255, 255, 255, 78), width=max(1, int(round(1.4 * s))))
+        ic_cx = bx0 + int(round(40 * s))
+        rip_r = int(round((15 + 16 * ripple_u) * s))
+        rip_a = int(round(145 * (1.0 - ripple_u) ** 1.6))
+        if rip_a > 6:
+            l_draw.ellipse([ic_cx - rip_r, mid_y - rip_r, ic_cx + rip_r, mid_y + rip_r], outline=(yt_coral[0], yt_coral[1], yt_coral[2], rip_a), width=max(1, int(round(2.0 * s))))
+        th_icon = _get_cached_cta_icon("thumbs_up", max(16, int(round(icon_base * like_pulse))), (255, 255, 255))
+        _safe_alpha_paste(l_patch, th_icon, ic_cx - th_icon.width // 2, mid_y - th_icon.height // 2)
+        h_icon = _get_cached_cta_icon("heart", max(11, int(round(19 * s))), yt_coral)
+        h_fy = int(round(math.sin(t * 4.4 + 0.8) * 3.0 * s))
+        _safe_alpha_paste(l_patch, h_icon, ic_cx + int(round(14 * s)), mid_y - int(round(22 * s)) + h_fy)
+        l_draw = ImageDraw.Draw(l_patch)
+        _draw_text_vcenter(l_draw, "按讚", bx0 + int(round(108 * s)), mid_y, (255, 255, 255, 255))
+        _draw_bouncing_chevrons(l_draw, bx1 - int(round(28 * s)), mid_y, s, t, (255, 130, 152), 1.0)
+
+    elif style_key == "neon_glass":
+        gl = Image.new("RGBA", (lpw, lph), (0, 0, 0, 0))
+        ImageDraw.Draw(gl).rounded_rectangle([bx0 - 2, by0 - 2, bx1 + 2, by1 + 2], radius=rad, fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 95))
+        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.0 * s)))
+        l_patch = Image.alpha_composite(l_patch, gl)
+        l_draw = ImageDraw.Draw(l_patch)
+        l_draw.rounded_rectangle(
+            [bx0, by0, bx1, by1],
+            radius=rad,
+            fill=(10, 14, 28, 196),
+            outline=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 200),
+            width=max(1, int(round(2.0 * s))),
+        )
+        ic_cx = bx0 + int(round(40 * s))
+        th_icon = _get_cached_cta_icon("thumbs_up", max(16, int(round(icon_base * like_pulse))), accent_rgb)
+        _safe_alpha_paste(l_patch, th_icon, ic_cx - th_icon.width // 2, mid_y - th_icon.height // 2)
+        l_draw = ImageDraw.Draw(l_patch)
+        _draw_text_vcenter(l_draw, "按讚", bx0 + int(round(108 * s)), mid_y, (255, 255, 255, 252))
+        _draw_bouncing_chevrons(l_draw, bx1 - int(round(28 * s)), mid_y, s, t, accent_rgb, 1.0)
+
+    else:
+        ic_cx = bx0 + int(round(36 * s))
+        gl = Image.new("RGBA", (lpw, lph), (0, 0, 0, 0))
+        r_g = max(10, int(round(26 * s)))
+        ImageDraw.Draw(gl).ellipse([ic_cx - r_g, mid_y - r_g, ic_cx + r_g, mid_y + r_g], fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 130))
+        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.5, 9.5 * s)))
+        l_patch = Image.alpha_composite(l_patch, gl)
+        th_icon = _get_cached_cta_icon("thumbs_up", max(16, int(round(icon_base * like_pulse))), (255, 255, 255))
+        _safe_alpha_paste(l_patch, th_icon, ic_cx - th_icon.width // 2, mid_y - th_icon.height // 2)
+        l_draw = ImageDraw.Draw(l_patch)
+        _draw_text_vcenter(l_draw, "按讚", bx0 + int(round(104 * s)), mid_y, (255, 255, 255, 255))
+        _draw_bouncing_chevrons(l_draw, bx1 - int(round(28 * s)), mid_y, s, t, accent_rgb, 1.0)
+
+    if alpha < 0.995:
+        l_patch = _apply_alpha_scale(l_patch, alpha)
+    _safe_alpha_paste(overlay, l_patch, lx1 - pad, ly1 - pad)
+
+    # ==================== 2. 左下「🔔 訂閱 ⌄」引導（對應 YT 手機版左下角訂閱鈕） ====================
+    sub_w = max(96, int(round(232 * s)))
+    sub_pill_h = max(34, int(round(78 * s)))
+    arrow_extra_h = max(16, int(round(38 * s)))
+    sub_total_h = sub_pill_h + arrow_extra_h
+
+    sub_base_cx = int(round(W * 0.35))
+    sub_base_cy = int(round(H * 0.755))
+    sub_cx = sub_base_cx + int(round(sub_offset_x))
+    sub_cy = sub_base_cy + int(round(sub_offset_y)) + int(round(slide_norm * 46.0 * s))
+    sx1 = sub_cx - sub_w // 2
+    sy1 = sub_cy - sub_total_h // 2
+    sx2 = sx1 + sub_w
+    sy2 = sy1 + sub_total_h
+
+    spw, sph = sub_w + pad * 2, sub_total_h + pad * 2
+    s_patch = Image.new("RGBA", (spw, sph), (0, 0, 0, 0))
+    s_draw = ImageDraw.Draw(s_patch)
+    px0, py0, px1, py1 = pad, pad, pad + sub_w, pad + sub_pill_h
+    p_mid_y = pad + sub_pill_h // 2
+    arrow_cx = pad + sub_w // 2
+    arrow_cy = py1 + int(round(arrow_extra_h * 0.56))
+
+    bell_icon = _get_cached_cta_icon("bell", icon_base, (255, 255, 255))
+    bell_draw_img = bell_icon.rotate(bell_deg, resample=Image.Resampling.BICUBIC, expand=True) if abs(bell_deg) > 0.3 else bell_icon
+
+    if style_key == "youtube_red":
+        gl = Image.new("RGBA", (spw, sph), (0, 0, 0, 0))
+        ImageDraw.Draw(gl).rounded_rectangle([px0 - 3, py0 - 3, px1 + 3, py1 + 3], radius=rad, fill=(255, 16, 48, 138))
+        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.5 * s)))
+        s_patch = Image.alpha_composite(s_patch, gl)
+        s_draw = ImageDraw.Draw(s_patch)
+        s_draw.rounded_rectangle(
+            [px0, py0, px1, py1],
+            radius=rad,
+            fill=(yt_red[0], yt_red[1], yt_red[2], 244),
+            outline=(255, 226, 232, 225),
+            width=max(1, int(round(2.4 * s))),
+        )
+        sheen = Image.new("RGBA", (spw, sph), (0, 0, 0, 0))
+        ImageDraw.Draw(sheen).rounded_rectangle(
+            [px0 + max(2, int(round(4 * s))), py0 + max(2, int(round(4 * s))), px1 - max(2, int(round(4 * s))), py0 + int(round(sub_pill_h * 0.46))],
+            radius=max(8, int(round(28 * s))),
+            fill=(255, 255, 255, 42),
+        )
+        s_patch = Image.alpha_composite(s_patch, sheen)
+        s_draw = ImageDraw.Draw(s_patch)
+        s_draw.line([(px0 + rad, py0 + max(1, int(round(2 * s)))), (px1 - rad, py0 + max(1, int(round(2 * s))))], fill=(255, 255, 255, 140), width=max(1, int(round(1.5 * s))))
+
+        bic_cx = px0 + int(round(44 * s))
+        _safe_alpha_paste(s_patch, bell_draw_img, bic_cx - bell_draw_img.width // 2, p_mid_y - bell_draw_img.height // 2)
+        s_draw = ImageDraw.Draw(s_patch)
+        if bell_ringing:
+            arc_r = int(round(21 * s))
+            arc_a = int(round(215 * (1.0 - bell_cyc / 0.58)))
+            s_draw.arc([bic_cx - arc_r - int(round(5 * s)), p_mid_y - arc_r, bic_cx + arc_r - int(round(5 * s)), p_mid_y + arc_r], start=145, end=215, fill=(255, 245, 245, arc_a), width=max(1, int(round(2.2 * s))))
+            s_draw.arc([bic_cx - arc_r + int(round(5 * s)), p_mid_y - arc_r, bic_cx + arc_r + int(round(5 * s)), p_mid_y + arc_r], start=325, end=35, fill=(255, 245, 245, arc_a), width=max(1, int(round(2.2 * s))))
+        _draw_text_vcenter(s_draw, "訂閱頻道", px0 + int(round(142 * s)), p_mid_y, (255, 255, 255, 255), stroke_rgba=(115, 6, 22, 230))
+        _draw_bouncing_down_chevrons(s_draw, arrow_cx, arrow_cy, s, t + 0.5, (255, 108, 128), 1.0)
+
+    elif style_key == "neon_glass":
+        gl = Image.new("RGBA", (spw, sph), (0, 0, 0, 0))
+        ImageDraw.Draw(gl).rounded_rectangle([px0 - 2, py0 - 2, px1 + 2, py1 + 2], radius=rad, fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 100))
+        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.0 * s)))
+        s_patch = Image.alpha_composite(s_patch, gl)
+        s_draw = ImageDraw.Draw(s_patch)
+        s_draw.rounded_rectangle(
+            [px0, py0, px1, py1],
+            radius=rad,
+            fill=(10, 14, 28, 198),
+            outline=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 205),
+            width=max(1, int(round(2.0 * s))),
+        )
+        bic_cx = px0 + int(round(44 * s))
+        _safe_alpha_paste(s_patch, bell_draw_img, bic_cx - bell_draw_img.width // 2, p_mid_y - bell_draw_img.height // 2)
+        s_draw = ImageDraw.Draw(s_patch)
+        _draw_text_vcenter(s_draw, "訂閱頻道", px0 + int(round(142 * s)), p_mid_y, (255, 255, 255, 252))
+        _draw_bouncing_down_chevrons(s_draw, arrow_cx, arrow_cy, s, t + 0.5, glow_rgb, 1.0)
+
+    else:
+        bic_cx = px0 + int(round(40 * s))
+        gl = Image.new("RGBA", (spw, sph), (0, 0, 0, 0))
+        r_g = max(10, int(round(26 * s)))
+        ImageDraw.Draw(gl).ellipse([bic_cx - r_g, p_mid_y - r_g, bic_cx + r_g, p_mid_y + r_g], fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 130))
+        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.5, 9.5 * s)))
+        s_patch = Image.alpha_composite(s_patch, gl)
+        _safe_alpha_paste(s_patch, bell_draw_img, bic_cx - bell_draw_img.width // 2, p_mid_y - bell_draw_img.height // 2)
+        s_draw = ImageDraw.Draw(s_patch)
+        _draw_text_vcenter(s_draw, "訂閱頻道", px0 + int(round(140 * s)), p_mid_y, (255, 255, 255, 255))
+        _draw_bouncing_down_chevrons(s_draw, arrow_cx, arrow_cy, s, t + 0.5, accent_rgb, 1.0)
+
+    if alpha < 0.995:
+        s_patch = _apply_alpha_scale(s_patch, alpha)
+    _safe_alpha_paste(overlay, s_patch, sx1 - pad, sy1 - pad)
+
+    return {"like": (lx1, ly1, lx2, ly2), "sub": (sx1, sy1, sx2, sy2)}
 
 
 def _apply_kinetic_transform(

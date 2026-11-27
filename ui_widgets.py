@@ -762,11 +762,13 @@ class CinemaPreviewCanvas(QWidget):
         self._pixmap: Optional[QPixmap] = None
         self._img_rect = QRect()
         self._is_short_mode = False
+        self._show_yt_guide = True
         self._hover_rect_canvas: Optional[Tuple[int, int, int, int]] = None
         self._hover_label: str = ""
         self._hover_color: str = "#22D3EE"
         self._snap_v = False
         self._snap_h = False
+        self._is_dragging = False
         self._canvas_wh = (1920, 1080)
 
     def set_frame_pil(self, pil_rgb: Image.Image, canvas_wh: Tuple[int, int], is_short_mode: bool = False):
@@ -787,12 +789,18 @@ class CinemaPreviewCanvas(QWidget):
         hover_color: str,
         snap_v: bool,
         snap_h: bool,
+        is_dragging: bool = False,
     ):
         self._hover_rect_canvas = hover_bbox
         self._hover_label = hover_label
         self._hover_color = hover_color
         self._snap_v = snap_v
         self._snap_h = snap_h
+        self._is_dragging = bool(is_dragging)
+        self.update()
+
+    def set_yt_shorts_guide(self, enabled: bool):
+        self._show_yt_guide = bool(enabled)
         self.update()
 
     def get_image_rect(self) -> QRect:
@@ -851,17 +859,108 @@ class CinemaPreviewCanvas(QWidget):
         p.setClipPath(clip_path)
         p.drawPixmap(self._img_rect, self._pixmap)
 
-        # 磁吸中線雷射輔助線
+        # 拖曳對齊中央格線與九宮格輔助線（移動元件時自動浮現，吸附置中時高亮發光）
+        cx = dx + dw // 2
+        cy = dy + dh // 2
+        if self._is_dragging:
+            # 9:16 直式額外顯示極淡三分格線，方便構圖對齊
+            if ch > cw:
+                third_pen = QPen(QColor(226, 232, 240, 36), 1.0, Qt.PenStyle.DotLine)
+                p.setPen(third_pen)
+                for frac in (1.0 / 3.0, 2.0 / 3.0):
+                    tx = int(round(dx + dw * frac))
+                    ty = int(round(dy + dh * frac))
+                    p.drawLine(tx, dy, tx, dy + dh)
+                    p.drawLine(dx, ty, dx + dw, ty)
+
+            # 中央十字格線（未吸附時柔和白灰虛線，讓使用者一眼看出畫布中心位置）
+            if not self._snap_v:
+                p.setPen(QPen(QColor(226, 232, 240, 105), 1.0, Qt.PenStyle.DashLine))
+                p.drawLine(cx, dy, cx, dy + dh)
+            if not self._snap_h:
+                p.setPen(QPen(QColor(226, 232, 240, 105), 1.0, Qt.PenStyle.DashLine))
+                p.drawLine(dx, cy, dx + dw, cy)
+
+            # 畫布正中心小十字準心
+            cross_col = QColor("#22D3EE") if (self._snap_v and self._snap_h) else QColor(226, 232, 240, 150)
+            p.setPen(QPen(cross_col, 1.4))
+            p.drawLine(cx - 6, cy, cx + 6, cy)
+            p.drawLine(cx, cy - 6, cx, cy + 6)
+
+        # 磁吸置中雷射高亮線 + 置中徽章提示
         if self._snap_v:
-            cx = dx + dw // 2
-            pen = QPen(QColor("#22D3EE"), 1.5, Qt.PenStyle.DashLine)
-            p.setPen(pen)
+            p.setPen(QPen(QColor(34, 211, 238, 70), 4.0))
             p.drawLine(cx, dy, cx, dy + dh)
+            p.setPen(QPen(QColor("#22D3EE"), 1.6, Qt.PenStyle.DashLine))
+            p.drawLine(cx, dy, cx, dy + dh)
+            badge_v = QRectF(cx - 28, dy + 8, 56, 17)
+            p.setPen(QPen(QColor("#22D3EE"), 1.0))
+            p.setBrush(QBrush(QColor(8, 28, 40, 225)))
+            p.drawRoundedRect(badge_v, 4, 4)
+            p.setFont(QFont("Microsoft JhengHei UI", 7, QFont.Weight.Bold))
+            p.setPen(QColor("#67E8F9"))
+            p.drawText(badge_v, Qt.AlignmentFlag.AlignCenter, "水平置中")
+
         if self._snap_h:
-            cy = dy + dh // 2
-            pen = QPen(QColor("#F472B6"), 1.5, Qt.PenStyle.DashLine)
-            p.setPen(pen)
+            p.setPen(QPen(QColor(244, 114, 182, 70), 4.0))
             p.drawLine(dx, cy, dx + dw, cy)
+            p.setPen(QPen(QColor("#F472B6"), 1.6, Qt.PenStyle.DashLine))
+            p.drawLine(dx, cy, dx + dw, cy)
+            badge_h = QRectF(dx + 8, cy - 22, 56, 17)
+            p.setPen(QPen(QColor("#F472B6"), 1.0))
+            p.setBrush(QBrush(QColor(42, 12, 32, 225)))
+            p.drawRoundedRect(badge_h, 4, 4)
+            p.setFont(QFont("Microsoft JhengHei UI", 7, QFont.Weight.Bold))
+            p.setPen(QColor("#F9A8D4"))
+            p.drawText(badge_h, Qt.AlignmentFlag.AlignCenter, "垂直置中")
+
+        # YouTube Shorts 手機版原生按鈕參考框（僅於 9:16 預覽顯示，絕不輸出至影片）
+        if ch > cw and self._show_yt_guide:
+            # 右側按鈕列（讚 / 倒讚 / 留言 / 分享）
+            yt_pen = QPen(QColor(255, 255, 255, 90), 1.0, Qt.PenStyle.DashLine)
+            yt_fill = QBrush(QColor(15, 23, 42, 72))
+            p.setPen(yt_pen)
+            p.setBrush(yt_fill)
+            guide_font = QFont("Microsoft JhengHei UI", max(7, int(round(20 * scale))), QFont.Weight.Bold)
+            p.setFont(guide_font)
+            btn_d = 96 * scale
+            btn_cx = dx + (cw - 88) * scale
+            for lbl_txt, y_frac, is_like in [
+                ("👍讚", 0.52, True),
+                ("👎", 0.60, False),
+                ("💬", 0.68, False),
+                ("↗", 0.76, False),
+            ]:
+                by = dy + (ch * y_frac) * scale
+                r_btn = QRectF(btn_cx - btn_d / 2, by - btn_d / 2, btn_d, btn_d)
+                p.setPen(QPen(QColor(251, 113, 133, 170) if is_like else QColor(255, 255, 255, 78), 1.2, Qt.PenStyle.DashLine))
+                p.setBrush(QBrush(QColor(244, 63, 94, 38) if is_like else QColor(15, 23, 42, 65)))
+                p.drawEllipse(r_btn)
+                p.setPen(QColor(255, 205, 214, 210) if is_like else QColor(226, 232, 240, 140))
+                p.drawText(r_btn, Qt.AlignmentFlag.AlignCenter, lbl_txt)
+
+            # 左下角頻道名稱 + 原生 [訂閱] 按鈕位置參考
+            av_r = 36 * scale
+            av_x = dx + 46 * scale
+            sub_row_y = dy + (ch * 0.825) * scale
+            p.setPen(QPen(QColor(255, 255, 255, 78), 1.0, Qt.PenStyle.DashLine))
+            p.setBrush(QBrush(QColor(15, 23, 42, 65)))
+            p.drawEllipse(QRectF(av_x, sub_row_y - av_r, av_r * 2, av_r * 2))
+
+            p.setPen(QColor(226, 232, 240, 135))
+            p.drawText(QRectF(av_x + av_r * 2 + 12 * scale, sub_row_y - 24 * scale, 165 * scale, 48 * scale), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "@頻道")
+
+            yt_sub_rect = QRectF(dx + 292 * scale, sub_row_y - 32 * scale, 178 * scale, 64 * scale)
+            p.setPen(QPen(QColor(255, 110, 128, 180), 1.2, Qt.PenStyle.DashLine))
+            p.setBrush(QBrush(QColor(238, 20, 48, 52)))
+            p.drawRoundedRect(yt_sub_rect, 32 * scale, 32 * scale)
+            p.setPen(QColor(255, 224, 230, 220))
+            p.drawText(yt_sub_rect, Qt.AlignmentFlag.AlignCenter, "YT 訂閱鈕")
+
+            # 頂部提示小字
+            p.setFont(QFont("Microsoft JhengHei UI", 7))
+            p.setPen(QColor(148, 163, 184, 150))
+            p.drawText(QRectF(dx + 8, dy + dh - 20, dw - 16, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "虛線框為 YT 手機介面參考（不輸出至影片）")
 
         # 懸停 / 拖曳元件選框
         if self._hover_rect_canvas:
@@ -925,6 +1024,7 @@ class StudioTimelineWidget(QWidget):
     lyricClipRangeChanged = pyqtSignal(int, float, float, str)  # line_no, new_s, new_e, mode("left"|"right"|"body")
     contextInsertRequested = pyqtSignal(float)
     contextStampCursorRequested = pyqtSignal(float)
+    contextDetectMissingRequested = pyqtSignal(float)
     contextEditClipRequested = pyqtSignal(int)
     contextDeleteClipRequested = pyqtSignal(int)
     shortRangeChanged = pyqtSignal(float, float)
@@ -1197,6 +1297,7 @@ class StudioTimelineWidget(QWidget):
         )
         act_ins = menu.addAction(f"➕ 在 {ts_label} 插入／指定歌詞...")
         act_stamp = menu.addAction(f"📍 將左側游標行移到 {ts_label}")
+        act_detect = menu.addAction(f"🎙️ AI 辨識 {ts_label} 附近人聲補漏詞")
 
         hit = self._hit_lyric_clip(x, y)
         act_zoom = None
@@ -1218,6 +1319,8 @@ class StudioTimelineWidget(QWidget):
             self.contextInsertRequested.emit(t_click)
         elif chosen == act_stamp:
             self.contextStampCursorRequested.emit(t_click)
+        elif chosen == act_detect:
+            self.contextDetectMissingRequested.emit(t_click)
         elif act_zoom is not None and chosen == act_zoom:
             self.set_zoom(max(4.0, self._zoom), anchor_sec=(hit[1] + hit[2]) * 0.5)
         elif act_edit is not None and chosen == act_edit:
@@ -2671,4 +2774,209 @@ class PreflightDialog(QDialog):
 
     def _trigger_proceed(self):
         self.result_action = "proceed"
+        self.accept()
+
+
+class MissingLyricsDialog(QDialog):
+    """
+    AI 人聲補漏詞確認視窗：
+    - 列出所有偵測到的漏詞或整首聽寫句（含時間區間、可編輯文字框、勾選開關）
+    - 支援「▶ 試聽」即時播放該句原音核對，並可直接在列表內修正同音錯字
+    - 確認後只寫入勾選的句子，並可選擇是否標記為紅字方便二次檢核
+    """
+
+    def __init__(
+        self,
+        candidates: List[dict],
+        mode: str = "gaps",
+        meta_text: str = "",
+        preview_cb: Optional[Callable[[float, float], None]] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("🎙️ AI 人聲辨識補漏詞 — 核對與寫入")
+        self.setModal(True)
+        self.resize(690, 520)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #0E121B;
+                border: 1px solid #26314A;
+            }
+            QCheckBox {
+                color: #E2E8F0;
+                spacing: 6px;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border: 1px solid #3B496B;
+                background-color: #141926;
+            }
+            QCheckBox::indicator:checked {
+                border: 1px solid #22D3EE;
+                background-color: #0891B2;
+            }
+            """
+        )
+
+        self._candidates = list(candidates or [])
+        self._preview_cb = preview_cb
+        self._row_controls: List[Tuple[QCheckBox, QLineEdit, dict]] = []
+        self.selected_items: List[dict] = []
+        self.mark_as_review: bool = (mode != "full")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        if mode == "full":
+            title_str = f"🎙️ AI 整首聽寫完成：共辨識出 {len(self._candidates)} 句歌詞"
+        elif mode == "window":
+            title_str = f"🎙️ AI 局部人聲辨識完成：找到 {len(self._candidates)} 句歌詞"
+        else:
+            title_str = f"🎙️ AI 偵測到 {len(self._candidates)} 句可能漏掉的歌詞"
+
+        hdr = QLabel(title_str)
+        hdr.setStyleSheet("color: #38BDF8; font-size: 14px; font-weight: 800;")
+        lay.addWidget(hdr)
+
+        sub_parts = ["點「▶ 試聽」可即時播放原音核對，並可直接在輸入框內修改錯字後寫入歌詞軸。"]
+        if meta_text:
+            sub_parts.append(meta_text)
+        lbl_sub = QLabel("  ｜  ".join(sub_parts))
+        lbl_sub.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lbl_sub.setWordWrap(True)
+        lay.addWidget(lbl_sub)
+
+        # 全選 / 全不選 / 紅字待核對選項列
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        btn_all = QPushButton("☑ 全選")
+        btn_all.setProperty("variant", "chip")
+        btn_all.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_all.clicked.connect(lambda: self._set_all_checked(True))
+        btn_none = QPushButton("☐ 全不選")
+        btn_none.setProperty("variant", "chip")
+        btn_none.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_none.clicked.connect(lambda: self._set_all_checked(False))
+        bar.addWidget(btn_all)
+        bar.addWidget(btn_none)
+        bar.addStretch()
+
+        self.chk_mark_review = QCheckBox("補入後先標記為紅字（方便稍後核對）")
+        self.chk_mark_review.setChecked(mode != "full")
+        bar.addWidget(self.chk_mark_review)
+        lay.addLayout(bar)
+
+        # 候選句捲動清單
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        inner = QWidget()
+        il = QVBoxLayout(inner)
+        il.setContentsMargins(0, 0, 6, 0)
+        il.setSpacing(6)
+
+        for idx, item in enumerate(self._candidates, start=1):
+            row_card = QFrame()
+            row_card.setStyleSheet(
+                "QFrame { background-color: #141926; border: 1px solid #242E47; border-radius: 8px; }"
+            )
+            rl = QHBoxLayout(row_card)
+            rl.setContentsMargins(10, 7, 10, 7)
+            rl.setSpacing(8)
+
+            chk = QCheckBox(f"#{idx}")
+            chk.setChecked(True)
+            chk.setFixedWidth(48)
+            chk.toggled.connect(self._update_apply_button_text)
+            rl.addWidget(chk)
+
+            s_t = float(item.get("start", 0.0))
+            e_t = float(item.get("end", s_t + 1.0))
+            sm, ss = int(s_t // 60), s_t % 60
+            em, es = int(e_t // 60), e_t % 60
+            ts_lbl = QLabel(f"{sm:02d}:{ss:05.2f} - {em:02d}:{es:05.2f}")
+            ts_lbl.setFixedWidth(138)
+            ts_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ts_lbl.setStyleSheet(
+                "background-color: #1B2236; color: #38BDF8; border: 1px solid #2B3754; "
+                "border-radius: 5px; padding: 3px 5px; font-family: Consolas; font-size: 11px; font-weight: 700;"
+            )
+            rl.addWidget(ts_lbl)
+
+            ent = QLineEdit(str(item.get("text") or ""))
+            ent.setFixedHeight(30)
+            ent.setStyleSheet(
+                "background-color: #0D111A; color: #F8FAFC; border: 1px solid #2D3852; "
+                "border-radius: 6px; padding: 3px 8px; font-size: 12.5px;"
+            )
+            rl.addWidget(ent, 1)
+
+            btn_play = QPushButton("▶ 試聽")
+            btn_play.setProperty("variant", "indigo")
+            btn_play.setFixedHeight(28)
+            btn_play.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_play.setToolTip("即時播放這段原音確認歌詞內容")
+            btn_play.clicked.connect(lambda _=False, a=s_t, b=e_t: self._trigger_preview(a, b))
+            rl.addWidget(btn_play)
+
+            il.addWidget(row_card)
+            self._row_controls.append((chk, ent, item))
+
+        il.addStretch()
+        scroll.setWidget(inner)
+        lay.addWidget(scroll, 1)
+
+        # 底部操作列
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(btn_cancel)
+        btns.addStretch()
+
+        self.btn_apply = QPushButton("")
+        self.btn_apply.setProperty("variant", "cyan")
+        self.btn_apply.setMinimumHeight(34)
+        self.btn_apply.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_apply.clicked.connect(self._apply_selection)
+        btns.addWidget(self.btn_apply)
+        lay.addLayout(btns)
+
+        self._update_apply_button_text()
+
+    def _set_all_checked(self, state: bool):
+        for chk, _, _ in self._row_controls:
+            chk.setChecked(state)
+        self._update_apply_button_text()
+
+    def _update_apply_button_text(self):
+        cnt = sum(1 for chk, _, _ in self._row_controls if chk.isChecked())
+        self.btn_apply.setText(f"✨ 寫入已勾選的 {cnt} 句歌詞")
+        self.btn_apply.setEnabled(cnt > 0)
+
+    def _trigger_preview(self, s_t: float, e_t: float):
+        if self._preview_cb is not None:
+            try:
+                self._preview_cb(s_t, e_t)
+            except Exception:
+                pass
+
+    def _apply_selection(self):
+        chosen: List[dict] = []
+        for chk, ent, orig in self._row_controls:
+            if not chk.isChecked():
+                continue
+            txt = ent.text().strip()
+            if not txt:
+                continue
+            updated = dict(orig)
+            updated["text"] = txt
+            chosen.append(updated)
+        self.selected_items = chosen
+        self.mark_as_review = self.chk_mark_review.isChecked()
         self.accept()

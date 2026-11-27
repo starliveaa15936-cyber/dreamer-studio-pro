@@ -1025,6 +1025,181 @@ class TestV22NewFeatures(unittest.TestCase):
             self.assertNotIn("bright_subtitle_bg", short_codes)
             self.assertNotIn("shorts_sub_unsafe", short_codes)
 
+    def test_short_cta_overlay_styles_timings_config_and_clamping(self):
+        # 1. 設定鍵值正規化與往返遷移
+        raw = {
+            "short_cta_style": "🔴 YouTube 經典紅白",
+            "short_cta_timing": "僅在結尾提示 (最後 7 秒)",
+        }
+        v2 = cfg_mod.normalize_config_for_save(raw)
+        self.assertEqual(v2["short_cta_style"], "youtube_red")
+        self.assertEqual(v2["short_cta_timing"], "ending")
+        restored = cfg_mod.migrate_config_for_ui(v2)
+        self.assertEqual(restored["short_cta_style"], "🔴 YouTube 經典紅白")
+        self.assertEqual(restored["short_cta_timing"], "僅在結尾提示 (最後 7 秒)")
+
+        # 2. 邊界限制檢查（不可拖出 9:16 畫布外，按讚與訂閱各自獨立）
+        for tgt in ("cta_like", "cta_sub"):
+            cx_min, cy_min = cfg_mod.clamp_element_offset(tgt, 1080, 1920, -5000, -5000)
+            cx_max, cy_max = cfg_mod.clamp_element_offset(tgt, 1080, 1920, 5000, 5000)
+            self.assertGreater(cx_max, cx_min)
+            self.assertGreater(cy_max, cy_min)
+
+        # 3. 橫式 16:9 不應繪製短片 CTA
+        font_cta = mv_renderer.load_font("", 24)
+        ov_169 = Image.new("RGBA", (640, 360), (0, 0, 0, 0))
+        res_169 = mv_renderer.draw_short_cta_on_overlay(
+            ov_169, 640, 360, t=26.0, duration=30.0, font_cta=font_cta,
+            cta_style="youtube_red", cta_timing="ending",
+        )
+        self.assertIsNone(res_169)
+        self.assertEqual(int(np.array(ov_169)[:, :, 3].max()), 0)
+
+        # 4. 9:16 結尾 7 秒時機：輸出模式下前段不顯示，暫停預覽模式前段仍可見並回傳雙點命中框
+        ov_early = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
+        self.assertIsNone(mv_renderer.draw_short_cta_on_overlay(
+            ov_early, 540, 960, t=5.0, duration=30.0, font_cta=font_cta,
+            cta_style="youtube_red", cta_timing="ending", is_live_preview=False,
+        ))
+        ov_preview = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
+        bboxes_prev = mv_renderer.draw_short_cta_on_overlay(
+            ov_preview, 540, 960, t=5.0, duration=30.0, font_cta=font_cta,
+            cta_style="youtube_red", cta_timing="ending", is_live_preview=True,
+        )
+        self.assertIsInstance(bboxes_prev, dict)
+        # 右側按讚位於右半側中段（對齊 YT 手機版按讚鈕左方）
+        self.assertGreater(bboxes_prev["like"][0], 270)
+        # 左下訂閱位於左半側下半部（對齊 YT 手機版左下訂閱鈕上方）
+        self.assertLess(bboxes_prev["sub"][0], 270)
+        self.assertGreater(bboxes_prev["sub"][1], 600)
+
+        # 5. 三套風格 + 三種時機於 9:16 皆能正常繪製右側按讚＋左下訂閱雙點引導
+        for st_key in ("youtube_red", "neon_glass", "minimal_glow"):
+            for tm_key in ("ending", "periodic", "always"):
+                ov = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
+                bboxes = mv_renderer.draw_short_cta_on_overlay(
+                    ov, 540, 960, t=26.2, duration=30.0, font_cta=font_cta,
+                    cta_style=st_key, cta_timing=tm_key, beat_pulse=0.6, is_live_preview=False,
+                )
+                self.assertIsInstance(bboxes, dict, f"CTA should draw for {st_key}/{tm_key}")
+                arr = np.array(ov)
+                self.assertGreater(int(arr[:, 270:, 3].max()), 150)
+                self.assertGreater(int(arr[600:, :270, 3].max()), 150)
+
+    def test_missing_lyrics_vocal_detection_dialog_and_chronological_insert(self):
+        # 1. 空檔計算
+        gaps_empty = lyrics_aligner.find_uncovered_time_gaps([], duration=30.0)
+        self.assertEqual(gaps_empty, [(0.0, 30.0)])
+
+        existing = [
+            (2.0, 6.0, "第一句原本就有"),
+            (16.0, 20.0, "第三句原本就有"),
+        ]
+        gaps = lyrics_aligner.find_uncovered_time_gaps(existing, duration=28.0, min_gap_sec=1.6)
+        self.assertEqual(gaps, [(0.0, 2.0), (6.0, 16.0), (20.0, 28.0)])
+
+        # 2. 繁體轉換與幻覺過濾
+        self.assertEqual(lyrics_aligner.to_traditional_zh("黑夜里闪烁着星光"), "黑夜裡閃爍著星光")
+        self.assertTrue(lyrics_aligner._is_hallucinated_asr_line("謝謝觀看請訂閱"))
+        self.assertTrue(lyrics_aligner._is_hallucinated_asr_line("Thank you for watching"))
+        self.assertTrue(lyrics_aligner._is_hallucinated_asr_line("啊啊啊啊啊啊啊"))
+        self.assertFalse(lyrics_aligner._is_hallucinated_asr_line("繁星點亮這片夜空"))
+
+        # 3. 模擬 Whisper 模型進行空檔掃描補詞（驗證繁轉、幻覺過濾與去重）
+        class _FakeWord:
+            def __init__(self, word, start, end, prob=0.88):
+                self.word = word
+                self.start = start
+                self.end = end
+                self.probability = prob
+
+        class _FakeSeg:
+            def __init__(self, start, end, text, words, no_speech_prob=0.05):
+                self.start = start
+                self.end = end
+                self.text = text
+                self.words = words
+                self.no_speech_prob = no_speech_prob
+
+        class _FakeInfo:
+            language = "zh"
+
+        class _FakeModel:
+            def __init__(self):
+                self.calls = 0
+
+            def transcribe_original(self, audio_slice, **kwargs):
+                self.calls += 1
+                dur_s = len(audio_slice) / 16000.0
+                if dur_s >= 9.0:
+                    # 中間 6.0~16.0s 空檔：一段真實漏詞（簡體）+ 一段幻覺
+                    segs = [
+                        _FakeSeg(
+                            1.5, 4.8, "黑夜里闪烁着星光",
+                            [_FakeWord("黑夜里", 1.5, 2.6), _FakeWord("闪烁着星光", 2.7, 4.8)],
+                        ),
+                        _FakeSeg(6.0, 8.0, "谢谢观看请订阅", [_FakeWord("谢谢观看", 6.0, 8.0)]),
+                    ]
+                    return iter(segs), _FakeInfo()
+                return iter([]), _FakeInfo()
+
+        # 非靜音假音訊（28 秒）
+        t_arr = np.linspace(0.0, 28.0, 28 * 16000, endpoint=False, dtype=np.float32)
+        dummy_audio = (0.12 * np.sin(2.0 * np.pi * 220.0 * t_arr)).astype(np.float32)
+        fake_mdl = _FakeModel()
+
+        with mock.patch.object(lyrics_aligner, "load_audio_16k", return_value=dummy_audio), \
+             mock.patch.object(lyrics_aligner, "_load_alignment_model", return_value=fake_mdl):
+            res = lyrics_aligner.detect_missing_lyrics(
+                media_path="fake.mp3",
+                existing_subtitles=existing,
+                language="zh",
+                model_size="small",
+            )
+        self.assertEqual(res["mode"], "gaps")
+        self.assertEqual(res["gaps_scanned"], 3)
+        self.assertEqual(len(res["candidates"]), 1)
+        cand = res["candidates"][0]
+        self.assertEqual(cand["text"], "黑夜裡閃爍著星光")
+        self.assertAlmostEqual(cand["start"], 7.5, places=1)
+        self.assertAlmostEqual(cand["end"], 10.8, places=1)
+
+        # 4. 驗證 MissingLyricsDialog 與 Studio 主視窗依時間順序補詞寫入
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from ui_widgets import MissingLyricsDialog
+        from studio_app import DreamerStudioWindow
+
+        app = QApplication.instance() or QApplication([])
+        previewed = []
+        dlg = MissingLyricsDialog(
+            candidates=res["candidates"],
+            mode="gaps",
+            meta_text="語言：zh",
+            preview_cb=lambda a, b: previewed.append((a, b)),
+        )
+        dlg._trigger_preview(7.5, 10.8)
+        self.assertEqual(previewed, [(7.5, 10.8)])
+        dlg._row_controls[0][1].setText("黑夜裡閃爍著微光")
+        dlg._apply_selection()
+        self.assertEqual(len(dlg.selected_items), 1)
+        self.assertEqual(dlg.selected_items[0]["text"], "黑夜裡閃爍著微光")
+        self.assertTrue(dlg.mark_as_review)
+        dlg.close()
+
+        win = DreamerStudioWindow(prompt_session=False)
+        # 故意在既有歌詞之間插入空白行並標記第 3 行為紅字，驗證補詞後紅字映射不位移
+        win.txt_lyrics.setPlainText("00:02.00-00:06.00, 第一句原本就有\n\n00:16.00-00:20.00, 第三句原本就有")
+        win._apply_unmatched_marks([3])
+        win._insert_detected_missing_lyrics(dlg.selected_items, mark_as_review=True)
+        lines_after = [ln.strip() for ln in win.txt_lyrics.toPlainText().splitlines() if ln.strip()]
+        self.assertEqual(len(lines_after), 3)
+        self.assertIn("第一句原本就有", lines_after[0])
+        self.assertIn("黑夜裡閃爍著微光", lines_after[1])
+        self.assertIn("第三句原本就有", lines_after[2])
+        self.assertEqual(win.unmatched_lines, {2, 3})
+        win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

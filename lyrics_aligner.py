@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -1098,12 +1098,14 @@ def _load_alignment_model(
     return model
 
 
-# OpenCC 繁簡轉換（優先使用 tw2s 正確處理一對多字如 著/乾/幹/髮，未安裝時自動退回潔淨內建備援表）
+# OpenCC 繁簡轉換（優先使用 tw2s / s2tw 正確處理台灣繁體與一對多字，未安裝時自動退回潔淨內建備援表）
 try:
     import opencc as _opencc_mod
     _OPENCC_T2S = _opencc_mod.OpenCC("tw2s")
+    _OPENCC_S2TW = _opencc_mod.OpenCC("s2tw")
 except Exception:
     _OPENCC_T2S = None
+    _OPENCC_S2TW = None
 
 # 潔淨去重版一對一繁簡對照備援字典（零外部依賴、修正 滿→满 與常見一對多字）
 _T2S_PAIRS = (
@@ -1152,6 +1154,23 @@ _T2S_PAIRS = (
     "鴨鸭 鴻鸿 鵝鹅 鶴鹤 鷹鹰 鷺鹭 鹼碱 鹽盐 麥麦 麵面 黃黄 齊齐 齒齿 齡龄 龍龙 龜龟 滿满 著着 乾干"
 )
 _T2S_TABLE = str.maketrans({pair[0]: pair[1] for pair in _T2S_PAIRS.split() if len(pair) == 2})
+_S2T_FALLBACK_MAP: Dict[str, str] = {}
+for _p in _T2S_PAIRS.split():
+    if len(_p) == 2 and _p[1] not in _S2T_FALLBACK_MAP:
+        _S2T_FALLBACK_MAP[_p[1]] = _p[0]
+_S2T_TABLE = str.maketrans(_S2T_FALLBACK_MAP)
+
+
+def to_traditional_zh(text: str) -> str:
+    """將 AI 辨識出的簡體中文平滑轉成台灣繁體中文（保留英日韓與標點）。"""
+    if not text:
+        return ""
+    if _OPENCC_S2TW is not None:
+        try:
+            return _OPENCC_S2TW.convert(text)
+        except Exception:
+            logger.warning("OpenCC s2tw 轉換異常，改用內建簡繁備援表", exc_info=True)
+    return text.translate(_S2T_TABLE)
 
 
 def _normalize_for_match(text: str) -> str:
@@ -1894,6 +1913,433 @@ def align_lyrics(
         "device": _LAST_ALIGN_DEVICE,
         "recovered": recovered,
         "unmatched_indices": unmatched_indices,
+    }
+
+
+# ==================== AI 人聲辨識補漏詞 / 空檔聽寫引擎 ====================
+
+_ASR_HALLUCINATION_PATTERNS = (
+    "謝謝觀看", "感谢观看", "謝謝收看", "感谢收看", "感謝大家的收看", "感谢大家的收看",
+    "請訂閱", "请订阅", "訂閱我的頻道", "订阅我的频道", "按讚訂閱", "点赞订阅",
+    "字幕由", "中文字幕", "字幕製作", "字幕制作", "amara.org", "www.", "http",
+    "thank you for watching", "thanks for watching", "please subscribe", "like and subscribe",
+    "subtitles by", "captioned by", "ご視聴ありがとう", "チャンネル登録", "시청해 주셔서",
+)
+
+
+def _is_hallucinated_asr_line(text: str) -> bool:
+    """過濾 Whisper 在純間奏或低能量段落常產生的幻覺字幕（如「謝謝觀看」「請訂閱」等）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    stripped = re.sub(r"[\s♪♫♬♩★☆\[\]()（）【】「」『』,，。\.!！?？~～\-—_]+", "", raw)
+    if not stripped:
+        return True
+    low = raw.lower()
+    for pat in _ASR_HALLUCINATION_PATTERNS:
+        if pat in low:
+            return True
+    # 單字元異常重複（例如「啊啊啊啊啊啊」長吟雜訊）
+    if len(stripped) >= 6:
+        most_freq = max(stripped.count(ch) for ch in set(stripped))
+        if most_freq / float(len(stripped)) >= 0.75:
+            return True
+    return False
+
+
+def find_uncovered_time_gaps(
+    existing_subtitles: Optional[Sequence[Tuple[float, float, str]]],
+    duration: float,
+    min_gap_sec: float = 1.6,
+) -> List[Tuple[float, float]]:
+    """
+    從既有歌詞時間軸找出所有尚未被字幕覆蓋的空白區段 [(gap_s, gap_e), ...]。
+    若 existing_subtitles 為空，回傳整首歌 [(0.0, duration)]。
+    """
+    dur = max(0.0, float(duration or 0.0))
+    if dur <= 0.2:
+        return []
+    if not existing_subtitles:
+        return [(0.0, dur)]
+
+    intervals = sorted(
+        (max(0.0, float(s)), min(dur, float(e)))
+        for s, e, *_ in existing_subtitles
+        if float(e) > float(s)
+    )
+    if not intervals:
+        return [(0.0, dur)]
+
+    merged: List[Tuple[float, float]] = [intervals[0]]
+    for s, e in intervals[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 0.15:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+
+    gaps: List[Tuple[float, float]] = []
+    cursor = 0.0
+    for s, e in merged:
+        if s - cursor >= min_gap_sec:
+            gaps.append((round(cursor, 2), round(s, 2)))
+        cursor = max(cursor, e)
+    if dur - cursor >= min_gap_sec:
+        gaps.append((round(cursor, 2), round(dur, 2)))
+    return gaps
+
+
+def _interval_overlap_ratio(s1: float, e1: float, existing_subtitles: Sequence[Tuple[float, float, str]]) -> float:
+    dur = max(0.05, float(e1) - float(s1))
+    ov = 0.0
+    for es, ee, *_ in existing_subtitles:
+        a = max(float(s1), float(es))
+        b = min(float(e1), float(ee))
+        if b > a:
+            ov += (b - a)
+    return min(1.0, ov / dur)
+
+
+def _is_duplicate_of_nearby_line(
+    text: str,
+    s_t: float,
+    e_t: float,
+    existing_subtitles: Sequence[Tuple[float, float, str]],
+) -> bool:
+    """若辨識句緊鄰某既有歌詞（±1.6s 內）且文字高度重疊，判定為重複而非漏詞。"""
+    norm_new = _normalize_for_match(text)
+    if not norm_new:
+        return True
+    for es, ee, etxt in existing_subtitles:
+        if ee < s_t - 1.6 or es > e_t + 1.6:
+            continue
+        norm_old = _normalize_for_match(split_bilingual(etxt)[0] or etxt)
+        if not norm_old:
+            continue
+        if norm_new in norm_old or norm_old in norm_new:
+            return True
+        if difflib.SequenceMatcher(None, norm_new, norm_old).ratio() >= 0.72:
+            return True
+    return False
+
+
+def _split_segment_into_singable_lines(
+    seg_start: float,
+    seg_end: float,
+    seg_text: str,
+    seg_words: List[Dict],
+    to_trad: bool = True,
+) -> List[Dict]:
+    """將過長或含長停頓的 Whisper 辨識段落依詞時間自然切成適合字幕顯示的單句。"""
+    clean_full = re.sub(r"\s+", " ", (seg_text or "").strip())
+    if not clean_full:
+        return []
+
+    def _finalize(t_s: float, t_e: float, raw_txt: str, w_list: List[Dict]) -> Optional[Dict]:
+        txt = re.sub(r"\s+", " ", (raw_txt or "").strip())
+        # 移除純前後標點
+        txt = txt.strip("，,。.;；:： ")
+        if to_trad:
+            txt = to_traditional_zh(txt)
+        if _is_hallucinated_asr_line(txt):
+            return None
+        probs = [float(w["prob"]) for w in w_list if w.get("prob") is not None]
+        conf = float(np.mean(probs)) if probs else 0.5
+        clean_words = [
+            {
+                "word": to_traditional_zh(str(w["word"])) if to_trad else str(w["word"]),
+                "start": round(float(w["start"]), 3),
+                "end": round(float(w["end"]), 3),
+            }
+            for w in w_list
+        ]
+        return {
+            "start": round(max(0.0, float(t_s)), 2),
+            "end": round(max(float(t_s) + 0.25, float(t_e)), 2),
+            "text": txt,
+            "words": clean_words,
+            "confidence": round(conf, 3),
+        }
+
+    if not seg_words:
+        item = _finalize(seg_start, seg_end, clean_full, [])
+        return [item] if item else []
+
+    # 依「詞間明顯停頓 >= 0.95s」或「句長過長」切句
+    chunks: List[List[Dict]] = []
+    cur: List[Dict] = []
+    cur_len = 0
+    for w in seg_words:
+        wt = str(w.get("word") or "")
+        if not wt.strip():
+            continue
+        if cur:
+            pause = float(w["start"]) - float(cur[-1]["end"])
+            is_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in wt)
+            max_len = 22 if is_cjk else 52
+            if pause >= 0.95 or (cur_len >= max_len and (pause >= 0.22 or wt.endswith(("，", ",", "。", ".", "!", "?", "！", "？")))):
+                chunks.append(cur)
+                cur = []
+                cur_len = 0
+        cur.append(w)
+        cur_len += len(wt.strip())
+    if cur:
+        chunks.append(cur)
+
+    out: List[Dict] = []
+    for ch_words in chunks:
+        s_t = float(ch_words[0]["start"])
+        e_t = float(ch_words[-1]["end"])
+        joined = "".join(str(w["word"]) for w in ch_words).strip()
+        item = _finalize(s_t, e_t, joined, ch_words)
+        if item is not None:
+            out.append(item)
+    return out
+
+
+def detect_missing_lyrics(
+    media_path: str,
+    existing_subtitles: Optional[Sequence[Tuple[float, float, str]]] = None,
+    language: str = "auto",
+    model_size: str = "small",
+    backend: str = "faster-whisper",
+    vocal_separation: bool = False,
+    time_window: Optional[Tuple[float, float]] = None,
+    prompt_hint: str = "",
+    cancel_event=None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict:
+    """
+    AI 人聲辨識補漏詞引擎：
+      - time_window=(s, e)：局部區段聽寫（時間軸右鍵快速掃描單一空檔）。
+      - existing_subtitles 非空且無 time_window：自動偵測所有空白時段並只辨識有歌聲的漏詞段落。
+      - existing_subtitles 為空且無 time_window：全曲 AI 人聲聽寫產出帶時間軸初稿歌詞。
+    自動將中文輸出轉為台灣繁體，並濾除純間奏 Whisper 幻覺字幕與既有重疊句。
+    """
+    global _CUDA_DISABLED
+
+    def _report(pct: float, msg: str):
+        if progress_callback:
+            try:
+                progress_callback(pct, msg)
+            except Exception:
+                logger.warning("補漏詞進度回呼異常", exc_info=True)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消 AI 補漏詞。")
+
+    existing = list(existing_subtitles or [])
+
+    if vocal_separation:
+        audio_16k = separate_vocals_demucs(media_path, progress_callback=_report, cancel_event=cancel_event)
+    else:
+        _report(5.0, "正在解碼音訊軌（16kHz）...")
+        audio_16k = load_audio_16k(media_path, sr=16000)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消 AI 補漏詞。")
+
+    duration = float(len(audio_16k)) / 16000.0
+    if duration <= 0.1:
+        raise ValueError("音訊長度過短或無法讀取音軌。")
+
+    # 決定語言提示（若使用者選自動偵測且已有歌詞，直接沿用既有歌詞語系！）
+    raw_lang = (language or "auto").strip()
+    if raw_lang in ("auto", "自動偵測", ""):
+        if existing:
+            lang_param: Optional[str] = detect_lyrics_language([split_bilingual(x[2])[0] or x[2] for x in existing])
+        else:
+            lang_param = None
+    else:
+        lang_param = raw_lang.split()[0].strip()
+
+    # 決定要掃描的時間區間清單
+    if time_window is not None:
+        mode = "window"
+        ws = max(0.0, min(duration - 0.3, float(time_window[0])))
+        we = min(duration, max(ws + 0.5, float(time_window[1])))
+        scan_gaps = [(ws, we)]
+    elif existing:
+        mode = "gaps"
+        scan_gaps = find_uncovered_time_gaps(existing, duration, min_gap_sec=1.6)
+        if not scan_gaps:
+            _report(100.0, "所有時段均已有歌詞覆蓋，沒有空白空檔需要補詞。")
+            return {
+                "mode": mode,
+                "candidates": [],
+                "gaps_scanned": 0,
+                "language": lang_param or "auto",
+                "model": model_size,
+                "device": _LAST_ALIGN_DEVICE,
+            }
+    else:
+        mode = "full"
+        scan_gaps = [(0.0, duration)]
+
+    model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消 AI 補漏詞。")
+
+    # 組合上下文詞彙提示（讓 Whisper 更了解這首歌的語言與風格用字，中文自動給繁體風格提示）
+    hint_parts: List[str] = []
+    if prompt_hint:
+        hint_parts.append(prompt_hint.strip())
+    elif existing:
+        hint_parts.append(" ".join((split_bilingual(x[2])[0] or x[2]).strip() for x in existing[:10]))
+    if lang_param == "zh":
+        hint_parts.insert(0, "以下是繁體中文歌曲歌詞：")
+    initial_prompt = " ".join(p for p in hint_parts if p)[:220] or None
+
+    def _transcribe_slice(mdl, slice_audio: np.ndarray, origin_sec: float) -> Tuple[List[Tuple[float, float, str, List[Dict]]], Optional[str]]:
+        out_segs: List[Tuple[float, float, str, List[Dict]]] = []
+        det_lang = lang_param
+        if hasattr(mdl, "transcribe_original"):
+            segs_gen, info = mdl.transcribe_original(
+                slice_audio,
+                language=lang_param,
+                beam_size=3,
+                best_of=1,
+                word_timestamps=True,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.68,
+                initial_prompt=initial_prompt,
+            )
+            if not det_lang and info is not None:
+                det_lang = getattr(info, "language", None) or det_lang
+            for seg in segs_gen:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("使用者已取消 AI 補漏詞。")
+                if float(getattr(seg, "no_speech_prob", 0.0) or 0.0) >= 0.82:
+                    continue
+                s0 = origin_sec + max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
+                e0 = origin_sec + max(float(getattr(seg, "start", 0.0) or 0.0) + 0.05, float(getattr(seg, "end", 0.0) or 0.0))
+                w_list = []
+                for w in getattr(seg, "words", None) or []:
+                    wt = getattr(w, "word", "")
+                    if wt:
+                        ws_w = origin_sec + max(0.0, float(w.start))
+                        we_w = origin_sec + max(float(w.start) + 0.02, float(w.end))
+                        w_list.append({
+                            "word": wt,
+                            "start": ws_w,
+                            "end": we_w,
+                            "prob": getattr(w, "probability", None),
+                        })
+                out_segs.append((s0, e0, str(getattr(seg, "text", "") or ""), w_list))
+        else:
+            res = mdl.transcribe(
+                slice_audio,
+                language=lang_param,
+                word_timestamps=True,
+                verbose=None,
+                initial_prompt=initial_prompt,
+            )
+            if res is not None:
+                if not det_lang:
+                    det_lang = getattr(res, "language", None) or det_lang
+                for seg in getattr(res, "segments", None) or []:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("使用者已取消 AI 補漏詞。")
+                    s0 = origin_sec + max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
+                    e0 = origin_sec + max(float(getattr(seg, "start", 0.0) or 0.0) + 0.05, float(getattr(seg, "end", 0.0) or 0.0))
+                    w_list = []
+                    for w in getattr(seg, "words", None) or []:
+                        wt = getattr(w, "word", "")
+                        if wt:
+                            ws_w = origin_sec + max(0.0, float(w.start))
+                            we_w = origin_sec + max(float(w.start) + 0.02, float(w.end))
+                            w_list.append({
+                                "word": wt,
+                                "start": ws_w,
+                                "end": we_w,
+                                "prob": getattr(w, "probability", None),
+                            })
+                    out_segs.append((s0, e0, str(getattr(seg, "text", "") or ""), w_list))
+        return out_segs, det_lang
+
+    candidates: List[Dict] = []
+    detected_lang = lang_param or "auto"
+    total_gap_dur = max(0.5, sum(max(0.1, ge - gs) for gs, ge in scan_gaps))
+    done_dur = 0.0
+
+    for g_idx, (gs, ge) in enumerate(scan_gaps, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("使用者已取消 AI 補漏詞。")
+
+        # 略過純靜音區段（RMS 能量過低），省時且避免幻覺
+        s_samp = max(0, int(gs * 16000))
+        e_samp = min(len(audio_16k), int(ge * 16000))
+        slice_audio = audio_16k[s_samp:e_samp]
+        if len(slice_audio) < 4000:
+            done_dur += max(0.1, ge - gs)
+            continue
+        rms = float(np.sqrt(np.mean(slice_audio.astype(np.float32) ** 2)))
+        if rms < 0.004:
+            done_dur += max(0.1, ge - gs)
+            continue
+
+        pct_now = 22.0 + (done_dur / total_gap_dur) * 72.0
+        _report(
+            pct_now,
+            f"🎙️ AI 辨識人聲中（第 {g_idx}/{len(scan_gaps)} 段：{format_timestamp_mmss(gs, False)} ~ {format_timestamp_mmss(ge, False)}）...",
+        )
+
+        try:
+            raw_segs, det_l = _transcribe_slice(model, slice_audio, gs)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if _is_cuda_runtime_error(exc) and not _CUDA_DISABLED:
+                _CUDA_DISABLED = True
+                _MODEL_CACHE.pop((backend, model_size, "cuda"), None)
+                logger.warning("補漏詞 CUDA 推論失敗 (%s)，自動切換 CPU int8 重試", exc, exc_info=True)
+                _report(pct_now, "⚠️ GPU CUDA 執行庫不可用，自動改用 CPU int8 繼續辨識...")
+                model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report, force_cpu=True)
+                raw_segs, det_l = _transcribe_slice(model, slice_audio, gs)
+            else:
+                raise
+
+        if det_l:
+            detected_lang = det_l
+
+        to_trad = (detected_lang != "ja")
+        ov_limit = 0.85 if mode == "window" else 0.45
+        for s0, e0, txt0, w0 in raw_segs:
+            split_items = _split_segment_into_singable_lines(s0, e0, txt0, w0, to_trad=to_trad)
+            for item in split_items:
+                # 嚴格夾限在掃描區段範圍並避開既有字幕重疊（右鍵局部指定模式放寬時間重疊門檻以免誤濾）
+                if existing:
+                    if _interval_overlap_ratio(item["start"], item["end"], existing) >= ov_limit:
+                        continue
+                    if _is_duplicate_of_nearby_line(item["text"], item["start"], item["end"], existing):
+                        continue
+                candidates.append(item)
+
+        done_dur += max(0.1, ge - gs)
+
+    # 依時間排序並去除彼此高度重疊的重複候選
+    candidates.sort(key=lambda x: (x["start"], x["end"]))
+    deduped: List[Dict] = []
+    for c in candidates:
+        if deduped:
+            prev = deduped[-1]
+            if c["start"] < prev["end"] - 0.15 and _normalize_for_match(c["text"]) == _normalize_for_match(prev["text"]):
+                continue
+        deduped.append(c)
+
+    if deduped:
+        _report(100.0, f"🎙️ AI 人聲辨識完成！共找到 {len(deduped)} 句待確認歌詞")
+    else:
+        _report(100.0, "🎙️ 掃描完成：未在空白時段偵測到新的漏詞人聲")
+
+    return {
+        "mode": mode,
+        "candidates": deduped,
+        "gaps_scanned": len(scan_gaps),
+        "language": detected_lang,
+        "model": model_size,
+        "device": _LAST_ALIGN_DEVICE,
     }
 
 

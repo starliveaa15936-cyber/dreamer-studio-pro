@@ -45,7 +45,13 @@ from core.beat_analyzer import (
     sample_rhythm_at,
     sample_storyboard_blend_ex,
 )
-from core.config import is_bg_motion_static, is_high_quality_mode, normalize_ending_effect_key
+from core.config import (
+    is_bg_motion_static,
+    is_high_quality_mode,
+    normalize_ending_effect_key,
+    normalize_short_cta_style_key,
+    normalize_short_cta_timing_key,
+)
 from core.ending_sfx import synthesize_ending_sfx_wav
 from core.logging_utils import get_logger
 from core.lyrics_ops import build_word_timing_map, clean_filename, slice_subtitles_and_words
@@ -63,6 +69,7 @@ from mv_renderer import (
     draw_cinema_letterbox_on_overlay,
     draw_intro_title_card_on_overlay,
     draw_progress_bar_on_overlay,
+    draw_short_cta_on_overlay,
     draw_subtitle_on_overlay,
     draw_waveform_on_overlay,
     get_canvas_size,
@@ -292,6 +299,13 @@ def _build_frame_renderer(
     enable_cd = bool(style_cfg.get("enable_cd", True))
     enable_wave = bool(style_cfg.get("enable_wave", True))
     enable_pb = bool(style_cfg.get("enable_pb", True))
+    enable_short_cta = bool(style_cfg.get("enable_short_cta", False)) and (H > W)
+    short_cta_style = normalize_short_cta_style_key(style_cfg.get("short_cta_style", "youtube_red"))
+    short_cta_timing = normalize_short_cta_timing_key(style_cfg.get("short_cta_timing", "ending"))
+    short_cta_offset_x = int(style_cfg.get("short_cta_offset_x", 0))
+    short_cta_offset_y = int(style_cfg.get("short_cta_offset_y", 0))
+    short_cta_sub_offset_x = int(style_cfg.get("short_cta_sub_offset_x", 0))
+    short_cta_sub_offset_y = int(style_cfg.get("short_cta_sub_offset_y", 0))
     cd_diam = int(style_cfg.get("cd_diameter", 200))
 
     cd_x, cd_y, pb_x1, pb_y, pb_w, wave_cy, wave_bot_y = get_default_layout_positions(
@@ -325,6 +339,7 @@ def _build_frame_renderer(
     font_sub = load_font(custom_font, max(22, int(f_size * 0.62)))
     font_prev = load_font(custom_font, max(22, int(f_size * 0.72)))
     font_title = load_font(style_cfg["custom_font"], 26)
+    font_cta = load_font(custom_font, 28)
     font_time = load_font("arialbd.ttf", 30)
 
     render_sub_cache = SubtitleLayerCache(max_items=48)
@@ -439,6 +454,15 @@ def _build_frame_renderer(
             is_chorus=(is_chorus and enable_kinetic_chorus),
             beat_pulse=(beat_pulse if enable_kinetic_chorus else 0.0),
         )
+        if enable_short_cta:
+            draw_short_cta_on_overlay(
+                overlay=overlay, W=W, H=H, t=t_audio, duration=duration,
+                font_cta=font_cta, cta_style=short_cta_style, cta_timing=short_cta_timing,
+                accent_rgb=c_primary, glow_rgb=c_glow,
+                offset_x=short_cta_offset_x, offset_y=short_cta_offset_y,
+                sub_offset_x=short_cta_sub_offset_x, sub_offset_y=short_cta_sub_offset_y,
+                beat_pulse=beat_pulse, is_live_preview=False,
+            )
 
         # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
         img.paste(overlay, (0, 0), overlay)
