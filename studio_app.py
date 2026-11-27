@@ -912,7 +912,14 @@ class DreamerStudioWindow(QMainWindow):
         lay.setSpacing(9)
 
         # 1. 一鍵風格預設集（2 欄排版確保每個按鈕充裕寬度、絕不超出邊框）
-        c_tpl, tpl_lay = make_card("✨ 一鍵視覺風格主題（去模板感）", "一鍵切換寬銀幕電影／戰歌／抒情滾動／短影音等差異化版型")
+        c_tpl, tpl_lay = make_card("✨ 一鍵視覺風格主題（去模板感）", "可勾選保留目前比例／聲浪／排版，換主題不洗掉已調設定")
+        self.sw_preset_keep_layout = ToggleSwitch("🔒 保留比例、聲浪與排版位置（僅套用配色與特效）", accent="#22D3EE")
+        self.sw_preset_keep_layout.setChecked(True)
+        self.sw_preset_keep_layout.setToolTip(
+            "開啟時：點下方主題只會套用配色、字幕動畫、底框與背景氛圍，絕不覆蓋你已調好的畫面比例、聲浪樣式、元件開關與畫布位置。\n"
+            "關閉時：完整覆蓋成該主題的預設比例與排版。"
+        )
+        tpl_lay.addWidget(self.sw_preset_keep_layout)
         tpl_grid = QGridLayout()
         tpl_grid.setSpacing(6)
         for idx_p, pname in enumerate(BUILT_IN_PRESETS.keys()):
@@ -1429,6 +1436,21 @@ class DreamerStudioWindow(QMainWindow):
         sg.addWidget(lsb, 0, 1)
         sg.addWidget(self.cb_short_backdrop, 1, 1)
         st_lay.addLayout(sg)
+
+        wave_s_row = QHBoxLayout()
+        wave_s_row.setSpacing(8)
+        l_sws = QLabel("直式聲浪樣式")
+        l_sws.setObjectName("FieldLabel")
+        self.cb_short_wave_style = QComboBox()
+        self.cb_short_wave_style.addItems(["跟隨主片樣式"] + list(WAVE_STYLES))
+        self.cb_short_wave_style.setCurrentText("跟隨主片樣式")
+        self.cb_short_wave_style.setToolTip("可單獨為 9:16 短片指定專屬聲浪樣式（不受主片與切換主題影響），或維持「跟隨主片樣式」")
+        self.cb_short_wave_style.currentTextChanged.connect(
+            lambda: self.update_live_preview() if self.preview_mode == "short" else None
+        )
+        wave_s_row.addWidget(l_sws)
+        wave_s_row.addWidget(self.cb_short_wave_style, 1)
+        st_lay.addLayout(wave_s_row)
 
         end_s_row = QHBoxLayout()
         end_s_row.setSpacing(8)
@@ -2988,35 +3010,33 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_bg_treated_key = None
         self.update_live_preview()
 
-    def apply_builtin_preset(self, preset_name: str):
+    def _get_effective_wave_style_key(self, is_short: bool = False) -> str:
+        """取得目前作用中的聲浪樣式 key（9:16 若已指定獨立樣式則優先採用，否則跟隨主片）。"""
+        if is_short and hasattr(self, "cb_short_wave_style"):
+            sws = self.cb_short_wave_style.currentText().strip()
+            if sws and "跟隨" not in sws:
+                return normalize_wave_style_key(sws)
+        return normalize_wave_style_key(self.cb_wave_style.currentText())
+
+    def apply_builtin_preset(self, preset_name: str, force_full: bool = False):
         cfg = BUILT_IN_PRESETS.get(preset_name)
         if not cfg:
             return
+        keep_layout = (
+            (not force_full)
+            and hasattr(self, "sw_preset_keep_layout")
+            and self.sw_preset_keep_layout.isChecked()
+        )
         aspect_changed = False
         self._suppress_ui_events = True
         try:
-            if "aspect_ratio" in cfg and self.cb_aspect.findText(cfg["aspect_ratio"]) >= 0:
-                if self.cb_aspect.currentText() != cfg["aspect_ratio"]:
-                    self.cb_aspect.setCurrentText(cfg["aspect_ratio"])
-                    aspect_changed = True
+            # 配色、字幕特效、底框、背景氛圍與動態效果一律套用
             self.cb_color.setCurrentText(cfg["wave_color"])
-            self.cb_wave_style.setCurrentText(cfg["wave_style"])
             self.cb_sub_effect.setCurrentText(cfg["subtitle_effect"])
             self.cb_sub_backdrop.setCurrentText(cfg["sub_backdrop"])
-            if "font_size" in cfg:
-                f_int = parse_font_size_int(cfg["font_size"], 50)
-                labels = [self.cb_font_size.itemText(i) for i in range(self.cb_font_size.count())]
-                matched_f = match_font_size_label(f_int, labels)
-                if self.cb_font_size.findText(matched_f) >= 0:
-                    self.cb_font_size.setCurrentText(matched_f)
-            if "cd_size_label" in cfg and self.cb_cd_size.findText(cfg["cd_size_label"]) >= 0:
-                self.cb_cd_size.setCurrentText(cfg["cd_size_label"])
             if "bg_motion" in cfg and self.cb_bg_motion.findText(cfg["bg_motion"]) >= 0:
                 self.cb_bg_motion.setCurrentText(cfg["bg_motion"])
             self.sw_glow.setChecked(bool(cfg.get("enable_glow", True)))
-            self.sw_cd.setChecked(bool(cfg.get("enable_cd", True)))
-            self.sw_wave.setChecked(bool(cfg.get("enable_wave", True)))
-            self.sw_pb.setChecked(bool(cfg.get("enable_pb", True)))
             self.sl_dim.setValue(int(cfg.get("bg_dim", 20)))
             self.sl_blur.setValue(int(cfg.get("bg_blur", 0)))
             self.sw_vignette.setChecked(bool(cfg.get("enable_vignette", True)))
@@ -3024,14 +3044,33 @@ class DreamerStudioWindow(QMainWindow):
             self.sw_letterbox.setChecked(bool(cfg.get("enable_letterbox", False)))
             self.sw_intro_card.setChecked(bool(cfg.get("enable_intro_card", True)))
             self.sw_kinetic_chorus.setChecked(bool(cfg.get("enable_kinetic_chorus", True)))
-            # 套用預設集時重置主片元件偏移，確保新比例與新排版整齊不跑位
-            self.cd_offset_x_val = self.cd_offset_y_val = 0
-            self.sub_offset_x_val = self.sub_offset_y_val = 0
-            self.pb_offset_x_val = self.pb_offset_y_val = 0
-            self.wave_offset_y_val = 0
+
+            # 僅在「未鎖定排版」或強制重設時，才覆蓋比例、聲浪樣式、字級、元件開關與座標偏移
+            if not keep_layout:
+                if "aspect_ratio" in cfg and self.cb_aspect.findText(cfg["aspect_ratio"]) >= 0:
+                    if self.cb_aspect.currentText() != cfg["aspect_ratio"]:
+                        self.cb_aspect.setCurrentText(cfg["aspect_ratio"])
+                        aspect_changed = True
+                self.cb_wave_style.setCurrentText(cfg["wave_style"])
+                if "font_size" in cfg:
+                    f_int = parse_font_size_int(cfg["font_size"], 50)
+                    labels = [self.cb_font_size.itemText(i) for i in range(self.cb_font_size.count())]
+                    matched_f = match_font_size_label(f_int, labels)
+                    if self.cb_font_size.findText(matched_f) >= 0:
+                        self.cb_font_size.setCurrentText(matched_f)
+                if "cd_size_label" in cfg and self.cb_cd_size.findText(cfg["cd_size_label"]) >= 0:
+                    self.cb_cd_size.setCurrentText(cfg["cd_size_label"])
+                self.sw_cd.setChecked(bool(cfg.get("enable_cd", True)))
+                self.sw_wave.setChecked(bool(cfg.get("enable_wave", True)))
+                self.sw_pb.setChecked(bool(cfg.get("enable_pb", True)))
+                self.cd_offset_x_val = self.cd_offset_y_val = 0
+                self.sub_offset_x_val = self.sub_offset_y_val = 0
+                self.pb_offset_x_val = self.pb_offset_y_val = 0
+                self.wave_offset_y_val = 0
         finally:
             self._suppress_ui_events = False
-        self._sync_offset_combos()
+        if not keep_layout:
+            self._sync_offset_combos()
         if aspect_changed:
             v_path = self.ent_visual.text().strip()
             if v_path and os.path.exists(v_path):
@@ -3042,7 +3081,10 @@ class DreamerStudioWindow(QMainWindow):
         self.cached_cd_key = None
         self._sync_timeline()
         self.update_live_preview()
-        self._set_status(f"✨ 已套用風格模板：{preset_name}", "#22D3EE")
+        if keep_layout:
+            self._set_status(f"✨ 已套用「{preset_name}」配色與特效（保留原有比例、聲浪與排版位置）", "#22D3EE")
+        else:
+            self._set_status(f"✨ 已完整套用風格模板：{preset_name}", "#22D3EE")
 
     def _parse_offset(self, text: str) -> int:
         return parse_offset_px(text)
@@ -3410,7 +3452,7 @@ class DreamerStudioWindow(QMainWindow):
             self.short_cta_sub_offset_x_val, self.short_cta_sub_offset_y_val = nx, ny
         elif self.dragging_target == "wave":
             _, _, _, _, _, b_wave_cy, b_wave_bot_y = get_default_layout_positions(W, H, 0, 0, 0, 0, 0, cd_diameter=cd_diam)
-            w_key = normalize_wave_style_key(self.cb_wave_style.currentText())
+            w_key = self._get_effective_wave_style_key(is_short)
             wave_ref_cy = (b_wave_bot_y - 60) if w_key == "bottom_spectrum" else b_wave_cy
             if is_short:
                 _, ny = clamp_element_offset("wave", W, H, 0, self.short_wave_offset_y_val + dy, cd_diam)
@@ -3697,7 +3739,7 @@ class DreamerStudioWindow(QMainWindow):
         wave_bot_y = int(round(wave_bot_y_f * r_scale))
 
         if use_wave:
-            w_key = normalize_wave_style_key(self.cb_wave_style.currentText())
+            w_key = self._get_effective_wave_style_key(is_short_prev)
             draw_waveform_on_overlay(
                 overlay=overlay,
                 W=PW,
@@ -4466,6 +4508,7 @@ class DreamerStudioWindow(QMainWindow):
             "sub_backdrop": self.cb_short_backdrop.currentText(),
             "enable_cd": self.sw_short_cd.isChecked(),
             "enable_wave": self.sw_short_wave.isChecked(),
+            "wave_style": self._get_effective_wave_style_key(True),
             "enable_pb": self.sw_short_pb.isChecked(),
             "enable_short_cta": self.sw_short_cta.isChecked(),
             "short_cta_style": normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
@@ -4540,6 +4583,8 @@ class DreamerStudioWindow(QMainWindow):
         sc["sub_backdrop"] = normalize_sub_backdrop_key(spec["sub_backdrop"])
         sc["enable_cd"] = spec["enable_cd"]
         sc["enable_wave"] = spec["enable_wave"]
+        if spec.get("wave_style"):
+            sc["wave_style"] = normalize_wave_style_key(spec["wave_style"])
         sc["enable_pb"] = spec["enable_pb"]
         sc["enable_short_cta"] = spec.get("enable_short_cta", True)
         sc["short_cta_style"] = spec.get("short_cta_style", "youtube_red")
@@ -5136,6 +5181,12 @@ class DreamerStudioWindow(QMainWindow):
             "short_end_str": self.ent_short_end.text().strip(),
             "short_font_size": self.cb_short_fsize.currentText(),
             "short_sub_backdrop": self.cb_short_backdrop.currentText(),
+            "short_wave_style": (
+                "follow"
+                if "跟隨" in self.cb_short_wave_style.currentText()
+                else normalize_wave_style_key(self.cb_short_wave_style.currentText())
+            ),
+            "preset_keep_layout": self.sw_preset_keep_layout.isChecked(),
             "short_enable_cd": self.sw_short_cd.isChecked(),
             "short_enable_wave": self.sw_short_wave.isChecked(),
             "short_enable_pb": self.sw_short_pb.isChecked(),
@@ -5195,6 +5246,15 @@ class DreamerStudioWindow(QMainWindow):
             _set_cb(self.cb_align_lang, "align_lang")
             _set_font_cb(self.cb_short_fsize, "short_font_size")
             _set_cb(self.cb_short_backdrop, "short_sub_backdrop")
+            if "short_wave_style" in data and hasattr(self, "cb_short_wave_style"):
+                raw_sws = str(data.get("short_wave_style") or "").strip()
+                if not raw_sws or raw_sws == "follow" or "跟隨" in raw_sws:
+                    self.cb_short_wave_style.setCurrentText("跟隨主片樣式")
+                else:
+                    from core.config import key_to_label
+                    lbl_sws = key_to_label("wave_style", raw_sws, "")
+                    if lbl_sws and self.cb_short_wave_style.findText(lbl_sws) >= 0:
+                        self.cb_short_wave_style.setCurrentText(lbl_sws)
             _set_cb(self.cb_short_cta_style, "short_cta_style")
             _set_cb(self.cb_short_cta_timing, "short_cta_timing")
             _set_cb(self.cb_bg_motion, "bg_motion")
@@ -5256,6 +5316,7 @@ class DreamerStudioWindow(QMainWindow):
                 (self.sw_short_loop, "short_loop_preview"),
                 (self.sw_short_cta, "short_enable_cta"),
                 (self.sw_short_yt_guide, "short_show_yt_guide"),
+                (self.sw_preset_keep_layout, "preset_keep_layout"),
             ]:
                 if key in data:
                     sw.setChecked(bool(data[key]))
@@ -5464,7 +5525,7 @@ class DreamerStudioWindow(QMainWindow):
         self.audio_player.set_audio_data("", None, self.cached_sr, 0.0)
 
         if not keep_style:
-            self.apply_builtin_preset(next(iter(BUILT_IN_PRESETS.keys())))
+            self.apply_builtin_preset(next(iter(BUILT_IN_PRESETS.keys())), force_full=True)
             self.reset_all_positions()
             self.reset_short_positions()
 

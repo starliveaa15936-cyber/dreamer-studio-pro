@@ -581,7 +581,7 @@ class TestV22NewFeatures(unittest.TestCase):
         win.save_last_config = lambda: None
         win.save_session_state = lambda: None
         try:
-            win.apply_builtin_preset("🎥 2.35:1 寬銀幕電影")
+            win.apply_builtin_preset("🎥 2.35:1 寬銀幕電影", force_full=True)
             self.assertTrue(win.sw_letterbox.isChecked())
             self.assertTrue(win.sw_intro_card.isChecked())
             self.assertFalse(win.sw_cd.isChecked())
@@ -1543,6 +1543,67 @@ class TestV22NewFeatures(unittest.TestCase):
             win.accept_all_supplemented_lines()
             self.assertEqual(win.supplemented_lines, set())
             self.assertTrue(win.supplemented_bar.isHidden())
+        finally:
+            win.close()
+
+    def test_preset_keep_layout_and_independent_short_wave_style(self):
+        """驗證切換主題時保留比例／聲浪／排版位置，以及 9:16 獨立聲浪樣式與設定存取。"""
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from studio_app import DreamerStudioWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            # 1. 設定自訂 9:16 比例、聲浪樣式、CD 開關與拖曳偏移，並開啟「保留排版」
+            win.sw_preset_keep_layout.setChecked(True)
+            win.cb_aspect.setCurrentText("9:16 直式 (1080x1920)")
+            win.cb_wave_style.setCurrentText("底部頻譜柱形圖")
+            win.sw_cd.setChecked(False)
+            win.sub_offset_y_val = -120
+            win.cd_offset_x_val = 45
+
+            # 切換到原本為 16:9 + 環形聲浪 + 開啟 CD 的「⚔️ 史詩戰歌熱血」主題
+            win.apply_builtin_preset("⚔️ 史詩戰歌熱血")
+            # 配色與字幕動畫應已套用新主題
+            self.assertEqual(win.cb_color.currentText(), "烈陽璀璨金")
+            self.assertEqual(win.cb_sub_effect.currentText(), "卡拉OK 逐字掃光")
+            # 原本的比例、聲浪樣式、CD 開關與偏移位置應完全保留不被洗掉
+            self.assertEqual(win.cb_aspect.currentText(), "9:16 直式 (1080x1920)")
+            self.assertEqual(win.cb_wave_style.currentText(), "底部頻譜柱形圖")
+            self.assertFalse(win.sw_cd.isChecked())
+            self.assertEqual(win.sub_offset_y_val, -120)
+            self.assertEqual(win.cd_offset_x_val, 45)
+
+            # 2. 關閉「保留排版」時，應完整覆蓋比例、聲浪與重置偏移
+            win.sw_preset_keep_layout.setChecked(False)
+            win.apply_builtin_preset("⚔️ 史詩戰歌熱血")
+            self.assertEqual(win.cb_aspect.currentText(), "16:9 橫式 (1920x1080)")
+            self.assertEqual(win.cb_wave_style.currentText(), "圍繞 CD 環形聲浪")
+            self.assertTrue(win.sw_cd.isChecked())
+            self.assertEqual(win.sub_offset_y_val, 0)
+
+            # 3. 驗證 9:16 獨立聲浪樣式（跟隨主片 vs 獨立覆蓋）與設定 roundtrip
+            win.cb_short_wave_style.setCurrentText("跟隨主片樣式")
+            self.assertEqual(win._get_effective_wave_style_key(True), "circular_cd")
+            win.cb_short_wave_style.setCurrentText("絲綢霓虹雙波")
+            self.assertEqual(win._get_effective_wave_style_key(False), "circular_cd")
+            self.assertEqual(win._get_effective_wave_style_key(True), "silk_dual")
+
+            base_cfg = win._collect_render_style_cfg()
+            spec = win._build_short_job_spec("fake.jpg", ".", "TestSong")
+            short_cfg = win._build_short_style_cfg(base_cfg, spec)
+            self.assertEqual(base_cfg["wave_style"], "circular_cd")
+            self.assertEqual(short_cfg["wave_style"], "silk_dual")
+
+            saved = win._collect_settings_dict()
+            win.cb_short_wave_style.setCurrentText("跟隨主片樣式")
+            win.sw_preset_keep_layout.setChecked(True)
+            win._apply_settings_dict(saved)
+            self.assertEqual(win.cb_short_wave_style.currentText(), "絲綢霓虹雙波")
+            self.assertFalse(win.sw_preset_keep_layout.isChecked())
         finally:
             win.close()
 
