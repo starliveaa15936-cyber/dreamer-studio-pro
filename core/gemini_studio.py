@@ -21,7 +21,16 @@ from core.lyrics_ops import clean_filename
 logger = get_logger("gemini_studio")
 
 TEXT_MODEL = "gemini-4-hydrogen"
+TEXT_FALLBACK_MODELS: Tuple[str, ...] = (
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
 IMAGE_MODEL = "gemini-nano-banana-2.1"
+IMAGE_FALLBACK_MODELS: Tuple[str, ...] = (
+    "gemini-nano-banana-2.1",
+    "gemini-3.1-flash-lite-image",
+)
 
 BILINGUAL_TARGETS: Dict[str, str] = {
     "英文 (English)": "natural, poetic English",
@@ -66,11 +75,17 @@ def _create_client(api_key: str):
         raise ValueError("尚未設定 Gemini API Key！請先在「✨ Gemini AI 助理」上方填入你的 API Key。")
     try:
         from google import genai
+        from google.genai import types
     except ImportError as exc:
         raise RuntimeError(
             "尚未安裝 google-genai 套件！請執行「安裝進階套件.bat」或 `.venv\\Scripts\\python.exe -m pip install -U google-genai`。"
         ) from exc
-    return genai.Client(api_key=key)
+    # 停用 SDK 內部長時間靜默重試（遇 429/503 才不會卡住數分鐘，由我們的備援鏈秒切備援模型）
+    try:
+        http_opts = types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1))
+        return genai.Client(api_key=key, http_options=http_opts)
+    except Exception:
+        return genai.Client(api_key=key)
 
 
 def _split_line_prefix_and_body(line: str) -> Tuple[str, str]:
@@ -118,20 +133,83 @@ def _safe_delete_remote_file(client, uploaded) -> None:
         logger.debug("清理遠端暫存檔案略過：%s", name)
 
 
+def _is_transient_overload_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in ("503", "service_unavailable", "high demand", "overloaded", "unavailable", "500", "internal"))
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in ("429", "too_many_requests", "rate limit", "resource_exhausted", "quota"))
+
+
+def _format_friendly_api_error(exc: Exception) -> str:
+    msg = str(exc or "")
+    low = msg.lower()
+    if "api_key_invalid" in low or "invalid api key" in low or "401" in low:
+        return "API Key 無效，請確認是否完整複製（前後無多餘空白）。"
+    if "403" in low or "permission_denied" in low:
+        return "API Key 權限不足或該模型需開啟付費計費（請至 Google AI Studio 檢查專案計費設定）。"
+    if _is_rate_limit_error(exc):
+        return "已達免費層單日或每分鐘額度上限 (429)，請稍候再試或於 AI Studio 開啟計費層。"
+    if _is_transient_overload_error(exc):
+        return "Google Gemini 伺服器目前尖峰滿載 (503)，請稍候 10~30 秒後再試一次。"
+    return msg
+
+
+def _create_interaction_with_fallback(
+    client,
+    models: Sequence[str],
+    progress_callback: Optional[Callable[[str], None]] = None,
+    **kwargs,
+):
+    """
+    呼叫 client.interactions.create：
+      - 遇到 429 免費層單日/頻率額度上限：立刻秒切下一個備援模型（不浪費等待）
+      - 遇到 503 伺服器尖峰滿載：短暫退避重試一次後無縫切換備援模型
+    """
+    last_exc: Optional[Exception] = None
+    for idx, mdl in enumerate(models):
+        for attempt in range(2):
+            try:
+                res = client.interactions.create(model=mdl, **kwargs)
+                return res, mdl
+            except Exception as exc:
+                last_exc = exc
+                is_rl = _is_rate_limit_error(exc)
+                is_ov = _is_transient_overload_error(exc)
+                if not (is_rl or is_ov):
+                    raise
+                if is_ov and attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                if idx + 1 < len(models):
+                    nxt = models[idx + 1]
+                    reason = "達免費額度上限 (429)" if is_rl else "尖峰滿載 (503)"
+                    logger.warning("模型 %s %s，自動切換備援模型 %s", mdl, reason, nxt)
+                    if progress_callback:
+                        progress_callback(f"⚡ {mdl} {reason}，自動改用備援模型 {nxt}...")
+                break
+    assert last_exc is not None
+    raise last_exc
+
+
 def test_gemini_connection(api_key: str) -> Tuple[bool, str]:
-    """輕量測試 Gemini API Key 是否可用。"""
+    """輕量測試 Gemini API Key 是否可用（遇主模型 429/503 自動秒切備援模型驗證）。"""
     try:
         client = _create_client(api_key)
-        res = client.interactions.create(
-            model=TEXT_MODEL,
+        res, used_model = _create_interaction_with_fallback(
+            client,
+            TEXT_FALLBACK_MODELS,
             input="Reply with OK only.",
             store=False,
         )
         txt = str(getattr(res, "output_text", "") or "").strip()
-        return True, f"連線成功（{TEXT_MODEL} 回應：{txt[:24] or 'OK'}）"
+        note = "" if used_model == TEXT_MODEL else f"（{TEXT_MODEL} 滿載／達上限，已自動切換備援）"
+        return True, f"連線成功（{used_model} 回應：{txt[:24] or 'OK'}）{note}"
     except Exception as exc:
         logger.warning("Gemini API 連線測試失敗：%s", exc)
-        return False, f"連線失敗：{exc}"
+        return False, f"連線失敗：{_format_friendly_api_error(exc)}"
 
 
 def translate_lyrics_bilingual(
@@ -192,8 +270,10 @@ def translate_lyrics_bilingual(
     )
 
     client = _create_client(api_key)
-    interaction = client.interactions.create(
-        model=TEXT_MODEL,
+    interaction, _ = _create_interaction_with_fallback(
+        client,
+        TEXT_FALLBACK_MODELS,
+        progress_callback=progress_callback,
         input=prompt,
         response_format={
             "type": "text",
@@ -303,8 +383,10 @@ def proofread_lyrics_with_gemini(
         else:
             input_payload = prompt
 
-        interaction = client.interactions.create(
-            model=TEXT_MODEL,
+        interaction, _ = _create_interaction_with_fallback(
+            client,
+            TEXT_FALLBACK_MODELS,
+            progress_callback=progress_callback,
             input=input_payload,
             response_format={
                 "type": "text",
@@ -419,8 +501,10 @@ def transcribe_lyrics_with_gemini(
             "Split long phrases into natural single subtitle lines (under ~18 Chinese characters or ~10 English words each)."
         )
 
-        interaction = client.interactions.create(
-            model=TEXT_MODEL,
+        interaction, used_model = _create_interaction_with_fallback(
+            client,
+            TEXT_FALLBACK_MODELS,
+            progress_callback=progress_callback,
             input=[
                 {"type": "text", "text": prompt},
                 {"type": "audio", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "audio/mpeg"},
@@ -456,7 +540,7 @@ def transcribe_lyrics_with_gemini(
             "candidates": candidates,
             "gaps_scanned": 1,
             "language": str(data.get("language") or language_hint or "auto"),
-            "model": TEXT_MODEL,
+            "model": used_model,
             "device": "Gemini Cloud API",
         }
     finally:
@@ -504,8 +588,10 @@ def generate_mv_artwork(
         "- Leave balanced darker breathing space in the lower-middle region so white MV lyrics remain highly legible.\n"
         "- Return ONLY the final English image prompt text."
     )
-    p_res = client.interactions.create(
-        model=TEXT_MODEL,
+    p_res, _ = _create_interaction_with_fallback(
+        client,
+        TEXT_FALLBACK_MODELS,
+        progress_callback=progress_callback,
         input=prompt_req,
         store=False,
     )
@@ -516,8 +602,10 @@ def generate_mv_artwork(
     if progress_callback:
         progress_callback(f"🎨 正在呼叫 {IMAGE_MODEL} 生成 {ar} 高質感視覺圖...")
 
-    img_res = client.interactions.create(
-        model=IMAGE_MODEL,
+    img_res, _ = _create_interaction_with_fallback(
+        client,
+        IMAGE_FALLBACK_MODELS,
+        progress_callback=progress_callback,
         input=visual_prompt,
         response_format={
             "type": "image",
@@ -583,8 +671,10 @@ def generate_youtube_metadata(
         "- hashtags: 8~12 個高流量相關標籤（每個以 # 開頭）\n"
         "- pinned_comment: 1 句適合置頂留言引發聽眾互動討論的話"
     )
-    res = client.interactions.create(
-        model=TEXT_MODEL,
+    res, _ = _create_interaction_with_fallback(
+        client,
+        TEXT_FALLBACK_MODELS,
+        progress_callback=progress_callback,
         input=prompt,
         response_format={
             "type": "text",

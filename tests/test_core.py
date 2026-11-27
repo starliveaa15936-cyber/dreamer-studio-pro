@@ -1331,6 +1331,25 @@ class TestV22NewFeatures(unittest.TestCase):
                 self.assertEqual(len(yt_meta["titles"]), 3)
                 self.assertIn("#Shorts", yt_meta["hashtags"])
 
+                # 5.5 驗證 503 滿載與 429 免費上限皆能自動秒切備援模型 (gemini-4-hydrogen -> gemini-3.5-flash-lite)
+                orig_create = fake_client.interactions.create
+                for err_str in (
+                    "Error code: 503 - service_unavailable high demand",
+                    "Error code: 429 - Rate limit exceeded (20 requests per day)",
+                ):
+                    def _make_fail_fn(err_msg):
+                        def _fail_hydrogen(**kw):
+                            if kw.get("model") == "gemini-4-hydrogen":
+                                raise RuntimeError(err_msg)
+                            return _FakeResp(text="OK")
+                        return _fail_hydrogen
+                    fake_client.interactions.create = _make_fail_fn(err_str)
+                    with mock.patch("core.gemini_studio.time.sleep", return_value=None):
+                        ok_fb, msg_fb = gs.test_gemini_connection("k")
+                    self.assertTrue(ok_fb)
+                    self.assertIn("gemini-3.5-flash-lite", msg_fb)
+                fake_client.interactions.create = orig_create
+
         # 6. 驗證 GeminiStudioDialog 可正常建立與切換分頁
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PyQt6.QtWidgets import QApplication

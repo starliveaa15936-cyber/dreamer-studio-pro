@@ -3372,7 +3372,8 @@ class GeminiStudioDialog(QDialog):
                 res = fn()
                 self._taskDoneSig.emit(kind, res)
             except Exception as exc:
-                self._taskErrSig.emit(kind, str(exc))
+                from core.gemini_studio import _format_friendly_api_error
+                self._taskErrSig.emit(kind, _format_friendly_api_error(exc))
 
         self._threading.Thread(target=_worker, daemon=True).start()
 
