@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -507,60 +508,42 @@ class DreamerStudioWindow(QMainWindow):
         # Gemini AI 雲端創作助理（翻譯 / 聽歌補詞 / 校字 / 生成背景圖 / YouTube 文案）
         btn_gemini_top = QPushButton("✨ Gemini AI")
         btn_gemini_top.setProperty("variant", "indigo")
-        btn_gemini_top.setStyleSheet("padding: 4px 7px; font-size: 11.5px;")
+        btn_gemini_top.setStyleSheet("padding: 4px 8px; font-size: 11.5px;")
         btn_gemini_top.setToolTip("開啟 Google Gemini AI 創作助理：雙語翻譯、聽歌補詞、智慧校字、生成 MV 視覺圖與 YouTube 文案")
         btn_gemini_top.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_gemini_top.clicked.connect(lambda: self.open_gemini_studio_dialog(0))
         lay.addWidget(btn_gemini_top)
 
-        # 多歌曲專案庫與批次佇列渲染
-        btn_proj = QPushButton("📁 專案庫")
-        btn_proj.setProperty("variant", "ghost")
-        btn_proj.setStyleSheet("padding: 4px 6px; font-size: 11.5px;")
-        btn_proj.setToolTip("開啟多歌曲專案庫：儲存／切換多首歌曲專案並加入批次佇列")
-        btn_proj.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_proj.clicked.connect(self.open_project_manager_dialog)
-        lay.addWidget(btn_proj)
-
-        btn_batch = QPushButton("📦 批次佇列")
+        # 批次佇列渲染快捷鍵
+        btn_batch = QPushButton("📦 佇列")
         btn_batch.setProperty("variant", "ghost")
-        btn_batch.setStyleSheet("padding: 4px 6px; font-size: 11.5px;")
+        btn_batch.setStyleSheet("padding: 4px 8px; font-size: 11.5px;")
         btn_batch.setToolTip("開啟多曲批次佇列渲染：一次排入多首 MV 依序自動算完")
         btn_batch.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_batch.clicked.connect(self.open_batch_queue_dialog)
         lay.addWidget(btn_batch)
 
-        # 一鍵開啟全新工作區（保留風格、清空歌曲與歌詞）
-        btn_new_ws = QPushButton("✨ 新專案")
-        btn_new_ws.setProperty("variant", "ghost")
-        btn_new_ws.setStyleSheet("padding: 4px 6px; font-size: 11.5px;")
-        btn_new_ws.setToolTip("清空目前素材與歌詞，開啟全新工作區（保留你的視覺風格與排版設定）")
-        btn_new_ws.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_new_ws.clicked.connect(lambda: self.start_new_workspace(confirm=True, keep_style=True, persist=True))
-        lay.addWidget(btn_new_ws)
-
-        # 風格設定存取
-        btn_save_p = QPushButton("💾 儲存風格")
-        btn_save_p.setProperty("variant", "ghost")
-        btn_save_p.setStyleSheet("padding: 4px 6px; font-size: 11.5px;")
-        btn_save_p.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_save_p.clicked.connect(self.save_preset)
-        lay.addWidget(btn_save_p)
-
-        btn_load_p = QPushButton("📂 載入風格")
-        btn_load_p.setProperty("variant", "ghost")
-        btn_load_p.setStyleSheet("padding: 4px 6px; font-size: 11.5px;")
-        btn_load_p.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_load_p.clicked.connect(self.load_preset)
-        lay.addWidget(btn_load_p)
-
-        btn_upd = QPushButton(f"v{APP_VERSION}")
-        btn_upd.setProperty("variant", "ghost")
-        btn_upd.setStyleSheet("padding: 4px 6px; font-size: 10.5px; color: #38BDF8;")
-        btn_upd.setToolTip("點擊檢查 GitHub 是否有新版本可更新")
-        btn_upd.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_upd.clicked.connect(self.check_for_updates_action)
-        lay.addWidget(btn_upd)
+        # 收納式「📁 專案 ▾」功能選單（避免 1120px / 1280px 視窗頂部按鈕擠扁截斷！）
+        btn_proj_menu = QPushButton("📁 專案 ▾")
+        btn_proj_menu.setProperty("variant", "ghost")
+        btn_proj_menu.setStyleSheet("padding: 4px 8px; font-size: 11.5px;")
+        btn_proj_menu.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        proj_menu = QMenu(btn_proj_menu)
+        proj_menu.setStyleSheet(
+            "QMenu { background-color: #141926; color: #E2E8F0; border: 1px solid #2A3550; border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 6px 16px; border-radius: 5px; }"
+            "QMenu::item:selected { background-color: #1E293B; color: #38BDF8; }"
+            "QMenu::separator { height: 1px; background: #25304A; margin: 4px 8px; }"
+        )
+        proj_menu.addAction("📁 多歌曲專案庫 (.dsp.json)", self.open_project_manager_dialog)
+        proj_menu.addAction("✨ 開啟全新工作區（保留風格）", lambda: self.start_new_workspace(confirm=True, keep_style=True, persist=True))
+        proj_menu.addSeparator()
+        proj_menu.addAction("💾 儲存目前風格設定", self.save_preset)
+        proj_menu.addAction("📂 載入風格設定", self.load_preset)
+        proj_menu.addSeparator()
+        proj_menu.addAction(f"🔄 檢查版本更新 (v{APP_VERSION})", self.check_for_updates_action)
+        btn_proj_menu.setMenu(proj_menu)
+        lay.addWidget(btn_proj_menu)
 
         lay.addSpacing(4)
 
@@ -2744,6 +2727,7 @@ class DreamerStudioWindow(QMainWindow):
         lines = self.txt_lyrics.toPlainText().splitlines()
         if not (1 <= line_no <= len(lines)):
             return
+        self._push_undo_snapshot(f"調整時間軸第 {line_no} 句")
         old_line = lines[line_no - 1]
         old_s, _ = lyrics_aligner.extract_line_range(old_line)
         clean_txt = self._strip_line_timestamp(old_line)
@@ -2881,6 +2865,7 @@ class DreamerStudioWindow(QMainWindow):
         raw = self.txt_lyrics.toPlainText().strip()
         if not raw:
             return
+        self._push_undo_snapshot(f"全體平移 {delta:+.1f}s")
         shifted = lyrics_aligner.shift_lyrics_text(raw, delta)
         self.txt_lyrics.setPlainText(shifted)
         for item in self.aligned_lines_cache:
@@ -2901,6 +2886,7 @@ class DreamerStudioWindow(QMainWindow):
         raw = self.txt_lyrics.toPlainText().strip()
         if not raw:
             return
+        self._push_undo_snapshot("清理 Suno 標籤")
         cleaned = lyrics_aligner.clean_suno_tags_preserve_timestamps(raw)
         self.txt_lyrics.setPlainText(cleaned)
         self._sync_timeline()
@@ -3227,6 +3213,7 @@ class DreamerStudioWindow(QMainWindow):
         cfg = BUILT_IN_PRESETS.get(preset_name)
         if not cfg:
             return
+        self._push_undo_snapshot(f"套用主題：{preset_name}")
         keep_layout = (
             (not force_full)
             and hasattr(self, "sw_preset_keep_layout")
@@ -3938,6 +3925,7 @@ class DreamerStudioWindow(QMainWindow):
 
     def _enqueue_project_doc(self, doc: dict):
         sess = doc.get("session") or {}
+        proj_cfg = doc.get("settings") or {}
         a_path = str(sess.get("audio_path") or "").strip()
         v_path = str(sess.get("visual_path") or "").strip()
         if not a_path or not os.path.exists(a_path) or not v_path or not os.path.exists(v_path):
@@ -3952,6 +3940,30 @@ class DreamerStudioWindow(QMainWindow):
         base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
         lrc_txt = str(sess.get("lyrics_text") or "")
         subs = parse_lyrics_with_cache(lrc_txt, base_cfg["aligned_lines_cache"])
+
+        # 若專案原本啟用 9:16 雙重輸出，加入批次佇列時同步帶入 9:16 短片任務
+        short_job = None
+        if bool(proj_cfg.get("enable_dual_short", self.sw_dual_short.isChecked())):
+            sv = str(proj_cfg.get("short_visual_path") or "").strip()
+            eff_sv = sv if (sv and os.path.exists(sv)) else v_path
+            spec = self._build_short_job_spec(eff_sv, out_dir, clean_title, suffix="short")
+            s_str = str(proj_cfg.get("short_start_str") or "").strip()
+            e_str = str(proj_cfg.get("short_end_str") or "").strip()
+            ps = self._parse_mmss_to_sec(s_str)
+            pe = self._parse_mmss_to_sec(e_str)
+            if ps is not None and pe is not None and pe > ps + 1.0:
+                spec["start_sec"] = ps
+                spec["end_sec"] = pe
+                tag = f"{int(ps//60):02d}m{int(ps%60):02d}s-{int(pe//60):02d}m{int(pe%60):02d}s"
+                spec["output_path"] = os.path.join(out_dir, f"{clean_title}_short_{tag}.mp4")
+            short_job = {
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "style_cfg": self._build_short_style_cfg(base_cfg, spec),
+                "start_sec": spec["start_sec"],
+                "end_sec": spec["end_sec"],
+            }
+
         self.batch_queue.add_job(
             title=s_title,
             audio_path=a_path,
@@ -3961,6 +3973,7 @@ class DreamerStudioWindow(QMainWindow):
             output_path=os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
             style_cfg=base_cfg,
             subtitles=list(subs),
+            short_job=short_job,
         )
 
     def open_project_manager_dialog(self):
@@ -3990,6 +4003,9 @@ class DreamerStudioWindow(QMainWindow):
         dlg.exec()
 
     def open_batch_queue_dialog(self):
+        if self.is_rendering or self.is_aligning:
+            QMessageBox.warning(self, "任務進行中", "主視窗目前正在渲染或 AI 對齊中，請等待完成或取消後再開啟批次佇列。")
+            return
         dlg = BatchQueueDialog(
             queue=self.batch_queue,
             render_fn=render_mv_video,
