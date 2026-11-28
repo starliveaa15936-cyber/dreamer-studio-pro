@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""
+Dreamer Studio Pro — 多專案管理庫 (.dsp.json) 與批次佇列渲染引擎（純後端，無 Qt 依賴）。
+"""
+
+from datetime import datetime
+import os
+import re
+import sys
+import threading
+import uuid
+from typing import Callable, Dict, List, Optional
+
+from core.config import load_json_safe, save_json_atomic
+from core.logging_utils import get_logger
+
+logger = get_logger("projects")
+
+
+def get_projects_dir() -> str:
+    """回傳專案庫資料夾（測試模式跟隨 DREAMER_CONFIG_DIR，正式模式置於 %LOCALAPPDATA%\\DreamerStudioPro\\projects）。"""
+    env_dir = os.environ.get("DREAMER_CONFIG_DIR", "").strip()
+    if env_dir:
+        d = os.path.join(env_dir, "projects")
+    elif sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        d = os.path.join(base, "DreamerStudioPro", "projects")
+    else:
+        d = os.path.join(os.path.expanduser("~"), ".config", "DreamerStudioPro", "projects")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _slugify_project_id(name: str) -> str:
+    clean = re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", (name or "").strip()).strip("_")[:36]
+    return f"{clean or 'project'}_{uuid.uuid4().hex[:6]}"
+
+
+class ProjectLibrary:
+    """多歌曲專案持久化管理（每首歌獨立一份 .dsp.json，隨時切換微調與加入批次佇列）。"""
+
+    def __init__(self, root_dir: Optional[str] = None):
+        self._root = root_dir
+
+    @property
+    def root_dir(self) -> str:
+        d = self._root or get_projects_dir()
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def list_projects(self) -> List[Dict]:
+        items: List[Dict] = []
+        d = self.root_dir
+        for fn in os.listdir(d):
+            if not fn.endswith(".dsp.json"):
+                continue
+            fp = os.path.join(d, fn)
+            data = load_json_safe(fp)
+            if not data:
+                continue
+            sess = data.get("session") or {}
+            lrc = str(sess.get("lyrics_text") or "")
+            lrc_cnt = len([ln for ln in lrc.splitlines() if ln.strip()])
+            items.append({
+                "id": str(data.get("id") or fn[:-9]),
+                "name": str(data.get("name") or sess.get("song_title") or fn[:-9]),
+                "audio_path": str(sess.get("audio_path") or ""),
+                "visual_path": str(sess.get("visual_path") or ""),
+                "lyric_count": lrc_cnt,
+                "updated_at": str(data.get("updated_at") or ""),
+                "path": fp,
+            })
+        items.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+        return items
+
+    def save_project(
+        self,
+        name: str,
+        session_payload: Dict,
+        settings_payload: Dict,
+        project_id: Optional[str] = None,
+    ) -> Dict:
+        pid = (project_id or "").strip() or _slugify_project_id(name)
+        fp = os.path.join(self.root_dir, f"{pid}.dsp.json")
+        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        safe_settings = dict(settings_payload or {})
+        safe_settings.pop("gemini_api_key", None)
+        doc = {
+            "schema_version": 1,
+            "id": pid,
+            "name": (name or "").strip() or "未命名專案",
+            "updated_at": now_iso,
+            "session": dict(session_payload or {}),
+            "settings": safe_settings,
+        }
+        if not save_json_atomic(fp, doc, compact=False):
+            raise OSError(f"無法寫入專案檔：{fp}")
+        return {
+            "id": pid,
+            "name": doc["name"],
+            "updated_at": now_iso,
+            "path": fp,
+        }
+
+    def load_project(self, project_id: str) -> Optional[Dict]:
+        fp = os.path.join(self.root_dir, f"{project_id}.dsp.json")
+        return load_json_safe(fp)
+
+    def delete_project(self, project_id: str) -> bool:
+        fp = os.path.join(self.root_dir, f"{project_id}.dsp.json")
+        if os.path.isfile(fp):
+            try:
+                os.remove(fp)
+                return True
+            except OSError:
+                logger.warning("刪除專案檔失敗：%s", fp, exc_info=True)
+        return False
+
+
+class BatchRenderQueue:
+    """多曲批次佇列渲染管理器，依序執行所有待渲染歌曲並即時回報進度。"""
+
+    def __init__(self):
+        self.jobs: List[Dict] = []
+
+    def add_job(
+        self,
+        *,
+        title: str,
+        audio_path: str,
+        visual_path: str,
+        cd_cover_path: str,
+        lyrics_text: str,
+        output_path: str,
+        style_cfg: Dict,
+        subtitles: List,
+        short_job: Optional[Dict] = None,
+    ) -> Dict:
+        job = {
+            "id": uuid.uuid4().hex[:8],
+            "title": (title or "").strip() or "MV_Rendered",
+            "audio_path": audio_path,
+            "visual_path": visual_path,
+            "cd_cover_path": cd_cover_path,
+            "lyrics_text": lyrics_text,
+            "output_path": output_path,
+            "style_cfg": dict(style_cfg),
+            "subtitles": list(subtitles),
+            "short_job": dict(short_job) if short_job else None,
+            "status": "pending",
+            "error": "",
+            "outputs": [],
+        }
+        self.jobs.append(job)
+        return job
+
+    def remove_job(self, index: int) -> bool:
+        if 0 <= index < len(self.jobs):
+            self.jobs.pop(index)
+            return True
+        return False
+
+    def clear_completed(self) -> int:
+        before = len(self.jobs)
+        self.jobs = [j for j in self.jobs if j.get("status") not in ("done", "cancelled")]
+        return before - len(self.jobs)
+
+    def run_all(
+        self,
+        render_fn: Callable,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[int, int, float, str], None]] = None,
+    ) -> Dict:
+        """依序執行所有 pending 任務，回傳 {'done': int, 'failed': int, 'cancelled': bool, 'outputs': List[str]}。"""
+        pending_indices = [i for i, j in enumerate(self.jobs) if j.get("status") in ("pending", "error")]
+        total = len(pending_indices)
+        done_cnt = 0
+        fail_cnt = 0
+        all_outputs: List[str] = []
+        was_cancelled = False
+
+        for step_idx, job_i in enumerate(pending_indices):
+            job = self.jobs[job_i]
+            if cancel_event is not None and cancel_event.is_set():
+                job["status"] = "cancelled"
+                was_cancelled = True
+                break
+
+            job["status"] = "running"
+            job["error"] = ""
+            job["outputs"] = []
+
+            def _sub_prog(pct: float, msg: str, _color: str = "#34D399"):
+                if progress_cb:
+                    overall = ((step_idx + max(0.0, min(100.0, pct)) / 100.0) / max(1, total)) * 100.0
+                    progress_cb(job_i, total, overall, f"[{step_idx + 1}/{total}] {job['title']} · {msg}")
+
+            try:
+                has_short = bool(job.get("short_job"))
+                out_main = render_fn(
+                    audio_path=job["audio_path"],
+                    visual_path=job["visual_path"],
+                    cd_cover_path=job["cd_cover_path"],
+                    song_title=job["title"],
+                    output_path=job["output_path"],
+                    full_subtitles=job["subtitles"],
+                    style_cfg=job["style_cfg"],
+                    stage_label=job["title"],
+                    prog_range=(0.0, 72.0) if has_short else (0.0, 100.0),
+                    cancel_event=cancel_event,
+                    progress_callback=_sub_prog,
+                )
+                job["outputs"].append(out_main)
+                all_outputs.append(out_main)
+
+                if has_short:
+                    sj = job["short_job"]
+                    out_sh = render_fn(
+                        audio_path=job["audio_path"],
+                        visual_path=sj["visual_path"],
+                        cd_cover_path=job["cd_cover_path"],
+                        song_title=job["title"],
+                        output_path=sj["output_path"],
+                        full_subtitles=job["subtitles"],
+                        style_cfg=sj["style_cfg"],
+                        start_sec=sj["start_sec"],
+                        end_sec=sj["end_sec"],
+                        stage_label=f"{job['title']} (9:16)",
+                        prog_range=(72.0, 100.0),
+                        cancel_event=cancel_event,
+                        progress_callback=_sub_prog,
+                    )
+                    job["outputs"].append(out_sh)
+                    all_outputs.append(out_sh)
+
+                job["status"] = "done"
+                done_cnt += 1
+            except InterruptedError:
+                job["status"] = "cancelled"
+                was_cancelled = True
+                break
+            except Exception as exc:
+                logger.exception("批次佇列任務失敗：%s", job["title"])
+                job["status"] = "error"
+                job["error"] = str(exc)
+                fail_cnt += 1
+
+        return {
+            "done": done_cnt,
+            "failed": fail_cnt,
+            "cancelled": was_cancelled,
+            "outputs": all_outputs,
+        }

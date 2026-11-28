@@ -1930,6 +1930,78 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertEqual(ui_restored["storyboard_transition"], "⚡ 閃白卡點切鏡")
         self.assertEqual(ui_restored["subtitle_effect"], "💥 彈性跳字 (短影音爆款)")
 
+    def test_phase3_project_library_batch_queue_and_word_timing_editor(self):
+        """驗證 Phase 3：多歌曲專案庫 CRUD、批次佇列循序渲染與逐字時間軸微調對話框。"""
+        from core.projects import BatchRenderQueue, ProjectLibrary
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. 多歌曲專案庫儲存／列表／讀取／刪除（且絕不寫入明文 gemini_api_key）
+            lib = ProjectLibrary(root_dir=os.path.join(td, "projects"))
+            saved = lib.save_project(
+                name="夜空測試曲",
+                session_payload={"song_title": "夜空測試曲", "lyrics_text": "00:01.00, 第一句\n00:04.00, 第二句"},
+                settings_payload={"aspect_ratio": "16:9", "gemini_api_key": "SHOULD_BE_STRIPPED"},
+            )
+            lst = lib.list_projects()
+            self.assertEqual(len(lst), 1)
+            self.assertEqual(lst[0]["name"], "夜空測試曲")
+            self.assertEqual(lst[0]["lyric_count"], 2)
+            loaded = lib.load_project(saved["id"])
+            self.assertIsNotNone(loaded)
+            self.assertNotIn("gemini_api_key", loaded["settings"])
+            self.assertTrue(lib.delete_project(saved["id"]))
+            self.assertEqual(lib.list_projects(), [])
+
+            # 2. 批次佇列循序執行多首歌曲並回報進度
+            q = BatchRenderQueue()
+            for idx in (1, 2):
+                q.add_job(
+                    title=f"Song_{idx}",
+                    audio_path="a.wav",
+                    visual_path="b.png",
+                    cd_cover_path="",
+                    lyrics_text="",
+                    output_path=os.path.join(td, f"out_{idx}.mp4"),
+                    style_cfg={"aspect_ratio": "16:9"},
+                    subtitles=[],
+                )
+            rendered_titles = []
+
+            def _fake_render(**kw):
+                rendered_titles.append(kw["song_title"])
+                if kw.get("progress_callback"):
+                    kw["progress_callback"](100.0, "ok", "#34D399")
+                return kw["output_path"]
+
+            res_q = q.run_all(_fake_render)
+            self.assertEqual(res_q["done"], 2)
+            self.assertEqual(res_q["failed"], 0)
+            self.assertEqual(rendered_titles, ["Song_1", "Song_2"])
+            self.assertEqual(q.clear_completed(), 2)
+            self.assertEqual(len(q.jobs), 0)
+
+            # 3. 逐字時間軸微調對話框
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            from PyQt6.QtWidgets import QApplication
+            from ui_widgets import WordTimingEditorDialog
+
+            _ = QApplication.instance() or QApplication([])
+            sample_aligned = [{
+                "start": 1.0,
+                "end": 3.0,
+                "text": "繁星夜空",
+                "words": [
+                    {"word": "繁星", "start": 1.0, "end": 1.8},
+                    {"word": "夜空", "start": 1.85, "end": 2.95},
+                ],
+            }]
+            dlg = WordTimingEditorDialog(sample_aligned)
+            dlg._spin_rows[0][2].setValue(1.92)
+            dlg._apply_and_close()
+            self.assertIsNotNone(dlg.updated_lines)
+            self.assertAlmostEqual(dlg.updated_lines[0]["words"][0]["end"], 1.92, places=2)
+            dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

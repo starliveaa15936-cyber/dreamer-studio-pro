@@ -13,7 +13,8 @@ Dreamer Studio Pro — PyQt6 現代影音剪輯工作室元件庫 (CapCut Pro ×
 
 import math
 import os
-from typing import Callable, List, Optional, Set, Tuple
+import threading
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from PIL import Image
@@ -38,7 +39,9 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -46,6 +49,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -3745,3 +3749,446 @@ class GeminiStudioDialog(QDialog):
         if cb is not None:
             cb.setText(txt)
             self._set_status("📋 已複製全部發布文案至剪貼簿！", "#34D399")
+
+
+
+class ProjectManagerDialog(QDialog):
+    """多歌曲專案管理視窗：將目前歌曲存為獨立專案、隨時切換回頭微調，或一鍵加入批次佇列。"""
+
+    def __init__(
+        self,
+        library,
+        current_title: str = "",
+        on_save_current: Optional[Callable[[str], Optional[Dict]]] = None,
+        on_load_project: Optional[Callable[[Dict], None]] = None,
+        on_enqueue_project: Optional[Callable[[Dict], None]] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("📁 多歌曲專案庫 — Dreamer Studio Pro")
+        self.resize(680, 440)
+        self.setStyleSheet(STUDIO_QSS)
+        self._library = library
+        self._on_save_current = on_save_current
+        self._on_load_project = on_load_project
+        self._on_enqueue_project = on_enqueue_project
+        self._items: List[Dict] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.ent_name = QLineEdit(current_title or "")
+        self.ent_name.setPlaceholderText("輸入專案名稱（預設取歌名）")
+        self.ent_name.setFixedHeight(32)
+        top.addWidget(self.ent_name, 1)
+
+        btn_save = QPushButton("💾 將目前歌曲存為專案")
+        btn_save.setProperty("variant", "primary")
+        btn_save.setFixedHeight(32)
+        btn_save.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_save.clicked.connect(self._do_save)
+        top.addWidget(btn_save)
+        lay.addLayout(top)
+
+        self.list_w = QListWidget()
+        self.list_w.setStyleSheet(
+            "QListWidget { background-color: #0B0F18; border: 1px solid #222B42; border-radius: 8px; padding: 6px; }"
+            "QListWidget::item { padding: 8px; border-radius: 6px; color: #E2E8F0; }"
+            "QListWidget::item:selected { background-color: #1E293B; color: #38BDF8; }"
+        )
+        self.list_w.itemDoubleClicked.connect(lambda _it: self._do_load())
+        lay.addWidget(self.list_w, 1)
+
+        self.lbl_info = QLabel("提示：雙擊專案即可載入；可將多個專案加入「批次佇列」一次渲染。")
+        self.lbl_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lay.addWidget(self.lbl_info)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btn_load = QPushButton("📂 載入選中專案")
+        btn_load.setProperty("variant", "cyan")
+        btn_load.setFixedHeight(32)
+        btn_load.clicked.connect(self._do_load)
+        btns.addWidget(btn_load)
+
+        btn_enq = QPushButton("📦 加入批次佇列")
+        btn_enq.setProperty("variant", "teal")
+        btn_enq.setFixedHeight(32)
+        btn_enq.clicked.connect(self._do_enqueue)
+        btns.addWidget(btn_enq)
+
+        btn_del = QPushButton("🗑 刪除")
+        btn_del.setProperty("variant", "danger")
+        btn_del.setFixedHeight(32)
+        btn_del.clicked.connect(self._do_delete)
+        btns.addWidget(btn_del)
+
+        btns.addStretch()
+        btn_close = QPushButton("關閉")
+        btn_close.setProperty("variant", "ghost")
+        btn_close.setFixedHeight(32)
+        btn_close.clicked.connect(self.accept)
+        btns.addWidget(btn_close)
+        lay.addLayout(btns)
+
+        self._refresh()
+
+    def _refresh(self):
+        self._items = self._library.list_projects()
+        self.list_w.clear()
+        for it in self._items:
+            aud = os.path.basename(it["audio_path"]) if it.get("audio_path") else "未選音訊"
+            row_txt = f"🎵 {it['name']}   ·   {aud}   ·   {it['lyric_count']} 句   ·   {it['updated_at']}"
+            self.list_w.addItem(row_txt)
+
+    def _selected_item(self) -> Optional[Dict]:
+        row = self.list_w.currentRow()
+        if 0 <= row < len(self._items):
+            return self._items[row]
+        return None
+
+    def _do_save(self):
+        if self._on_save_current is None:
+            return
+        name = self.ent_name.text().strip() or "未命名歌曲專案"
+        res = self._on_save_current(name)
+        if res:
+            self._refresh()
+            self.lbl_info.setText(f"✅ 已儲存專案：{res['name']}")
+
+    def _do_load(self):
+        it = self._selected_item()
+        if not it or self._on_load_project is None:
+            return
+        doc = self._library.load_project(it["id"])
+        if doc:
+            self._on_load_project(doc)
+            self.accept()
+
+    def _do_enqueue(self):
+        it = self._selected_item()
+        if not it or self._on_enqueue_project is None:
+            return
+        doc = self._library.load_project(it["id"])
+        if doc:
+            self._on_enqueue_project(doc)
+            self.lbl_info.setText(f"📦 已加入批次佇列：{it['name']}")
+
+    def _do_delete(self):
+        it = self._selected_item()
+        if not it:
+            return
+        if self._library.delete_project(it["id"]):
+            self._refresh()
+            self.lbl_info.setText(f"🗑 已刪除專案：{it['name']}")
+
+
+class BatchQueueDialog(QDialog):
+    """多曲批次佇列渲染視窗：一次排入多首 MV / 9:16 短片，一鍵依序自動算完。"""
+
+    _progSig = pyqtSignal(int, float, str)
+    _doneSig = pyqtSignal(dict)
+
+    def __init__(
+        self,
+        queue,
+        render_fn: Callable,
+        on_add_current: Optional[Callable[[], Optional[Dict]]] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("📦 批次佇列渲染 — Dreamer Studio Pro")
+        self.resize(700, 460)
+        self.setStyleSheet(STUDIO_QSS)
+        self._queue = queue
+        self._render_fn = render_fn
+        self._on_add_current = on_add_current
+        self._cancel_ev = threading.Event()
+        self._running = False
+
+        self._progSig.connect(self._on_prog)
+        self._doneSig.connect(self._on_done)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.btn_add_cur = QPushButton("➕ 加入目前工作區歌曲")
+        self.btn_add_cur.setProperty("variant", "cyan")
+        self.btn_add_cur.setFixedHeight(32)
+        self.btn_add_cur.clicked.connect(self._add_current)
+        top.addWidget(self.btn_add_cur)
+
+        self.btn_rm = QPushButton("🗑 移除選中")
+        self.btn_rm.setProperty("variant", "ghost")
+        self.btn_rm.setFixedHeight(32)
+        self.btn_rm.clicked.connect(self._remove_selected)
+        top.addWidget(self.btn_rm)
+
+        self.btn_clear_done = QPushButton("🧹 清除已完成")
+        self.btn_clear_done.setProperty("variant", "ghost")
+        self.btn_clear_done.setFixedHeight(32)
+        self.btn_clear_done.clicked.connect(self._clear_done)
+        top.addWidget(self.btn_clear_done)
+        top.addStretch()
+        lay.addLayout(top)
+
+        self.list_w = QListWidget()
+        self.list_w.setStyleSheet(
+            "QListWidget { background-color: #0B0F18; border: 1px solid #222B42; border-radius: 8px; padding: 6px; }"
+            "QListWidget::item { padding: 8px; border-radius: 6px; color: #E2E8F0; }"
+            "QListWidget::item:selected { background-color: #1E293B; color: #38BDF8; }"
+        )
+        lay.addWidget(self.list_w, 1)
+
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 1000)
+        self.pbar.setValue(0)
+        self.pbar.setTextVisible(False)
+        self.pbar.setFixedHeight(8)
+        lay.addWidget(self.pbar)
+
+        self.lbl_status = QLabel("就緒 — 可加入多首歌曲後一鍵開始依序渲染。")
+        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lay.addWidget(self.lbl_status)
+
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        self.btn_run = QPushButton("🚀 開始批次渲染全部")
+        self.btn_run.setProperty("variant", "primary")
+        self.btn_run.setFixedHeight(34)
+        self.btn_run.clicked.connect(self._start_batch)
+        bot.addWidget(self.btn_run, 1)
+
+        self.btn_cancel = QPushButton("⏹ 取消")
+        self.btn_cancel.setProperty("variant", "danger")
+        self.btn_cancel.setFixedHeight(34)
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self._cancel_batch)
+        bot.addWidget(self.btn_cancel)
+
+        btn_close = QPushButton("關閉")
+        btn_close.setProperty("variant", "ghost")
+        btn_close.setFixedHeight(34)
+        btn_close.clicked.connect(self.accept)
+        bot.addWidget(btn_close)
+        lay.addLayout(bot)
+
+        self._refresh()
+
+    def _refresh(self):
+        icon_map = {
+            "pending": "⏳ 等待",
+            "running": "⚡ 渲染中",
+            "done": "✅ 完成",
+            "error": "❌ 失敗",
+            "cancelled": "⏹ 已取消",
+        }
+        self.list_w.clear()
+        for j in self._queue.jobs:
+            st = icon_map.get(j.get("status", "pending"), "⏳")
+            dual = "（主片+9:16）" if j.get("short_job") else "（主片）"
+            err = f" — {j['error'][:40]}" if j.get("error") else ""
+            self.list_w.addItem(f"{st}  |  {j['title']} {dual}  →  {os.path.basename(j['output_path'])}{err}")
+
+    def _add_current(self):
+        if self._on_add_current is not None:
+            added = self._on_add_current()
+            if added:
+                self._refresh()
+                self.lbl_status.setText(f"➕ 已加入佇列：{added['title']}")
+
+    def _remove_selected(self):
+        if self._running:
+            return
+        row = self.list_w.currentRow()
+        if self._queue.remove_job(row):
+            self._refresh()
+
+    def _clear_done(self):
+        if self._running:
+            return
+        self._queue.clear_completed()
+        self._refresh()
+
+    def _start_batch(self):
+        if self._running or not self._queue.jobs:
+            return
+        self._running = True
+        self._cancel_ev.clear()
+        self.btn_run.setEnabled(False)
+        self.btn_add_cur.setEnabled(False)
+        self.btn_rm.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.pbar.setValue(0)
+
+        def _worker():
+            res = self._queue.run_all(
+                self._render_fn,
+                cancel_event=self._cancel_ev,
+                progress_cb=lambda j_i, tot, ov, msg: self._progSig.emit(j_i, ov, msg),
+            )
+            self._doneSig.emit(res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _cancel_batch(self):
+        self._cancel_ev.set()
+        self.lbl_status.setText("⏹ 正在中止批次渲染...")
+
+    def _on_prog(self, _j_i: int, overall_pct: float, msg: str):
+        self.pbar.setValue(int(max(0.0, min(100.0, overall_pct)) * 10))
+        self.lbl_status.setText(msg)
+        self._refresh()
+
+    def _on_done(self, res: dict):
+        self._running = False
+        self.btn_run.setEnabled(True)
+        self.btn_add_cur.setEnabled(True)
+        self.btn_rm.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self._refresh()
+        if res.get("cancelled"):
+            self.lbl_status.setText(f"⏹ 批次渲染已中止（已完成 {res.get('done', 0)} 首）")
+        else:
+            self.pbar.setValue(1000)
+            self.lbl_status.setText(f"🎉 批次渲染結束：成功 {res.get('done', 0)} 首、失敗 {res.get('failed', 0)} 首！")
+
+
+class WordTimingEditorDialog(QDialog):
+    """卡拉 OK 逐字時間軸微調視窗：精準調整單字起迄秒數（0.01s 精度）並支援即時試聽該句。"""
+
+    def __init__(
+        self,
+        aligned_lines: List[Dict],
+        preview_cb: Optional[Callable[[float, float], None]] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("🔤 卡拉 OK 逐字時間軸微調 — Dreamer Studio Pro")
+        self.resize(640, 480)
+        self.setStyleSheet(STUDIO_QSS)
+        self._lines = [
+            {
+                "start": float(it.get("start", 0.0)),
+                "end": float(it.get("end", 0.0)),
+                "text": str(it.get("text") or ""),
+                "words": [dict(w) for w in (it.get("words") or [])],
+            }
+            for it in (aligned_lines or [])
+            if it.get("words")
+        ]
+        self._preview_cb = preview_cb
+        self._spin_rows: List[Tuple[int, QDoubleSpinBox, QDoubleSpinBox]] = []
+        self.updated_lines: Optional[List[Dict]] = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        lbl = QLabel("選擇歌詞句")
+        lbl.setStyleSheet("color: #CBD5E1; font-weight: 700;")
+        top.addWidget(lbl)
+
+        self.cb_line = QComboBox()
+        for i, ln in enumerate(self._lines):
+            self.cb_line.addItem(f"#{i + 1} [{ln['start']:.2f}s] {ln['text'][:32]}")
+        self.cb_line.currentIndexChanged.connect(self._load_line_words)
+        top.addWidget(self.cb_line, 1)
+
+        btn_play = QPushButton("▶ 試聽此句")
+        btn_play.setProperty("variant", "cyan")
+        btn_play.setFixedHeight(30)
+        btn_play.clicked.connect(self._audition_line)
+        top.addWidget(btn_play)
+        lay.addLayout(top)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll_body = QWidget()
+        self.words_lay = QGridLayout(self.scroll_body)
+        self.words_lay.setSpacing(6)
+        self.scroll.setWidget(self.scroll_body)
+        lay.addWidget(self.scroll, 1)
+
+        bot = QHBoxLayout()
+        bot.addStretch()
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setProperty("variant", "ghost")
+        btn_cancel.setFixedHeight(32)
+        btn_cancel.clicked.connect(self.reject)
+        bot.addWidget(btn_cancel)
+
+        btn_ok = QPushButton("✅ 套用逐字微調")
+        btn_ok.setProperty("variant", "primary")
+        btn_ok.setFixedHeight(32)
+        btn_ok.clicked.connect(self._apply_and_close)
+        bot.addWidget(btn_ok)
+        lay.addLayout(bot)
+
+        self._cur_idx = -1
+        if self._lines:
+            self._load_line_words(0)
+
+    def _save_current_spins(self):
+        if not (0 <= self._cur_idx < len(self._lines)):
+            return
+        words = self._lines[self._cur_idx]["words"]
+        for w_i, sp_s, sp_e in self._spin_rows:
+            if 0 <= w_i < len(words):
+                s_val = round(float(sp_s.value()), 3)
+                e_val = round(max(s_val + 0.02, float(sp_e.value())), 3)
+                words[w_i]["start"] = s_val
+                words[w_i]["end"] = e_val
+
+    def _load_line_words(self, idx: int):
+        self._save_current_spins()
+        self._cur_idx = idx
+        self._spin_rows.clear()
+        while self.words_lay.count():
+            item = self.words_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if not (0 <= idx < len(self._lines)):
+            return
+        for c, hdr in enumerate(("字詞", "開始 (秒)", "結束 (秒)")):
+            lb = QLabel(hdr)
+            lb.setStyleSheet("color: #94A3B8; font-weight: 700; font-size: 11px;")
+            self.words_lay.addWidget(lb, 0, c)
+
+        for r, w in enumerate(self._lines[idx]["words"], start=1):
+            lw = QLabel(str(w.get("word") or ""))
+            lw.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 13px;")
+            sp_s = QDoubleSpinBox()
+            sp_s.setRange(0.0, 7200.0)
+            sp_s.setDecimals(2)
+            sp_s.setSingleStep(0.05)
+            sp_s.setValue(float(w.get("start", 0.0)))
+            sp_e = QDoubleSpinBox()
+            sp_e.setRange(0.0, 7200.0)
+            sp_e.setDecimals(2)
+            sp_e.setSingleStep(0.05)
+            sp_e.setValue(float(w.get("end", 0.0)))
+            self.words_lay.addWidget(lw, r, 0)
+            self.words_lay.addWidget(sp_s, r, 1)
+            self.words_lay.addWidget(sp_e, r, 2)
+            self._spin_rows.append((r - 1, sp_s, sp_e))
+
+    def _audition_line(self):
+        self._save_current_spins()
+        if 0 <= self._cur_idx < len(self._lines) and self._preview_cb is not None:
+            ln = self._lines[self._cur_idx]
+            self._preview_cb(ln["start"], ln["end"])
+
+    def _apply_and_close(self):
+        self._save_current_spins()
+        self.updated_lines = self._lines
+        self.accept()

@@ -114,6 +114,7 @@ from mv_renderer import (
 )
 from ui_widgets import (
     STUDIO_QSS,
+    BatchQueueDialog,
     CinemaPreviewCanvas,
     ColorSwatchWidget,
     DropLineEdit,
@@ -123,10 +124,12 @@ from ui_widgets import (
     LyricsCodeEditor,
     MissingLyricsDialog,
     PreflightDialog,
+    ProjectManagerDialog,
     SessionChoiceDialog,
     StoryboardEditorDialog,
     StudioTimelineWidget,
     ToggleSwitch,
+    WordTimingEditorDialog,
     make_card,
 )
 
@@ -142,6 +145,7 @@ from core.beat_analyzer import (
 from core.color_matcher import suggest_theme_from_image
 from core.history import UndoRedoStack
 from core.preflight import run_export_preflight
+from core.projects import BatchRenderQueue, ProjectLibrary
 from core.config import (
     clamp_element_offset,
     format_offset_px,
@@ -331,6 +335,8 @@ class DreamerStudioWindow(QMainWindow):
         self.undo_stack = UndoRedoStack(max_depth=50)
         self._pre_drag_snapshot = None
         self._undo_applying = False
+        self.project_library = ProjectLibrary()
+        self.batch_queue = BatchRenderQueue()
         self.dragging_target: Optional[str] = None
         self.hover_target: Optional[str] = None
         self.drag_start_canvas = (0, 0)
@@ -505,6 +511,23 @@ class DreamerStudioWindow(QMainWindow):
         btn_gemini_top.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_gemini_top.clicked.connect(lambda: self.open_gemini_studio_dialog(0))
         lay.addWidget(btn_gemini_top)
+
+        # 多歌曲專案庫與批次佇列渲染
+        btn_proj = QPushButton("📁 專案庫")
+        btn_proj.setProperty("variant", "ghost")
+        btn_proj.setStyleSheet("padding: 4px 6px; font-size: 11.5px;")
+        btn_proj.setToolTip("開啟多歌曲專案庫：儲存／切換多首歌曲專案並加入批次佇列")
+        btn_proj.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_proj.clicked.connect(self.open_project_manager_dialog)
+        lay.addWidget(btn_proj)
+
+        btn_batch = QPushButton("📦 批次佇列")
+        btn_batch.setProperty("variant", "ghost")
+        btn_batch.setStyleSheet("padding: 4px 6px; font-size: 11.5px;")
+        btn_batch.setToolTip("開啟多曲批次佇列渲染：一次排入多首 MV 依序自動算完")
+        btn_batch.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_batch.clicked.connect(self.open_batch_queue_dialog)
+        lay.addWidget(btn_batch)
 
         # 一鍵開啟全新工作區（保留風格、清空歌曲與歌詞）
         btn_new_ws = QPushButton("✨ 新專案")
@@ -840,6 +863,13 @@ class DreamerStudioWindow(QMainWindow):
         btn_cln.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_cln.clicked.connect(self.clean_suno_tags_action)
         lrc_tool_row.addWidget(btn_cln)
+
+        btn_wt = QPushButton("🔤 逐字")
+        btn_wt.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_wt.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_wt.setToolTip("微調卡拉 OK 逐字掃光的單字起迄秒數（0.01s 精度）")
+        btn_wt.clicked.connect(self.open_word_timing_editor)
+        lrc_tool_row.addWidget(btn_wt)
 
         lrc_tool_row.addStretch()
 
@@ -3848,6 +3878,138 @@ class DreamerStudioWindow(QMainWindow):
         self._restore_undo_state(next_state)
         self._refresh_undo_buttons()
         self._set_status(f"↷ 已重做：{label}", "#38BDF8")
+
+    # ==================== Phase 3：多專案庫 / 批次佇列渲染 / 逐字時間軸微調 ====================
+    def _build_session_snapshot_dict(self) -> dict:
+        return {
+            "audio_path": self.ent_audio.text().strip(),
+            "visual_path": self.ent_visual.text().strip(),
+            "cd_cover_path": self.ent_cd_cover.text().strip(),
+            "song_title": self.ent_song_title.text().strip(),
+            "lyrics_text": self.txt_lyrics.toPlainText(),
+            "aligned_lines_cache": list(self.aligned_lines_cache),
+            "unmatched_lines": sorted(self.unmatched_lines),
+            "supplemented_lines": sorted(self.supplemented_lines),
+            "storyboard_paths": list(self.storyboard_paths),
+            "storyboard_items": [dict(it) for it in self.storyboard_items],
+        }
+
+    def _enqueue_current_workspace_job(self) -> Optional[dict]:
+        a_path = self.ent_audio.text().strip()
+        v_path = self.ent_visual.text().strip()
+        if not a_path or not os.path.exists(a_path) or not v_path or not os.path.exists(v_path):
+            QMessageBox.warning(self, "素材不完整", "請先選擇有效的音樂與背景素材後再加入批次佇列。")
+            return None
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        s_title = self.ent_song_title.text().strip() or "MV_Rendered"
+        clean_title = self._clean_filename(s_title)
+        style_cfg = self._collect_render_style_cfg()
+        subs, _ = self._get_cached_subtitles()
+        short_job = None
+        if self.sw_dual_short.isChecked():
+            spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
+            short_job = {
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "style_cfg": self._build_short_style_cfg(style_cfg, spec),
+                "start_sec": spec["start_sec"],
+                "end_sec": spec["end_sec"],
+            }
+        return self.batch_queue.add_job(
+            title=s_title,
+            audio_path=a_path,
+            visual_path=v_path,
+            cd_cover_path=self.ent_cd_cover.text().strip(),
+            lyrics_text=self.txt_lyrics.toPlainText(),
+            output_path=os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
+            style_cfg=style_cfg,
+            subtitles=list(subs),
+            short_job=short_job,
+        )
+
+    def _enqueue_project_doc(self, doc: dict):
+        sess = doc.get("session") or {}
+        a_path = str(sess.get("audio_path") or "").strip()
+        v_path = str(sess.get("visual_path") or "").strip()
+        if not a_path or not os.path.exists(a_path) or not v_path or not os.path.exists(v_path):
+            QMessageBox.warning(self, "專案素材遺失", f"專案「{doc.get('name', '')}」的音樂或背景檔已不存在。")
+            return
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        s_title = str(sess.get("song_title") or doc.get("name") or "MV_Rendered").strip()
+        clean_title = self._clean_filename(s_title)
+        base_cfg = self._collect_render_style_cfg()
+        base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
+        base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
+        base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
+        lrc_txt = str(sess.get("lyrics_text") or "")
+        subs = parse_lyrics_with_cache(lrc_txt, base_cfg["aligned_lines_cache"])
+        self.batch_queue.add_job(
+            title=s_title,
+            audio_path=a_path,
+            visual_path=v_path,
+            cd_cover_path=str(sess.get("cd_cover_path") or ""),
+            lyrics_text=lrc_txt,
+            output_path=os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
+            style_cfg=base_cfg,
+            subtitles=list(subs),
+        )
+
+    def open_project_manager_dialog(self):
+        def _save_cur(name: str):
+            return self.project_library.save_project(
+                name=name,
+                session_payload=self._build_session_snapshot_dict(),
+                settings_payload=normalize_config_for_save(self._collect_settings_dict()),
+            )
+
+        def _load_proj(doc: dict):
+            self._push_undo_snapshot(f"載入專案：{doc.get('name', '')}")
+            if doc.get("settings"):
+                self._apply_settings_dict(doc["settings"])
+            if doc.get("session"):
+                self.load_session_state(preloaded=doc["session"])
+            self._set_status(f"📁 已載入專案：{doc.get('name', '')}", "#34D399")
+
+        dlg = ProjectManagerDialog(
+            library=self.project_library,
+            current_title=self.ent_song_title.text().strip(),
+            on_save_current=_save_cur,
+            on_load_project=_load_proj,
+            on_enqueue_project=self._enqueue_project_doc,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_batch_queue_dialog(self):
+        dlg = BatchQueueDialog(
+            queue=self.batch_queue,
+            render_fn=render_mv_video,
+            on_add_current=self._enqueue_current_workspace_job,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_word_timing_editor(self):
+        if not any(it.get("words") for it in (self.aligned_lines_cache or [])):
+            QMessageBox.information(self, "尚無逐字時間軸", "請先執行「✨ AI 對齊歌詞」產生逐字時間戳後，再開啟逐字微調視窗。")
+            return
+        dlg = WordTimingEditorDialog(
+            aligned_lines=self.aligned_lines_cache,
+            preview_cb=lambda s, e: self._play_preview_snippet(s, e),
+            parent=self,
+        )
+        if dlg.exec() == WordTimingEditorDialog.DialogCode.Accepted and dlg.updated_lines is not None:
+            self._push_undo_snapshot("逐字時間軸微調")
+            by_key = {(round(float(x["start"]), 2), x["text"]): x["words"] for x in dlg.updated_lines}
+            for it in self.aligned_lines_cache:
+                k = (round(float(it.get("start", 0.0)), 2), str(it.get("text") or ""))
+                if k in by_key:
+                    it["words"] = by_key[k]
+            self._cached_subs_text = None
+            self.preview_sub_cache.clear()
+            self.save_session_state()
+            self.update_live_preview()
+            self._set_status("🔤 已套用卡拉 OK 逐字時間軸微調", "#34D399")
 
     # ==================== 即時影音預覽渲染引擎 (25fps 零幽靈字幕) ====================
     def _build_word_timing_map(self, cache_list) -> Dict:
