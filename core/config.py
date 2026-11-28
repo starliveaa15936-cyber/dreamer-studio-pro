@@ -85,6 +85,7 @@ SUB_EFFECT_KEY_TO_LABEL: Dict[str, str] = {
     "rolling_preview": "上下句滾動預告",
     "word_pop": "逐字打擊跳出",
     "apple_scroll": "Apple Music 多行滾動",
+    "bounce_pop": "💥 彈性跳字 (短影音爆款)",
 }
 
 SUB_BACKDROP_KEY_TO_LABEL: Dict[str, str] = {
@@ -144,6 +145,21 @@ SHORT_CTA_TIMING_KEY_TO_LABEL: Dict[str, str] = {
     "always": "全程常駐",
 }
 
+PARTICLE_STYLE_KEY_TO_LABEL: Dict[str, str] = {
+    "none": "無粒子",
+    "snow": "❄️ 飄雪微光",
+    "embers": "🔥 熾熱火星 (重拍加速)",
+    "petals": "🌸 櫻花飄瓣",
+    "bokeh": "✨ 電影光斑 (節拍呼吸)",
+}
+
+STORYBOARD_TRANSITION_KEY_TO_LABEL: Dict[str, str] = {
+    "crossfade": "柔和淡入淡出",
+    "flash_white": "⚡ 閃白卡點切鏡",
+    "zoom_cut": "🔍 動感縮放轉場",
+    "slide_pan": "🎞️ 橫移推鏡轉場",
+}
+
 _REGISTRIES: Dict[str, Dict[str, str]] = {
     "aspect_ratio": ASPECT_KEY_TO_LABEL,
     "wave_style": WAVE_STYLE_KEY_TO_LABEL,
@@ -159,6 +175,8 @@ _REGISTRIES: Dict[str, Dict[str, str]] = {
     "ending_effect": ENDING_EFFECT_KEY_TO_LABEL,
     "short_cta_style": SHORT_CTA_STYLE_KEY_TO_LABEL,
     "short_cta_timing": SHORT_CTA_TIMING_KEY_TO_LABEL,
+    "particle_style": PARTICLE_STYLE_KEY_TO_LABEL,
+    "storyboard_transition": STORYBOARD_TRANSITION_KEY_TO_LABEL,
 }
 
 _REVERSE_REGISTRIES: Dict[str, Dict[str, str]] = {
@@ -299,6 +317,14 @@ def normalize_short_cta_timing_key(value: Any) -> str:
     return label_to_key("short_cta_timing", value, "ending")
 
 
+def normalize_particle_style_key(value: Any) -> str:
+    return label_to_key("particle_style", value, "none")
+
+
+def normalize_storyboard_transition_key(value: Any) -> str:
+    return label_to_key("storyboard_transition", value, "crossfade")
+
+
 def is_high_quality_mode(value: Any) -> bool:
     """以標準英文 key 判斷是否為高畫質模式（相容英文 key 與中文標籤）。"""
     return label_to_key("quality_mode", value, QualityKey.HQ.value) == QualityKey.HQ.value
@@ -437,6 +463,8 @@ def normalize_config_for_save(ui_dict: Dict[str, Any]) -> Dict[str, Any]:
         "ending_effect": "none",
         "short_cta_style": "youtube_red",
         "short_cta_timing": "ending",
+        "particle_style": "none",
+        "storyboard_transition": "crossfade",
     }
     for field, dkey in defaults.items():
         if field in ui_dict:
@@ -482,6 +510,8 @@ def migrate_config_for_ui(raw_dict: Dict[str, Any]) -> Dict[str, Any]:
         "ending_effect": "無 (自然淡出)",
         "short_cta_style": "🔴 YouTube 經典紅白",
         "short_cta_timing": "僅在結尾提示 (最後 4 秒)",
+        "particle_style": "無粒子",
+        "storyboard_transition": "柔和淡入淡出",
     }
     for field, dlabel in default_labels.items():
         if field in raw_dict:

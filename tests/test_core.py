@@ -1883,6 +1883,53 @@ class TestV22NewFeatures(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_phase2_beat_particles_transitions_and_bounce_pop(self):
+        """驗證 Phase 2：節拍反應粒子（4 款）、分鏡卡點轉場（4 款）與彈性跳字字幕特效。"""
+        # 1. 4 款節拍粒子繪製皆有實質像素輸出且支援重拍加速
+        for p_key in ("snow", "embers", "petals", "bokeh"):
+            ov = Image.new("RGBA", (480, 270), (0, 0, 0, 0))
+            mv_renderer.draw_beat_particles_on_overlay(
+                ov, 480, 270, t=2.3, particle_style=p_key,
+                accent_rgb=(56, 189, 248), glow_rgb=(244, 114, 182),
+                beat_pulse=0.85, is_chorus=True,
+            )
+            self.assertGreater(int(np.array(ov)[:, :, 3].max()), 20, f"Particle style {p_key} should draw")
+
+        # 2. 4 款分鏡轉場引擎皆正確輸出等尺寸影像（flash_white 中心高亮度）
+        img_a = Image.new("RGB", (320, 180), (20, 40, 120))
+        img_b = Image.new("RGB", (320, 180), (140, 30, 50))
+        for tr_key in ("crossfade", "flash_white", "zoom_cut", "slide_pan"):
+            blended = mv_renderer.blend_storyboard_frames(img_a, img_b, 0.5, transition=tr_key)
+            self.assertEqual(blended.size, (320, 180))
+            if tr_key == "flash_white":
+                self.assertGreater(float(np.array(blended).mean()), 180.0)
+
+        # 3. 彈性跳字 (bounce_pop) 字幕繪製與設定 key 正規化往返
+        font = mv_renderer.load_font("", 28)
+        ov_sub = Image.new("RGBA", (480, 270), (0, 0, 0, 0))
+        bbox = mv_renderer.draw_subtitle_on_overlay(
+            ov_sub, 480, 270, t=1.12, subtitles=[(1.0, 3.0, "爆款彈性跳字測試")],
+            word_timing_map={}, font_main=font, font_sub=font, font_preview=font,
+            subtitle_effect="bounce_pop", enable_glow=True, accent_rgb=(56, 189, 248),
+            sub_offset_x=0, sub_offset_y=0, is_live_preview=False, sub_backdrop="frosted_pill",
+            beat_pulse=0.7,
+        )
+        self.assertIsNotNone(bbox)
+        self.assertGreater(int(np.array(ov_sub)[:, :, 3].max()), 120)
+
+        v2 = cfg_mod.normalize_config_for_save({
+            "particle_style": "🔥 熾熱火星 (重拍加速)",
+            "storyboard_transition": "⚡ 閃白卡點切鏡",
+            "subtitle_effect": "💥 彈性跳字 (短影音爆款)",
+        })
+        self.assertEqual(v2["particle_style"], "embers")
+        self.assertEqual(v2["storyboard_transition"], "flash_white")
+        self.assertEqual(v2["subtitle_effect"], "bounce_pop")
+        ui_restored = cfg_mod.migrate_config_for_ui(v2)
+        self.assertEqual(ui_restored["particle_style"], "🔥 熾熱火星 (重拍加速)")
+        self.assertEqual(ui_restored["storyboard_transition"], "⚡ 閃白卡點切鏡")
+        self.assertEqual(ui_restored["subtitle_effect"], "💥 彈性跳字 (短影音爆款)")
+
 
 if __name__ == "__main__":
     unittest.main()

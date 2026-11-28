@@ -76,8 +76,10 @@ from mv_renderer import (
     CD_SIZE_MAP,
     COLOR_THEMES,
     ENDING_EFFECTS,
+    PARTICLE_STYLES,
     SHORT_CTA_STYLES,
     SHORT_CTA_TIMINGS,
+    STORYBOARD_TRANSITIONS,
     SUBTITLE_BACKDROPS,
     SUBTITLE_EFFECTS,
     WAVE_STYLES,
@@ -86,11 +88,13 @@ from mv_renderer import (
     SubtitleLayerCache,
     apply_background_treatment,
     apply_ending_effect_to_frame,
+    blend_storyboard_frames,
     build_atmosphere_overlay,
     build_vinyl_cd_assets,
     compute_log_spectrum,
     cover_resize,
     create_default_studio_backdrop,
+    draw_beat_particles_on_overlay,
     draw_cd_on_overlay,
     draw_cinema_letterbox_on_overlay,
     draw_intro_title_card_on_overlay,
@@ -156,8 +160,10 @@ from core.config import (
     normalize_color_key,
     normalize_config_for_save,
     normalize_ending_effect_key,
+    normalize_particle_style_key,
     normalize_short_cta_style_key,
     normalize_short_cta_timing_key,
+    normalize_storyboard_transition_key,
     normalize_sub_backdrop_key,
     normalize_subtitle_effect_key,
     normalize_wave_style_key,
@@ -1093,6 +1099,30 @@ class DreamerStudioWindow(QMainWindow):
         mot_row.addWidget(lm)
         mot_row.addWidget(self.cb_bg_motion, 1)
         a_lay.addLayout(mot_row)
+
+        fx2_grid = QGridLayout()
+        fx2_grid.setSpacing(8)
+        lp_fx = QLabel("節拍反應粒子")
+        lp_fx.setObjectName("FieldLabel")
+        self.cb_particle_style = QComboBox()
+        self.cb_particle_style.addItems(PARTICLE_STYLES)
+        self.cb_particle_style.setCurrentText("無粒子")
+        self.cb_particle_style.setToolTip("於背景上疊加隨重拍加速與發光的飄雪、火星、櫻花花瓣或電影光斑（支援 6 核平行無縫渲染）")
+        self.cb_particle_style.currentTextChanged.connect(lambda: self.update_live_preview())
+
+        lt_fx = QLabel("分鏡卡點轉場")
+        lt_fx.setObjectName("FieldLabel")
+        self.cb_storyboard_transition = QComboBox()
+        self.cb_storyboard_transition.addItems(STORYBOARD_TRANSITIONS)
+        self.cb_storyboard_transition.setCurrentText("柔和淡入淡出")
+        self.cb_storyboard_transition.setToolTip("多張分鏡圖片／影片切換時的卡點轉場效果（淡入淡出／閃白／縮放／橫移推鏡）")
+        self.cb_storyboard_transition.currentTextChanged.connect(lambda: self.update_live_preview())
+
+        fx2_grid.addWidget(lp_fx, 0, 0)
+        fx2_grid.addWidget(self.cb_particle_style, 1, 0)
+        fx2_grid.addWidget(lt_fx, 0, 1)
+        fx2_grid.addWidget(self.cb_storyboard_transition, 1, 1)
+        a_lay.addLayout(fx2_grid)
 
         sl_grid = QGridLayout()
         sl_grid.setHorizontalSpacing(14)
@@ -3700,6 +3730,8 @@ class DreamerStudioWindow(QMainWindow):
                 "sub_effect": self.cb_sub_effect.currentText(),
                 "sub_backdrop": self.cb_sub_backdrop.currentText(),
                 "bg_motion": self.cb_bg_motion.currentText(),
+            "particle_style": self.cb_particle_style.currentText(),
+            "storyboard_transition": self.cb_storyboard_transition.currentText(),
                 "ending_effect": self.cb_ending_effect.currentText(),
                 "bg_dim": self.sl_dim.value(),
                 "bg_blur": self.sl_blur.value(),
@@ -3993,7 +4025,10 @@ class DreamerStudioWindow(QMainWindow):
                     atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
                     accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
                 )
-                img = Image.blend(img, img_b, blend_a)
+                img = blend_storyboard_frames(
+                    img, img_b, blend_a,
+                    transition=normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
+                )
             return img
 
         bg_source = None
@@ -4304,6 +4339,13 @@ class DreamerStudioWindow(QMainWindow):
                 beat_pulse=beat_pulse, is_chorus=is_chorus,
             )
             overlay = Image.new("RGBA", (PW, PH), (0, 0, 0, 0))
+            if hasattr(self, "cb_particle_style"):
+                p_key = normalize_particle_style_key(self.cb_particle_style.currentText())
+                if p_key != "none":
+                    draw_beat_particles_on_overlay(
+                        overlay=overlay, W=PW, H=PH, t=t, particle_style=p_key,
+                        accent_rgb=c_primary, glow_rgb=c_glow, beat_pulse=beat_pulse, is_chorus=is_chorus,
+                    )
             self._draw_preview_overlays(
                 overlay=overlay,
                 W=W,
@@ -4916,6 +4958,8 @@ class DreamerStudioWindow(QMainWindow):
             "bg_dim": self.sl_dim.value(),
             "bg_blur": self.sl_blur.value(),
             "bg_motion": normalize_bg_motion_key(self.cb_bg_motion.currentText()),
+            "particle_style": normalize_particle_style_key(self.cb_particle_style.currentText()),
+            "storyboard_transition": normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
             "enable_vignette": self.sw_vignette.isChecked(),
             "enable_scrim": self.sw_scrim.isChecked(),
             "enable_letterbox": self.sw_letterbox.isChecked(),
@@ -5517,6 +5561,8 @@ class DreamerStudioWindow(QMainWindow):
             "bg_dim": self.sl_dim.value(),
             "bg_blur": self.sl_blur.value(),
             "bg_motion": self.cb_bg_motion.currentText(),
+            "particle_style": self.cb_particle_style.currentText(),
+            "storyboard_transition": self.cb_storyboard_transition.currentText(),
             "enable_vignette": self.sw_vignette.isChecked(),
             "enable_scrim": self.sw_scrim.isChecked(),
             "enable_letterbox": self.sw_letterbox.isChecked(),
@@ -5634,6 +5680,8 @@ class DreamerStudioWindow(QMainWindow):
             _set_cb(self.cb_short_cta_style, "short_cta_style")
             _set_cb(self.cb_short_cta_timing, "short_cta_timing")
             _set_cb(self.cb_bg_motion, "bg_motion")
+            _set_cb(self.cb_particle_style, "particle_style")
+            _set_cb(self.cb_storyboard_transition, "storyboard_transition")
             _set_cb(self.cb_ending_effect, "ending_effect")
             if hasattr(self, "cb_short_ending_effect"):
                 self.cb_short_ending_effect.setCurrentText(self.cb_ending_effect.currentText())

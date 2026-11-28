@@ -23,8 +23,10 @@ from core.config import (
     key_to_label,
     normalize_bg_motion_key,
     normalize_ending_effect_key,
+    normalize_particle_style_key,
     normalize_short_cta_style_key,
     normalize_short_cta_timing_key,
+    normalize_storyboard_transition_key,
     normalize_sub_backdrop_key,
     normalize_subtitle_effect_key,
     normalize_wave_style_key,
@@ -70,6 +72,7 @@ SUBTITLE_EFFECTS = [
     "上下句滾動預告",
     "逐字打擊跳出",
     "Apple Music 多行滾動",
+    "💥 彈性跳字 (短影音爆款)",
 ]
 
 SUBTITLE_BACKDROPS = [
@@ -102,6 +105,21 @@ SHORT_CTA_TIMINGS = [
     "僅在結尾提示 (最後 4 秒)",
     "週期柔順滑入",
     "全程常駐",
+]
+
+PARTICLE_STYLES = [
+    "無粒子",
+    "❄️ 飄雪微光",
+    "🔥 熾熱火星 (重拍加速)",
+    "🌸 櫻花飄瓣",
+    "✨ 電影光斑 (節拍呼吸)",
+]
+
+STORYBOARD_TRANSITIONS = [
+    "柔和淡入淡出",
+    "⚡ 閃白卡點切鏡",
+    "🔍 動感縮放轉場",
+    "🎞️ 橫移推鏡轉場",
 ]
 
 CD_SIZE_MAP = {
@@ -1799,6 +1817,148 @@ def _draw_bouncing_down_chevrons(
         draw.line(pts, fill=(rgb[0], rgb[1], rgb[2], a_i), width=lw, joint="curve")
 
 
+def draw_beat_particles_on_overlay(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    t: float,
+    particle_style: str = "none",
+    accent_rgb: Tuple[int, int, int] = (99, 102, 241),
+    glow_rgb: Tuple[int, int, int] = (56, 189, 248),
+    beat_pulse: float = 0.0,
+    is_chorus: bool = False,
+) -> None:
+    """
+    節拍反應確定性粒子系統（純時間函數，6 核平行分段渲染跨邊界 100% 無縫銜接）：
+      - snow：柔和飄雪與微光暈
+      - embers：底部上升熾熱火星，隨重拍脈衝加速與提亮
+      - petals：櫻花飄瓣斜向搖曳飄落
+      - bokeh：大面積電影柔焦光斑，隨節拍呼吸放大發光
+    """
+    style_key = normalize_particle_style_key(particle_style)
+    if style_key == "none":
+        return
+
+    draw = ImageDraw.Draw(overlay, "RGBA")
+    scale = min(W, H) / 1080.0
+    bp = max(0.0, min(1.0, float(beat_pulse or 0.0)))
+    chorus_boost = 1.25 if is_chorus else 1.0
+    count = 30 if style_key == "bokeh" else 48
+
+    for i in range(count):
+        # 確定性偽亂數種子（每顆粒子擁有固定相位、速度與尺寸）
+        h1 = ((i * 2654435761) & 0xFFFFFFFF) / 4294967295.0
+        h2 = (((i + 17) * 2246822519) & 0xFFFFFFFF) / 4294967295.0
+        h3 = (((i + 43) * 3266489917) & 0xFFFFFFFF) / 4294967295.0
+        h4 = (((i + 89) * 668265263) & 0xFFFFFFFF) / 4294967295.0
+
+        if style_key == "snow":
+            speed_y = (0.055 + h3 * 0.095) * (1.0 + 0.18 * bp)
+            y_norm = (h2 + t * speed_y) % 1.08 - 0.04
+            x_norm = (h1 + math.sin(t * (0.7 + h4 * 1.1) + i) * 0.035 + t * (0.012 + 0.015 * h4)) % 1.06 - 0.03
+            cx, cy = x_norm * W, y_norm * H
+            rad = max(1.6, (2.2 + h3 * 4.4) * scale * (1.0 + 0.14 * bp))
+            alpha = int(min(220, (95 + h4 * 105) * (0.85 + 0.25 * bp)))
+            draw.ellipse([cx - rad * 2.1, cy - rad * 2.1, cx + rad * 2.1, cy + rad * 2.1], fill=(210, 235, 255, int(alpha * 0.24)))
+            draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(245, 250, 255, alpha))
+
+        elif style_key == "embers":
+            speed_y = (0.085 + h3 * 0.16) * chorus_boost
+            y_norm = 1.05 - ((h2 + t * speed_y + bp * 0.025) % 1.12)
+            sway = math.sin(t * (1.6 + h4 * 2.2) + i * 1.7) * (0.025 + 0.018 * bp)
+            x_norm = (h1 + sway + t * (h4 - 0.5) * 0.03) % 1.06 - 0.03
+            cx, cy = x_norm * W, y_norm * H
+            fade_top = max(0.0, min(1.0, y_norm * 1.35))
+            rad = max(1.5, (1.8 + h3 * 3.8) * scale * (1.0 + 0.35 * bp))
+            alpha = int(min(245, (120 + h4 * 115) * fade_top * (0.82 + 0.38 * bp)))
+            if alpha <= 4:
+                continue
+            r_col = (255, int(120 + 100 * h4), int(35 + 45 * h3))
+            draw.ellipse([cx - rad * 2.4, cy - rad * 2.4, cx + rad * 2.4, cy + rad * 2.4], fill=(255, 110, 30, int(alpha * 0.26)))
+            draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(r_col[0], r_col[1], r_col[2], alpha))
+
+        elif style_key == "petals":
+            speed_y = (0.06 + h3 * 0.09) * (1.0 + 0.15 * bp)
+            y_norm = (h2 + t * speed_y) % 1.08 - 0.04
+            x_norm = (h1 + t * (0.035 + 0.025 * h4) + math.sin(t * (1.2 + h3) + i) * 0.045) % 1.08 - 0.04
+            cx, cy = x_norm * W, y_norm * H
+            rx = max(3.0, (4.2 + h3 * 5.6) * scale)
+            ry = max(2.0, rx * (0.45 + 0.30 * abs(math.sin(t * 2.1 + i))))
+            alpha = int(min(215, (110 + h4 * 90) * (0.88 + 0.20 * bp)))
+            petal_rgb = (255, int(175 + 45 * h4), int(205 + 35 * h3))
+            draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(petal_rgb[0], petal_rgb[1], petal_rgb[2], alpha))
+
+        elif style_key == "bokeh":
+            speed_x = (h4 - 0.5) * 0.025
+            speed_y = -0.015 - h3 * 0.028
+            x_norm = (h1 + t * speed_x + math.sin(t * 0.45 + i) * 0.025) % 1.12 - 0.06
+            y_norm = (h2 + t * speed_y) % 1.12 - 0.06
+            cx, cy = x_norm * W, y_norm * H
+            pulse_s = 1.0 + (0.24 * bp + 0.10 * math.sin(t * 1.4 + i))
+            rad = max(10.0, (18.0 + h3 * 42.0) * scale * pulse_s)
+            base_c = accent_rgb if (i % 2 == 0) else glow_rgb
+            alpha = int(min(92, (24 + h4 * 36) * chorus_boost * (0.78 + 0.42 * bp)))
+            draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(base_c[0], base_c[1], base_c[2], alpha))
+            inner_r = rad * 0.58
+            draw.ellipse([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], fill=(255, 255, 255, int(alpha * 0.38)))
+
+
+def blend_storyboard_frames(
+    img_a: Image.Image,
+    img_b: Image.Image,
+    blend_ratio: float,
+    transition: str = "crossfade",
+) -> Image.Image:
+    """
+    分鏡卡點轉場引擎：
+      - crossfade：柔和淡入淡出
+      - flash_white：卡點閃白爆發切鏡
+      - zoom_cut：動感縮放推拉轉場
+      - slide_pan：橫移推鏡轉場
+    """
+    r = max(0.0, min(1.0, float(blend_ratio)))
+    if r <= 0.005:
+        return img_a
+    if r >= 0.995:
+        return img_b
+    tr_key = normalize_storyboard_transition_key(transition)
+    if tr_key == "crossfade":
+        return Image.blend(img_a, img_b, r)
+
+    W, H = img_a.size
+    if tr_key == "flash_white":
+        base = Image.blend(img_a, img_b, r)
+        flash = math.sin(math.pi * r) ** 1.5 * 0.82
+        if flash > 0.01:
+            white = Image.new(base.mode, (W, H), (255, 255, 255, 255) if base.mode == "RGBA" else (255, 255, 255))
+            return Image.blend(base, white, min(0.88, flash))
+        return base
+
+    if tr_key == "zoom_cut":
+        # 前半段快速放大 A，後半段由放大回彈定格到 B
+        resample = getattr(Image, "Resampling", Image).BILINEAR
+        z_a = 1.0 + 0.16 * r
+        z_b = 1.0 + 0.16 * (1.0 - r)
+        aw, ah = max(1, int(W / z_a)), max(1, int(H / z_a))
+        ax, ay = (W - aw) // 2, (H - ah) // 2
+        fa = img_a.crop((ax, ay, ax + aw, ay + ah)).resize((W, H), resample)
+        bw, bh = max(1, int(W / z_b)), max(1, int(H / z_b))
+        bx, by = (W - bw) // 2, (H - bh) // 2
+        fb = img_b.crop((bx, by, bx + bw, by + bh)).resize((W, H), resample)
+        return Image.blend(fa, fb, r)
+
+    if tr_key == "slide_pan":
+        # 平滑三次緩動左推橫移
+        ease = r * r * (3.0 - 2.0 * r)
+        dx = int(round(W * ease))
+        out = Image.new(img_a.mode, (W, H))
+        out.paste(img_a, (-dx, 0))
+        out.paste(img_b, (W - dx, 0))
+        return out
+
+    return Image.blend(img_a, img_b, r)
+
+
 def prepare_watermark_asset(
     image_path: str,
     target_width: int,
@@ -2500,6 +2660,27 @@ def draw_subtitle_on_overlay(
         vis_lines = wrap_text_lines(draw_tmp, main_text[:vis_cnt], font_main, max_text_w)
         patch_raw, pad_x, pad_y, _ = _render_styled_text_patch(vis_lines or [main_text[:1]], font_main, (255, 255, 255), glow_rgb, enable_glow, stroke_width=2)
         main_patch = _apply_alpha_scale(patch_raw, fade_alpha)
+
+    elif eff_key == "bounce_pop":
+        # 短影音爆款彈性跳字：進場 0.28s 過衝彈跳 + 粗深描邊 + 主題外發光
+        b_key = ("bounce", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow)
+        cached = cache.get(b_key) if cache else None
+        if cached is None:
+            cached = _render_styled_text_patch(wrapped_main, font_main, (255, 255, 255), glow_rgb, True, stroke_width=3)
+            if cache:
+                cache.put(b_key, cached)
+        patch_raw, pad_x, pad_y, _ = cached
+        dt_in = max(0.0, t - sub_start)
+        if dt_in < 0.28:
+            u = dt_in / 0.28
+            # 彈性過衝曲線：0.78 -> 1.14 -> 1.00
+            b_scale = 0.78 + 0.22 * u + 0.16 * math.sin(u * math.pi)
+        else:
+            b_scale = 1.0 + 0.03 * float(beat_pulse)
+        scaled_p = _apply_kinetic_transform(patch_raw, b_scale)
+        pad_x = int(round(pad_x * b_scale))
+        pad_y = int(round(pad_y * b_scale))
+        main_patch = _apply_alpha_scale(scaled_p, fade_alpha)
 
     else:
         m_key = ("main", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow)

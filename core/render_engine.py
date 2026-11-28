@@ -49,8 +49,10 @@ from core.config import (
     is_bg_motion_static,
     is_high_quality_mode,
     normalize_ending_effect_key,
+    normalize_particle_style_key,
     normalize_short_cta_style_key,
     normalize_short_cta_timing_key,
+    normalize_storyboard_transition_key,
 )
 from core.ending_sfx import synthesize_ending_sfx_wav
 from core.logging_utils import get_logger
@@ -61,10 +63,12 @@ from mv_renderer import (
     SubtitleLayerCache,
     apply_background_treatment,
     apply_ending_effect_to_frame,
+    blend_storyboard_frames,
     build_atmosphere_overlay,
     build_vinyl_cd_assets,
     compute_log_spectrum,
     cover_resize,
+    draw_beat_particles_on_overlay,
     draw_cd_on_overlay,
     draw_cinema_letterbox_on_overlay,
     draw_intro_title_card_on_overlay,
@@ -294,6 +298,8 @@ def _build_frame_renderer(
     enable_letterbox = bool(style_cfg.get("enable_letterbox", False))
     enable_intro_card = bool(style_cfg.get("enable_intro_card", False))
     enable_kinetic_chorus = bool(style_cfg.get("enable_kinetic_chorus", True))
+    particle_style_key = normalize_particle_style_key(style_cfg.get("particle_style", "none"))
+    storyboard_transition_key = normalize_storyboard_transition_key(style_cfg.get("storyboard_transition", "crossfade"))
     ending_fx_key = normalize_ending_effect_key(style_cfg.get("ending_effect", "none"))
     ending_fx_dur = get_ending_effect_duration(ending_fx_key)
     ending_fx_start = max(0.0, float(duration) - ending_fx_dur) if ending_fx_dur > 0.0 else -1.0
@@ -426,7 +432,7 @@ def _build_frame_renderer(
             img = _render_bg_index(idx_a, t_audio, start_a, bass_e, beat_pulse, is_chorus)
             if idx_b is not None and blend_a > 0.01:
                 img_b = _render_bg_index(idx_b, t_audio, start_b, bass_e, beat_pulse, is_chorus)
-                img = Image.blend(img, img_b, blend_a)
+                img = blend_storyboard_frames(img, img_b, blend_a, transition=storyboard_transition_key)
         else:
             img = _render_bg_index(0, t_audio, 0.0, bass_e, beat_pulse, is_chorus)
 
@@ -437,6 +443,11 @@ def _build_frame_renderer(
                 img = Image.blend(img, flash_solid_rgb, min(0.35, flash_alpha))
 
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        if particle_style_key != "none":
+            draw_beat_particles_on_overlay(
+                overlay=overlay, W=W, H=H, t=t_audio, particle_style=particle_style_key,
+                accent_rgb=c_primary, glow_rgb=c_glow, beat_pulse=beat_pulse, is_chorus=is_chorus,
+            )
         if enable_letterbox:
             draw_cinema_letterbox_on_overlay(overlay, W, H, accent_rgb=c_primary)
         if enable_wave:
