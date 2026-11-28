@@ -2002,6 +2002,54 @@ class TestV22NewFeatures(unittest.TestCase):
             self.assertAlmostEqual(dlg.updated_lines[0]["words"][0]["end"], 1.92, places=2)
             dlg.close()
 
+    def test_phase4_gpu_shader_compositor_and_updater(self):
+        """驗證 Phase 4：ModernGL GPU Shader 單 Pass 合成器與 GitHub 自動更新檢查。"""
+        from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
+        from core.updater import check_github_update, is_newer_version, parse_semver
+
+        # 1. 語意版本比對與 GitHub 更新檢查（mock 網路）
+        self.assertEqual(parse_semver("v3.1.2"), (3, 1, 2))
+        self.assertTrue(is_newer_version("v3.1.0", "3.0.0"))
+        self.assertFalse(is_newer_version("v2.13.0", "3.0.0"))
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b'{"tag_name": "v3.2.0", "html_url": "https://github.com/example/releases/v3.2.0"}'
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            upd = check_github_update("3.0.0")
+        self.assertTrue(upd["ok"])
+        self.assertTrue(upd["has_update"])
+        self.assertEqual(upd["latest"], "v3.2.0")
+
+        # 2. GPU Shader 合成器（若本機有 OpenGL 3.3 獨顯，驗證實時 GPU 合成與正確色彩通道）
+        z, px, py = compute_motion_uv_params(1.5, "beat_pulse", beat_pulse=0.8, is_chorus=True)
+        self.assertGreater(z, 1.04)
+        comp = create_gpu_compositor(320, 180)
+        if comp is not None:
+            try:
+                bg = Image.new("RGB", (360, 202), (20, 40, 160))
+                ov = Image.new("RGBA", (320, 180), (0, 0, 0, 0))
+                ov.paste((255, 50, 50, 255), (100, 60, 220, 120))
+                comp.set_background_image(bg, key="test_bg")
+                arr = comp.compose_frame(
+                    ov, zoom=z, pan_x_norm=px, pan_y_norm=py,
+                    bg_dim_pct=0, enable_vignette=True, enable_scrim=True,
+                    flash_rgb=(255, 255, 255), flash_alpha=0.1, fade_mul=1.0,
+                )
+                self.assertEqual(arr.shape, (180, 320, 3))
+                self.assertEqual(arr.dtype, np.uint8)
+                # 中央覆蓋層紅色方塊應正確合成到畫面中央
+                center_px = arr[90, 160]
+                self.assertGreater(int(center_px[0]), 200)
+                self.assertLess(int(center_px[2]), 80)
+            finally:
+                comp.release()
+
 
 if __name__ == "__main__":
     unittest.main()

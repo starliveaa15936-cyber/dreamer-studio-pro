@@ -55,6 +55,7 @@ from core.config import (
     normalize_storyboard_transition_key,
 )
 from core.ending_sfx import synthesize_ending_sfx_wav
+from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
 from core.logging_utils import get_logger
 from core.lyrics_ops import build_word_timing_map, clean_filename, slice_subtitles_and_words
 from lyrics_aligner import get_ffmpeg_exe
@@ -380,6 +381,23 @@ def _build_frame_renderer(
 
     flash_solid_rgb = Image.new("RGB", (W, H), c_primary)
 
+    # Phase 4：若啟用 GPU 且為單張靜態／運鏡背景（非星塵 CPU 特效與多分鏡），啟用 ModernGL OpenGL Shader 單 Pass 合成加速
+    use_gpu_shader = (
+        bool(style_cfg.get("enable_gpu", False))
+        and active_schedule is None
+        and len(media_entries) == 1
+        and media_entries[0]["type"] in ("overscan", "static")
+        and bg_motion != "stardust"
+    )
+    gpu_comp = create_gpu_compositor(W, H) if use_gpu_shader else None
+    if gpu_comp is not None:
+        try:
+            gpu_comp.set_background_image(media_entries[0]["asset"], key=id(media_entries[0]["asset"]))
+            open_video_clips.append(gpu_comp)  # 透過既有 finally close/release 機制自動釋放 GL Context
+        except Exception:
+            gpu_comp.release()
+            gpu_comp = None
+
     def _render_bg_index(idx: int, t: float, seg_start: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
         ent = media_entries[idx % len(media_entries)]
         if ent["type"] == "video":
@@ -427,7 +445,9 @@ def _build_frame_renderer(
         current_heights, current_peaks = peak_tracker.update(target_heights, gravity=0.95)
         bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
 
-        if active_schedule is not None:
+        if gpu_comp is not None:
+            img = None
+        elif active_schedule is not None:
             idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t_audio, crossfade_sec=0.95)
             img = _render_bg_index(idx_a, t_audio, start_a, bass_e, beat_pulse, is_chorus)
             if idx_b is not None and blend_a > 0.01:
@@ -437,7 +457,7 @@ def _build_frame_renderer(
             img = _render_bg_index(0, t_audio, 0.0, bass_e, beat_pulse, is_chorus)
 
         # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（純 RGB 快速混合，零多餘分配）
-        if is_chorus and beat_pulse > 0.65 and not is_static:
+        if img is not None and is_chorus and beat_pulse > 0.65 and not is_static:
             flash_alpha = (beat_pulse - 0.65) * (42.0 / 255.0)
             if flash_alpha > 0.008:
                 img = Image.blend(img, flash_solid_rgb, min(0.35, flash_alpha))
@@ -498,14 +518,39 @@ def _build_frame_renderer(
                 offset_x=watermark_offset_x, offset_y=watermark_offset_y,
             )
 
-        # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
-        img.paste(overlay, (0, 0), overlay)
-        frame_rgb = np.array(img)
+        fade_mul = 1.0
         if fd > 0.05:
             if t < fd:
-                frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, t / fd))).astype(np.uint8)
+                fade_mul = max(0.0, min(1.0, t / fd))
             elif ending_fx_dur <= 0.0 and t > duration - fd:
-                frame_rgb = (frame_rgb.astype(np.float32) * max(0.0, min(1.0, (duration - t) / fd))).astype(np.uint8)
+                fade_mul = max(0.0, min(1.0, (duration - t) / fd))
+
+        if gpu_comp is not None:
+            z_gpu, px_gpu, py_gpu = compute_motion_uv_params(
+                t_audio, bg_motion, bass_energy=bass_e, beat_pulse=beat_pulse, is_chorus=is_chorus,
+            )
+            fl_a = 0.0
+            if is_chorus and beat_pulse > 0.65 and not is_static:
+                fl_a = min(0.35, (beat_pulse - 0.65) * (42.0 / 255.0))
+            apply_atmo_gpu = (media_entries[0]["type"] == "overscan")
+            frame_rgb = gpu_comp.compose_frame(
+                overlay,
+                zoom=z_gpu,
+                pan_x_norm=px_gpu,
+                pan_y_norm=py_gpu,
+                bg_dim_pct=(style_cfg.get("bg_dim", 20) if apply_atmo_gpu else 0),
+                enable_vignette=(bool(style_cfg.get("enable_vignette", True)) if apply_atmo_gpu else False),
+                enable_scrim=(bool(style_cfg.get("enable_scrim", True)) if apply_atmo_gpu else False),
+                flash_rgb=c_primary,
+                flash_alpha=fl_a,
+                fade_mul=fade_mul,
+            )
+        else:
+            # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
+            img.paste(overlay, (0, 0), overlay)
+            frame_rgb = np.array(img)
+            if fade_mul < 0.999:
+                frame_rgb = (frame_rgb.astype(np.float32) * fade_mul).astype(np.uint8)
 
         # 套用片尾收束視覺特效（CRT 電視關機 0.45s / 中心漩渦坍縮 0.60s）
         if ending_fx_dur > 0.0 and t >= ending_fx_start:
@@ -577,7 +622,10 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
     finally:
         for vc in open_video_clips:
             try:
-                vc.close()
+                if hasattr(vc, "release"):
+                    vc.release()
+                elif hasattr(vc, "close"):
+                    vc.close()
             except Exception:
                 pass
 

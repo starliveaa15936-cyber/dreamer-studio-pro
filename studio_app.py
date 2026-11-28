@@ -146,6 +146,7 @@ from core.color_matcher import suggest_theme_from_image
 from core.history import UndoRedoStack
 from core.preflight import run_export_preflight
 from core.projects import BatchRenderQueue, ProjectLibrary
+from core.updater import APP_VERSION, check_github_update
 from core.config import (
     clamp_element_offset,
     format_offset_px,
@@ -552,6 +553,14 @@ class DreamerStudioWindow(QMainWindow):
         btn_load_p.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_load_p.clicked.connect(self.load_preset)
         lay.addWidget(btn_load_p)
+
+        btn_upd = QPushButton(f"v{APP_VERSION}")
+        btn_upd.setProperty("variant", "ghost")
+        btn_upd.setStyleSheet("padding: 4px 6px; font-size: 10.5px; color: #38BDF8;")
+        btn_upd.setToolTip("點擊檢查 GitHub 是否有新版本可更新")
+        btn_upd.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_upd.clicked.connect(self.check_for_updates_action)
+        lay.addWidget(btn_upd)
 
         lay.addSpacing(4)
 
@@ -4010,6 +4019,32 @@ class DreamerStudioWindow(QMainWindow):
             self.save_session_state()
             self.update_live_preview()
             self._set_status("🔤 已套用卡拉 OK 逐字時間軸微調", "#34D399")
+
+    def check_for_updates_action(self):
+        self._set_status("🔄 正在檢查 GitHub 最新版本...", "#38BDF8")
+
+        def _worker():
+            res = check_github_update(APP_VERSION)
+            QTimer.singleShot(0, lambda r=res: self._on_update_check_done(r))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_done(self, res: dict):
+        msg = str(res.get("message") or "")
+        self._set_status(msg, "#34D399" if res.get("ok") else "#FB7185")
+        if res.get("has_update"):
+            ans = QMessageBox.question(
+                self,
+                "發現新版本",
+                f"{msg}\n\n是否開啟瀏覽器前往 GitHub 下載頁面？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                import webbrowser
+                webbrowser.open(res.get("url") or "")
+        else:
+            QMessageBox.information(self, "檢查更新", msg)
 
     # ==================== 即時影音預覽渲染引擎 (25fps 零幽靈字幕) ====================
     def _build_word_timing_map(self, cache_list) -> Dict:
