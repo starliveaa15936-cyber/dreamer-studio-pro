@@ -2059,6 +2059,24 @@ class TestV22NewFeatures(unittest.TestCase):
                     self.assertEqual(out_tr.shape, (180, 320, 3))
                     if tr == "flash_white":
                         self.assertGreater(float(out_tr.mean()), 180.0)
+
+                # GPU 原生粒子（4 款）與 GPU 原生聲浪（5 款）皆在單一 Shader Pass 產生實質像素輸出
+                black_bg = Image.new("RGB", (320, 180), (0, 0, 0))
+                comp.set_background_image(black_bg, key="black_bg", slot="a")
+                h_arr = [55.0 + 30.0 * np.sin(i * 0.25) for i in range(60)]
+                p_arr = [min(100.0, v + 8.0) for v in h_arr]
+                for p_st in ("snow", "embers", "petals", "bokeh"):
+                    out_p = comp.compose_frame(
+                        ov_empty, t=1.5, beat_pulse=0.85, is_chorus=True,
+                        particle_style=p_st,
+                    )
+                    self.assertGreater(int(out_p.max()), 40, f"GPU particle {p_st} should draw")
+                for w_st in ("symmetric_neon", "bottom_spectrum", "classic_horizontal", "circular_cd", "silk_dual"):
+                    out_w = comp.compose_frame(
+                        ov_empty, t=1.5, wave_style=w_st, wave_heights=h_arr, wave_peaks=p_arr,
+                        wave_cy=90.0, wave_bot_y=168.0, cd_center=(160.0, 90.0), cd_rad=34.0,
+                    )
+                    self.assertGreater(int(out_w.max()), 120, f"GPU waveform {w_st} should draw")
             finally:
                 comp.release()
 

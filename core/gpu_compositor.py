@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Dreamer Studio Pro v3.0 — ModernGL OpenGL GPU Shader 渲染合成引擎。
-將背景運鏡縮放、多鏡位分鏡轉場（淡入淡出 / 閃白卡點 / 動感縮放 / 橫移推鏡）、
-影片背景直接上載、背景壓暗、四周暗角、底部護眼暗幕、副歌閃光與透明覆蓋層合成
-全部移至 GPU Fragment Shader 單次 Pass 執行（RTX 3070 Ti 實測提速 4x+）。
-若本機環境未安裝 moderngl 或無可用 OpenGL 環境，自動靜默退回 Pillow CPU 管線。
+Dreamer Studio Pro v3.1 — ModernGL OpenGL 3.3 全 GPU Shader 渲染引擎。
+在單一 GPU Fragment Shader Pass 內原生完成：
+  1. 背景運鏡縮放 / 多分鏡卡點轉場（淡入淡出 / 閃白 / 縮放 / 推鏡） / 影片幀直接上載
+  2. 背景壓暗 / 四周電影暗角 / 底部護眼暗幕 / 副歌重拍閃光
+  3. 4 款節拍反應粒子系統（飄雪 / 熾熱火星 / 櫻花花瓣 / 電影光斑）— 零 CPU 繪圖
+  4. 5 款雙色霓虹聲浪（對稱霓虹光柱 / 底部頻譜 / 經典水平 / 環形 CD / 絲綢雙波）— O(1) 每像素 SDF 著色，零 CPU 繪圖
+  5. 透明字幕／CD／浮水印覆蓋層 Alpha 合成與整片淡入淡出
+若本機無 OpenGL 3.3 或未安裝 moderngl，自動靜默退回 Pillow CPU 管線。
 """
 
 import math
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
@@ -22,6 +25,23 @@ _TRANS_MODE_MAP = {
     "flash_white": 1,
     "zoom_cut": 2,
     "slide_pan": 3,
+}
+
+_PARTICLE_MODE_MAP = {
+    "none": 0,
+    "snow": 1,
+    "embers": 2,
+    "petals": 3,
+    "bokeh": 4,
+}
+
+_WAVE_MODE_MAP = {
+    "none": 0,
+    "symmetric_neon": 1,
+    "bottom_spectrum": 2,
+    "classic_horizontal": 3,
+    "circular_cd": 4,
+    "silk_dual": 5,
 }
 
 _VERT_SRC = """
@@ -40,6 +60,10 @@ _FRAG_SRC = """
 uniform sampler2D u_bg;
 uniform sampler2D u_bg_b;
 uniform sampler2D u_ov;
+uniform vec2 u_res;
+uniform float u_time;
+uniform float u_beat;
+uniform float u_chorus;
 uniform vec2 u_uv_scale;
 uniform vec2 u_uv_offset;
 uniform vec2 u_uv_scale_b;
@@ -52,8 +76,29 @@ uniform float u_scrim;
 uniform vec3 u_flash_rgb;
 uniform float u_flash_alpha;
 uniform float u_fade_mul;
+
+// GPU 粒子與雙色主題
+uniform int u_particle_mode;
+uniform vec3 u_c1;
+uniform vec3 u_c2;
+uniform vec3 u_cglow;
+
+// GPU 聲浪（O(1) 每像素 SDF 著色）
+uniform int u_wave_mode;
+uniform int u_wave_n;
+uniform float u_wave_h[96];
+uniform float u_wave_p[96];
+uniform float u_wave_cy;
+uniform float u_wave_bot_y;
+uniform vec2 u_cd_center;
+uniform float u_cd_rad;
+
 in vec2 v_uv;
 out vec4 f_color;
+
+float hash1(float n) {
+    return fract(sin(n * 127.1 + 311.7) * 43758.5453123);
+}
 
 vec3 sample_a(vec2 uv) {
     vec2 buv = clamp(uv * u_uv_scale + u_uv_offset, vec2(0.001), vec2(0.999));
@@ -65,6 +110,197 @@ vec3 sample_b(vec2 uv) {
     return texture(u_bg_b, buv).rgb;
 }
 
+vec3 apply_gpu_particles(vec3 col, vec2 px) {
+    if (u_particle_mode <= 0) return col;
+    float sc = min(u_res.x, u_res.y) / 1080.0;
+    float bp = clamp(u_beat, 0.0, 1.0);
+    float ch_boost = (u_chorus > 0.5) ? 1.25 : 1.0;
+    int cnt = (u_particle_mode == 4) ? 28 : 46;
+
+    for (int i = 0; i < 48; i++) {
+        if (i >= cnt) break;
+        float fi = float(i);
+        float h1 = hash1(fi * 1.13 + 0.7);
+        float h2 = hash1(fi * 2.37 + 13.1);
+        float h3 = hash1(fi * 3.71 + 29.3);
+        float h4 = hash1(fi * 5.19 + 47.9);
+
+        if (u_particle_mode == 1) {
+            // snow: 飄雪微光
+            float sy = (0.055 + h3 * 0.095) * (1.0 + 0.18 * bp);
+            float yn = fract(h2 + u_time * sy) * 1.08 - 0.04;
+            float xn = fract(h1 + sin(u_time * (0.7 + h4 * 1.1) + fi) * 0.035 + u_time * (0.012 + 0.015 * h4)) * 1.06 - 0.03;
+            vec2 c = vec2(xn * u_res.x, yn * u_res.y);
+            float rad = max(1.6, (2.2 + h3 * 4.4) * sc * (1.0 + 0.14 * bp));
+            float d = length(px - c);
+            if (d < rad * 2.6) {
+                float a_base = min(0.86, (0.37 + h4 * 0.41) * (0.85 + 0.25 * bp));
+                float halo = smoothstep(rad * 2.6, rad * 0.6, d) * a_base * 0.30;
+                float core = smoothstep(rad * 1.05, rad * 0.25, d) * a_base;
+                col = mix(col, vec3(0.82, 0.92, 1.0), halo);
+                col = mix(col, vec3(0.97, 0.99, 1.0), core);
+            }
+        } else if (u_particle_mode == 2) {
+            // embers: 熾熱火星 (重拍加速)
+            float sy = (0.085 + h3 * 0.16) * ch_boost;
+            float yn = 1.05 - fract(h2 + u_time * sy + bp * 0.025) * 1.12;
+            float sway = sin(u_time * (1.6 + h4 * 2.2) + fi * 1.7) * (0.025 + 0.018 * bp);
+            float xn = fract(h1 + sway + u_time * (h4 - 0.5) * 0.03) * 1.06 - 0.03;
+            vec2 c = vec2(xn * u_res.x, yn * u_res.y);
+            float rad = max(1.5, (1.8 + h3 * 3.8) * sc * (1.0 + 0.35 * bp));
+            float d = length(px - c);
+            if (d < rad * 2.8) {
+                float fade_top = clamp(yn * 1.35, 0.0, 1.0);
+                float a_base = min(0.95, (0.47 + h4 * 0.45) * fade_top * (0.82 + 0.38 * bp));
+                vec3 rcol = vec3(1.0, 0.47 + 0.39 * h4, 0.14 + 0.18 * h3);
+                float halo = smoothstep(rad * 2.8, rad * 0.4, d) * a_base * 0.36;
+                float core = smoothstep(rad * 1.05, rad * 0.2, d) * a_base;
+                col += vec3(1.0, 0.43, 0.12) * halo;
+                col = mix(col, rcol, core);
+            }
+        } else if (u_particle_mode == 3) {
+            // petals: 櫻花飄瓣
+            float sy = (0.06 + h3 * 0.09) * (1.0 + 0.15 * bp);
+            float yn = fract(h2 + u_time * sy) * 1.08 - 0.04;
+            float xn = fract(h1 + u_time * (0.035 + 0.025 * h4) + sin(u_time * (1.2 + h3) + fi) * 0.045) * 1.08 - 0.04;
+            vec2 c = vec2(xn * u_res.x, yn * u_res.y);
+            float rx = max(3.0, (4.2 + h3 * 5.6) * sc);
+            float ry = max(2.0, rx * (0.45 + 0.30 * abs(sin(u_time * 2.1 + fi))));
+            vec2 rel = (px - c) / vec2(rx, ry);
+            float d = length(rel);
+            if (d < 1.3) {
+                float a = smoothstep(1.25, 0.45, d) * min(0.84, (0.43 + h4 * 0.35) * (0.88 + 0.20 * bp));
+                vec3 pcol = vec3(1.0, 0.68 + 0.18 * h4, 0.80 + 0.14 * h3);
+                col = mix(col, pcol, a);
+            }
+        } else if (u_particle_mode == 4) {
+            // bokeh: 電影光斑 (節拍呼吸)
+            float sx = (h4 - 0.5) * 0.025;
+            float sy = -0.015 - h3 * 0.028;
+            float xn = fract(h1 + u_time * sx + sin(u_time * 0.45 + fi) * 0.025) * 1.12 - 0.06;
+            float yn = fract(h2 + u_time * sy) * 1.12 - 0.06;
+            vec2 c = vec2(xn * u_res.x, yn * u_res.y);
+            float ps = 1.0 + 0.24 * bp + 0.10 * sin(u_time * 1.4 + fi);
+            float rad = max(10.0, (18.0 + h3 * 42.0) * sc * ps);
+            float d = length(px - c);
+            if (d < rad * 1.25) {
+                vec3 bcol = (mod(fi, 2.0) < 0.5) ? u_c1 : u_cglow;
+                float a_base = min(0.36, (0.095 + h4 * 0.14) * ch_boost * (0.78 + 0.42 * bp));
+                float outer_m = smoothstep(rad * 1.2, rad * 0.45, d) * a_base;
+                float inner_m = smoothstep(rad * 0.62, rad * 0.15, d) * a_base * 0.42;
+                col += bcol * outer_m + vec3(1.0) * inner_m;
+            }
+        }
+    }
+    return clamp(col, 0.0, 1.0);
+}
+
+float sample_wave_smooth(float x_norm) {
+    float fidx = clamp(x_norm, 0.0, 1.0) * float(max(1, u_wave_n - 1));
+    int i0 = int(floor(fidx));
+    int i1 = min(u_wave_n - 1, i0 + 1);
+    float fr = fract(fidx);
+    return mix(u_wave_h[i0], u_wave_h[i1], fr);
+}
+
+vec3 apply_gpu_waveform(vec3 col, vec2 px) {
+    if (u_wave_mode <= 0 || u_wave_n <= 1) return col;
+    float sc = min(u_res.x, u_res.y) / 1080.0;
+    float margin_x = u_res.x * ((u_res.y > u_res.x) ? 0.07 : 0.09);
+    float span_w = max(1.0, u_res.x - margin_x * 2.0);
+
+    if (u_wave_mode == 1 || u_wave_mode == 2 || u_wave_mode == 3) {
+        // 1=symmetric_neon, 2=bottom_spectrum, 3=classic_horizontal
+        if (px.x < margin_x - 8.0 || px.x > u_res.x - margin_x + 8.0) return col;
+        float rel_x = (px.x - margin_x) / span_w;
+        float fidx = rel_x * float(u_wave_n);
+        int idx = int(clamp(floor(fidx), 0.0, float(u_wave_n - 1)));
+        float cell_u = fract(fidx);
+        float bar_half_u = (u_wave_mode == 2) ? 0.34 : 0.30;
+        float dx_bar = max(0.0, abs(cell_u - 0.5) - bar_half_u) * (span_w / float(u_wave_n));
+
+        float h_val = clamp(u_wave_h[idx], 0.0, 100.0) / 100.0;
+        float p_val = clamp(u_wave_p[idx], 0.0, 105.0) / 100.0;
+        vec3 bar_col = mix(u_c1, u_c2, float(idx) / float(max(1, u_wave_n - 1)));
+
+        if (u_wave_mode == 2) {
+            // bottom_spectrum
+            float max_h = u_res.y * ((u_res.y > u_res.x) ? 0.14 : 0.19);
+            float bh = max(4.0 * sc, h_val * max_h);
+            float top_y = u_wave_bot_y - bh;
+            float dy_bar = max(0.0, max(top_y - px.y, px.y - u_wave_bot_y));
+            float dist = length(vec2(dx_bar, dy_bar));
+            float body = smoothstep(2.0 * sc, 0.2 * sc, dist);
+            float glow = exp(-dist / (9.0 * sc)) * 0.42;
+            col += u_cglow * glow;
+            col = mix(col, mix(bar_col, vec3(1.0), 0.18), body * 0.92);
+            // 峰值頂帽
+            float py_cap = u_wave_bot_y - max(bh + 3.0 * sc, p_val * max_h);
+            float d_cap = length(vec2(dx_bar, abs(px.y - py_cap)));
+            float cap_m = smoothstep(2.4 * sc, 0.5 * sc, d_cap);
+            col = mix(col, vec3(1.0), cap_m * 0.85);
+        } else {
+            // symmetric_neon (1) or classic_horizontal (3)
+            float max_hh = u_res.y * ((u_wave_mode == 1) ? 0.125 : 0.095);
+            float hh = max(3.0 * sc, h_val * max_hh);
+            float dy_bar = max(0.0, abs(px.y - u_wave_cy) - hh);
+            float dist = length(vec2(dx_bar, dy_bar));
+            float body = smoothstep(2.0 * sc, 0.2 * sc, dist);
+            float glow = exp(-dist / (10.0 * sc)) * ((u_wave_mode == 1) ? 0.48 : 0.34);
+            col += u_cglow * glow;
+            col = mix(col, mix(bar_col, vec3(1.0), 0.22), body * 0.94);
+            if (u_wave_mode == 1) {
+                float p_hh = max(hh + 3.0 * sc, p_val * max_hh);
+                float d_cap = length(vec2(dx_bar, abs(abs(px.y - u_wave_cy) - p_hh)));
+                float cap_m = smoothstep(2.2 * sc, 0.4 * sc, d_cap);
+                col = mix(col, vec3(1.0), cap_m * 0.82);
+            }
+        }
+    } else if (u_wave_mode == 4) {
+        // circular_cd: 圍繞 CD 環形聲浪
+        vec2 dp = px - u_cd_center;
+        float r_px = length(dp);
+        float max_ext = max(36.0 * sc, u_cd_rad * 0.68);
+        if (r_px < u_cd_rad - 6.0 * sc || r_px > u_cd_rad + max_ext + 18.0 * sc) return col;
+        float ang = atan(dp.y, dp.x); // -pi..pi
+        float norm_a = fract((ang + 3.14159265) / 6.28318530);
+        float fidx = norm_a * float(u_wave_n);
+        int idx = int(clamp(floor(fidx), 0.0, float(u_wave_n - 1)));
+        float cell_u = fract(fidx);
+        float arc_step = (6.28318530 * max(u_cd_rad, 20.0)) / float(u_wave_n);
+        float dx_arc = max(0.0, abs(cell_u - 0.5) - 0.28) * arc_step;
+        float h_val = clamp(u_wave_h[idx], 0.0, 100.0) / 100.0;
+        float bar_len = max(4.0 * sc, h_val * max_ext);
+        float r0 = u_cd_rad + 4.0 * sc;
+        float r1 = r0 + bar_len;
+        float dr = max(0.0, max(r0 - r_px, r_px - r1));
+        float dist = length(vec2(dx_arc, dr));
+        vec3 bar_col = mix(u_c1, u_c2, norm_a);
+        float body = smoothstep(2.0 * sc, 0.2 * sc, dist);
+        float glow = exp(-dist / (9.0 * sc)) * 0.45;
+        col += u_cglow * glow;
+        col = mix(col, mix(bar_col, vec3(1.0), 0.20), body * 0.92);
+    } else if (u_wave_mode == 5) {
+        // silk_dual: 絲綢霓虹雙波
+        if (px.x < margin_x || px.x > u_res.x - margin_x) return col;
+        float rel_x = (px.x - margin_x) / span_w;
+        float env = sin(3.14159265 * rel_x);
+        float amp = (sample_wave_smooth(rel_x) / 100.0) * (u_res.y * 0.115) * env;
+        float y1 = u_wave_cy - amp * sin(rel_x * 16.0 + u_time * 3.8);
+        float y2 = u_wave_cy + amp * cos(rel_x * 13.0 - u_time * 3.1) * 0.82;
+        float d1 = abs(px.y - y1);
+        float d2 = abs(px.y - y2);
+        float line1 = smoothstep(3.2 * sc, 0.6 * sc, d1);
+        float line2 = smoothstep(2.8 * sc, 0.5 * sc, d2);
+        float g1 = exp(-d1 / (12.0 * sc)) * 0.46;
+        float g2 = exp(-d2 / (11.0 * sc)) * 0.40;
+        col += u_c1 * g1 + u_c2 * g2;
+        col = mix(col, mix(u_c1, vec3(1.0), 0.45), line1 * 0.95);
+        col = mix(col, mix(u_c2, vec3(1.0), 0.40), line2 * 0.90);
+    }
+    return clamp(col, 0.0, 1.0);
+}
+
 void main() {
     vec3 col;
     float r = clamp(u_blend, 0.0, 1.0);
@@ -73,19 +309,16 @@ void main() {
     } else if (r >= 0.998) {
         col = sample_b(v_uv);
     } else if (u_trans_mode == 1) {
-        // flash_white: 閃白卡點切鏡
         vec3 base_c = mix(sample_a(v_uv), sample_b(v_uv), r);
         float fl = pow(sin(3.14159265 * r), 1.5) * 0.82;
         col = mix(base_c, vec3(1.0), min(0.88, fl));
     } else if (u_trans_mode == 2) {
-        // zoom_cut: 動感縮放轉場
         float za = 1.0 + 0.16 * r;
         float zb = 1.0 + 0.16 * (1.0 - r);
         vec2 uva = (v_uv - vec2(0.5)) / za + vec2(0.5);
         vec2 uvb = (v_uv - vec2(0.5)) / zb + vec2(0.5);
         col = mix(sample_a(uva), sample_b(uvb), r);
     } else if (u_trans_mode == 3) {
-        // slide_pan: 橫移推鏡轉場
         float ease = r * r * (3.0 - 2.0 * r);
         float sx = v_uv.x + ease;
         if (sx < 1.0) {
@@ -94,7 +327,6 @@ void main() {
             col = sample_b(vec2(sx - 1.0, v_uv.y));
         }
     } else {
-        // crossfade: 柔和淡入淡出
         col = mix(sample_a(v_uv), sample_b(v_uv), r);
     }
 
@@ -116,6 +348,10 @@ void main() {
         col = mix(col, u_flash_rgb, u_flash_alpha);
     }
 
+    vec2 px = v_uv * u_res;
+    col = apply_gpu_particles(col, px);
+    col = apply_gpu_waveform(col, px);
+
     vec4 ov = texture(u_ov, v_uv);
     vec3 out_rgb = mix(col, ov.rgb, ov.a) * u_fade_mul;
     f_color = vec4(clamp(out_rgb, 0.0, 1.0), 1.0);
@@ -132,7 +368,7 @@ def is_gpu_shader_available() -> bool:
 
 
 class GpuFrameCompositor:
-    """基於 ModernGL 的單次 Pass GPU 畫面合成器，支援單圖、多分鏡卡點轉場與影片背景。"""
+    """基於 ModernGL 的單次 Pass 全 GPU 渲染引擎（背景運鏡／轉場＋粒子＋聲浪＋覆蓋層）。"""
 
     def __init__(self, width: int, height: int):
         import moderngl
@@ -161,6 +397,7 @@ class GpuFrameCompositor:
         self._bg_b_key = None
         self._ov_tex = self.ctx.texture((self.W, self.H), 4)
         self._ov_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self._zeros96 = [0.0] * 96
         self._released = False
 
     def _upload_rgb_bytes(self, slot: str, bw: int, bh: int, raw: bytes, key: object = None) -> None:
@@ -214,7 +451,6 @@ class GpuFrameCompositor:
         tw, th = max(1, tex_size[0]), max(1, tex_size[1])
         tex_ar = tw / float(th)
         out_ar = out_w / float(max(1, out_h))
-        # 自動等比例 cover 裁切（即使影片或圖片比例與畫布不同也不拉伸變形）
         if tex_ar > out_ar:
             sx_base = out_ar / tex_ar
             sy_base = 1.0
@@ -234,6 +470,9 @@ class GpuFrameCompositor:
         self,
         overlay_rgba: Image.Image,
         *,
+        t: float = 0.0,
+        beat_pulse: float = 0.0,
+        is_chorus: bool = False,
         zoom: float = 1.0,
         pan_x_norm: float = 0.0,
         pan_y_norm: float = 0.0,
@@ -248,6 +487,17 @@ class GpuFrameCompositor:
         flash_rgb: Tuple[int, int, int] = (255, 255, 255),
         flash_alpha: float = 0.0,
         fade_mul: float = 1.0,
+        particle_style: str = "none",
+        wave_style: str = "none",
+        wave_heights: Optional[Sequence[float]] = None,
+        wave_peaks: Optional[Sequence[float]] = None,
+        wave_cy: float = 0.0,
+        wave_bot_y: float = 0.0,
+        cd_center: Tuple[float, float] = (0.0, 0.0),
+        cd_rad: float = 100.0,
+        color_primary: Tuple[int, int, int] = (56, 189, 248),
+        color_secondary: Tuple[int, int, int] = (244, 114, 182),
+        color_glow: Tuple[int, int, int] = (56, 189, 248),
     ) -> np.ndarray:
         if self._bg_tex is None:
             raise RuntimeError("GPU compositor background texture not initialized.")
@@ -274,6 +524,10 @@ class GpuFrameCompositor:
         self.prog["u_bg"].value = 0
         self.prog["u_bg_b"].value = 1
         self.prog["u_ov"].value = 2
+        self.prog["u_res"].value = (float(self.W), float(self.H))
+        self.prog["u_time"].value = float(t)
+        self.prog["u_beat"].value = float(beat_pulse)
+        self.prog["u_chorus"].value = 1.0 if is_chorus else 0.0
         self.prog["u_uv_scale"].value = uv_s
         self.prog["u_uv_offset"].value = uv_o
         self.prog["u_uv_scale_b"].value = uv_sb
@@ -286,6 +540,31 @@ class GpuFrameCompositor:
         self.prog["u_flash_rgb"].value = (flash_rgb[0] / 255.0, flash_rgb[1] / 255.0, flash_rgb[2] / 255.0)
         self.prog["u_flash_alpha"].value = max(0.0, min(0.85, float(flash_alpha)))
         self.prog["u_fade_mul"].value = max(0.0, min(1.0, float(fade_mul)))
+
+        self.prog["u_particle_mode"].value = _PARTICLE_MODE_MAP.get(str(particle_style or "none"), 0)
+        self.prog["u_c1"].value = (color_primary[0] / 255.0, color_primary[1] / 255.0, color_primary[2] / 255.0)
+        self.prog["u_c2"].value = (color_secondary[0] / 255.0, color_secondary[1] / 255.0, color_secondary[2] / 255.0)
+        self.prog["u_cglow"].value = (color_glow[0] / 255.0, color_glow[1] / 255.0, color_glow[2] / 255.0)
+
+        w_mode = _WAVE_MODE_MAP.get(str(wave_style or "none"), 0)
+        if w_mode > 0 and wave_heights is not None and len(wave_heights) > 1:
+            n_w = min(96, len(wave_heights))
+            h_pad = [float(wave_heights[i]) for i in range(n_w)] + [0.0] * (96 - n_w)
+            if wave_peaks is not None and len(wave_peaks) >= n_w:
+                p_pad = [float(wave_peaks[i]) for i in range(n_w)] + [0.0] * (96 - n_w)
+            else:
+                p_pad = h_pad
+            self.prog["u_wave_mode"].value = w_mode
+            self.prog["u_wave_n"].value = n_w
+            self.prog["u_wave_h"].value = h_pad
+            self.prog["u_wave_p"].value = p_pad
+            self.prog["u_wave_cy"].value = float(wave_cy)
+            self.prog["u_wave_bot_y"].value = float(wave_bot_y)
+            self.prog["u_cd_center"].value = (float(cd_center[0]), float(cd_center[1]))
+            self.prog["u_cd_rad"].value = float(max(20.0, cd_rad))
+        else:
+            self.prog["u_wave_mode"].value = 0
+            self.prog["u_wave_n"].value = 0
 
         import moderngl
         self.vao.render(moderngl.TRIANGLE_STRIP)
@@ -311,7 +590,7 @@ def create_gpu_compositor(width: int, height: int) -> Optional[GpuFrameComposito
         return None
     try:
         comp = GpuFrameCompositor(width, height)
-        logger.info("已啟用 GPU Shader 合成加速：%s (%dx%d)", comp.renderer_name, width, height)
+        logger.info("已啟用全 GPU Shader 合成加速（背景＋轉場＋粒子＋聲浪）：%s (%dx%d)", comp.renderer_name, width, height)
         return comp
     except Exception:
         logger.warning("GPU Shader 合成器初始化失敗，自動退回 Pillow CPU 合成", exc_info=True)
@@ -338,7 +617,6 @@ def compute_motion_uv_params(
         px = math.sin(t * 0.32) * 0.85
         py = math.cos(t * 0.24) * 0.40
         return z, px, py
-    # breathe / stardust
     z = 1.05 + 0.035 * math.sin(t * 0.55) + 0.015 * max(0.0, min(1.0, beat_pulse))
     px = math.sin(t * 0.36) * 0.45
     py = math.cos(t * 0.28) * 0.35

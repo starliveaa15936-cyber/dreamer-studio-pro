@@ -344,7 +344,7 @@ def _build_frame_renderer(
     )
 
     color_label = style_cfg.get("wave_color", "cyber_blue_pink")
-    c_primary, _, c_glow = get_theme_colors(color_label)
+    c_primary, c_secondary, c_glow = get_theme_colors(color_label)
 
     cd_assets = None
     if enable_cd:
@@ -470,14 +470,14 @@ def _build_frame_renderer(
                 img = Image.blend(img, flash_solid_rgb, min(0.35, flash_alpha))
 
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        if particle_style_key != "none":
+        if gpu_comp is None and particle_style_key != "none":
             draw_beat_particles_on_overlay(
                 overlay=overlay, W=W, H=H, t=t_audio, particle_style=particle_style_key,
                 accent_rgb=c_primary, glow_rgb=c_glow, beat_pulse=beat_pulse, is_chorus=is_chorus,
             )
         if enable_letterbox:
             draw_cinema_letterbox_on_overlay(overlay, W, H, accent_rgb=c_primary)
-        if enable_wave:
+        if gpu_comp is None and enable_wave:
             draw_waveform_on_overlay(
                 overlay=overlay, W=W, H=H, heights=current_heights,
                 wave_style=style_cfg["wave_style"], color_label=color_label,
@@ -556,6 +556,9 @@ def _build_frame_renderer(
                 fl_a = min(0.35, (beat_pulse - 0.65) * (42.0 / 255.0))
             frame_rgb = gpu_comp.compose_frame(
                 overlay,
+                t=t_audio,
+                beat_pulse=beat_pulse,
+                is_chorus=is_chorus,
                 zoom=z_a,
                 pan_x_norm=px_a,
                 pan_y_norm=py_a,
@@ -570,6 +573,17 @@ def _build_frame_renderer(
                 flash_rgb=c_primary,
                 flash_alpha=fl_a,
                 fade_mul=fade_mul,
+                particle_style=particle_style_key,
+                wave_style=(style_cfg["wave_style"] if enable_wave else "none"),
+                wave_heights=(current_heights if enable_wave else None),
+                wave_peaks=(current_peaks if enable_wave else None),
+                wave_cy=wave_cy,
+                wave_bot_y=wave_bot_y,
+                cd_center=(cd_x + cd_diam * 0.5, cd_y + cd_diam * 0.5),
+                cd_rad=cd_diam * 0.5,
+                color_primary=c_primary,
+                color_secondary=c_secondary,
+                color_glow=c_glow,
             )
         else:
             # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
