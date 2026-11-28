@@ -2487,6 +2487,7 @@ class DreamerStudioWindow(QMainWindow):
     def accept_all_supplemented_lines(self):
         if not self.supplemented_lines:
             return
+        self._push_undo_snapshot("保留全部 AI 補詞")
         cnt = len(self.supplemented_lines)
         self.supplemented_lines.clear()
         self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
@@ -2502,6 +2503,7 @@ class DreamerStudioWindow(QMainWindow):
         ans = QMessageBox.question(self, "刪除全部 AI 補詞", f"確定要一次刪除全部 {cnt} 句尚未確認的青綠字 AI 補詞嗎？")
         if ans != QMessageBox.StandardButton.Yes:
             return
+        self._push_undo_snapshot(f"刪除全部 {cnt} 句 AI 補詞")
         lines = self.txt_lyrics.toPlainText().splitlines()
         kept: List[str] = []
         new_unmatched: Set[int] = set()
@@ -2542,6 +2544,7 @@ class DreamerStudioWindow(QMainWindow):
     def clear_cursor_unmatched_mark(self):
         ln = self.txt_lyrics.textCursor().blockNumber() + 1
         if ln in self.unmatched_lines:
+            self._push_undo_snapshot(f"標記第 {ln} 行為正常")
             self.unmatched_lines.discard(ln)
             self.txt_lyrics.set_highlights(self.last_highlighted_line, self.unmatched_lines, self.supplemented_lines)
             self._refresh_unmatched_bar()
@@ -2554,6 +2557,7 @@ class DreamerStudioWindow(QMainWindow):
         lines = self.txt_lyrics.toPlainText().splitlines()
         if not (1 <= ln <= len(lines)):
             return
+        self._push_undo_snapshot(f"刪除第 {ln} 行歌詞")
         del lines[ln - 1]
         new_unmatched = {(u - 1 if u > ln else u) for u in self.unmatched_lines if u != ln}
         new_supp = {(s - 1 if s > ln else s) for s in self.supplemented_lines if s != ln}
@@ -2574,6 +2578,7 @@ class DreamerStudioWindow(QMainWindow):
         ans = QMessageBox.question(self, "刪除全部紅字歌詞", f"確定要一次刪除全部 {cnt} 句紅字標註的未匹配歌詞嗎？")
         if ans != QMessageBox.StandardButton.Yes:
             return
+        self._push_undo_snapshot(f"刪除全部 {cnt} 句紅字歌詞")
         lines = self.txt_lyrics.toPlainText().splitlines()
         kept: List[str] = []
         new_supp: Set[int] = set()
@@ -6145,6 +6150,8 @@ class DreamerStudioWindow(QMainWindow):
 
         self.stop_preview_playback()
         self._close_preview_video()
+        if self.txt_lyrics.toPlainText().strip() or self.ent_song_title.text().strip():
+            self._push_undo_snapshot("開啟全新工作區")
 
         self._suppress_ui_events = True
         try:
@@ -6317,6 +6324,8 @@ class DreamerStudioWindow(QMainWindow):
         self.cancel_align_event.set()
         self.stop_preview_playback()
         self._close_preview_video()
+        if self.txt_lyrics.toPlainText().strip() or self.ent_song_title.text().strip():
+            self._push_undo_snapshot("開啟全新工作區")
         self.audio_player.cleanup()
         self.save_last_config()
         self.save_session_state()

@@ -381,22 +381,29 @@ def _build_frame_renderer(
 
     flash_solid_rgb = Image.new("RGB", (W, H), c_primary)
 
-    # Phase 4：若啟用 GPU 且為單張靜態／運鏡背景（非星塵 CPU 特效與多分鏡），啟用 ModernGL OpenGL Shader 單 Pass 合成加速
+    # Phase 4 升級：只要啟用 GPU 且非 CPU 星塵特效，單圖、多分鏡轉場與影片背景（無額外模糊時）全面走 GPU Shader 單 Pass 合成！
     use_gpu_shader = (
         bool(style_cfg.get("enable_gpu", False))
-        and active_schedule is None
-        and len(media_entries) == 1
-        and media_entries[0]["type"] in ("overscan", "static")
         and bg_motion != "stardust"
+        and (int(style_cfg.get("bg_blur", 0)) == 0 or all(e["type"] != "video" for e in media_entries))
     )
     gpu_comp = create_gpu_compositor(W, H) if use_gpu_shader else None
     if gpu_comp is not None:
-        try:
-            gpu_comp.set_background_image(media_entries[0]["asset"], key=id(media_entries[0]["asset"]))
-            open_video_clips.append(gpu_comp)  # 透過既有 finally close/release 機制自動釋放 GL Context
-        except Exception:
-            gpu_comp.release()
-            gpu_comp = None
+        open_video_clips.append(gpu_comp)  # 透過既有 finally close/release 機制自動釋放 GL Context
+
+    def _upload_bg_entry_to_gpu(idx: int, t: float, seg_start: float, slot: str) -> Tuple[bool, bool]:
+        """將指定鏡位上載至 GPU 紋理槽 ('a'|'b')，回傳 (needs_motion_uv, needs_atmo_shader)。"""
+        ent = media_entries[idx % len(media_entries)]
+        if ent["type"] == "video":
+            vc = _ensure_video_open(ent)
+            t_bg = max(0.0, t - seg_start) % ent["dur"]
+            frame = vc.get_frame(t_bg)
+            gpu_comp.set_background_array(frame, key=None, slot=slot)
+            return False, True
+        gpu_comp.set_background_image(ent["asset"], key=id(ent["asset"]), slot=slot)
+        if ent["type"] == "overscan":
+            return True, True
+        return False, False
 
     def _render_bg_index(idx: int, t: float, seg_start: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
         ent = media_entries[idx % len(media_entries)]
@@ -526,21 +533,40 @@ def _build_frame_renderer(
                 fade_mul = max(0.0, min(1.0, (duration - t) / fd))
 
         if gpu_comp is not None:
-            z_gpu, px_gpu, py_gpu = compute_motion_uv_params(
+            if active_schedule is not None:
+                idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t_audio, crossfade_sec=0.95)
+            else:
+                idx_a, start_a, idx_b, start_b, blend_a = 0, 0.0, None, 0.0, 0.0
+            mot_a, atmo_a = _upload_bg_entry_to_gpu(idx_a, t_audio, start_a, "a")
+            mot_b = mot_a
+            if idx_b is not None and blend_a > 0.01:
+                mot_b, atmo_b = _upload_bg_entry_to_gpu(idx_b, t_audio, start_b, "b")
+                atmo_a = atmo_a or atmo_b
+            else:
+                blend_a = 0.0
+
+            z_m, px_m, py_m = compute_motion_uv_params(
                 t_audio, bg_motion, bass_energy=bass_e, beat_pulse=beat_pulse, is_chorus=is_chorus,
             )
+            z_a, px_a, py_a = (z_m, px_m, py_m) if mot_a else (1.0, 0.0, 0.0)
+            z_b, px_b, py_b = (z_m, px_m, py_m) if mot_b else (1.0, 0.0, 0.0)
+
             fl_a = 0.0
             if is_chorus and beat_pulse > 0.65 and not is_static:
                 fl_a = min(0.35, (beat_pulse - 0.65) * (42.0 / 255.0))
-            apply_atmo_gpu = (media_entries[0]["type"] == "overscan")
             frame_rgb = gpu_comp.compose_frame(
                 overlay,
-                zoom=z_gpu,
-                pan_x_norm=px_gpu,
-                pan_y_norm=py_gpu,
-                bg_dim_pct=(style_cfg.get("bg_dim", 20) if apply_atmo_gpu else 0),
-                enable_vignette=(bool(style_cfg.get("enable_vignette", True)) if apply_atmo_gpu else False),
-                enable_scrim=(bool(style_cfg.get("enable_scrim", True)) if apply_atmo_gpu else False),
+                zoom=z_a,
+                pan_x_norm=px_a,
+                pan_y_norm=py_a,
+                zoom_b=z_b,
+                pan_x_b=px_b,
+                pan_y_b=py_b,
+                blend_ratio=blend_a,
+                transition=storyboard_transition_key,
+                bg_dim_pct=(style_cfg.get("bg_dim", 20) if atmo_a else 0),
+                enable_vignette=(bool(style_cfg.get("enable_vignette", True)) if atmo_a else False),
+                enable_scrim=(bool(style_cfg.get("enable_scrim", True)) if atmo_a else False),
                 flash_rgb=c_primary,
                 flash_alpha=fl_a,
                 fade_mul=fade_mul,

@@ -19,13 +19,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo [1/2] 正在打包 DreamerStudioPro.exe（onedir 模式，啟動最快）...
-".venv\Scripts\python.exe" -m PyInstaller --noconfirm --windowed --name "DreamerStudioPro" ^
-    --add-data "core;core" ^
-    --hidden-import "moderngl" ^
-    --hidden-import "glcontext" ^
-    --hidden-import "opencc" ^
-    app.py
+echo [1/2] 正在依 dreamer_studio.spec 打包 DreamerStudioPro.exe ...
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm dreamer_studio.spec
 
 if errorlevel 1 (
     echo [錯誤] 打包失敗，請檢查上方訊息。

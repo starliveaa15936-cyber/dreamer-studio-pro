@@ -2047,6 +2047,18 @@ class TestV22NewFeatures(unittest.TestCase):
                 center_px = arr[90, 160]
                 self.assertGreater(int(center_px[0]), 200)
                 self.assertLess(int(center_px[2]), 80)
+
+                # 雙紋理多分鏡轉場（crossfade / flash_white / zoom_cut / slide_pan）與影片 numpy 幀直接上載
+                vid_arr = np.full((180, 320, 3), (30, 180, 60), dtype=np.uint8)
+                comp.set_background_array(vid_arr, slot="b")
+                ov_empty = Image.new("RGBA", (320, 180), (0, 0, 0, 0))
+                for tr in ("crossfade", "flash_white", "zoom_cut", "slide_pan"):
+                    out_tr = comp.compose_frame(
+                        ov_empty, zoom=1.0, blend_ratio=0.5, transition=tr,
+                    )
+                    self.assertEqual(out_tr.shape, (180, 320, 3))
+                    if tr == "flash_white":
+                        self.assertGreater(float(out_tr.mean()), 180.0)
             finally:
                 comp.release()
 
