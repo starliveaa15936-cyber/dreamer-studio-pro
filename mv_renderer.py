@@ -1799,6 +1799,66 @@ def _draw_bouncing_down_chevrons(
         draw.line(pts, fill=(rgb[0], rgb[1], rgb[2], a_i), width=lw, joint="curve")
 
 
+def prepare_watermark_asset(
+    image_path: str,
+    target_width: int,
+    opacity_pct: int = 75,
+) -> Optional[Image.Image]:
+    """
+    載入並預縮放頻道 Logo / 浮水印 PNG/WebP/JPG（RGBA），依指定透明度調整 Alpha 通道。
+    於渲染開始前預處理一次，渲染每幀僅做極速 alpha paste，幾乎零額外耗時。
+    """
+    path = (image_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with Image.open(path) as im_raw:
+            im = im_raw.convert("RGBA")
+        ow, oh = im.size
+        if ow <= 0 or oh <= 0:
+            return None
+        tw = max(24, min(720, int(round(target_width))))
+        th = max(16, int(round(oh * (tw / float(ow)))))
+        if (tw, th) != (ow, oh):
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            im = im.resize((tw, th), resample)
+        op = max(0.05, min(1.0, float(opacity_pct) / 100.0))
+        if op < 0.999:
+            r, g, b, a = im.split()
+            a = a.point(lambda p: int(round(p * op)))
+            im = Image.merge("RGBA", (r, g, b, a))
+        return im
+    except Exception:
+        return None
+
+
+def draw_watermark_on_overlay(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    watermark_img: Optional[Image.Image],
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    將頻道 Logo / 浮水印合成至覆蓋層，預設錨點位於右上角安全區（9:16 自動避開頂部狀態列），
+    支援自由拖曳偏移並回傳實際邊界盒 (x1, y1, x2, y2)。
+    """
+    if watermark_img is None:
+        return None
+    wm_w, wm_h = watermark_img.size
+    if wm_w <= 0 or wm_h <= 0:
+        return None
+    margin_x = max(14, int(round(W * 0.035)))
+    margin_y = max(18, int(round(H * (0.085 if H > W else 0.04))))
+    base_x = W - wm_w - margin_x
+    base_y = margin_y
+    px = max(0, min(max(0, W - wm_w), int(round(base_x + offset_x))))
+    py = max(0, min(max(0, H - wm_h), int(round(base_y + offset_y))))
+    overlay.alpha_composite(watermark_img, (px, py))
+    return (px, py, px + wm_w, py + wm_h)
+
+
 def draw_short_cta_on_overlay(
     overlay: Image.Image,
     W: int,

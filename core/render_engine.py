@@ -71,6 +71,7 @@ from mv_renderer import (
     draw_progress_bar_on_overlay,
     draw_short_cta_on_overlay,
     draw_subtitle_on_overlay,
+    draw_watermark_on_overlay,
     draw_waveform_on_overlay,
     get_canvas_size,
     get_default_layout_positions,
@@ -78,6 +79,7 @@ from mv_renderer import (
     get_theme_colors,
     load_font,
     prepare_animated_bg_base,
+    prepare_watermark_asset,
     render_animated_bg_frame,
 )
 
@@ -308,6 +310,22 @@ def _build_frame_renderer(
     short_cta_sub_offset_y = int(style_cfg.get("short_cta_sub_offset_y", 0))
     cd_diam = int(style_cfg.get("cd_diameter", 200))
 
+    enable_watermark = bool(style_cfg.get("enable_watermark", False))
+    watermark_path = str(style_cfg.get("watermark_path") or "").strip()
+    watermark_size_pct = max(5, min(35, int(style_cfg.get("watermark_size_pct", 12))))
+    watermark_opacity = max(10, min(100, int(style_cfg.get("watermark_opacity", 75))))
+    watermark_offset_x = int(style_cfg.get("watermark_offset_x", 0))
+    watermark_offset_y = int(style_cfg.get("watermark_offset_y", 0))
+    watermark_asset = (
+        prepare_watermark_asset(
+            watermark_path,
+            target_width=max(32, int(round(min(W, H) * (watermark_size_pct / 100.0)))),
+            opacity_pct=watermark_opacity,
+        )
+        if (enable_watermark and watermark_path)
+        else None
+    )
+
     cd_x, cd_y, pb_x1, pb_y, pb_w, wave_cy, wave_bot_y = get_default_layout_positions(
         W, H,
         style_cfg.get("cd_offset_x", 0),
@@ -463,6 +481,11 @@ def _build_frame_renderer(
                 sub_offset_x=short_cta_sub_offset_x, sub_offset_y=short_cta_sub_offset_y,
                 beat_pulse=beat_pulse, is_live_preview=False,
             )
+        if watermark_asset is not None:
+            draw_watermark_on_overlay(
+                overlay=overlay, W=W, H=H, watermark_img=watermark_asset,
+                offset_x=watermark_offset_x, offset_y=watermark_offset_y,
+            )
 
         # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
         img.paste(overlay, (0, 0), overlay)
@@ -559,9 +582,11 @@ def _mux_video_with_audio_and_sfx(
     ending_fx_key: str = "none",
     ending_fx_start: float = 0.0,
     ending_sfx_path: Optional[str] = None,
+    enable_loudnorm: bool = False,
 ):
     """
     以 FFmpeg 無損複製視訊軌 (-c:v copy)，同時完成：
+      - 選配 EBU R128 響度標準化 (-14 LUFS / -1.5 dBTP，符合 YouTube / Spotify 標準)
       - 主音軌裁切與淡入淡出（片尾特效啟動時自動對最後 0.5 秒做快速 Fade-out 避讓）
       - 若有片尾 SFX 檔（自訂或內建合成），精準延遲至 effect_start 以 amix 混入
       - 若有 16:9 片尾純黑資訊卡緩衝，自動 apad 靜音對齊總長度
@@ -579,8 +604,10 @@ def _mux_video_with_audio_and_sfx(
     if has_sfx:
         cmd.extend(["-i", ending_sfx_path])
 
-    # 組裝主音軌濾鏡鏈
+    # 組裝主音軌濾鏡鏈（loudnorm 優先於 fade 與 apad，確保淡入淡出曲線與尾段靜音不被拉升）
     a_filters: List[str] = []
+    if enable_loudnorm:
+        a_filters.append("loudnorm=I=-14:TP=-1.5:LRA=11")
     if fade_sec > 0.05 and music_dur > fade_sec * 2.0 + 0.4:
         fd_in = min(fade_sec, music_dur * 0.25)
         a_filters.append(f"afade=t=in:st=0:d={fd_in:.3f}")
@@ -638,6 +665,7 @@ def _mux_chunks_with_audio(
     ending_fx_key: str = "none",
     ending_fx_start: float = 0.0,
     ending_sfx_path: Optional[str] = None,
+    enable_loudnorm: bool = False,
 ):
     """以 FFmpeg 無損串接平行渲染出的影片分段，並一次混入主音軌與片尾收束音效。"""
     concat_txt = os.path.join(work_dir, "concat_list.txt")
@@ -657,6 +685,7 @@ def _mux_chunks_with_audio(
         ending_fx_key=ending_fx_key,
         ending_fx_start=ending_fx_start,
         ending_sfx_path=ending_sfx_path,
+        enable_loudnorm=enable_loudnorm,
     )
 
 
@@ -928,6 +957,7 @@ def render_mv_video(
                     ending_fx_key=ending_fx_key,
                     ending_fx_start=ending_fx_start,
                     ending_sfx_path=resolved_sfx_path,
+                    enable_loudnorm=bool(style_cfg.get("enable_loudnorm", False)),
                 )
                 _emit_prog(100.0, f"✅ {stage_label} 平行合成完成！")
                 return output_path
@@ -957,7 +987,8 @@ def render_mv_video(
         visualizer_clip = VideoClip(make_frame, duration=total_video_dur)
         cpu_threads = max(2, (multiprocessing.cpu_count() or 4) - 1)
 
-        if ending_fx_key != "none":
+        enable_loudnorm = bool(style_cfg.get("enable_loudnorm", False))
+        if ending_fx_key != "none" or enable_loudnorm:
             def _stage_prog_fx(idx_f, tot_f, pct):
                 _emit_prog(pct * 0.95, f"⚡ {stage_label} 合成中... {pct * 0.95:.1f}% (第 {idx_f}/{tot_f} 幀)")
 
@@ -1005,6 +1036,7 @@ def render_mv_video(
                 ending_fx_key=ending_fx_key,
                 ending_fx_start=ending_fx_start,
                 ending_sfx_path=resolved_sfx_path,
+                enable_loudnorm=enable_loudnorm,
             )
             _emit_prog(100.0, f"✅ {stage_label} 合成完成！")
             return output_path

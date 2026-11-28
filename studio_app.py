@@ -97,6 +97,7 @@ from mv_renderer import (
     draw_progress_bar_on_overlay,
     draw_short_cta_on_overlay,
     draw_subtitle_on_overlay,
+    draw_watermark_on_overlay,
     draw_waveform_on_overlay,
     get_canvas_size,
     get_default_layout_positions,
@@ -104,6 +105,7 @@ from mv_renderer import (
     get_theme_colors,
     load_font,
     prepare_animated_bg_base,
+    prepare_watermark_asset,
     render_animated_bg_frame,
 )
 from ui_widgets import (
@@ -134,6 +136,7 @@ from core.beat_analyzer import (
     suggest_short_chorus_range,
 )
 from core.color_matcher import suggest_theme_from_image
+from core.history import UndoRedoStack
 from core.preflight import run_export_preflight
 from core.config import (
     clamp_element_offset,
@@ -305,6 +308,10 @@ class DreamerStudioWindow(QMainWindow):
         self.short_cta_offset_y_val = 0
         self.short_cta_sub_offset_x_val = 0
         self.short_cta_sub_offset_y_val = 0
+        self.watermark_offset_x_val = 0
+        self.watermark_offset_y_val = 0
+        self.short_watermark_offset_x_val = 0
+        self.short_watermark_offset_y_val = 0
 
         self.last_sub_bbox = None
         self.last_cd_bbox = None
@@ -312,6 +319,12 @@ class DreamerStudioWindow(QMainWindow):
         self.last_wave_bbox = None
         self.last_cta_like_bbox = None
         self.last_cta_sub_bbox = None
+        self.last_watermark_bbox = None
+        self._watermark_preview_cache_key = None
+        self._watermark_preview_cache_img = None
+        self.undo_stack = UndoRedoStack(max_depth=50)
+        self._pre_drag_snapshot = None
+        self._undo_applying = False
         self.dragging_target: Optional[str] = None
         self.hover_target: Optional[str] = None
         self.drag_start_canvas = (0, 0)
@@ -456,6 +469,27 @@ class DreamerStudioWindow(QMainWindow):
         lay.addWidget(audio_pill)
 
         lay.addStretch()
+
+        # 全域復原 / 重做 (Ctrl+Z / Ctrl+Y)
+        self.btn_undo = QPushButton("↶")
+        self.btn_undo.setProperty("variant", "ghost")
+        self.btn_undo.setFixedSize(28, 26)
+        self.btn_undo.setStyleSheet("padding: 0px; font-size: 13px; font-weight: 700;")
+        self.btn_undo.setToolTip("復原上一步 (Ctrl+Z)")
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_undo.clicked.connect(self.perform_undo)
+        lay.addWidget(self.btn_undo)
+
+        self.btn_redo = QPushButton("↷")
+        self.btn_redo.setProperty("variant", "ghost")
+        self.btn_redo.setFixedSize(28, 26)
+        self.btn_redo.setStyleSheet("padding: 0px; font-size: 13px; font-weight: 700;")
+        self.btn_redo.setToolTip("重做下一步 (Ctrl+Y)")
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_redo.clicked.connect(self.perform_redo)
+        lay.addWidget(self.btn_redo)
 
         # Gemini AI 雲端創作助理（翻譯 / 聽歌補詞 / 校字 / 生成背景圖 / YouTube 文案）
         btn_gemini_top = QPushButton("✨ Gemini AI")
@@ -1163,6 +1197,65 @@ class DreamerStudioWindow(QMainWindow):
         end_lay.addLayout(r_sfx)
         lay.addWidget(c_end)
 
+        # 6. 頻道 Logo / 浮水印層（16:9 與 9:16 各自獨立可拖曳）
+        c_wm, wm_lay = make_card("🏷️ 頻道 Logo / 浮水印", "支援透明 PNG / WebP，預覽畫面可直接拖曳位置")
+
+        wm_top = QHBoxLayout()
+        wm_top.setSpacing(10)
+        self.sw_watermark = ToggleSwitch("啟用頻道浮水印", accent="#38BDF8")
+        self.sw_watermark.setChecked(False)
+        self.sw_watermark.toggled.connect(lambda: self.update_live_preview())
+        wm_top.addWidget(self.sw_watermark)
+        wm_top.addStretch()
+        btn_wm_reset = QPushButton("↺ 重置位置")
+        btn_wm_reset.setProperty("variant", "ghost")
+        btn_wm_reset.setFixedHeight(24)
+        btn_wm_reset.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_wm_reset.clicked.connect(self._reset_watermark_offset)
+        wm_top.addWidget(btn_wm_reset)
+        wm_lay.addLayout(wm_top)
+
+        r_wm, self.ent_watermark = self._make_file_row(
+            "拖入或選擇頻道 Logo（推薦透明背景 PNG）",
+            "圖片檔 (*.png *.webp *.jpg *.jpeg)",
+            self._on_watermark_selected,
+            clear_cb=self._clear_watermark,
+        )
+        wm_lay.addLayout(r_wm)
+
+        wm_sl_grid = QGridLayout()
+        wm_sl_grid.setSpacing(6)
+        l_ws = QLabel("尺寸比例")
+        l_ws.setObjectName("FieldLabel")
+        self.sl_wm_size = QSlider(Qt.Orientation.Horizontal)
+        self.sl_wm_size.setRange(6, 28)
+        self.sl_wm_size.setValue(12)
+        self.sl_wm_size.valueChanged.connect(self._on_watermark_param_changed)
+        self.lbl_wm_size_val = QLabel("12%")
+        self.lbl_wm_size_val.setFixedWidth(40)
+        self.lbl_wm_size_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_wm_size_val.setStyleSheet("color: #38BDF8; font-weight: 700; font-size: 11px;")
+
+        l_wo = QLabel("透明度")
+        l_wo.setObjectName("FieldLabel")
+        self.sl_wm_opacity = QSlider(Qt.Orientation.Horizontal)
+        self.sl_wm_opacity.setRange(15, 100)
+        self.sl_wm_opacity.setValue(75)
+        self.sl_wm_opacity.valueChanged.connect(self._on_watermark_param_changed)
+        self.lbl_wm_opacity_val = QLabel("75%")
+        self.lbl_wm_opacity_val.setFixedWidth(40)
+        self.lbl_wm_opacity_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_wm_opacity_val.setStyleSheet("color: #A78BFA; font-weight: 700; font-size: 11px;")
+
+        wm_sl_grid.addWidget(l_ws, 0, 0)
+        wm_sl_grid.addWidget(self.sl_wm_size, 0, 1)
+        wm_sl_grid.addWidget(self.lbl_wm_size_val, 0, 2)
+        wm_sl_grid.addWidget(l_wo, 1, 0)
+        wm_sl_grid.addWidget(self.sl_wm_opacity, 1, 1)
+        wm_sl_grid.addWidget(self.lbl_wm_opacity_val, 1, 2)
+        wm_lay.addLayout(wm_sl_grid)
+        lay.addWidget(c_wm)
+
         lay.addStretch()
         scroll.setWidget(inner)
         return scroll
@@ -1744,6 +1837,11 @@ class DreamerStudioWindow(QMainWindow):
         self.lbl_status.setStyleSheet("color: #CBD5E1; font-size: 11px;")
         stat_row.addWidget(self.lbl_status, 1)
 
+        self.sw_loudnorm = ToggleSwitch("🔊 -14 LUFS", accent="#10B981")
+        self.sw_loudnorm.setChecked(True)
+        self.sw_loudnorm.setToolTip("輸出時自動將音軌響度標準化至 YouTube / Spotify 標準 (-14 LUFS / -1.5 dBTP)")
+        stat_row.addWidget(self.sw_loudnorm)
+
         self.sw_export_extras = ToggleSwitch("🖼️ 附縮圖+SRT", accent="#38BDF8")
         self.sw_export_extras.setChecked(True)
         self.sw_export_extras.setToolTip("輸出 MV 時自動在同資料夾一併產生 1280×720 YouTube 縮圖與 .srt 字幕檔")
@@ -1774,6 +1872,31 @@ class DreamerStudioWindow(QMainWindow):
 
         sc_right = QShortcut(QKeySequence(Qt.Key.Key_Right), self)
         sc_right.activated.connect(lambda: self._on_arrow_shortcut(2.0))
+
+        sc_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
+        sc_undo.activated.connect(self._on_undo_shortcut)
+
+        sc_redo = QShortcut(QKeySequence("Ctrl+Y"), self)
+        sc_redo.activated.connect(self._on_redo_shortcut)
+
+        sc_redo2 = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        sc_redo2.activated.connect(self.perform_redo)
+
+    def _on_undo_shortcut(self):
+        if self._is_typing_widget():
+            fw = QApplication.focusWidget()
+            if hasattr(fw, "undo"):
+                fw.undo()
+            return
+        self.perform_undo()
+
+    def _on_redo_shortcut(self):
+        if self._is_typing_widget():
+            fw = QApplication.focusWidget()
+            if hasattr(fw, "redo"):
+                fw.redo()
+            return
+        self.perform_redo()
 
     def _is_typing_widget(self) -> bool:
         fw = QApplication.focusWidget()
@@ -3319,6 +3442,10 @@ class DreamerStudioWindow(QMainWindow):
             x1, y1, x2, y2 = self.last_cta_sub_bbox
             if x1 - 12 <= cx <= x2 + 12 and y1 - 12 <= cy <= y2 + 12:
                 return "cta_sub"
+        if self.last_watermark_bbox:
+            x1, y1, x2, y2 = self.last_watermark_bbox
+            if x1 - 10 <= cx <= x2 + 10 and y1 - 10 <= cy <= y2 + 10:
+                return "watermark"
         if self.last_wave_bbox:
             x1, y1, x2, y2 = self.last_wave_bbox
             if x1 <= cx <= x2 and y1 - 14 <= cy <= y2 + 14:
@@ -3340,6 +3467,8 @@ class DreamerStudioWindow(QMainWindow):
             bbox, label, color = self.last_cta_like_bbox, "右側按讚引導（拖曳調整）", "#FB7185"
         elif target == "cta_sub" and self.last_cta_sub_bbox:
             bbox, label, color = self.last_cta_sub_bbox, "左下訂閱引導（拖曳調整）", "#F43F5E"
+        elif target == "watermark" and self.last_watermark_bbox:
+            bbox, label, color = self.last_watermark_bbox, "頻道浮水印（拖曳調整）", "#38BDF8"
         elif target == "wave" and self.last_wave_bbox:
             bbox, label, color = self.last_wave_bbox, "動態聲浪（上下拖曳調整）", "#22D3EE"
         self.canvas.set_guides(
@@ -3367,6 +3496,7 @@ class DreamerStudioWindow(QMainWindow):
             return
         hit = self._hit_test(*pt)
         if hit:
+            self._pre_drag_snapshot = self._capture_undo_state()
             self.dragging_target = hit
             self.drag_start_canvas = pt
             self.canvas.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
@@ -3463,6 +3593,15 @@ class DreamerStudioWindow(QMainWindow):
             if (not self.snap_guide_v) and snap_on and abs(nx) <= 10:
                 nx = 0
             self.short_cta_sub_offset_x_val, self.short_cta_sub_offset_y_val = nx, ny
+        elif self.dragging_target == "watermark":
+            if is_short:
+                nx = max(-W, min(W, self.short_watermark_offset_x_val + dx))
+                ny = max(-H, min(H, self.short_watermark_offset_y_val + dy))
+                self.short_watermark_offset_x_val, self.short_watermark_offset_y_val = int(nx), int(ny)
+            else:
+                nx = max(-W, min(W, self.watermark_offset_x_val + dx))
+                ny = max(-H, min(H, self.watermark_offset_y_val + dy))
+                self.watermark_offset_x_val, self.watermark_offset_y_val = int(nx), int(ny)
         elif self.dragging_target == "wave":
             _, _, _, _, _, b_wave_cy, b_wave_bot_y = get_default_layout_positions(W, H, 0, 0, 0, 0, 0, cd_diameter=cd_diam)
             w_key = self._get_effective_wave_style_key(is_short)
@@ -3488,11 +3627,195 @@ class DreamerStudioWindow(QMainWindow):
         self._update_canvas_guides()
 
     def _on_canvas_drag_stop(self):
+        if self.dragging_target and self._pre_drag_snapshot is not None:
+            cur_snap = self._capture_undo_state()
+            if self.undo_stack._fingerprint(cur_snap) != self.undo_stack._fingerprint(self._pre_drag_snapshot):
+                self.undo_stack.push(f"拖曳調整 {self.dragging_target}", self._pre_drag_snapshot)
+                self._refresh_undo_buttons()
+        self._pre_drag_snapshot = None
         self.dragging_target = None
         self.snap_guide_v = False
         self.snap_guide_h = False
         self.canvas.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
         self._update_canvas_guides()
+
+    # ==================== 頻道浮水印與全域 Undo / Redo ====================
+    def _on_watermark_selected(self, path: str):
+        self._push_undo_snapshot("更換頻道浮水印")
+        self.ent_watermark.setText(path)
+        self.sw_watermark.setChecked(True)
+        self._watermark_preview_cache_key = None
+        self.update_live_preview()
+
+    def _clear_watermark(self):
+        self._push_undo_snapshot("清除頻道浮水印")
+        self.ent_watermark.clear()
+        self.sw_watermark.setChecked(False)
+        self._watermark_preview_cache_key = None
+        self._watermark_preview_cache_img = None
+        self.update_live_preview()
+
+    def _on_watermark_param_changed(self):
+        self.lbl_wm_size_val.setText(f"{self.sl_wm_size.value()}%")
+        self.lbl_wm_opacity_val.setText(f"{self.sl_wm_opacity.value()}%")
+        self._watermark_preview_cache_key = None
+        self.update_live_preview()
+
+    def _reset_watermark_offset(self):
+        self._push_undo_snapshot("重置浮水印位置")
+        if self.preview_mode == "short":
+            self.short_watermark_offset_x_val = 0
+            self.short_watermark_offset_y_val = 0
+        else:
+            self.watermark_offset_x_val = 0
+            self.watermark_offset_y_val = 0
+        self.update_live_preview()
+
+    def _capture_undo_state(self) -> dict:
+        return {
+            "lyrics_text": self.txt_lyrics.toPlainText(),
+            "aligned_lines_cache": list(self.aligned_lines_cache),
+            "unmatched_lines": sorted(self.unmatched_lines),
+            "supplemented_lines": sorted(self.supplemented_lines),
+            "song_title": self.ent_song_title.text(),
+            "offsets": {
+                "cd_x": self.cd_offset_x_val, "cd_y": self.cd_offset_y_val,
+                "pb_x": self.pb_offset_x_val, "pb_y": self.pb_offset_y_val,
+                "sub_x": self.sub_offset_x_val, "sub_y": self.sub_offset_y_val,
+                "wave_y": self.wave_offset_y_val,
+                "wm_x": self.watermark_offset_x_val, "wm_y": self.watermark_offset_y_val,
+                "s_cd_x": self.short_cd_offset_x_val, "s_cd_y": self.short_cd_offset_y_val,
+                "s_pb_x": self.short_pb_offset_x_val, "s_pb_y": self.short_pb_offset_y_val,
+                "s_sub_x": self.short_sub_offset_x_val, "s_sub_y": self.short_sub_offset_y_val,
+                "s_wave_y": self.short_wave_offset_y_val,
+                "s_cta_x": self.short_cta_offset_x_val, "s_cta_y": self.short_cta_offset_y_val,
+                "s_ctas_x": self.short_cta_sub_offset_x_val, "s_ctas_y": self.short_cta_sub_offset_y_val,
+                "s_wm_x": self.short_watermark_offset_x_val, "s_wm_y": self.short_watermark_offset_y_val,
+            },
+            "style": {
+                "aspect": self.cb_aspect.currentText(),
+                "wave_style": self.cb_wave_style.currentText(),
+                "color": self.cb_color.currentText(),
+                "font_size": self.cb_font_size.currentText(),
+                "sub_effect": self.cb_sub_effect.currentText(),
+                "sub_backdrop": self.cb_sub_backdrop.currentText(),
+                "bg_motion": self.cb_bg_motion.currentText(),
+                "ending_effect": self.cb_ending_effect.currentText(),
+                "bg_dim": self.sl_dim.value(),
+                "bg_blur": self.sl_blur.value(),
+                "enable_wm": self.sw_watermark.isChecked(),
+                "wm_path": self.ent_watermark.text(),
+                "wm_size": self.sl_wm_size.value(),
+                "wm_opacity": self.sl_wm_opacity.value(),
+            },
+        }
+
+    def _restore_undo_state(self, snap: dict):
+        self._undo_applying = True
+        self._suppress_ui_events = True
+        try:
+            self.ent_song_title.setText(str(snap.get("song_title") or ""))
+            self.txt_lyrics.setPlainText(str(snap.get("lyrics_text") or ""))
+            self.aligned_lines_cache = list(snap.get("aligned_lines_cache") or [])
+            self._apply_unmatched_marks(snap.get("unmatched_lines") or [])
+            self._apply_supplemented_marks(snap.get("supplemented_lines") or [])
+
+            off = snap.get("offsets") or {}
+            self.cd_offset_x_val = int(off.get("cd_x", 0))
+            self.cd_offset_y_val = int(off.get("cd_y", 0))
+            self.pb_offset_x_val = int(off.get("pb_x", 0))
+            self.pb_offset_y_val = int(off.get("pb_y", 0))
+            self.sub_offset_x_val = int(off.get("sub_x", 0))
+            self.sub_offset_y_val = int(off.get("sub_y", 0))
+            self.wave_offset_y_val = int(off.get("wave_y", 0))
+            self.watermark_offset_x_val = int(off.get("wm_x", 0))
+            self.watermark_offset_y_val = int(off.get("wm_y", 0))
+            self.short_cd_offset_x_val = int(off.get("s_cd_x", 0))
+            self.short_cd_offset_y_val = int(off.get("s_cd_y", 0))
+            self.short_pb_offset_x_val = int(off.get("s_pb_x", 0))
+            self.short_pb_offset_y_val = int(off.get("s_pb_y", 0))
+            self.short_sub_offset_x_val = int(off.get("s_sub_x", 0))
+            self.short_sub_offset_y_val = int(off.get("s_sub_y", 0))
+            self.short_wave_offset_y_val = int(off.get("s_wave_y", 0))
+            self.short_cta_offset_x_val = int(off.get("s_cta_x", 0))
+            self.short_cta_offset_y_val = int(off.get("s_cta_y", 0))
+            self.short_cta_sub_offset_x_val = int(off.get("s_ctas_x", 0))
+            self.short_cta_sub_offset_y_val = int(off.get("s_ctas_y", 0))
+            self.short_watermark_offset_x_val = int(off.get("s_wm_x", 0))
+            self.short_watermark_offset_y_val = int(off.get("s_wm_y", 0))
+            self._sync_offset_combos()
+
+            st = snap.get("style") or {}
+            for cb, k in (
+                (self.cb_aspect, "aspect"),
+                (self.cb_wave_style, "wave_style"),
+                (self.cb_color, "color"),
+                (self.cb_font_size, "font_size"),
+                (self.cb_sub_effect, "sub_effect"),
+                (self.cb_sub_backdrop, "sub_backdrop"),
+                (self.cb_bg_motion, "bg_motion"),
+                (self.cb_ending_effect, "ending_effect"),
+            ):
+                if k in st and cb.findText(str(st[k])) >= 0:
+                    cb.setCurrentText(str(st[k]))
+            if "bg_dim" in st:
+                self.sl_dim.setValue(int(st["bg_dim"]))
+                self.lbl_dim_val.setText(f"{self.sl_dim.value()}%")
+            if "bg_blur" in st:
+                self.sl_blur.setValue(int(st["bg_blur"]))
+                self.lbl_blur_val.setText(f"{self.sl_blur.value()} px")
+            if "enable_wm" in st:
+                self.sw_watermark.setChecked(bool(st["enable_wm"]))
+            if "wm_path" in st:
+                self.ent_watermark.setText(str(st["wm_path"] or ""))
+            if "wm_size" in st:
+                self.sl_wm_size.setValue(int(st["wm_size"]))
+                self.lbl_wm_size_val.setText(f"{self.sl_wm_size.value()}%")
+            if "wm_opacity" in st:
+                self.sl_wm_opacity.setValue(int(st["wm_opacity"]))
+                self.lbl_wm_opacity_val.setText(f"{self.sl_wm_opacity.value()}%")
+            self._watermark_preview_cache_key = None
+        finally:
+            self._suppress_ui_events = False
+            self._undo_applying = False
+        self._cached_subs_text = None
+        self.preview_sub_cache.clear()
+        self._sync_timeline()
+        self.update_live_preview()
+
+    def _push_undo_snapshot(self, label: str = "編輯"):
+        if self._undo_applying or self._suppress_ui_events:
+            return
+        self.undo_stack.push(label, self._capture_undo_state())
+        self._refresh_undo_buttons()
+
+    def _refresh_undo_buttons(self):
+        if hasattr(self, "btn_undo"):
+            self.btn_undo.setEnabled(self.undo_stack.can_undo)
+            tip_u = f"復原：{self.undo_stack.undo_label} (Ctrl+Z)" if self.undo_stack.can_undo else "復原上一步 (Ctrl+Z)"
+            self.btn_undo.setToolTip(tip_u)
+        if hasattr(self, "btn_redo"):
+            self.btn_redo.setEnabled(self.undo_stack.can_redo)
+            tip_r = f"重做：{self.undo_stack.redo_label} (Ctrl+Y)" if self.undo_stack.can_redo else "重做下一步 (Ctrl+Y)"
+            self.btn_redo.setToolTip(tip_r)
+
+    def perform_undo(self):
+        res = self.undo_stack.undo(self._capture_undo_state())
+        if not res:
+            return
+        label, prev_state = res
+        self._restore_undo_state(prev_state)
+        self._refresh_undo_buttons()
+        self._set_status(f"↶ 已復原：{label}", "#38BDF8")
+
+    def perform_redo(self):
+        res = self.undo_stack.redo(self._capture_undo_state())
+        if not res:
+            return
+        label, next_state = res
+        self._restore_undo_state(next_state)
+        self._refresh_undo_buttons()
+        self._set_status(f"↷ 已重做：{label}", "#38BDF8")
 
     # ==================== 即時影音預覽渲染引擎 (25fps 零幽靈字幕) ====================
     def _build_word_timing_map(self, cache_list) -> Dict:
@@ -3911,6 +4234,26 @@ class DreamerStudioWindow(QMainWindow):
         else:
             self.last_cta_like_bbox = None
             self.last_cta_sub_bbox = None
+
+        # 頻道 Logo / 浮水印（16:9 與 9:16 各自獨立可拖曳）
+        wm_path = self.ent_watermark.text().strip() if hasattr(self, "ent_watermark") else ""
+        if hasattr(self, "sw_watermark") and self.sw_watermark.isChecked() and wm_path and os.path.isfile(wm_path):
+            wm_pct = self.sl_wm_size.value()
+            wm_op = self.sl_wm_opacity.value()
+            wm_tw = max(24, int(round(min(PW, PH) * (wm_pct / 100.0))))
+            wm_key = (wm_path, wm_tw, wm_op)
+            if self._watermark_preview_cache_key != wm_key:
+                self._watermark_preview_cache_img = prepare_watermark_asset(wm_path, target_width=wm_tw, opacity_pct=wm_op)
+                self._watermark_preview_cache_key = wm_key
+            wm_ox = int(round((self.short_watermark_offset_x_val if is_short_prev else self.watermark_offset_x_val) * r_scale))
+            wm_oy = int(round((self.short_watermark_offset_y_val if is_short_prev else self.watermark_offset_y_val) * r_scale))
+            wm_bbox_s = draw_watermark_on_overlay(
+                overlay=overlay, W=PW, H=PH, watermark_img=self._watermark_preview_cache_img,
+                offset_x=wm_ox, offset_y=wm_oy,
+            )
+            self.last_watermark_bbox = tuple(int(round(v / r_scale)) for v in wm_bbox_s) if wm_bbox_s else None
+        else:
+            self.last_watermark_bbox = None
 
     def update_live_preview(self):
         try:
@@ -4552,6 +4895,13 @@ class DreamerStudioWindow(QMainWindow):
             "sub_backdrop": normalize_sub_backdrop_key(self.cb_sub_backdrop.currentText()),
             "enable_glow": self.sw_glow.isChecked(),
             "enable_gpu": self.sw_gpu.isChecked(),
+            "enable_loudnorm": self.sw_loudnorm.isChecked(),
+            "enable_watermark": self.sw_watermark.isChecked(),
+            "watermark_path": self.ent_watermark.text().strip(),
+            "watermark_size_pct": self.sl_wm_size.value(),
+            "watermark_opacity": self.sl_wm_opacity.value(),
+            "watermark_offset_x": self.watermark_offset_x_val,
+            "watermark_offset_y": self.watermark_offset_y_val,
             "enable_cd": self.sw_cd.isChecked(),
             "cd_diameter": CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200),
             "enable_wave": self.sw_wave.isChecked(),
@@ -4614,6 +4964,8 @@ class DreamerStudioWindow(QMainWindow):
         sc["pb_offset_y"] = spec.get("pb_offset_y", 0)
         sc["sub_offset_x"] = spec.get("sub_offset_x", 0)
         sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
+        sc["watermark_offset_x"] = self.short_watermark_offset_x_val
+        sc["watermark_offset_y"] = self.short_watermark_offset_y_val
         return sc
 
     def _execute_preflight_jump(self, action: str, payload):
@@ -4833,11 +5185,12 @@ class DreamerStudioWindow(QMainWindow):
                 self.sl_dim.value(),
                 normalize_bg_motion_key(self.cb_bg_motion.currentText()),
                 short_fast_job,
+                self.sw_loudnorm.isChecked(),
             ),
             daemon=True,
         ).start()
 
-    def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None):
+    def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None, enable_loudnorm=False):
         has_short = short_fast_job is not None
 
         def _on_main(pct, msg):
@@ -4861,6 +5214,7 @@ class DreamerStudioWindow(QMainWindow):
                 use_gpu=use_gpu,
                 bg_dim_pct=bg_dim,
                 bg_motion=bg_motion,
+                enable_loudnorm=enable_loudnorm,
                 cancel_event=self.cancel_render_event,
                 progress_callback=_on_main,
             )
@@ -4881,6 +5235,7 @@ class DreamerStudioWindow(QMainWindow):
                     start_sec=short_fast_job["start_sec"],
                     clip_dur=short_fast_job["clip_dur"],
                     fade_sec=short_fast_job.get("fade_sec", 0.0),
+                    enable_loudnorm=enable_loudnorm,
                     cancel_event=self.cancel_render_event,
                     progress_callback=_on_short,
                 )
@@ -5188,7 +5543,16 @@ class DreamerStudioWindow(QMainWindow):
             "align_vocal_sep": self.sw_vocal_sep.isChecked(),
             "align_auto_missing": self.sw_auto_missing.isChecked(),
             "enable_dual_short": self.sw_dual_short.isChecked(),
+            "enable_loudnorm": self.sw_loudnorm.isChecked(),
             "export_extras": self.sw_export_extras.isChecked(),
+            "enable_watermark": self.sw_watermark.isChecked(),
+            "watermark_path": self.ent_watermark.text().strip(),
+            "watermark_size_pct": self.sl_wm_size.value(),
+            "watermark_opacity": self.sl_wm_opacity.value(),
+            "watermark_offset_x_val": self.watermark_offset_x_val,
+            "watermark_offset_y_val": self.watermark_offset_y_val,
+            "short_watermark_offset_x_val": self.short_watermark_offset_x_val,
+            "short_watermark_offset_y_val": self.short_watermark_offset_y_val,
             "short_visual_path": self.ent_short_visual.text().strip(),
             "short_start_str": self.ent_short_start.text().strip(),
             "short_end_str": self.ent_short_end.text().strip(),
@@ -5285,6 +5649,14 @@ class DreamerStudioWindow(QMainWindow):
                 self.ent_font.setText(str(data["custom_font_path"] or ""))
             if "ending_sfx_path" in data and (not data["ending_sfx_path"] or os.path.exists(data["ending_sfx_path"])):
                 self.ent_ending_sfx.setText(str(data["ending_sfx_path"] or ""))
+            if "watermark_path" in data and (not data["watermark_path"] or os.path.exists(data["watermark_path"])):
+                self.ent_watermark.setText(str(data["watermark_path"] or ""))
+            if "watermark_size_pct" in data:
+                self.sl_wm_size.setValue(max(6, min(28, int(data["watermark_size_pct"]))))
+                self.lbl_wm_size_val.setText(f"{self.sl_wm_size.value()}%")
+            if "watermark_opacity" in data:
+                self.sl_wm_opacity.setValue(max(15, min(100, int(data["watermark_opacity"]))))
+                self.lbl_wm_opacity_val.setText(f"{self.sl_wm_opacity.value()}%")
             if "output_dir" in data:
                 self.ent_output_dir.setText(resolve_valid_output_dir(str(data.get("output_dir") or ""), create_if_missing=False))
             else:
@@ -5322,6 +5694,8 @@ class DreamerStudioWindow(QMainWindow):
                 (self.sw_vocal_sep, "align_vocal_sep"),
                 (self.sw_auto_missing, "align_auto_missing"),
                 (self.sw_dual_short, "enable_dual_short"),
+                (self.sw_loudnorm, "enable_loudnorm"),
+                (self.sw_watermark, "enable_watermark"),
                 (self.sw_export_extras, "export_extras"),
                 (self.sw_short_cd, "short_enable_cd"),
                 (self.sw_short_wave, "short_enable_wave"),
@@ -5359,6 +5733,8 @@ class DreamerStudioWindow(QMainWindow):
                 "short_wave_offset_y_val",
                 "short_cta_offset_x_val", "short_cta_offset_y_val",
                 "short_cta_sub_offset_x_val", "short_cta_sub_offset_y_val",
+                "watermark_offset_x_val", "watermark_offset_y_val",
+                "short_watermark_offset_x_val", "short_watermark_offset_y_val",
             ):
                 if attr in data:
                     setattr(self, attr, int(data[attr]))

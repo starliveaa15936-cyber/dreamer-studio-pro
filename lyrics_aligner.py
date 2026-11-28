@@ -755,6 +755,7 @@ def fast_burn_subtitles_ffmpeg(
     start_sec: float = 0.0,
     clip_dur: Optional[float] = None,
     fade_sec: float = 0.0,
+    enable_loudnorm: bool = False,
     cancel_event=None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> str:
@@ -798,12 +799,15 @@ def fast_burn_subtitles_ffmpeg(
         vf_parts.append(f"lutrgb=r='val*{factor:.2f}':g='val*{factor:.2f}':b='val*{factor:.2f}'")
     vf_parts.append(f"ass='{ass_escaped}'")
 
-    af_args: List[str] = []
+    af_chain: List[str] = []
+    if enable_loudnorm:
+        af_chain.append("loudnorm=I=-14:TP=-1.5:LRA=11")
     if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
         fd = min(fade_sec, duration * 0.25)
         out_st = max(fd, duration - fd)
         vf_parts.append(f"fade=t=in:st=0:d={fd:.2f},fade=t=out:st={out_st:.2f}:d={fd:.2f}")
-        af_args = ["-af", f"afade=t=in:st=0:d={fd:.2f},afade=t=out:st={out_st:.2f}:d={fd:.2f}"]
+        af_chain.append(f"afade=t=in:st=0:d={fd:.2f},afade=t=out:st={out_st:.2f}:d={fd:.2f}")
+    af_args: List[str] = ["-af", ",".join(af_chain)] if af_chain else []
 
     vf_chain = ",".join(vf_parts)
 

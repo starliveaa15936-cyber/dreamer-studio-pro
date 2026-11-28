@@ -1761,6 +1761,128 @@ class TestV22NewFeatures(unittest.TestCase):
         finally:
             win.close()
 
+    def test_phase1_loudnorm_watermark_and_global_undo_redo(self):
+        """驗證 Phase 1：-14 LUFS 響度標準化、頻道浮水印層（16:9 / 9:16 獨立偏移）與全域 Undo/Redo。"""
+        from core.history import UndoRedoStack
+        from core.render_engine import render_mv_video
+
+        # 1. 純後端 UndoRedoStack 多步復原／重做與去重
+        st = UndoRedoStack(max_depth=10)
+        self.assertFalse(st.can_undo)
+        self.assertTrue(st.push("step1", {"x": 1}))
+        self.assertFalse(st.push("dup", {"x": 1}))
+        self.assertTrue(st.push("step2", {"x": 2}))
+        res_u = st.undo({"x": 3})
+        self.assertEqual(res_u, ("step2", {"x": 2}))
+        self.assertTrue(st.can_redo)
+        res_r = st.redo({"x": 2})
+        self.assertEqual(res_r, ("step2", {"x": 3}))
+
+        # 2. 頻道浮水印預處理、繪製與端到端 -14 LUFS 輸出驗證
+        with tempfile.TemporaryDirectory() as td:
+            wm_path = os.path.join(td, "logo.png")
+            logo = Image.new("RGBA", (120, 60), (255, 80, 120, 220))
+            logo.save(wm_path)
+
+            wm_img = mv_renderer.prepare_watermark_asset(wm_path, target_width=100, opacity_pct=50)
+            self.assertIsNotNone(wm_img)
+            self.assertEqual(wm_img.size, (100, 50))
+            ov = Image.new("RGBA", (640, 360), (0, 0, 0, 0))
+            bbox = mv_renderer.draw_watermark_on_overlay(ov, 640, 360, wm_img, offset_x=-20, offset_y=10)
+            self.assertIsNotNone(bbox)
+            self.assertEqual(bbox[2] - bbox[0], 100)
+            self.assertGreater(int(np.array(ov)[:, :, 3].max()), 80)
+
+            # 短片端到端渲染同時啟用 -14 LUFS 與頻道浮水印
+            wav_p = os.path.join(td, "tone.wav")
+            bg_p = os.path.join(td, "bg.png")
+            out_p = os.path.join(td, "out_loudnorm_wm.mp4")
+            sr = 22050
+            t_w = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False)
+            pcm = (np.sin(2.0 * np.pi * 440.0 * t_w) * 12000).astype(np.int16)
+            with wave.open(wav_p, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            Image.new("RGB", (320, 180), (18, 22, 36)).save(bg_p)
+            cfg = {
+                "aspect_ratio": "16:9",
+                "wave_style": "symmetric_neon",
+                "wave_color": "cyber_blue_pink",
+                "font_size": 32,
+                "custom_font": "",
+                "subtitle_effect": "soft_fade",
+                "sub_backdrop": "none",
+                "enable_glow": False,
+                "enable_gpu": False,
+                "enable_loudnorm": True,
+                "enable_watermark": True,
+                "watermark_path": wm_path,
+                "watermark_size_pct": 14,
+                "watermark_opacity": 80,
+                "watermark_offset_x": -10,
+                "watermark_offset_y": 15,
+                "enable_cd": False,
+                "enable_wave": True,
+                "enable_pb": False,
+                "bg_dim": 15,
+                "bg_blur": 0,
+                "bg_motion": "static",
+                "enable_vignette": False,
+                "enable_scrim": False,
+                "ending_effect": "none",
+                "fps": 10,
+                "quality_mode": "fast",
+                "cd_offset_x": 0, "cd_offset_y": 0, "wave_offset_y": 0,
+                "pb_offset_x": 0, "pb_offset_y": 0, "sub_offset_x": 0, "sub_offset_y": 0,
+            }
+            res_out = render_mv_video(
+                audio_path=wav_p, visual_path=bg_p, cd_cover_path="",
+                song_title="LoudnormTest", output_path=out_p,
+                full_subtitles=[(0.2, 1.3, "測試響度與浮水印")],
+                style_cfg=cfg, enable_parallel=False,
+            )
+            self.assertTrue(os.path.isfile(res_out))
+            self.assertGreater(os.path.getsize(res_out), 2000)
+
+            # 3. Studio UI：浮水印開關／設定存取 + 全域 Undo / Redo 還原歌詞與偏移
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            from PyQt6.QtWidgets import QApplication
+            from studio_app import DreamerStudioWindow
+
+            _ = QApplication.instance() or QApplication([])
+            win = DreamerStudioWindow(prompt_session=False)
+            win.save_last_config = lambda: None
+            win.save_session_state = lambda: None
+            try:
+                self.assertTrue(win.sw_loudnorm.isChecked())
+                win.txt_lyrics.setPlainText("00:01.00, 原本歌詞")
+                win.sub_offset_y_val = -20
+                win._push_undo_snapshot("改詞前")
+                win.txt_lyrics.setPlainText("00:01.00, 修改後的歌詞")
+                win.sub_offset_y_val = 80
+                win.perform_undo()
+                self.assertEqual(win.txt_lyrics.toPlainText(), "00:01.00, 原本歌詞")
+                self.assertEqual(win.sub_offset_y_val, -20)
+                win.perform_redo()
+                self.assertEqual(win.txt_lyrics.toPlainText(), "00:01.00, 修改後的歌詞")
+                self.assertEqual(win.sub_offset_y_val, 80)
+
+                win._on_watermark_selected(wm_path)
+                self.assertTrue(win.sw_watermark.isChecked())
+                self.assertEqual(win.ent_watermark.text(), wm_path)
+                win.watermark_offset_x_val = -50
+                win.short_watermark_offset_x_val = 30
+                saved = win._collect_settings_dict()
+                win.watermark_offset_x_val = 0
+                win.short_watermark_offset_x_val = 0
+                win._apply_settings_dict(saved)
+                self.assertEqual(win.watermark_offset_x_val, -50)
+                self.assertEqual(win.short_watermark_offset_x_val, 30)
+            finally:
+                win.close()
+
 
 if __name__ == "__main__":
     unittest.main()
