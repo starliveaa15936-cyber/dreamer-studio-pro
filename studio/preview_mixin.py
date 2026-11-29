@@ -546,30 +546,34 @@ class PreviewMixin:
                     glow_rgb=c_glow,
                 )
 
-        kinetic_on = hasattr(self, "sw_kinetic_chorus") and self.sw_kinetic_chorus.isChecked()
-        sub_bbox_s = draw_subtitle_on_overlay(
-            overlay=overlay,
-            W=PW,
-            H=PH,
-            t=t,
-            subtitles=subtitles,
-            word_timing_map=word_map,
-            font_main=font_main,
-            font_sub=font_sub,
-            font_preview=font_prev,
-            subtitle_effect=eff_key,
-            enable_glow=self.sw_glow.isChecked(),
-            accent_rgb=c_primary,
-            sub_offset_x=int(round(off_sub_x * r_scale)),
-            sub_offset_y=int(round(off_sub_y * r_scale)),
-            cache=self.preview_sub_cache,
-            is_live_preview=show_sub_fallback,
-            sub_backdrop=bd_key,
-            glow_rgb_override=c_glow,
-            is_chorus=(is_chorus and kinetic_on),
-            beat_pulse=(beat_pulse if kinetic_on else 0.0),
-        )
-        self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
+        show_sub = True if is_short_prev else (self.sw_subtitles.isChecked() if hasattr(self, "sw_subtitles") else True)
+        if show_sub:
+            kinetic_on = hasattr(self, "sw_kinetic_chorus") and self.sw_kinetic_chorus.isChecked()
+            sub_bbox_s = draw_subtitle_on_overlay(
+                overlay=overlay,
+                W=PW,
+                H=PH,
+                t=t,
+                subtitles=subtitles,
+                word_timing_map=word_map,
+                font_main=font_main,
+                font_sub=font_sub,
+                font_preview=font_prev,
+                subtitle_effect=eff_key,
+                enable_glow=self.sw_glow.isChecked(),
+                accent_rgb=c_primary,
+                sub_offset_x=int(round(off_sub_x * r_scale)),
+                sub_offset_y=int(round(off_sub_y * r_scale)),
+                cache=self.preview_sub_cache,
+                is_live_preview=show_sub_fallback,
+                sub_backdrop=bd_key,
+                glow_rgb_override=c_glow,
+                is_chorus=(is_chorus and kinetic_on),
+                beat_pulse=(beat_pulse if kinetic_on else 0.0),
+            )
+            self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
+        else:
+            self.last_sub_bbox = None
 
         # 9:16 直式右側「訂閱／按讚」動態引導（暫停預覽時一律顯示以便拖曳排版；播放時依實際時機平滑滑入）
         if H > W and hasattr(self, "sw_short_cta") and self.sw_short_cta.isChecked():

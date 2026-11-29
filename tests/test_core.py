@@ -2086,6 +2086,60 @@ class TestV22NewFeatures(unittest.TestCase):
             self.assertIn("星光照亮夜空", srt_txt)
             self.assertIn("Stars illuminate the sky", srt_txt)
 
+    def test_main_mv_subtitle_toggle_keeps_srt_and_short_subs(self):
+        """驗證主片關閉「顯示歌詞」時，16:9 預覽與渲染不燒錄字幕，但 9:16 短片與設定保存皆正確獨立運作。"""
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from studio_app import DreamerStudioWindow
+
+        _ = QApplication.instance() or QApplication([])
+        win = DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            self.assertTrue(win.sw_subtitles.isChecked())
+            win.txt_lyrics.setPlainText("[00:00.10] 測試主片關字幕")
+            win.preview_time = 0.5
+            win.sw_subtitles.setChecked(False)
+            win.update_live_preview()
+            self.assertIsNone(win.last_sub_bbox)
+
+            base_cfg = win._collect_render_style_cfg()
+            self.assertFalse(base_cfg["enable_subtitles"])
+            spec = win._build_short_job_spec("", tempfile.gettempdir(), "demo", suffix="short")
+            short_cfg = win._build_short_style_cfg(base_cfg, spec)
+            self.assertTrue(short_cfg["enable_subtitles"])
+
+            saved = win._collect_settings_dict()
+            self.assertFalse(saved["enable_subtitles"])
+            win.sw_subtitles.setChecked(True)
+            win._apply_settings_dict(saved)
+            self.assertFalse(win.sw_subtitles.isChecked())
+        finally:
+            win.close()
+
+        # 驗證 render_engine 在 enable_subtitles=False 時畫面零字幕像素
+        with tempfile.TemporaryDirectory() as td:
+            bg_p = os.path.join(td, "black.png")
+            Image.new("RGB", (320, 180), (0, 0, 0)).save(bg_p)
+            import cli as dreamer_cli
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="16:9", fps=15, quality_mode="fast", enable_gpu=False, enable_subtitles=False
+            )
+            cfg.update({"enable_cd": False, "enable_wave": False, "enable_pb": False, "enable_vignette": False, "enable_scrim": False, "bg_dim": 0, "bg_motion": "static"})
+            y_zero = np.zeros(22050, dtype=np.float32)
+            make_f, clips = render_engine._build_frame_renderer(
+                y_vis=y_zero, sr_vis=22050, duration=1.0, visual_path=bg_p, cd_cover_path="",
+                display_title="Clean", subtitles=[(0.0, 1.0, "不應該出現的歌詞")],
+                word_timing_map={}, style_cfg=cfg, fd=0.0, cancel_check=lambda: False, fps=15,
+            )
+            try:
+                frame = make_f(0.5)
+                self.assertEqual(int(frame.max()), 0)
+            finally:
+                for c in clips:
+                    render_engine._safe_close_clip(c)
+
 
 if __name__ == "__main__":
     unittest.main()

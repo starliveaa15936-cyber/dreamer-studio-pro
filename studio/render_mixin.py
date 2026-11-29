@@ -369,6 +369,7 @@ class RenderMixin:
             "cd_diameter": CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200),
             "enable_wave": self.sw_wave.isChecked(),
             "enable_pb": self.sw_pb.isChecked(),
+            "enable_subtitles": self.sw_subtitles.isChecked() if hasattr(self, "sw_subtitles") else True,
             "enable_short_cta": self.sw_short_cta.isChecked(),
             "short_cta_style": normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
             "short_cta_timing": normalize_short_cta_timing_key(self.cb_short_cta_timing.currentText()),
@@ -414,6 +415,7 @@ class RenderMixin:
         if spec.get("wave_style"):
             sc["wave_style"] = normalize_wave_style_key(spec["wave_style"])
         sc["enable_pb"] = spec["enable_pb"]
+        sc["enable_subtitles"] = True
         sc["enable_short_cta"] = spec.get("enable_short_cta", True)
         sc["short_cta_style"] = spec.get("short_cta_style", "youtube_red")
         sc["short_cta_timing"] = spec.get("short_cta_timing", "ending")

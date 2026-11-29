@@ -59,6 +59,7 @@ def build_default_style_cfg(
     particle_style: str = "none",
     enable_gpu: bool = True,
     enable_loudnorm: bool = True,
+    enable_subtitles: bool = True,
     preset_path: str = "",
 ) -> Dict:
     """建立無頭渲染用的完整預設樣式設定，並可疊加工作室匯出的風格預設 JSON。"""
@@ -78,6 +79,7 @@ def build_default_style_cfg(
         "enable_cd": True,
         "enable_wave": True,
         "enable_progress_bar": True,
+        "enable_subtitles": bool(enable_subtitles),
         "enable_glow": True,
         "subtitle_effect": "karaoke",
         "sub_backdrop": "pill",
@@ -238,6 +240,7 @@ def render_single_song_pipeline(
         s0, s1 = suggest_short_chorus_range(rhythm, total_duration=dur_sec)
         short_cfg = dict(cfg)
         short_cfg["aspect_ratio"] = "9:16"
+        short_cfg["enable_subtitles"] = True
         short_cfg["font_size"] = min(int(cfg.get("font_size", 52)), 48)
         short_out = out_mp4_p.with_name(f"{out_mp4_p.stem}_shorts.mp4")
         if not quiet:
@@ -320,6 +323,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         particle_style=args.particles,
         enable_gpu=not args.cpu,
         enable_loudnorm=not args.no_loudnorm,
+        enable_subtitles=not args.no_subtitles,
         preset_path=args.preset or "",
     )
     res = render_single_song_pipeline(
@@ -388,6 +392,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         particle_style=args.particles,
         enable_gpu=not args.cpu,
         enable_loudnorm=not args.no_loudnorm,
+        enable_subtitles=not args.no_subtitles,
         preset_path=args.preset or "",
     )
     results = []
@@ -441,6 +446,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--cpu", action="store_true", help="強制停用 GPU 加速")
         sp.add_argument("--no-parallel", action="store_true", help="停用多核心分段平行渲染")
         sp.add_argument("--no-loudnorm", action="store_true", help="停用 -14 LUFS 響度標準化")
+        sp.add_argument("--no-subtitles", action="store_true", help="主片不燒錄歌詞（僅留純淨畫面，仍可搭配 --srt 輸出 YouTube CC 字幕）")
         sp.add_argument("--theme", default="cyber_blue_pink", help="主題配色 key")
         sp.add_argument("--wave", default="symmetric_neon", help="聲浪樣式 key")
         sp.add_argument("--particles", default="none", help="節拍粒子樣式 (none/snow/embers/petals/bokeh)")

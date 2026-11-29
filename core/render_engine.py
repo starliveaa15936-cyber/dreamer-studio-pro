@@ -531,16 +531,17 @@ def _build_frame_renderer(
                 overlay=overlay, W=W, H=H, t=t_audio, song_title=display_title,
                 font_title=font_main, font_sub=font_sub, accent_rgb=c_primary, glow_rgb=c_glow,
             )
-        draw_subtitle_on_overlay(
-            overlay=overlay, W=W, H=H, t=t_audio, subtitles=subtitles, word_timing_map=word_timing_map,
-            font_main=font_main, font_sub=font_sub, font_preview=font_prev,
-            subtitle_effect=style_cfg["subtitle_effect"], enable_glow=style_cfg["enable_glow"],
-            accent_rgb=c_primary, sub_offset_x=style_cfg["sub_offset_x"], sub_offset_y=style_cfg["sub_offset_y"],
-            cache=render_sub_cache, is_live_preview=False,
-            sub_backdrop=style_cfg["sub_backdrop"], glow_rgb_override=c_glow,
-            is_chorus=(is_chorus and enable_kinetic_chorus),
-            beat_pulse=(beat_pulse if enable_kinetic_chorus else 0.0),
-        )
+        if bool(style_cfg.get("enable_subtitles", True)):
+            draw_subtitle_on_overlay(
+                overlay=overlay, W=W, H=H, t=t_audio, subtitles=subtitles, word_timing_map=word_timing_map,
+                font_main=font_main, font_sub=font_sub, font_preview=font_prev,
+                subtitle_effect=style_cfg["subtitle_effect"], enable_glow=style_cfg["enable_glow"],
+                accent_rgb=c_primary, sub_offset_x=style_cfg["sub_offset_x"], sub_offset_y=style_cfg["sub_offset_y"],
+                cache=render_sub_cache, is_live_preview=False,
+                sub_backdrop=style_cfg["sub_backdrop"], glow_rgb_override=c_glow,
+                is_chorus=(is_chorus and enable_kinetic_chorus),
+                beat_pulse=(beat_pulse if enable_kinetic_chorus else 0.0),
+            )
         if enable_short_cta:
             draw_short_cta_on_overlay(
                 overlay=overlay, W=W, H=H, t=t_audio, duration=duration,
