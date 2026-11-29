@@ -586,6 +586,9 @@ def _build_frame_renderer(
             fl_a = 0.0
             if is_chorus and beat_pulse > 0.65 and not is_static:
                 fl_a = min(0.35, (beat_pulse - 0.65) * (42.0 / 255.0))
+            eff_gpu_wave = style_cfg["wave_style"] if enable_wave else "none"
+            if eff_gpu_wave == "circular_cd" and not enable_cd:
+                eff_gpu_wave = "none"
             frame_rgb = gpu_comp.compose_frame(
                 overlay,
                 t=t_audio,
@@ -606,9 +609,9 @@ def _build_frame_renderer(
                 flash_alpha=fl_a,
                 fade_mul=fade_mul,
                 particle_style=particle_style_key,
-                wave_style=(style_cfg["wave_style"] if enable_wave else "none"),
-                wave_heights=(current_heights if enable_wave else None),
-                wave_peaks=(current_peaks if enable_wave else None),
+                wave_style=eff_gpu_wave,
+                wave_heights=(current_heights if eff_gpu_wave != "none" else None),
+                wave_peaks=(current_peaks if eff_gpu_wave != "none" else None),
                 wave_cy=wave_cy,
                 wave_bot_y=wave_bot_y,
                 cd_center=(cd_x + cd_diam * 0.5, cd_y + cd_diam * 0.5),

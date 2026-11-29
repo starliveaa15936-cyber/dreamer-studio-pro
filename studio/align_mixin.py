@@ -508,10 +508,25 @@ class AlignMixin:
             self.update_live_preview()
             self._set_status(f"✅ 已套用{label}至歌詞編輯框", "#34D399")
 
+        def _on_prefs_changed(url: str, model: str, lang: str, bilingual: bool):
+            if url:
+                self.local_translate_url = url
+            if model:
+                self.local_translate_model = model
+            if lang:
+                self.local_translate_lang = lang
+            self.local_translate_bilingual = bool(bilingual)
+
         dlg = LocalTranslateDialog(
             song_title=self.ent_song_title.text().strip(),
             raw_lyrics=self.txt_lyrics.toPlainText(),
+            initial_base_url=getattr(self, "local_translate_url", "http://localhost:11434/v1"),
+            initial_model=getattr(self, "local_translate_model", "qwen2.5:7b"),
+            initial_lang=getattr(self, "local_translate_lang", "繁體中文（台灣慣用語）"),
+            initial_bilingual=bool(getattr(self, "local_translate_bilingual", True)),
             on_apply_lyrics=_on_apply,
+            on_prefs_changed=_on_prefs_changed,
             parent=self,
         )
         dlg.exec()
+        self.save_last_config()

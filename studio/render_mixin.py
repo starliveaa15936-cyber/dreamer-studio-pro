@@ -197,8 +197,8 @@ class RenderMixin:
             spec = self._build_short_job_spec(eff_sv, out_dir, clean_title, suffix="short")
             s_str = str(proj_cfg.get("short_start_str") or "").strip()
             e_str = str(proj_cfg.get("short_end_str") or "").strip()
-            ps = self._parse_mmss_to_sec(s_str)
-            pe = self._parse_mmss_to_sec(e_str)
+            ps = self._parse_time_str(s_str)
+            pe = self._parse_time_str(e_str)
             if ps is not None and pe is not None and pe > ps + 1.0:
                 spec["start_sec"] = ps
                 spec["end_sec"] = pe

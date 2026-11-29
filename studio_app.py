@@ -258,6 +258,10 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         # ==================== 狀態與快取 ====================
         self.preview_mode = "main"  # "main" 或 "short"
         self.audio_duration: float = 0.0
+        self.local_translate_url: str = "http://localhost:11434/v1"
+        self.local_translate_model: str = "qwen2.5:7b"
+        self.local_translate_lang: str = "繁體中文（台灣慣用語）"
+        self.local_translate_bilingual: bool = True
         self.preview_time: float = 0.0
         self.cached_sr: int = 22050
         self.cached_audio_data: Optional[np.ndarray] = None
@@ -1986,8 +1990,6 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
     def _set_busy(self, busy: bool):
         self.btn_ai_align.setEnabled(not busy)
         self.btn_ai_align.setText("⏳ AI 處理中..." if self.is_aligning else self._align_btn_idle_label())
-        if hasattr(self, "btn_ai_missing"):
-            self.btn_ai_missing.setEnabled(not busy)
         self.btn_convert.setEnabled(not busy)
         if hasattr(self, "btn_preview_10s"):
             self.btn_preview_10s.setEnabled(not busy)

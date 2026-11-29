@@ -865,18 +865,18 @@ class TestV22NewFeatures(unittest.TestCase):
                 enable_parallel=False,
             )
             self.assertTrue(os.path.isfile(out_crt))
+            from core.audio_io import load_audio_mono_ffmpeg
             from moviepy import VideoFileClip
-            vc = VideoFileClip(out_crt)
+            arr_crt, dur_crt = load_audio_mono_ffmpeg(out_crt, sr=44100)
+            self.assertGreaterEqual(dur_crt, 4.2)
+            self.assertLessEqual(dur_crt, 4.8)
+            self.assertLess(float(np.max(np.abs(arr_crt))), 0.995)
+            vc = VideoFileClip(out_crt, audio=False)
             try:
-                self.assertGreaterEqual(float(vc.duration), 4.2)
-                self.assertLessEqual(float(vc.duration), 4.8)
-                self.assertIsNotNone(vc.audio)
-                arr_crt = vc.audio.to_soundarray(fps=44100)
-                self.assertLess(float(np.max(np.abs(arr_crt))), 0.995)
                 tail_frame = vc.get_frame(4.0)
                 self.assertLess(int(tail_frame.max()), 16)
             finally:
-                vc.close()
+                render_engine._safe_close_clip(vc)
 
             # B. 9:16 短片 + 中心漩渦坍縮 + 即使勾了 enable_end_black_tail 也絕不加 2.5s 黑屏 -> 總長應約 2.0s 且無爆音
             out_vtx = os.path.join(td, "out_vtx_short.mp4")
@@ -894,15 +894,10 @@ class TestV22NewFeatures(unittest.TestCase):
                 enable_parallel=False,
             )
             self.assertTrue(os.path.isfile(out_vtx))
-            vc2 = VideoFileClip(out_vtx)
-            try:
-                self.assertGreaterEqual(float(vc2.duration), 1.8)
-                self.assertLessEqual(float(vc2.duration), 2.3)
-                self.assertIsNotNone(vc2.audio)
-                arr_vtx = vc2.audio.to_soundarray(fps=44100)
-                self.assertLess(float(np.max(np.abs(arr_vtx))), 0.995)
-            finally:
-                vc2.close()
+            arr_vtx, dur_vtx = load_audio_mono_ffmpeg(out_vtx, sr=44100)
+            self.assertGreaterEqual(dur_vtx, 1.8)
+            self.assertLessEqual(dur_vtx, 2.3)
+            self.assertLess(float(np.max(np.abs(arr_vtx))), 0.995)
 
     def test_auto_chorus_short_range_preview_10s_and_color_matcher(self):
         from core.beat_analyzer import suggest_preview_10s_range, suggest_short_chorus_range
@@ -2132,6 +2127,91 @@ class TestV22NewFeatures(unittest.TestCase):
                 y_vis=y_zero, sr_vis=22050, duration=1.0, visual_path=bg_p, cd_cover_path="",
                 display_title="Clean", subtitles=[(0.0, 1.0, "不應該出現的歌詞")],
                 word_timing_map={}, style_cfg=cfg, fd=0.0, cancel_check=lambda: False, fps=15,
+            )
+            try:
+                frame = make_f(0.5)
+                self.assertEqual(int(frame.max()), 0)
+            finally:
+                for c in clips:
+                    render_engine._safe_close_clip(c)
+
+    def test_bugfix_enqueue_project_word_preview_gpu_cd_and_translate_prefs(self):
+        """驗證修復：專案庫加入批次佇列、逐字微調試聽、GPU 關 CD 時不畫環形聲浪、以及本機翻譯設定記憶。"""
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from studio_app import DreamerStudioWindow
+        from ui_widgets import LocalTranslateDialog
+
+        _ = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            aud_p = os.path.join(td, "song.wav")
+            bg_p = os.path.join(td, "bg.png")
+            t_arr = np.linspace(0.0, 1.0, 22050, endpoint=False)
+            pcm = (np.sin(2.0 * np.pi * 440.0 * t_arr) * 12000.0).astype(np.int16)
+            with wave.open(aud_p, "wb") as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(22050); wf.writeframes(pcm.tobytes())
+            Image.new("RGB", (320, 180), (0, 0, 0)).save(bg_p)
+
+            win = DreamerStudioWindow(prompt_session=False)
+            win.save_last_config = lambda: None
+            win.save_session_state = lambda: None
+            try:
+                # 1. _enqueue_project_doc 含 9:16 雙輸出起訖時間字串，不應觸發 AttributeError
+                doc = {
+                    "title": "QueueBugTest",
+                    "session": {"audio_path": aud_p, "visual_path": bg_p, "lyrics_text": "[00:00.10] Hi"},
+                    "settings": {"enable_dual_short": True, "short_start_str": "00:00", "short_end_str": "00:01"},
+                }
+                win._enqueue_project_doc(doc)
+                self.assertEqual(len(win.batch_queue.jobs), 1)
+                self.assertIsNotNone(win.batch_queue.jobs[0].get("short_job"))
+
+                # 2. 逐字微調試聽呼叫目標方法存在且可呼叫
+                self.assertTrue(callable(getattr(win, "_preview_missing_lyric_snippet", None)))
+
+                # 3. 本機翻譯設定記憶讀寫
+                captured = {}
+                dlg = LocalTranslateDialog(
+                    song_title="T",
+                    raw_lyrics="",
+                    initial_base_url="http://localhost:1234/v1",
+                    initial_model="gemma3:12b",
+                    initial_lang="英文 (English)",
+                    initial_bilingual=False,
+                    on_prefs_changed=lambda u, m, l, b: captured.update(url=u, model=m, lang=l, bi=b),
+                )
+                self.assertEqual(dlg.ent_base_url.text(), "http://localhost:1234/v1")
+                self.assertEqual(dlg.cb_model.currentText(), "gemma3:12b")
+                self.assertFalse(dlg.chk_bilingual.isChecked())
+                dlg.reject()
+                self.assertEqual(captured["model"], "gemma3:12b")
+
+                win.local_translate_url = "http://localhost:1234/v1"
+                win.local_translate_model = "gemma3:12b"
+                win.local_translate_bilingual = False
+                saved = win._collect_settings_dict()
+                win.local_translate_url = "http://localhost:11434/v1"
+                win.local_translate_model = "qwen2.5:7b"
+                win.local_translate_bilingual = True
+                win._apply_settings_dict(saved)
+                self.assertEqual(win.local_translate_url, "http://localhost:1234/v1")
+                self.assertEqual(win.local_translate_model, "gemma3:12b")
+                self.assertFalse(win.local_translate_bilingual)
+            finally:
+                win.close()
+
+            # 4. GPU 路徑：wave_style='circular_cd' 且 enable_cd=False -> 不應憑空畫出環形聲浪
+            import cli as dreamer_cli
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="16:9", fps=15, quality_mode="fast", enable_gpu=True,
+                wave_style="circular_cd", enable_subtitles=False,
+            )
+            cfg.update({"enable_cd": False, "enable_wave": True, "enable_pb": False, "enable_vignette": False, "enable_scrim": False, "bg_dim": 0, "bg_motion": "static"})
+            y_tone = (np.sin(2.0 * np.pi * 220.0 * t_arr) * 0.8).astype(np.float32)
+            make_f, clips = render_engine._build_frame_renderer(
+                y_vis=y_tone, sr_vis=22050, duration=1.0, visual_path=bg_p, cd_cover_path="",
+                display_title="NoCD", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                fd=0.0, cancel_check=lambda: False, fps=15,
             )
             try:
                 frame = make_f(0.5)

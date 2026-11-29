@@ -3501,7 +3501,12 @@ class LocalTranslateDialog(QDialog):
         *,
         song_title: str = "",
         raw_lyrics: str = "",
+        initial_base_url: str = "http://localhost:11434/v1",
+        initial_model: str = "qwen2.5:7b",
+        initial_lang: str = "繁體中文（台灣慣用語）",
+        initial_bilingual: bool = True,
         on_apply_lyrics: Optional[Callable[[str, str], None]] = None,
+        on_prefs_changed: Optional[Callable[[str, str, str, bool], None]] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -3517,6 +3522,7 @@ class LocalTranslateDialog(QDialog):
         self._song_title = song_title or ""
         self._raw_lyrics = raw_lyrics or ""
         self._on_apply_lyrics = on_apply_lyrics
+        self._on_prefs_changed = on_prefs_changed
         self._pending_text: str = ""
         self._pending_count: int = 0
 
@@ -3537,8 +3543,16 @@ class LocalTranslateDialog(QDialog):
         r1.setSpacing(8)
         self.cb_preset = QComboBox()
         self.cb_preset.addItems(list(LOCAL_ENDPOINT_PRESETS.keys()))
-        self.ent_base_url = QLineEdit("http://localhost:11434/v1")
+        init_url = (initial_base_url or "http://localhost:11434/v1").strip()
+        self.ent_base_url = QLineEdit(init_url)
         self.ent_base_url.setFixedHeight(30)
+        for p_lbl, p_url in LOCAL_ENDPOINT_PRESETS.items():
+            if p_url and p_url.rstrip("/") == init_url.rstrip("/"):
+                self.cb_preset.setCurrentText(p_lbl)
+                break
+        else:
+            if init_url:
+                self.cb_preset.setCurrentText("自訂 OpenAI 相容端點")
         self.cb_preset.currentTextChanged.connect(
             lambda k: self.ent_base_url.setText(LOCAL_ENDPOINT_PRESETS.get(k, "") or self.ent_base_url.text())
         )
@@ -3556,13 +3570,21 @@ class LocalTranslateDialog(QDialog):
         r2.setSpacing(8)
         self.cb_model = QComboBox()
         self.cb_model.setEditable(True)
-        self.cb_model.addItems(["qwen2.5:7b", "gemma3:4b", "llama3.1:8b"])
+        default_models = ["qwen2.5:7b", "gemma3:4b", "llama3.1:8b"]
+        init_mdl = (initial_model or "").strip()
+        if init_mdl and init_mdl not in default_models:
+            default_models.insert(0, init_mdl)
+        self.cb_model.addItems(default_models)
+        if init_mdl:
+            self.cb_model.setCurrentText(init_mdl)
         self.cb_model.setFixedHeight(30)
         self.cb_target_lang = QComboBox()
         self.cb_target_lang.addItems(list(TARGET_LANGUAGES.keys()))
+        if initial_lang and self.cb_target_lang.findText(initial_lang) >= 0:
+            self.cb_target_lang.setCurrentText(initial_lang)
         self.cb_target_lang.setFixedHeight(30)
         self.chk_bilingual = QCheckBox("雙語對照（原文 || 譯文）")
-        self.chk_bilingual.setChecked(True)
+        self.chk_bilingual.setChecked(bool(initial_bilingual))
         self.chk_bilingual.setStyleSheet("color: #E2E8F0; font-size: 12px;")
         r2.addWidget(QLabel("模型"))
         r2.addWidget(self.cb_model, 1)
@@ -3636,8 +3658,18 @@ class LocalTranslateDialog(QDialog):
                 self.cb_model.setCurrentText(cur)
         self._set_status(f"✅ {msg}" if ok else f"⚠️ {msg}", "#34D399" if ok else "#FBBF24")
 
+    def _emit_prefs(self):
+        if self._on_prefs_changed is not None:
+            self._on_prefs_changed(
+                self.ent_base_url.text().strip(),
+                self.cb_model.currentText().strip(),
+                self.cb_target_lang.currentText(),
+                self.chk_bilingual.isChecked(),
+            )
+
     def _start_translate(self):
         from core.local_translator import translate_lyrics_text
+        self._emit_prefs()
         if not self._raw_lyrics.strip():
             self._set_status("⚠️ 歌詞編輯框目前是空的，請先輸入或對齊歌詞", "#FBBF24")
             return
@@ -3679,6 +3711,11 @@ class LocalTranslateDialog(QDialog):
         self._set_status(f"❌ 翻譯失敗：{err_msg}", "#FB7185")
 
     def _apply_result(self):
+        self._emit_prefs()
         if self._pending_text and self._on_apply_lyrics is not None:
             self._on_apply_lyrics(self._pending_text, f"本機免費翻譯（{self._pending_count} 句）")
             self.accept()
+
+    def reject(self):
+        self._emit_prefs()
+        super().reject()

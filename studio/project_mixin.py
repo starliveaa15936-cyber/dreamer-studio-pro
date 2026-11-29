@@ -332,7 +332,7 @@ class ProjectMixin:
             return
         dlg = WordTimingEditorDialog(
             aligned_lines=self.aligned_lines_cache,
-            preview_cb=lambda s, e: self._play_preview_snippet(s, e),
+            preview_cb=lambda s, e: self._preview_missing_lyric_snippet(s, e),
             parent=self,
         )
         if dlg.exec() == WordTimingEditorDialog.DialogCode.Accepted and dlg.updated_lines is not None:
@@ -462,6 +462,10 @@ class ProjectMixin:
             "short_cta_offset_y_val": self.short_cta_offset_y_val,
             "short_cta_sub_offset_x_val": self.short_cta_sub_offset_x_val,
             "short_cta_sub_offset_y_val": self.short_cta_sub_offset_y_val,
+            "local_translate_url": getattr(self, "local_translate_url", "http://localhost:11434/v1"),
+            "local_translate_model": getattr(self, "local_translate_model", "qwen2.5:7b"),
+            "local_translate_lang": getattr(self, "local_translate_lang", "繁體中文（台灣慣用語）"),
+            "local_translate_bilingual": bool(getattr(self, "local_translate_bilingual", True)),
         }
 
     def _apply_settings_dict(self, data: dict):
@@ -544,6 +548,14 @@ class ProjectMixin:
                 self.ent_short_start.setText(str(data["short_start_str"]))
             if "short_end_str" in data:
                 self.ent_short_end.setText(str(data["short_end_str"]))
+            if data.get("local_translate_url"):
+                self.local_translate_url = str(data["local_translate_url"]).strip()
+            if data.get("local_translate_model"):
+                self.local_translate_model = str(data["local_translate_model"]).strip()
+            if data.get("local_translate_lang"):
+                self.local_translate_lang = str(data["local_translate_lang"]).strip()
+            if "local_translate_bilingual" in data:
+                self.local_translate_bilingual = bool(data["local_translate_bilingual"])
 
             for sw, key in [
                 (self.sw_glow, "enable_glow"),

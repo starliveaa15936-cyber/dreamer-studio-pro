@@ -387,9 +387,12 @@ class PreviewMixin:
         self._preview_gpu_comp = None
         self._preview_gpu_size = None
 
-    def _prepare_gpu_preview_bg_image(self, src: Image.Image, PW: int, PH: int, blur_scaled: int) -> Image.Image:
-        """預備上傳至 GPU Texture 的背景圖（含選用高斯模糊快取，避免播放時每幀重複 CPU 濾鏡）。"""
+    def _prepare_gpu_preview_bg_image(self, src: Image.Image, PW: int, PH: int, blur_scaled: int, use_cache: bool = True) -> Image.Image:
+        """預備上傳至 GPU Texture 的背景圖（靜態圖啟用高斯模糊快取，動態影片幀略過快取避免沖刷）。"""
         if blur_scaled > 0:
+            if not use_cache:
+                base_fit = cover_resize(src, PW, PH, resample=Image.BILINEAR)
+                return apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None).convert("RGB")
             cache = getattr(self, "_gpu_blur_bg_cache", None)
             if cache is None:
                 cache = {}
@@ -716,7 +719,7 @@ class PreviewMixin:
                 blend_ratio = 0.0
                 trans_key = normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()) if hasattr(self, "cb_storyboard_transition") else "crossfade"
                 if vid_rgba is not None:
-                    vid_img = self._prepare_gpu_preview_bg_image(vid_rgba, PW, PH, blur_scaled)
+                    vid_img = self._prepare_gpu_preview_bg_image(vid_rgba, PW, PH, blur_scaled, use_cache=False)
                     gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=None, slot="a")
                     z_a, px_a, py_a = 1.0, 0.0, 0.0
                 elif (not is_short_prev) and len(self.cached_storyboard_raws) >= 2 and self.storyboard_schedule:
@@ -752,6 +755,8 @@ class PreviewMixin:
                     W, H, off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_wave_y, cd_diameter=cd_diam_full
                 )
                 w_key = self._get_effective_wave_style_key(is_short_prev) if use_wave else "none"
+                if w_key == "circular_cd" and not use_cd:
+                    w_key = "none"
                 flash_alpha = (0.14 * beat_pulse) if is_chorus else (0.04 * beat_pulse if beat_pulse > 0.6 else 0.0)
                 frame_rgb = gpu_comp.compose_frame(
                     overlay_rgba=overlay,
