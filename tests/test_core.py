@@ -2032,6 +2032,60 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertTrue(dlg.chk_bilingual.isChecked())
         dlg.close()
 
+    def test_headless_cli_batch_and_render(self):
+        """驗證無頭 cli.py batch 自動配對資料夾歌曲並產出 MP4 + SRT + 1280x720 縮圖。"""
+        import cli as dreamer_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = os.path.join(td, "songs")
+            out_dir = os.path.join(td, "out")
+            os.makedirs(in_dir, exist_ok=True)
+
+            # 準備同名配對：DemoSong.wav + DemoSong.lrc + DemoSong.png
+            wav_p = os.path.join(in_dir, "DemoSong.wav")
+            t_arr = np.linspace(0.0, 1.0, 22050, endpoint=False)
+            pcm = (np.sin(2.0 * np.pi * 330.0 * t_arr) * 16000.0).astype(np.int16)
+            with wave.open(wav_p, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(22050)
+                wf.writeframes(pcm.tobytes())
+
+            lrc_p = os.path.join(in_dir, "DemoSong.lrc")
+            with open(lrc_p, "w", encoding="utf-8") as f:
+                f.write("[00:00.10] 星光照亮夜空 || Stars illuminate the sky\n")
+
+            bg_p = os.path.join(in_dir, "DemoSong.png")
+            Image.new("RGB", (640, 360), (24, 36, 72)).save(bg_p)
+
+            jobs = dreamer_cli.discover_batch_songs(in_dir)
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0]["title"], "DemoSong")
+            self.assertTrue(jobs[0]["lyrics"].endswith("DemoSong.lrc"))
+            self.assertTrue(jobs[0]["visual"].endswith("DemoSong.png"))
+
+            rc = dreamer_cli.main([
+                "batch",
+                "--input-dir", in_dir,
+                "--output-dir", out_dir,
+                "--fast",
+                "--fps", "15",
+                "--no-parallel",
+                "--no-loudnorm",
+                "--srt",
+                "--thumb",
+                "--json",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "DemoSong_MV.mp4")))
+            self.assertGreater(os.path.getsize(os.path.join(out_dir, "DemoSong_MV.mp4")), 2000)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "DemoSong_MV.srt")))
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "DemoSong_MV_thumb.jpg")))
+            with open(os.path.join(out_dir, "DemoSong_MV.srt"), "r", encoding="utf-8") as sf:
+                srt_txt = sf.read()
+            self.assertIn("星光照亮夜空", srt_txt)
+            self.assertIn("Stars illuminate the sky", srt_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

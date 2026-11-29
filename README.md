@@ -78,6 +78,23 @@
 
 ---
 
+## 無頭自動化 CLI（免開視窗、批次無人值守產線）
+
+可直接透過 `cli.py` 在背景命令列單曲渲染、本機免費翻譯或掃描整個資料夾批次出片（支援 `--json` 輸出供外部腳本與 AI Agent 串接）：
+
+```powershell
+# 1. 單曲無頭渲染（16:9 主片 + 9:16 副歌短片 + SRT + 封面縮圖）
+.venv\Scripts\python.exe cli.py render --audio song.mp3 --bg cover.jpg --lyrics song.lrc --out out.mp4 --short --srt --thumb
+
+# 2. 本機免費防跑版雙語翻譯（直連 Ollama / LM Studio）
+.venv\Scripts\python.exe cli.py translate --input song.lrc --output song_bi.lrc --model qwen2.5:7b
+
+# 3. 資料夾級無人值守批次產線（自動配對同名音訊＋歌詞＋背景，8GB VRAM 安全串行）
+.venv\Scripts\python.exe cli.py batch --input-dir D:\Songs --output-dir D:\MV_Out --align --short --srt --thumb
+```
+
+---
+
 ## 執行單元測試
 
 使用專案 `.venv` 執行（測試透過 `DREAMER_CONFIG_DIR` 自動隔離，不會覆蓋你的真實設定與工作階段檔）：
