@@ -1,6 +1,6 @@
 # Dreamer Studio Pro (v3.2.0)
 
-AI 歌詞對齊、自動掃漏詞、雲端創作助理與 OpenGL 3.3 全 GPU 統一預覽／FFmpeg 直寫渲染剪輯工作室（Windows / PyQt6 / ModernGL / FFmpeg / Whisper `stable-ts` / Google `google-genai` Vertex AI）。
+100% 純本機免費離線：AI 歌詞對齊、自動掃漏詞與 OpenGL 3.3 全 GPU 統一預覽／FFmpeg 直寫渲染 MV 雙重輸出剪輯工作室（Windows / PyQt6 / ModernGL / FFmpeg / Whisper `stable-ts`）。
 
 ## 主要功能
 
@@ -8,10 +8,7 @@ AI 歌詞對齊、自動掃漏詞、雲端創作助理與 OpenGL 3.3 全 GPU 統
   - 支援 `tiny` / `base` / `small` / `medium` / `large-v3-turbo` / `large-v3`，自動偵測 NVIDIA CUDA 12（`cublas`/`cudnn`）與 VRAM 防呆（RTX 3070 Ti 等 6GB+ 顯卡自動啟用 `CUDA float16`，缺庫或低顯存自動無縫退回 CPU）。
   - 開啟 **`掃漏詞`** 後，強制對齊完成直接共用同一個 Whisper 模型掃描空白段落漏唱人聲（歌詞框留空則自動全曲 AI 聽寫），自動轉台灣繁體並濾除間奏幻覺。
   - 編輯框與底部時間軸雙色區隔：**🔴 紅字**（原本歌詞未對上）vs **🟦 青綠字**（AI 自動補入候選句），支援浮動審核列一鍵 `⬇ 下個試聽`、`✔ 保留`、`🗑 刪除`、`✔ 全留`、`🗑 全刪`，時間軸右鍵亦可針對任意空檔單點補辨識。
-  - 內建 LRCLIB 線上抓詞、Suno 結構標籤清理與 `pythonw.exe` 無主控台穩定防呆。
-- **☁️ Gemini / Vertex AI 雲端創作助理（選用）**：
-  - 預設走 **Vertex AI (`vertexai=True` + `gcloud ADC`)** 直接吃 GCP 抵免額（自動偵測 `gcloud` 預設專案），亦可切換 AI Studio API Key 模式；未設定不影響任何本機離線功能。
-  - 三大核心功能分頁：**一鍵雙語翻譯（保留時間軸）＆ 聽歌智慧校詞**、**多模態雲端聽歌補詞**、**YouTube / Shorts 爆款標題／簡介／Hashtags／置頂留言**。
+  - 內建 LRCLIB 免費抓詞、**本機免費防跑版雙語翻譯（直連 Ollama / LM Studio，滑動視窗＋ID 嚴格校驗＋對半拆批重試，零時間軸錯位）**、Suno 結構標籤清理與 `pythonw.exe` 無主控台穩定防呆。
 - **📱 16:9 主片 ＋ 9:16 短影音雙重輸出**：
   - 畫布全元件即時拖曳，拖曳時自動顯示三分線與中央十字置中磁吸雷射線（水平青線／垂直粉線）。
   - **9:16 YouTube Shorts 手機版雙點「按讚＋訂閱」動態引導**：對應手機介面原生按讚／訂閱按鈕位置，支援 3 款風格（預設 YouTube 經典紅白）、3 種出現時機（預設結尾 7 秒）、畫布獨立拖曳與「僅預覽顯示」的半透明手機按鈕參考框。
@@ -44,19 +41,6 @@ AI 歌詞對齊、自動掃漏詞、雲端創作助理與 OpenGL 3.3 全 GPU 統
    - 滑鼠雙擊 `安裝進階套件.bat`，按 `Enter` 建立獨立虛擬環境 `.venv` 並自動安裝所有套件。
 3. **啟動工作室**
    - 滑鼠雙擊 `啟動_DreamerStudio.bat`（使用 `pythonw.exe` 啟動，無黑色命令列視窗）。
-
----
-
-## 啟用 Vertex AI 雲端助理（選用，吃 GCP 抵免額）
-
-若要在「✨ Gemini AI」直接使用 Google Cloud 抵免額（免 AI Studio 預付池）：
-
-```powershell
-winget install --id Google.CloudSDK --exact
-gcloud auth application-default login
-gcloud config set project <你的GCP專案ID>
-gcloud auth application-default set-quota-project <你的GCP專案ID>
-```
 
 ---
 

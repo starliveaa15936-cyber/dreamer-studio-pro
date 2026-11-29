@@ -120,7 +120,6 @@ from ui_widgets import (
     CinemaPreviewCanvas,
     ColorSwatchWidget,
     DropLineEdit,
-    GeminiStudioDialog,
     InsertLyricDialog,
     LrclibSearchDialog,
     LyricsCodeEditor,
@@ -157,11 +156,9 @@ from core.config import (
     get_default_desktop_dir,
     is_bg_motion_static,
     label_to_key,
-    load_gemini_api_key_secret,
     load_json_safe,
     match_font_size_label,
     resolve_valid_output_dir,
-    save_gemini_api_key_secret,
     migrate_config_for_ui,
     normalize_aspect_key,
     normalize_bg_motion_key,
@@ -360,10 +357,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.cancel_align_event = threading.Event()
         self._scrub_was_playing = False
         self._snippet_stop_at: Optional[float] = None
-        self.gemini_api_key: str = ""
-        self.gemini_use_vertexai: bool = True
-        self.gemini_gcp_project: str = ""
-        self.gemini_gcp_location: str = "global"
+        self.gemini_removed = True
         self._suppress_ui_events = False
         self.session_rendered: bool = False
         self.session_rendered_at: str = ""
@@ -509,15 +503,6 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.btn_redo.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_redo.clicked.connect(self.perform_redo)
         lay.addWidget(self.btn_redo)
-
-        # Gemini AI 雲端創作助理（翻譯 / 聽歌補詞 / 校字 / 生成背景圖 / YouTube 文案）
-        btn_gemini_top = QPushButton("✨ Gemini AI")
-        btn_gemini_top.setProperty("variant", "indigo")
-        btn_gemini_top.setStyleSheet("padding: 4px 8px; font-size: 11.5px;")
-        btn_gemini_top.setToolTip("開啟 Google Gemini AI 創作助理：雙語翻譯、聽歌補詞、智慧校字、生成 MV 視覺圖與 YouTube 文案")
-        btn_gemini_top.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_gemini_top.clicked.connect(lambda: self.open_gemini_studio_dialog(0))
-        lay.addWidget(btn_gemini_top)
 
         # 批次佇列渲染快捷鍵
         btn_batch = QPushButton("📦 佇列")
@@ -820,7 +805,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         l_lay.addLayout(dev_row)
         self._refresh_align_device_badge()
 
-        # 主動作列（合一「AI 對齊＆掃漏詞」+ Gemini 雲端助理，拆兩排不擠壓）
+        # 主動作列（合一「AI 對齊＆掃漏詞」，純本機免費離線運作）
         ai_row2 = QHBoxLayout()
         ai_row2.setSpacing(6)
         self.btn_ai_align = QPushButton("✨ AI 對齊＆掃漏詞")
@@ -829,15 +814,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.btn_ai_align.setToolTip("一鍵對齊歌詞並自動掃描空白段落漏唱人聲（補入句以青綠色標註供保留或刪除；歌詞框留空時自動全曲 AI 聽寫）")
         self.btn_ai_align.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_ai_align.clicked.connect(self.start_ai_align_thread)
-        ai_row2.addWidget(self.btn_ai_align, 2)
-
-        btn_gemini_lrc = QPushButton("✨ Gemini 助理")
-        btn_gemini_lrc.setProperty("variant", "indigo")
-        btn_gemini_lrc.setStyleSheet("padding: 5px 10px; font-size: 11.5px;")
-        btn_gemini_lrc.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_gemini_lrc.setToolTip("開啟 Gemini AI 助理（雙語翻譯 / 聽歌校字 / 雲端聽寫 / 生成視覺圖 / YouTube 文案）")
-        btn_gemini_lrc.clicked.connect(lambda: self.open_gemini_studio_dialog(0))
-        ai_row2.addWidget(btn_gemini_lrc, 1)
+        ai_row2.addWidget(self.btn_ai_align, 1)
         l_lay.addLayout(ai_row2)
 
         lrc_tool_row = QHBoxLayout()
@@ -848,6 +825,13 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         btn_lrclib.setToolTip("從 LRCLIB 免費公開庫依歌名搜尋同步或純文字歌詞")
         btn_lrclib.clicked.connect(self.open_lrclib_search_dialog)
         lrc_tool_row.addWidget(btn_lrclib)
+
+        btn_tr = QPushButton("🈶 翻譯")
+        btn_tr.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_tr.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_tr.setToolTip("100% 免費離線雙語翻譯（直連本機 Ollama / LM Studio，保留全部時間軸）")
+        btn_tr.clicked.connect(self.open_local_translate_dialog)
+        lrc_tool_row.addWidget(btn_tr)
 
         btn_imp = QPushButton("📂 匯入")
         btn_imp.setStyleSheet("padding: 4px 8px; font-size: 11px;")

@@ -67,7 +67,6 @@ from mv_renderer import (
 )
 from ui_widgets import (
     BatchQueueDialog,
-    GeminiStudioDialog,
     MissingLyricsDialog,
     PreflightDialog,
     ProjectManagerDialog,
@@ -91,7 +90,6 @@ from core.config import (
     get_default_desktop_dir,
     is_bg_motion_static,
     label_to_key,
-    load_gemini_api_key_secret,
     load_json_safe,
     match_font_size_label,
     migrate_config_for_ui,
@@ -111,7 +109,6 @@ from core.config import (
     parse_fps_value,
     parse_offset_px,
     resolve_valid_output_dir,
-    save_gemini_api_key_secret,
     save_json_atomic,
 )
 from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
@@ -495,48 +492,26 @@ class AlignMixin:
         self._set_status("AI 補漏詞失敗", "#F43F5E")
         QMessageBox.critical(self, "AI 補漏詞失敗", err)
 
-    def open_gemini_studio_dialog(self, initial_tab: int = 0):
-        """開啟 Gemini AI 創作助理對話框（翻譯、校詞、雲端聽歌補詞、生成 MV 視覺圖與 YouTube 文案）。"""
-        self.stop_preview_playback()
-        existing_subs, _ = self._get_cached_subtitles()
-        lang_raw = self.cb_align_lang.currentText().strip()
-        lang_hint = "auto" if lang_raw == "自動偵測" else lang_raw.split()[0].strip()
 
-        def _on_key_changed(new_key: str):
-            self.gemini_api_key = new_key
 
-        def _on_vertex_changed(use_vx: bool, proj: str, loc: str):
-            self.gemini_use_vertexai = bool(use_vx)
-            self.gemini_gcp_project = proj.strip()
-            self.gemini_gcp_location = loc.strip() or "global"
+    def open_local_translate_dialog(self):
+        """開啟 100% 本機免費防跑版歌詞翻譯視窗（直連 Ollama / LM Studio）。"""
+        from ui_widgets import LocalTranslateDialog
 
-        def _on_apply_lyrics(new_text: str, label: str):
+        def _on_apply(new_text: str, label: str):
+            self._push_undo_snapshot("本機免費翻譯前")
             self.session_rendered = False
             self.txt_lyrics.setPlainText(new_text)
             self._sync_timeline()
             self.save_session_state()
             self._refresh_dual_short_ui(sync_tl=False)
             self.update_live_preview()
-            self._set_status(f"✨ 已套用 Gemini {label}至歌詞編輯框", "#34D399")
+            self._set_status(f"✅ 已套用{label}至歌詞編輯框", "#34D399")
 
-        dlg = GeminiStudioDialog(
-            api_key=self.gemini_api_key,
-            use_vertexai=self.gemini_use_vertexai,
-            gcp_project=self.gemini_gcp_project,
-            gcp_location=self.gemini_gcp_location,
+        dlg = LocalTranslateDialog(
             song_title=self.ent_song_title.text().strip(),
             raw_lyrics=self.txt_lyrics.toPlainText(),
-            audio_path=self.ent_audio.text().strip(),
-            existing_subtitles=list(existing_subs),
-            output_dir=self.ent_output_dir.text().strip(),
-            language_hint=lang_hint,
-            on_key_changed=_on_key_changed,
-            on_vertex_changed=_on_vertex_changed,
-            on_apply_lyrics=_on_apply_lyrics,
-            on_transcribe_ready=self._on_missing_lyrics_done,
-            initial_tab=initial_tab,
+            on_apply_lyrics=_on_apply,
             parent=self,
         )
         dlg.exec()
-        self.save_last_config()
-

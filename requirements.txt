@@ -34,6 +34,3 @@ PyYAML==6.0.3
 tqdm==4.69.0
 safetensors==0.8.0
 sphn==0.2.1
-
-# --- Google Gemini API 雲端 AI 助理（選用，未填 API Key 時離線功能完全正常） ---
-google-genai>=3.5.0

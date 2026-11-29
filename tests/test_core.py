@@ -1318,218 +1318,6 @@ class TestV22NewFeatures(unittest.TestCase):
         finally:
             win.close()
 
-    def test_gemini_studio_backend_mocked_and_dialog_ui(self):
-        import base64
-        import json
-        from core import gemini_studio as gs
-
-        class _FakeUploaded:
-            name = "files/test123"
-            uri = "https://generativelanguage.googleapis.com/v1beta/files/test123"
-            mime_type = "audio/mpeg"
-            state = "ACTIVE"
-
-        class _FakeResp:
-            def __init__(self, text=""):
-                self.output_text = text
-
-        class _FakeFiles:
-            def __init__(self):
-                self.deleted = []
-
-            def upload(self, file):
-                return _FakeUploaded()
-
-            def get(self, name):
-                return _FakeUploaded()
-
-            def delete(self, name):
-                self.deleted.append(name)
-
-        class _FakeInteractions:
-            def __init__(self):
-                self.calls = []
-
-            def create(self, **kwargs):
-                self.calls.append(kwargs)
-                rf = kwargs.get("response_format") or {}
-                schema = rf.get("schema") or {}
-                props = schema.get("properties") or {}
-                if "translations" in props:
-                    return _FakeResp(text=json.dumps({
-                        "translations": [
-                            {"index": 0, "translated": "Stars illuminate the night sky"},
-                            {"index": 1, "translated": "Your shadow fades in the wind"},
-                        ]
-                    }))
-                if "corrections" in props:
-                    return _FakeResp(text=json.dumps({
-                        "corrections": [
-                            {"index": 0, "corrected": "繁星點亮這片夜空", "reason": "簡體轉繁體"},
-                        ]
-                    }))
-                if "lines" in props:
-                    return _FakeResp(text=json.dumps({
-                        "language": "zh",
-                        "lines": [
-                            # 既有區間重疊重複句（應被自動去重）
-                            {"start_sec": 1.2, "end_sec": 4.3, "text": "繁星點亮這片夜空"},
-                            # 緊鄰同音誤聽重複句（應被自動去重）
-                            {"start_sec": 5.1, "end_sec": 7.8, "text": "你的聲音在風中"},
-                            # 真正中文漏詞（應保留）
-                            {"start_sec": 12.2, "end_sec": 15.8, "text": "我們在星海裡相遇"},
-                            # 真正英文長句漏詞（絕不可被幻覺或字母重疊誤殺）
-                            {"start_sec": 16.2, "end_sec": 19.5, "text": "I can see the stars tonight shining in your eyes"},
-                            {"start_sec": 20.0, "end_sec": 23.0, "text": "I will always be there for you"},
-                        ],
-                    }))
-                if "titles" in props:
-                    return _FakeResp(text=json.dumps({
-                        "titles": ["繁星夜空｜聽完瞬間眼眶濕了", "原創療癒神曲｜繁星夜空", "深夜循環｜繁星夜空"],
-                        "description": "獻給每個在夜裡仰望星空的人。",
-                        "hashtags": ["#原創音樂", "#歌詞MV", "#Shorts"],
-                        "pinned_comment": "哪一句歌詞最打中你？留言告訴我！",
-                    }))
-                return _FakeResp(text="A moody cinematic starry night sky over a quiet ocean, no text")
-
-        class _FakeClient:
-            def __init__(self):
-                self.files = _FakeFiles()
-                self.interactions = _FakeInteractions()
-
-        fake_client = _FakeClient()
-        sample_lyrics = "00:01.00-00:04.50, 繁星点亮这片夜空\n00:05.00-00:08.50, [!] 你的身影在風中"
-
-        with tempfile.TemporaryDirectory() as td:
-            fake_mp3 = os.path.join(td, "song.mp3")
-            with open(fake_mp3, "wb") as f:
-                f.write(b"fake")
-
-            with mock.patch.object(gs, "_create_client", return_value=fake_client):
-                # 1. 雙語翻譯保留時間軸與高潮標記
-                bi_txt, bi_cnt = gs.translate_lyrics_bilingual(sample_lyrics, target_label="英文 (English)", api_key="k")
-                self.assertEqual(bi_cnt, 2)
-                self.assertIn("00:01.00-00:04.50, 繁星点亮这片夜空 || Stars illuminate the night sky", bi_txt)
-                self.assertIn("00:05.00-00:08.50, [!] 你的身影在風中 || Your shadow fades in the wind", bi_txt)
-
-                # 2. 智慧校對（含音訊上傳與清理）
-                fixed_txt, changes = gs.proofread_lyrics_with_gemini(bi_txt, api_key="k", audio_path=fake_mp3)
-                self.assertEqual(len(changes), 1)
-                self.assertIn("00:01.00-00:04.50, 繁星點亮這片夜空 || Stars illuminate the night sky", fixed_txt)
-                self.assertIn("files/test123", fake_client.files.deleted)
-
-                # 3. Gemini 聽歌補漏詞（驗證自動與既有歌詞去重，且完整保留英文長句與不同英文鄰近句）
-                asr_res = gs.transcribe_lyrics_with_gemini(
-                    audio_path=fake_mp3,
-                    api_key="k",
-                    existing_subtitles=[
-                        (1.0, 4.5, "繁星點亮這片夜空"),
-                        (5.0, 8.5, "你的身影在風中"),
-                        (19.6, 20.2, "Hold me close and never let me go"),
-                    ],
-                )
-                self.assertEqual(asr_res["mode"], "gaps")
-                self.assertEqual(
-                    [c["text"] for c in asr_res["candidates"]],
-                    [
-                        "我們在星海裡相遇",
-                        "I can see the stars tonight shining in your eyes",
-                        "I will always be there for you",
-                    ],
-                )
-
-                # 4. YouTube / Shorts 發布文案
-                yt_meta = gs.generate_youtube_metadata("繁星夜空", fixed_txt, api_key="k")
-                self.assertEqual(len(yt_meta["titles"]), 3)
-                self.assertIn("#Shorts", yt_meta["hashtags"])
-
-                # 5.5 驗證 503 滿載與 429 免費上限皆能自動秒切備援模型 (gemini-4-hydrogen -> gemini-3.5-flash-lite)
-                orig_create = fake_client.interactions.create
-                for err_str in (
-                    "Error code: 503 - service_unavailable high demand",
-                    "Error code: 429 - Rate limit exceeded (20 requests per day)",
-                ):
-                    def _make_fail_fn(err_msg):
-                        def _fail_hydrogen(**kw):
-                            if kw.get("model") == "gemini-4-hydrogen":
-                                raise RuntimeError(err_msg)
-                            return _FakeResp(text="OK")
-                        return _fail_hydrogen
-                    fake_client.interactions.create = _make_fail_fn(err_str)
-                    with mock.patch("core.gemini_studio.time.sleep", return_value=None):
-                        ok_fb, msg_fb = gs.test_gemini_connection("k")
-                    self.assertTrue(ok_fb)
-                    self.assertIn("gemini-3.5-flash-lite", msg_fb)
-                fake_client.interactions.create = orig_create
-
-            # 5.6 驗證不寫死預設 GCP 專案 ID（偵測不到時回傳空字串，建立 Vertex client 給明確提示而非送往他人專案）
-            with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "", "GCLOUD_PROJECT": "", "GCP_PROJECT": ""}, clear=False), \
-                 mock.patch.object(gs, "_read_gcloud_active_project", return_value=""), \
-                 mock.patch.object(gs, "has_gcp_adc_credentials", return_value=(False, "")):
-                self.assertEqual(gs.resolve_gcp_project(""), "")
-                with self.assertRaises(ValueError):
-                    gs._create_client(use_vertexai=True, gcp_project="")
-
-        # 6. 驗證 GeminiStudioDialog 可正常建立與切換分頁
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt6.QtWidgets import QApplication
-        from ui_widgets import GeminiStudioDialog
-
-        app = QApplication.instance() or QApplication([])
-        dlg = GeminiStudioDialog(
-            api_key="",
-            use_vertexai=True,
-            gcp_project="pixel-office",
-            gcp_location="global",
-            song_title="繁星夜空",
-            raw_lyrics=sample_lyrics,
-            audio_path="",
-        )
-        self.assertEqual(dlg.tabs.count(), 3)
-        self.assertTrue(dlg._is_vertex_mode())
-        self.assertEqual(dlg._current_gcp_project(), "pixel-office")
-        self.assertEqual(dlg._current_gcp_location(), "global")
-        dlg.close()
-
-        # 7. 驗證 Vertex AI 專案偵測（偵測不到時不寫死預設專案，回傳空字串並給明確錯誤）、vertexai=True 客戶端建立與 inline base64 音訊
-        with mock.patch.dict(os.environ, {}, clear=False):
-            for k in ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GCP_PROJECT"):
-                os.environ.pop(k, None)
-            with mock.patch.object(gs, "_read_gcloud_active_project", return_value=""), \
-                 mock.patch.object(gs, "has_gcp_adc_credentials", return_value=(False, "")):
-                self.assertEqual(gs.resolve_gcp_project(""), "")
-                with self.assertRaises(ValueError):
-                    gs._create_client(use_vertexai=True, gcp_project="")
-            with mock.patch.object(gs, "_read_gcloud_active_project", return_value="my-gcloud-proj"):
-                self.assertEqual(gs.resolve_gcp_project(""), "my-gcloud-proj")
-
-        captured_client_kwargs = {}
-
-        class _FakeClient:
-            def __init__(self, **kw):
-                captured_client_kwargs.update(kw)
-
-        with mock.patch("google.genai.Client", _FakeClient):
-            gs._create_client(use_vertexai=True, gcp_project="pixel-office", gcp_location="global")
-        self.assertTrue(captured_client_kwargs.get("vertexai"))
-        self.assertEqual(captured_client_kwargs.get("project"), "pixel-office")
-        self.assertEqual(captured_client_kwargs.get("location"), "global")
-        self.assertNotIn("api_key", captured_client_kwargs)
-
-        # 驗證 Vertex AI client 使用 inline base64 AudioContent 而非 Files API
-        class _FakeVertexClient:
-            class _api_client:
-                vertexai = True
-
-        with tempfile.TemporaryDirectory() as td_v:
-            aud_v = os.path.join(td_v, "mini.mp3")
-            with open(aud_v, "wb") as f:
-                f.write(b"ID3testaudio")
-            blk, up_ref = gs._prepare_audio_input(_FakeVertexClient(), aud_v)
-            self.assertIsNone(up_ref)
-            self.assertEqual(blk["type"], "audio")
-            self.assertEqual(blk["mime_type"], "audio/mp3")
-            self.assertEqual(base64.b64decode(blk["data"]), b"ID3testaudio")
 
     def test_unified_align_and_auto_missing_supplemented_review_workflow(self):
         """驗證合一「AI 對齊＆掃漏詞」共用模型併入候選句，以及方式 B 編輯框青綠標註與審核列操作。"""
@@ -2155,12 +1943,12 @@ class TestV22NewFeatures(unittest.TestCase):
                 )
             self.assertLessEqual(seen[0], 4)
 
-    def test_p2_ffmpeg_audio_io_gpu_zero_flip_and_no_gemini_art(self):
-        """驗證純 FFmpeg 音訊解碼、GPU 零翻轉正向座標、以及已移除多餘的 Gemini 生圖介面。"""
-        from core import audio_io, gemini_studio as gs
+    def test_p2_ffmpeg_audio_io_gpu_zero_flip_and_no_gemini(self):
+        """驗證純 FFmpeg 音訊解碼、GPU 零翻轉正向座標、以及已完整移除付費 Gemini 雲端模組。"""
+        from core import audio_io
         from core.gpu_compositor import create_gpu_compositor
 
-        self.assertFalse(hasattr(gs, "generate_mv_artwork"))
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(os.path.dirname(__file__)), "core", "gemini_studio.py")))
 
         # 1. 純 FFmpeg 音訊解碼驗證
         with tempfile.TemporaryDirectory() as td:
@@ -2189,6 +1977,60 @@ class TestV22NewFeatures(unittest.TestCase):
                 self.assertGreater(int(out[56, 32, 2]), 180)  # 底部為藍
             finally:
                 comp.release()
+
+    def test_local_translator_sliding_window_and_binary_split(self):
+        """驗證本機免費翻譯：時間軸保留、滑動視窗上下文、ID 嚴格校驗＋對半拆批重試與對話框 UI。"""
+        import json
+        from core import local_translator as lt
+
+        sample_lrc = (
+            "[00:01.20] Stars illuminate the night || 舊譯文\n"
+            "\n"
+            "[00:04.50] We run through the neon rain\n"
+            "00:08.10, Hold my hand until the dawn\n"
+            "00:12.00, Never let the dream fade away"
+        )
+        call_sizes = []
+
+        def _flaky_local_llm(*, base_url, model, system_prompt, user_prompt, api_key=""):
+            payload = json.loads(user_prompt)
+            items = payload["items"]
+            call_sizes.append(len(items))
+            # 模擬本機小模型批次 > 2 時抽風少回傳 1 筆，迫使引擎自動對半拆批重試
+            if len(items) > 2:
+                return json.dumps([{"id": items[0]["id"], "text": "抽風漏行"}], ensure_ascii=False)
+            out = [{"id": it["id"], "text": f"譯({it['id']}):{it['text'][:6]}"} for it in items]
+            return "```json\n" + json.dumps(out, ensure_ascii=False) + "\n```"
+
+        translated, cnt = lt.translate_lyrics_text(
+            sample_lrc,
+            target_lang_label="繁體中文（台灣慣用語）",
+            bilingual=True,
+            model="qwen2.5:7b",
+            chunk_size=4,
+            context_window=2,
+            chat_fn=_flaky_local_llm,
+        )
+        self.assertEqual(cnt, 4)
+        self.assertIn(4, call_sizes)
+        self.assertIn(2, call_sizes)  # 確認已自動對半拆批 (4 -> 2 + 2)
+        out_lines = translated.splitlines()
+        self.assertEqual(len(out_lines), 5)
+        self.assertTrue(out_lines[0].startswith("[00:01.20] Stars illuminate the night || 譯(1):"))
+        self.assertEqual(out_lines[1], "")
+        self.assertTrue(out_lines[2].startswith("[00:04.50] We run through the neon rain || 譯(2):"))
+        self.assertTrue(out_lines[3].startswith("00:08.10, Hold my hand until the dawn || 譯(3):"))
+        self.assertTrue(out_lines[4].startswith("00:12.00, Never let the dream fade away || 譯(4):"))
+
+        # 驗證 LocalTranslateDialog 可在 offscreen 模式正常建立
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from ui_widgets import LocalTranslateDialog
+
+        _ = QApplication.instance() or QApplication([])
+        dlg = LocalTranslateDialog(song_title="Test", raw_lyrics=sample_lrc)
+        self.assertTrue(dlg.chk_bilingual.isChecked())
+        dlg.close()
 
 
 if __name__ == "__main__":

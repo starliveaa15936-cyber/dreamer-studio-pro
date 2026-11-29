@@ -2,7 +2,7 @@
 """
 Dreamer Studio Pro v3.1 — PyInstaller 正式打包設定檔 (onedir 模式)。
 自動收集 core/*、PyQt6、moderngl/glcontext、opencc、imageio_ffmpeg、sounddevice、
-faster_whisper、stable_whisper、demucs、google.genai 與（若有安裝）CUDA 12 執行庫。
+faster_whisper、stable_whisper、demucs 與（若有安裝）CUDA 12 執行庫。
 """
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
@@ -30,7 +30,7 @@ for pkg in ("opencc", "glcontext", "moderngl", "imageio_ffmpeg", "nvidia.cublas"
     except Exception:
         pass
 
-for sub_pkg in ("core", "studio", "faster_whisper", "ctranslate2", "stable_whisper", "demucs", "google.genai"):
+for sub_pkg in ("core", "studio", "faster_whisper", "ctranslate2", "stable_whisper", "demucs"):
     try:
         hiddenimports += collect_submodules(sub_pkg)
     except Exception:

@@ -67,7 +67,6 @@ from mv_renderer import (
 )
 from ui_widgets import (
     BatchQueueDialog,
-    GeminiStudioDialog,
     MissingLyricsDialog,
     PreflightDialog,
     ProjectManagerDialog,
@@ -90,7 +89,6 @@ from core.config import (
     get_default_desktop_dir,
     is_bg_motion_static,
     label_to_key,
-    load_gemini_api_key_secret,
     load_json_safe,
     match_font_size_label,
     migrate_config_for_ui,
@@ -110,7 +108,6 @@ from core.config import (
     parse_fps_value,
     parse_offset_px,
     resolve_valid_output_dir,
-    save_gemini_api_key_secret,
     save_json_atomic,
 )
 from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor

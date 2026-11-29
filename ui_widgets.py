@@ -3038,616 +3038,6 @@ class MissingLyricsDialog(QDialog):
         self.accept()
 
 
-class GeminiStudioDialog(QDialog):
-    """
-    Google Gemini API 雲端創作助理控制台（背景執行緒非阻塞）：
-      - API Key / Vertex AI 管理與連線測試（不影響任何離線功能）
-      - Tab 1：一鍵雙語字幕翻譯（保留時間軸）＆ 智慧錯字校對（支援聽歌核對）
-      - Tab 2：Gemini 多模態聽歌補漏詞 / 整首聽寫（銜接 MissingLyricsDialog 試聽插入）
-      - Tab 3：一鍵生成 YouTube / Shorts 爆款標題、簡介、Hashtags 與置頂留言
-    """
-
-    _statusSig = pyqtSignal(str, str)       # msg, color
-    _taskDoneSig = pyqtSignal(str, object)  # kind, payload
-    _taskErrSig = pyqtSignal(str, str)      # kind, err_msg
-
-    def __init__(
-        self,
-        *,
-        api_key: str = "",
-        use_vertexai: bool = True,
-        gcp_project: str = "",
-        gcp_location: str = "global",
-        song_title: str = "",
-        raw_lyrics: str = "",
-        audio_path: str = "",
-        existing_subtitles: Optional[List[Tuple[float, float, str]]] = None,
-        output_dir: str = "",
-        language_hint: str = "auto",
-        on_key_changed: Optional[Callable[[str], None]] = None,
-        on_vertex_changed: Optional[Callable[[bool, str, str], None]] = None,
-        on_apply_lyrics: Optional[Callable[[str, str], None]] = None,
-        on_transcribe_ready: Optional[Callable[[dict], None]] = None,
-        initial_tab: int = 0,
-        parent: Optional[QWidget] = None,
-    ):
-        super().__init__(parent)
-        self.setWindowTitle("✨ Gemini AI 創作助理 — Dreamer Studio Pro")
-        self.setModal(True)
-        self.resize(740, 610)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #0E121B;
-                border: 1px solid #26314A;
-            }
-            QTabWidget::pane {
-                border: 1px solid #232C44;
-                border-radius: 10px;
-                background-color: #121725;
-                top: -1px;
-            }
-            QTabBar::tab {
-                background-color: #151B2C;
-                color: #94A3B8;
-                border: 1px solid #232C44;
-                border-bottom: none;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                padding: 7px 14px;
-                margin-right: 4px;
-                font-weight: 700;
-                font-size: 11.5px;
-            }
-            QTabBar::tab:selected {
-                background-color: #1E2942;
-                color: #38BDF8;
-                border-color: #38BDF8;
-            }
-            QCheckBox {
-                color: #E2E8F0;
-                spacing: 6px;
-            }
-            """
-        )
-
-        import threading
-        from core.gemini_studio import (
-            BILINGUAL_TARGETS,
-            GCP_LOCATION_CHOICES,
-            resolve_gcp_location,
-            resolve_gcp_project,
-        )
-
-        self._threading = threading
-        self._song_title = song_title or ""
-        self._raw_lyrics = raw_lyrics or ""
-        self._audio_path = audio_path or ""
-        self._existing_subtitles = list(existing_subtitles or [])
-        self._output_dir = output_dir or ""
-        self._language_hint = language_hint or "auto"
-        self._on_key_changed = on_key_changed
-        self._on_vertex_changed = on_vertex_changed
-        self._on_apply_lyrics = on_apply_lyrics
-        self._on_transcribe_ready = on_transcribe_ready
-        self._busy = False
-        self._pending_lyrics_text: Optional[str] = None
-        self._pending_lyrics_label: str = ""
-
-        self._statusSig.connect(self._set_status)
-        self._taskDoneSig.connect(self._on_task_done)
-        self._taskErrSig.connect(self._on_task_error)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(10)
-
-        # ==================== 1. 雲端端點與認證管理列（預設 Vertex AI 吃 GCP 抵免額） ====================
-        key_card = QFrame()
-        key_card.setStyleSheet(
-            "QFrame { background-color: #141926; border: 1px solid #25304A; border-radius: 10px; }"
-        )
-        kl = QVBoxLayout(key_card)
-        kl.setContentsMargins(12, 10, 12, 10)
-        kl.setSpacing(7)
-
-        k_hdr = QHBoxLayout()
-        k_hdr.setSpacing(8)
-        lbl_mode = QLabel("☁️ 連線端點")
-        lbl_mode.setStyleSheet("color: #E2E8F0; font-size: 11.5px; font-weight: 700; border: none;")
-        k_hdr.addWidget(lbl_mode)
-
-        self.cb_auth_mode = QComboBox()
-        self.cb_auth_mode.addItems([
-            "Vertex AI (GCP 抵免額 · gcloud ADC)",
-            "AI Studio API Key (預付池 / 免費層)",
-        ])
-        self.cb_auth_mode.setCurrentIndex(0 if use_vertexai else 1)
-        self.cb_auth_mode.currentIndexChanged.connect(self._on_auth_mode_changed)
-        k_hdr.addWidget(self.cb_auth_mode)
-        k_hdr.addStretch()
-
-        self.lbl_key_badge = QLabel("")
-        k_hdr.addWidget(self.lbl_key_badge)
-        kl.addLayout(k_hdr)
-
-        # Row A: Vertex AI 專案與區域列
-        self.vertex_row_widget = QWidget()
-        self.vertex_row_widget.setStyleSheet("background: transparent; border: none;")
-        v_row = QHBoxLayout(self.vertex_row_widget)
-        v_row.setContentsMargins(0, 0, 0, 0)
-        v_row.setSpacing(6)
-
-        lbl_p = QLabel("GCP 專案")
-        lbl_p.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
-        v_row.addWidget(lbl_p)
-
-        eff_proj = (gcp_project or "").strip() or resolve_gcp_project("")
-        self.ent_gcp_project = QLineEdit(eff_proj)
-        self.ent_gcp_project.setPlaceholderText("留空自動偵測 gcloud 預設專案（例：my-gcp-project）")
-        self.ent_gcp_project.setFixedHeight(30)
-        self.ent_gcp_project.textChanged.connect(self._on_vertex_edited)
-        v_row.addWidget(self.ent_gcp_project, 1)
-
-        lbl_loc = QLabel("區域")
-        lbl_loc.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
-        v_row.addWidget(lbl_loc)
-
-        self.cb_gcp_location = QComboBox()
-        self.cb_gcp_location.setEditable(True)
-        self.cb_gcp_location.addItems(list(GCP_LOCATION_CHOICES))
-        eff_loc = resolve_gcp_location(gcp_location)
-        if self.cb_gcp_location.findText(eff_loc) >= 0:
-            self.cb_gcp_location.setCurrentText(eff_loc)
-        else:
-            self.cb_gcp_location.setEditText(eff_loc)
-        self.cb_gcp_location.setFixedWidth(128)
-        self.cb_gcp_location.setFixedHeight(30)
-        self.cb_gcp_location.currentTextChanged.connect(self._on_vertex_edited)
-        v_row.addWidget(self.cb_gcp_location)
-
-        self.btn_test_vertex = QPushButton("🔌 測試連線")
-        self.btn_test_vertex.setProperty("variant", "indigo")
-        self.btn_test_vertex.setFixedHeight(30)
-        self.btn_test_vertex.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_test_vertex.clicked.connect(self._start_test_connection)
-        v_row.addWidget(self.btn_test_vertex)
-        kl.addWidget(self.vertex_row_widget)
-
-        # Row B: 傳統 AI Studio API Key 輸入列
-        self.apikey_row_widget = QWidget()
-        self.apikey_row_widget.setStyleSheet("background: transparent; border: none;")
-        k_row = QHBoxLayout(self.apikey_row_widget)
-        k_row.setContentsMargins(0, 0, 0, 0)
-        k_row.setSpacing(6)
-        self.ent_api_key = QLineEdit(api_key or "")
-        self.ent_api_key.setPlaceholderText("貼上 Google AI Studio API Key，或留空自動讀取環境變數 GEMINI_API_KEY")
-        self.ent_api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ent_api_key.setFixedHeight(30)
-        self.ent_api_key.textChanged.connect(self._on_key_edited)
-        k_row.addWidget(self.ent_api_key, 1)
-
-        self.btn_eye = QPushButton("👁")
-        self.btn_eye.setFixedSize(34, 30)
-        self.btn_eye.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_eye.setToolTip("顯示 / 隱藏 API Key")
-        self.btn_eye.clicked.connect(self._toggle_key_visibility)
-        k_row.addWidget(self.btn_eye)
-
-        self.btn_test_key = QPushButton("🔌 測試連線")
-        self.btn_test_key.setProperty("variant", "indigo")
-        self.btn_test_key.setFixedHeight(30)
-        self.btn_test_key.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_test_key.clicked.connect(self._start_test_connection)
-        k_row.addWidget(self.btn_test_key)
-        kl.addWidget(self.apikey_row_widget)
-
-        self._sync_auth_mode_visibility()
-        self._refresh_key_badge(api_key or "")
-        lay.addWidget(key_card)
-
-        # ==================== 2. 四大 AI 創作分頁 ====================
-        self.tabs = QTabWidget()
-
-        # --- Tab 1: 雙語翻譯 & 智慧校詞 ---
-        tab_lrc = QWidget()
-        tl_lay = QVBoxLayout(tab_lrc)
-        tl_lay.setContentsMargins(12, 12, 12, 12)
-        tl_lay.setSpacing(8)
-
-        row_tr = QHBoxLayout()
-        row_tr.setSpacing(8)
-        lbl_tr = QLabel("雙語目標語言")
-        lbl_tr.setStyleSheet("color: #CBD5E1; font-weight: 700;")
-        self.cb_bi_lang = QComboBox()
-        self.cb_bi_lang.addItems(list(BILINGUAL_TARGETS.keys()))
-        self.btn_translate = QPushButton("🌐 一鍵雙語翻譯（保留時間軸）")
-        self.btn_translate.setProperty("variant", "cyan")
-        self.btn_translate.setFixedHeight(32)
-        self.btn_translate.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_translate.clicked.connect(self._start_translate)
-        row_tr.addWidget(lbl_tr)
-        row_tr.addWidget(self.cb_bi_lang)
-        row_tr.addWidget(self.btn_translate, 1)
-        tl_lay.addLayout(row_tr)
-
-        row_pr = QHBoxLayout()
-        row_pr.setSpacing(8)
-        self.chk_proof_audio = QCheckBox("🎧 連同音訊聽歌校對（依實際歌聲修正同音錯字）")
-        self.chk_proof_audio.setChecked(bool(self._audio_path and os.path.exists(self._audio_path)))
-        self.chk_proof_audio.setEnabled(bool(self._audio_path and os.path.exists(self._audio_path)))
-        self.btn_proofread = QPushButton("✨ AI 智慧校對錯字")
-        self.btn_proofread.setProperty("variant", "indigo")
-        self.btn_proofread.setFixedHeight(32)
-        self.btn_proofread.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_proofread.clicked.connect(self._start_proofread)
-        row_pr.addWidget(self.chk_proof_audio, 1)
-        row_pr.addWidget(self.btn_proofread)
-        tl_lay.addLayout(row_pr)
-
-        self.txt_lrc_preview = QPlainTextEdit()
-        self.txt_lrc_preview.setReadOnly(True)
-        self.txt_lrc_preview.setPlaceholderText("執行「雙語翻譯」或「智慧校對」後，會先在此預覽結果與修改明細，確認滿意再按下方按鈕套用至歌詞框...")
-        self.txt_lrc_preview.setStyleSheet(
-            "background-color: #0B0F18; color: #E2E8F0; border: 1px solid #222B42; border-radius: 8px; padding: 8px; font-family: Consolas, 'Microsoft JhengHei UI';"
-        )
-        tl_lay.addWidget(self.txt_lrc_preview, 1)
-
-        self.btn_apply_lrc = QPushButton("✅ 套用結果至歌詞編輯框")
-        self.btn_apply_lrc.setProperty("variant", "teal")
-        self.btn_apply_lrc.setFixedHeight(34)
-        self.btn_apply_lrc.setEnabled(False)
-        self.btn_apply_lrc.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_apply_lrc.clicked.connect(self._apply_pending_lyrics)
-        tl_lay.addWidget(self.btn_apply_lrc)
-        self.tabs.addTab(tab_lrc, "🌐 翻譯 & 校詞")
-
-        # --- Tab 2: Gemini 聽歌補詞 ---
-        tab_asr = QWidget()
-        ta_lay = QVBoxLayout(tab_asr)
-        ta_lay.setContentsMargins(14, 14, 14, 14)
-        ta_lay.setSpacing(10)
-
-        has_aud = bool(self._audio_path and os.path.exists(self._audio_path))
-        has_ex = bool(self._existing_subtitles)
-        mode_note = (
-            f"偵測到目前已有 {len(self._existing_subtitles)} 句已對齊歌詞：Gemini 將直接聆聽完整歌曲，只找出「漏掉沒貼到的段落」並帶時間軸回傳。"
-            if has_ex
-            else "目前歌詞框沒有時間軸：Gemini 將聆聽完整歌曲並直接聽寫出整首繁體中文／原語系帶時間軸歌詞初稿！"
-        )
-        lbl_asr_info = QLabel(
-            f"🎙️ Gemini 多模態雲端聽歌辨識（gemini-4-hydrogen）\n\n"
-            f"• 音訊素材：{os.path.basename(self._audio_path) if has_aud else '（尚未選擇音樂檔）'}\n"
-            f"• 運作模式：{mode_note}\n"
-            f"• 完成後會自動開啟「補漏詞確認視窗」，可逐句 ▶ 試聽原音、修改錯字、勾選寫入並依時間排序。"
-        )
-        lbl_asr_info.setWordWrap(True)
-        lbl_asr_info.setStyleSheet(
-            "background-color: #0B0F18; color: #CBD5E1; border: 1px solid #222B42; border-radius: 8px; padding: 14px; font-size: 12px; line-height: 1.6;"
-        )
-        ta_lay.addWidget(lbl_asr_info)
-
-        self.btn_gemini_asr = QPushButton("🎙️ 開始用 Gemini 聽歌辨識漏詞" if has_ex else "🎙️ 開始用 Gemini 整首聽寫歌詞")
-        self.btn_gemini_asr.setProperty("variant", "cyan")
-        self.btn_gemini_asr.setFixedHeight(40)
-        self.btn_gemini_asr.setEnabled(has_aud)
-        self.btn_gemini_asr.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_gemini_asr.clicked.connect(self._start_gemini_transcribe)
-        ta_lay.addWidget(self.btn_gemini_asr)
-        ta_lay.addStretch()
-        self.tabs.addTab(tab_asr, "🎙️ 聽歌補詞")
-
-        # --- Tab 3: YouTube / Shorts 發布文案 ---
-        tab_yt = QWidget()
-        yt_lay = QVBoxLayout(tab_yt)
-        yt_lay.setContentsMargins(12, 12, 12, 12)
-        yt_lay.setSpacing(8)
-
-        yt_r1 = QHBoxLayout()
-        self.btn_gen_yt = QPushButton("📝 依歌名與歌詞一鍵生成 YouTube / Shorts 文案")
-        self.btn_gen_yt.setProperty("variant", "cyan")
-        self.btn_gen_yt.setFixedHeight(32)
-        self.btn_gen_yt.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_gen_yt.clicked.connect(self._start_generate_yt)
-        self.btn_copy_yt = QPushButton("📋 複製全部")
-        self.btn_copy_yt.setProperty("variant", "indigo")
-        self.btn_copy_yt.setFixedHeight(32)
-        self.btn_copy_yt.setEnabled(False)
-        self.btn_copy_yt.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_copy_yt.clicked.connect(self._copy_yt_text)
-        yt_r1.addWidget(self.btn_gen_yt, 1)
-        yt_r1.addWidget(self.btn_copy_yt)
-        yt_lay.addLayout(yt_r1)
-
-        self.txt_yt_out = QPlainTextEdit()
-        self.txt_yt_out.setPlaceholderText("將自動產出 3 組爆款標題、YouTube 歌曲簡介、8~12 個高流量 Hashtag 與置頂互動留言...")
-        self.txt_yt_out.setStyleSheet(
-            "background-color: #0B0F18; color: #E2E8F0; border: 1px solid #222B42; border-radius: 8px; padding: 10px; font-size: 12px;"
-        )
-        yt_lay.addWidget(self.txt_yt_out, 1)
-        self.tabs.addTab(tab_yt, "📝 發布文案")
-
-        if 0 <= initial_tab < self.tabs.count():
-            self.tabs.setCurrentIndex(initial_tab)
-        lay.addWidget(self.tabs, 1)
-
-        # ==================== 3. 底部狀態列與關閉鍵 ====================
-        foot = QHBoxLayout()
-        self.lbl_status = QLabel("就緒：填入 Gemini API Key 即可啟用所有雲端創作工具")
-        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
-        foot.addWidget(self.lbl_status, 1)
-
-        btn_close = QPushButton("關閉")
-        btn_close.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_close.clicked.connect(self.accept)
-        foot.addWidget(btn_close)
-        lay.addLayout(foot)
-
-    def _is_vertex_mode(self) -> bool:
-        return self.cb_auth_mode.currentIndex() == 0
-
-    def _current_key(self) -> str:
-        return self.ent_api_key.text().strip()
-
-    def _current_gcp_project(self) -> str:
-        return self.ent_gcp_project.text().strip()
-
-    def _current_gcp_location(self) -> str:
-        return self.cb_gcp_location.currentText().strip() or "global"
-
-    def _auth_kwargs(self) -> dict:
-        return {
-            "use_vertexai": self._is_vertex_mode(),
-            "gcp_project": self._current_gcp_project(),
-            "gcp_location": self._current_gcp_location(),
-        }
-
-    def _sync_auth_mode_visibility(self):
-        vx = self._is_vertex_mode()
-        self.vertex_row_widget.setVisible(vx)
-        self.apikey_row_widget.setVisible(not vx)
-
-    def _on_auth_mode_changed(self, _idx: int):
-        self._sync_auth_mode_visibility()
-        self._refresh_key_badge(self._current_key(), verified=None)
-        if self._on_vertex_changed is not None:
-            self._on_vertex_changed(self._is_vertex_mode(), self._current_gcp_project(), self._current_gcp_location())
-
-    def _on_vertex_edited(self, *_args):
-        self._refresh_key_badge(self._current_key(), verified=None)
-        if self._on_vertex_changed is not None:
-            self._on_vertex_changed(self._is_vertex_mode(), self._current_gcp_project(), self._current_gcp_location())
-
-    def _refresh_key_badge(self, raw_txt: str, verified: Optional[bool] = None):
-        from core.gemini_studio import has_gcp_adc_credentials, resolve_gcp_project, resolve_gemini_api_key
-        if verified is True:
-            self.lbl_key_badge.setText("✅ 已連線驗證")
-            self.lbl_key_badge.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 700; border: none;")
-            return
-        if verified is False:
-            self.lbl_key_badge.setText("❌ 連線失敗")
-            self.lbl_key_badge.setStyleSheet("color: #FB7185; font-size: 11px; font-weight: 700; border: none;")
-            return
-
-        if self._is_vertex_mode():
-            has_adc, _ = has_gcp_adc_credentials()
-            proj = resolve_gcp_project(self._current_gcp_project())
-            if has_adc and proj:
-                self.lbl_key_badge.setText(f"☁️ ADC 就緒 ({proj}・尚未測試)")
-                self.lbl_key_badge.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 700; border: none;")
-            elif has_adc:
-                self.lbl_key_badge.setText("⚠️ 請填入 GCP 專案 ID")
-                self.lbl_key_badge.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 700; border: none;")
-            else:
-                self.lbl_key_badge.setText("⚠️ 尚未 gcloud ADC 登入")
-                self.lbl_key_badge.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 700; border: none;")
-            return
-
-        typed = (raw_txt or "").strip()
-        eff = resolve_gemini_api_key(typed)
-        if typed:
-            self.lbl_key_badge.setText("🔑 已填入 Key（尚未測試）")
-            self.lbl_key_badge.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 700; border: none;")
-        elif eff:
-            self.lbl_key_badge.setText("🔑 偵測到環境變數 Key（尚未測試）")
-            self.lbl_key_badge.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 700; border: none;")
-        else:
-            self.lbl_key_badge.setText("⚠️ 尚未設定 Key")
-            self.lbl_key_badge.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 700; border: none;")
-
-    def _on_key_edited(self, txt: str):
-        self._refresh_key_badge(txt, verified=None)
-        if self._on_key_changed is not None:
-            self._on_key_changed(txt.strip())
-
-    def _toggle_key_visibility(self):
-        if self.ent_api_key.echoMode() == QLineEdit.EchoMode.Password:
-            self.ent_api_key.setEchoMode(QLineEdit.EchoMode.Normal)
-        else:
-            self.ent_api_key.setEchoMode(QLineEdit.EchoMode.Password)
-
-    def _set_status(self, msg: str, color: str = "#94A3B8"):
-        self.lbl_status.setText(msg)
-        self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px;")
-
-    def _set_busy(self, busy: bool):
-        self._busy = busy
-        for b in (
-            self.btn_test_vertex,
-            self.btn_test_key,
-            self.btn_translate,
-            self.btn_proofread,
-            self.btn_gen_yt,
-        ):
-            b.setEnabled(not busy)
-        has_aud = bool(self._audio_path and os.path.exists(self._audio_path))
-        self.btn_gemini_asr.setEnabled((not busy) and has_aud)
-
-    def _run_bg(self, kind: str, fn: Callable[[], object]):
-        if self._busy:
-            return
-        self._set_busy(True)
-
-        def _worker():
-            try:
-                res = fn()
-                self._taskDoneSig.emit(kind, res)
-            except Exception as exc:
-                from core.gemini_studio import _format_friendly_api_error
-                self._taskErrSig.emit(kind, _format_friendly_api_error(exc))
-
-        self._threading.Thread(target=_worker, daemon=True).start()
-
-    def _start_test_connection(self):
-        from core.gemini_studio import test_gemini_connection
-        key = self._current_key()
-        akw = self._auth_kwargs()
-        ep_txt = "Vertex AI (GCP)" if akw["use_vertexai"] else "Gemini API Key"
-        self._set_status(f"🔌 正在測試 {ep_txt} 連線...", "#38BDF8")
-        self._run_bg("test", lambda: test_gemini_connection(key, **akw))
-
-    def _start_translate(self):
-        from core.gemini_studio import translate_lyrics_bilingual
-        key = self._current_key()
-        akw = self._auth_kwargs()
-        target = self.cb_bi_lang.currentText()
-        self._run_bg(
-            "translate",
-            lambda: translate_lyrics_bilingual(
-                self._raw_lyrics,
-                target_label=target,
-                api_key=key,
-                song_title=self._song_title,
-                progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
-                **akw,
-            ),
-        )
-
-    def _start_proofread(self):
-        from core.gemini_studio import proofread_lyrics_with_gemini
-        key = self._current_key()
-        akw = self._auth_kwargs()
-        aud = self._audio_path if self.chk_proof_audio.isChecked() else ""
-        self._run_bg(
-            "proofread",
-            lambda: proofread_lyrics_with_gemini(
-                self._raw_lyrics,
-                api_key=key,
-                audio_path=aud,
-                song_title=self._song_title,
-                progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
-                **akw,
-            ),
-        )
-
-    def _start_gemini_transcribe(self):
-        from core.gemini_studio import transcribe_lyrics_with_gemini
-        key = self._current_key()
-        akw = self._auth_kwargs()
-        self._run_bg(
-            "transcribe",
-            lambda: transcribe_lyrics_with_gemini(
-                audio_path=self._audio_path,
-                api_key=key,
-                existing_subtitles=self._existing_subtitles,
-                song_title=self._song_title,
-                language_hint=self._language_hint,
-                progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
-                **akw,
-            ),
-        )
-
-    def _start_generate_yt(self):
-        from core.gemini_studio import generate_youtube_metadata
-        key = self._current_key()
-        akw = self._auth_kwargs()
-        self._run_bg(
-            "yt",
-            lambda: generate_youtube_metadata(
-                song_title=self._song_title,
-                raw_lyrics=self._raw_lyrics,
-                api_key=key,
-                progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
-                **akw,
-            ),
-        )
-
-    def _on_task_done(self, kind: str, payload):
-        self._set_busy(False)
-        if kind == "test":
-            ok, msg = payload
-            self._refresh_key_badge(self._current_key(), verified=bool(ok))
-            self._set_status(f"✅ {msg}" if ok else f"❌ {msg}", "#34D399" if ok else "#FB7185")
-        elif kind == "translate":
-            new_text, cnt = payload
-            self._pending_lyrics_text = new_text
-            self._pending_lyrics_label = f"雙語翻譯（{cnt} 句）"
-            self.txt_lrc_preview.setPlainText(new_text)
-            self.btn_apply_lrc.setEnabled(True)
-            self._set_status(f"✨ 雙語翻譯完成（共 {cnt} 句），請預覽後點擊「套用結果至歌詞編輯框」", "#34D399")
-        elif kind == "proofread":
-            new_text, changes = payload
-            self._pending_lyrics_text = new_text
-            self._pending_lyrics_label = f"AI 校詞（修正 {len(changes)} 處）"
-            if changes:
-                diff_lines = [f"✨ 共偵測到 {len(changes)} 處可修正錯字：\n"]
-                for ch in changes:
-                    rsn = f"（{ch['reason']}）" if ch.get("reason") else ""
-                    diff_lines.append(f"  第 {ch['line_no']} 行：{ch['old']}  →  {ch['new']} {rsn}")
-                diff_lines.append("\n--- 修正後完整預覽 ---\n" + new_text)
-                self.txt_lrc_preview.setPlainText("\n".join(diff_lines))
-                self.btn_apply_lrc.setEnabled(True)
-                self._set_status(f"✨ AI 校詞完成：找到 {len(changes)} 處錯字修正建議", "#34D399")
-            else:
-                self.txt_lrc_preview.setPlainText("✅ AI 檢查完畢：目前歌詞用字皆已正確流暢，無需修改！")
-                self.btn_apply_lrc.setEnabled(False)
-                self._set_status("✅ 校對完成：目前歌詞沒有發現錯字", "#34D399")
-        elif kind == "transcribe":
-            self._set_status("🎙️ Gemini 聽歌辨識完成，正在開啟核對視窗...", "#34D399")
-            if self._on_transcribe_ready is not None:
-                self.accept()
-                self._on_transcribe_ready(payload)
-        elif kind == "yt":
-            titles = payload.get("titles") or []
-            desc = payload.get("description") or ""
-            tags = " ".join(payload.get("hashtags") or [])
-            pin = payload.get("pinned_comment") or ""
-            blocks = [
-                "【推薦標題（3 選 1）】",
-                *[f"  {i}. {t}" for i, t in enumerate(titles, start=1)],
-                "",
-                "【影片簡介】",
-                desc,
-                "",
-                "【熱門 Hashtags】",
-                tags,
-                "",
-                "【推薦置頂互動留言】",
-                pin,
-            ]
-            self.txt_yt_out.setPlainText("\n".join(blocks))
-            self.btn_copy_yt.setEnabled(True)
-            self._set_status("📝 YouTube / Shorts 發布文案生成完成！", "#34D399")
-
-    def _on_task_error(self, kind: str, err_msg: str):
-        self._set_busy(False)
-        self._set_status(f"❌ 執行失敗：{err_msg}", "#FB7185")
-
-    def _apply_pending_lyrics(self):
-        if self._pending_lyrics_text and self._on_apply_lyrics is not None:
-            self._on_apply_lyrics(self._pending_lyrics_text, self._pending_lyrics_label)
-            self._raw_lyrics = self._pending_lyrics_text
-            self.btn_apply_lrc.setEnabled(False)
-            self._set_status(f"✅ 已套用「{self._pending_lyrics_label}」至工作室歌詞框！", "#34D399")
-
-    def _copy_yt_text(self):
-        txt = self.txt_yt_out.toPlainText().strip()
-        if not txt:
-            return
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(txt)
-            self._set_status("📋 已複製全部發布文案至剪貼簿！", "#34D399")
 
 
 
@@ -4091,3 +3481,204 @@ class WordTimingEditorDialog(QDialog):
         self._save_current_spins()
         self.updated_lines = self._lines
         self.accept()
+
+
+
+class LocalTranslateDialog(QDialog):
+    """
+    100% 本機免費防跑版歌詞翻譯視窗（直連 Ollama / LM Studio 或任何 OpenAI 相容端點）：
+      - 時間軸與文字分離，僅以 ID 陣列批次翻譯＋前後只讀上下文
+      - 嚴格 ID 校驗＋對半拆批重試，零時間軸錯位
+    """
+
+    _statusSig = pyqtSignal(str, str)
+    _modelsSig = pyqtSignal(bool, str, list)
+    _doneSig = pyqtSignal(str, int)
+    _errSig = pyqtSignal(str)
+
+    def __init__(
+        self,
+        *,
+        song_title: str = "",
+        raw_lyrics: str = "",
+        on_apply_lyrics: Optional[Callable[[str, str], None]] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("🌐 本機免費雙語翻譯（Ollama / LM Studio）")
+        self.setModal(True)
+        self.resize(680, 520)
+        self.setStyleSheet("QDialog { background-color: #0E121B; border: 1px solid #26314A; }")
+
+        import threading
+        from core.local_translator import LOCAL_ENDPOINT_PRESETS, TARGET_LANGUAGES
+
+        self._threading = threading
+        self._song_title = song_title or ""
+        self._raw_lyrics = raw_lyrics or ""
+        self._on_apply_lyrics = on_apply_lyrics
+        self._pending_text: str = ""
+        self._pending_count: int = 0
+
+        self._statusSig.connect(self._set_status)
+        self._modelsSig.connect(self._on_models_loaded)
+        self._doneSig.connect(self._on_translate_done)
+        self._errSig.connect(self._on_translate_error)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(9)
+
+        hdr = QLabel("100% 免費離線翻譯：直連本機 Ollama / LM Studio（滑動視窗＋ID 防跑版＋自動對半重試）")
+        hdr.setStyleSheet("color: #94A3B8; font-size: 11.5px;")
+        lay.addWidget(hdr)
+
+        r1 = QHBoxLayout()
+        r1.setSpacing(8)
+        self.cb_preset = QComboBox()
+        self.cb_preset.addItems(list(LOCAL_ENDPOINT_PRESETS.keys()))
+        self.ent_base_url = QLineEdit("http://localhost:11434/v1")
+        self.ent_base_url.setFixedHeight(30)
+        self.cb_preset.currentTextChanged.connect(
+            lambda k: self.ent_base_url.setText(LOCAL_ENDPOINT_PRESETS.get(k, "") or self.ent_base_url.text())
+        )
+        self.btn_detect = QPushButton("🔍 偵測本機模型")
+        self.btn_detect.setProperty("variant", "cyan")
+        self.btn_detect.setFixedHeight(30)
+        self.btn_detect.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_detect.clicked.connect(self._start_detect_models)
+        r1.addWidget(self.cb_preset)
+        r1.addWidget(self.ent_base_url, 1)
+        r1.addWidget(self.btn_detect)
+        lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.setSpacing(8)
+        self.cb_model = QComboBox()
+        self.cb_model.setEditable(True)
+        self.cb_model.addItems(["qwen2.5:7b", "gemma3:4b", "llama3.1:8b"])
+        self.cb_model.setFixedHeight(30)
+        self.cb_target_lang = QComboBox()
+        self.cb_target_lang.addItems(list(TARGET_LANGUAGES.keys()))
+        self.cb_target_lang.setFixedHeight(30)
+        self.chk_bilingual = QCheckBox("雙語對照（原文 || 譯文）")
+        self.chk_bilingual.setChecked(True)
+        self.chk_bilingual.setStyleSheet("color: #E2E8F0; font-size: 12px;")
+        r2.addWidget(QLabel("模型"))
+        r2.addWidget(self.cb_model, 1)
+        r2.addWidget(QLabel("目標語言"))
+        r2.addWidget(self.cb_target_lang, 1)
+        r2.addWidget(self.chk_bilingual)
+        lay.addLayout(r2)
+
+        self.txt_preview = QPlainTextEdit()
+        self.txt_preview.setPlaceholderText("點擊下方「開始本機免費翻譯」後，譯文預覽（保留所有時間軸）會顯示在這裡...")
+        self.txt_preview.setStyleSheet(
+            "background-color: #0B0F18; color: #E2E8F0; border: 1px solid #222B42; border-radius: 8px; padding: 10px; font-size: 12px;"
+        )
+        lay.addWidget(self.txt_preview, 1)
+
+        self.lbl_status = QLabel("就緒：請確認本機 Ollama 或 LM Studio 已啟動")
+        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lay.addWidget(self.lbl_status)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_run = QPushButton("🚀 開始本機免費翻譯")
+        self.btn_run.setProperty("variant", "cyan")
+        self.btn_run.setFixedHeight(34)
+        self.btn_run.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_run.clicked.connect(self._start_translate)
+
+        self.btn_apply = QPushButton("✅ 套用至歌詞框")
+        self.btn_apply.setProperty("variant", "teal")
+        self.btn_apply.setFixedHeight(34)
+        self.btn_apply.setEnabled(False)
+        self.btn_apply.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_apply.clicked.connect(self._apply_result)
+
+        btn_close = QPushButton("關閉")
+        btn_close.setFixedHeight(34)
+        btn_close.clicked.connect(self.reject)
+
+        btn_row.addWidget(self.btn_run, 1)
+        btn_row.addWidget(self.btn_apply, 1)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+    def _set_status(self, msg: str, color: str = "#94A3B8"):
+        self.lbl_status.setText(msg)
+        self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    def _set_busy(self, busy: bool):
+        self.btn_detect.setEnabled(not busy)
+        self.btn_run.setEnabled(not busy)
+
+    def _start_detect_models(self):
+        from core.local_translator import test_local_connection
+        url = self.ent_base_url.text().strip()
+        self._set_busy(True)
+        self._set_status("🔍 正在偵測本機端點模型...", "#38BDF8")
+
+        def _worker():
+            ok, msg, models = test_local_connection(url)
+            self._modelsSig.emit(ok, msg, models)
+
+        self._threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_models_loaded(self, ok: bool, msg: str, models: list):
+        self._set_busy(False)
+        if ok and models:
+            cur = self.cb_model.currentText().strip()
+            self.cb_model.clear()
+            self.cb_model.addItems(models)
+            if cur in models:
+                self.cb_model.setCurrentText(cur)
+        self._set_status(f"✅ {msg}" if ok else f"⚠️ {msg}", "#34D399" if ok else "#FBBF24")
+
+    def _start_translate(self):
+        from core.local_translator import translate_lyrics_text
+        if not self._raw_lyrics.strip():
+            self._set_status("⚠️ 歌詞編輯框目前是空的，請先輸入或對齊歌詞", "#FBBF24")
+            return
+        url = self.ent_base_url.text().strip()
+        mdl = self.cb_model.currentText().strip()
+        lang = self.cb_target_lang.currentText()
+        bilingual = self.chk_bilingual.isChecked()
+        self._set_busy(True)
+        self.btn_apply.setEnabled(False)
+        self._set_status("🌐 正在啟動本機防跑版翻譯...", "#38BDF8")
+
+        def _worker():
+            try:
+                out_txt, cnt = translate_lyrics_text(
+                    self._raw_lyrics,
+                    target_lang_label=lang,
+                    bilingual=bilingual,
+                    base_url=url,
+                    model=mdl,
+                    song_title=self._song_title,
+                    progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
+                )
+                self._doneSig.emit(out_txt, cnt)
+            except Exception as exc:
+                self._errSig.emit(str(exc))
+
+        self._threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_translate_done(self, out_txt: str, cnt: int):
+        self._set_busy(False)
+        self._pending_text = out_txt
+        self._pending_count = cnt
+        self.txt_preview.setPlainText(out_txt)
+        self.btn_apply.setEnabled(bool(out_txt.strip()))
+        self._set_status(f"✅ 本機免費翻譯完成（共 {cnt} 句，時間軸 100% 保留），請確認後點「套用至歌詞框」", "#34D399")
+
+    def _on_translate_error(self, err_msg: str):
+        self._set_busy(False)
+        self._set_status(f"❌ 翻譯失敗：{err_msg}", "#FB7185")
+
+    def _apply_result(self):
+        if self._pending_text and self._on_apply_lyrics is not None:
+            self._on_apply_lyrics(self._pending_text, f"本機免費翻譯（{self._pending_count} 句）")
+            self.accept()
