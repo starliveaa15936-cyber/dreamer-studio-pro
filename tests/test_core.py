@@ -1320,14 +1320,8 @@ class TestV22NewFeatures(unittest.TestCase):
 
     def test_gemini_studio_backend_mocked_and_dialog_ui(self):
         import base64
-        import io
         import json
         from core import gemini_studio as gs
-
-        # 建立最小有效 1x1 PNG 供模擬 Nano Banana 2.1 回傳
-        buf = io.BytesIO()
-        Image.new("RGB", (16, 9), (20, 40, 80)).save(buf, format="PNG")
-        png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
         class _FakeUploaded:
             name = "files/test123"
@@ -1335,14 +1329,9 @@ class TestV22NewFeatures(unittest.TestCase):
             mime_type = "audio/mpeg"
             state = "ACTIVE"
 
-        class _FakeImgPart:
-            data = png_b64
-            mime_type = "image/png"
-
         class _FakeResp:
-            def __init__(self, text="", image=None):
+            def __init__(self, text=""):
                 self.output_text = text
-                self.output_image = image
 
         class _FakeFiles:
             def __init__(self):
@@ -1363,10 +1352,7 @@ class TestV22NewFeatures(unittest.TestCase):
 
             def create(self, **kwargs):
                 self.calls.append(kwargs)
-                mdl = kwargs.get("model", "")
                 rf = kwargs.get("response_format") or {}
-                if mdl == gs.IMAGE_MODEL:
-                    return _FakeResp(image=_FakeImgPart())
                 schema = rf.get("schema") or {}
                 props = schema.get("properties") or {}
                 if "translations" in props:
@@ -1452,14 +1438,7 @@ class TestV22NewFeatures(unittest.TestCase):
                     ],
                 )
 
-                # 4. Nano Banana 2.1 生成 9:16 視覺圖
-                art_path, used_p = gs.generate_mv_artwork(
-                    song_title="繁星夜空", raw_lyrics=fixed_txt, aspect_ratio="9:16", output_dir=td, api_key="k",
-                )
-                self.assertTrue(os.path.isfile(art_path))
-                self.assertIn("starry night", used_p)
-
-                # 5. YouTube / Shorts 發布文案
+                # 4. YouTube / Shorts 發布文案
                 yt_meta = gs.generate_youtube_metadata("繁星夜空", fixed_txt, api_key="k")
                 self.assertEqual(len(yt_meta["titles"]), 3)
                 self.assertIn("#Shorts", yt_meta["hashtags"])
@@ -1506,7 +1485,7 @@ class TestV22NewFeatures(unittest.TestCase):
             raw_lyrics=sample_lyrics,
             audio_path="",
         )
-        self.assertEqual(dlg.tabs.count(), 4)
+        self.assertEqual(dlg.tabs.count(), 3)
         self.assertTrue(dlg._is_vertex_mode())
         self.assertEqual(dlg._current_gcp_project(), "pixel-office")
         self.assertEqual(dlg._current_gcp_location(), "global")
@@ -2077,6 +2056,137 @@ class TestV22NewFeatures(unittest.TestCase):
                         wave_cy=90.0, wave_bot_y=168.0, cd_center=(160.0, 90.0), cd_rad=34.0,
                     )
                     self.assertGreater(int(out_w.max()), 120, f"GPU waveform {w_st} should draw")
+            finally:
+                comp.release()
+
+    def test_p0_nvenc_worker_cap_and_safe_close(self):
+        """驗證 NVENC 平行 worker 上限收斂至 3，且 _safe_close_clip 會正確關閉已結束子行程的管線。"""
+        with mock.patch("multiprocessing.cpu_count", return_value=16), \
+             mock.patch.object(render_engine, "get_available_ram_gb", return_value=32.0):
+            self.assertEqual(render_engine.choose_parallel_worker_count(180.0, enable_parallel=True, use_gpu_codec=True), 3)
+            self.assertEqual(render_engine.choose_parallel_worker_count(180.0, enable_parallel=True, use_gpu_codec=False), 6)
+            self.assertEqual(render_engine.choose_parallel_worker_count(10.0, enable_parallel=True, use_gpu_codec=True), 1)
+
+        closed_flags = {"stdout": False, "stderr": False, "clip": False}
+
+        class _FakePipe:
+            def __init__(self, key):
+                self._k = key
+            def close(self):
+                closed_flags[self._k] = True
+
+        class _FakeClip:
+            class reader:
+                class proc:
+                    stdout = _FakePipe("stdout")
+                    stderr = _FakePipe("stderr")
+            def close(self):
+                closed_flags["clip"] = True
+
+        render_engine._safe_close_clip(_FakeClip())
+        self.assertTrue(all(closed_flags.values()))
+
+    def test_p1_studio_mixins_and_unified_gpu_preview(self):
+        """驗證 studio_app 拆分 Mixin 繼承鏈與 GPU Shader 統一即時預覽管線可正常渲染並釋放資源。"""
+        from studio import AlignMixin, PreviewMixin, ProjectMixin, RenderMixin
+        from studio_app import DreamerStudioWindow
+
+        for mixin_cls in (ProjectMixin, RenderMixin, AlignMixin, PreviewMixin):
+            self.assertTrue(issubclass(DreamerStudioWindow, mixin_cls))
+
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+
+        _ = QApplication.instance() or QApplication([])
+        win = DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            win.update_live_preview()
+            self.assertIsNone(win._last_preview_error_sig)
+        finally:
+            win.close()
+        self.assertIsNone(getattr(win, "_preview_gpu_comp", None))
+
+    def test_p2_direct_ffmpeg_pipe_encode_and_cancel(self):
+        """驗證 P2：直接 FFmpeg rawvideo pipe 編碼可產出有效 MP4，且中途取消會立即中止不殘留程序。"""
+        with tempfile.TemporaryDirectory() as td:
+            out_mp4 = os.path.join(td, "pipe_ok.mp4")
+            prog_calls = []
+
+            def _make_frame(t: float):
+                val = int((t * 100) % 255)
+                return np.full((180, 320, 3), (val, 40, 120), dtype=np.uint8)
+
+            render_engine._encode_frames_via_ffmpeg_pipe(
+                make_frame=_make_frame,
+                duration=0.5,
+                fps=24,
+                output_path=out_mp4,
+                codec="libx264",
+                preset="ultrafast",
+                ffmpeg_params=["-crf", "28", "-pix_fmt", "yuv420p"],
+                threads=2,
+                progress_cb=lambda idx, tot, pct: prog_calls.append((idx, tot, pct)),
+            )
+            self.assertTrue(os.path.isfile(out_mp4))
+            self.assertGreater(os.path.getsize(out_mp4), 1000)
+            self.assertTrue(prog_calls and prog_calls[-1][0] == prog_calls[-1][1])
+
+            # 驗證中途取消立刻拋出 InterruptedError
+            out_cancel = os.path.join(td, "pipe_cancel.mp4")
+            seen = [0]
+
+            def _make_cancel_frame(t: float):
+                seen[0] += 1
+                return np.zeros((180, 320, 3), dtype=np.uint8)
+
+            with self.assertRaises(InterruptedError):
+                render_engine._encode_frames_via_ffmpeg_pipe(
+                    make_frame=_make_cancel_frame,
+                    duration=2.0,
+                    fps=24,
+                    output_path=out_cancel,
+                    codec="libx264",
+                    preset="ultrafast",
+                    ffmpeg_params=["-crf", "28", "-pix_fmt", "yuv420p"],
+                    threads=2,
+                    cancel_check=lambda: seen[0] >= 3,
+                )
+            self.assertLessEqual(seen[0], 4)
+
+    def test_p2_ffmpeg_audio_io_gpu_zero_flip_and_no_gemini_art(self):
+        """驗證純 FFmpeg 音訊解碼、GPU 零翻轉正向座標、以及已移除多餘的 Gemini 生圖介面。"""
+        from core import audio_io, gemini_studio as gs
+        from core.gpu_compositor import create_gpu_compositor
+
+        self.assertFalse(hasattr(gs, "generate_mv_artwork"))
+
+        # 1. 純 FFmpeg 音訊解碼驗證
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = os.path.join(td, "tone.wav")
+            t_arr = np.linspace(0.0, 1.0, 22050, endpoint=False)
+            pcm = (np.sin(2.0 * np.pi * 440.0 * t_arr) * 16000.0).astype(np.int16)
+            with wave.open(wav_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(22050)
+                wf.writeframes(pcm.tobytes())
+            y, dur = audio_io.load_audio_mono_ffmpeg(wav_path, sr=22050)
+            self.assertEqual(y.dtype, np.float32)
+            self.assertAlmostEqual(dur, 1.0, delta=0.05)
+            self.assertGreater(float(np.abs(y).max()), 0.2)
+
+        # 2. GPU 零翻轉正向輸出驗證（上半紅、下半藍 -> 輸出頂部必須為紅、底部必須為藍）
+        comp = create_gpu_compositor(64, 64)
+        if comp is not None:
+            try:
+                bg = Image.new("RGB", (64, 64), (220, 20, 20))
+                bg.paste(Image.new("RGB", (64, 32), (20, 40, 220)), (0, 32))
+                comp.set_background_image(bg, key="split_rb", slot="a")
+                out = comp.compose_frame(Image.new("RGBA", (64, 64), (0, 0, 0, 0)))
+                self.assertGreater(int(out[8, 32, 0]), 180)   # 頂部為紅
+                self.assertGreater(int(out[56, 32, 2]), 180)  # 底部為藍
             finally:
                 comp.release()
 

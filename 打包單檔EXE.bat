@@ -1,12 +1,12 @@
 @echo off
 chcp 65001 >nul
 echo ============================================================
-echo   Dreamer Studio Pro v3.0 — 一鍵打包獨立執行檔 (PyInstaller)
+echo   Dreamer Studio Pro v3.1 — 一鍵打包獨立執行檔 (PyInstaller onedir)
 echo ============================================================
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [錯誤] 找不到 .venv 虛擬環境，請先執行 安裝環境.bat
+    echo [錯誤] 找不到 .venv 虛擬環境，請先執行 安裝進階套件.bat
     pause
     exit /b 1
 )

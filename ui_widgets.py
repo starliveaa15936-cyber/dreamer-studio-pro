@@ -3041,11 +3041,10 @@ class MissingLyricsDialog(QDialog):
 class GeminiStudioDialog(QDialog):
     """
     Google Gemini API 雲端創作助理控制台（背景執行緒非阻塞）：
-      - API Key 管理與連線測試（存於本機設定檔，不影響任何離線功能）
+      - API Key / Vertex AI 管理與連線測試（不影響任何離線功能）
       - Tab 1：一鍵雙語字幕翻譯（保留時間軸）＆ 智慧錯字校對（支援聽歌核對）
       - Tab 2：Gemini 多模態聽歌補漏詞 / 整首聽寫（銜接 MissingLyricsDialog 試聽插入）
-      - Tab 3：依歌名與歌詞生成 16:9 / 9:16 MV 背景圖與 1:1 黑膠封面（Nano Banana 2.1）
-      - Tab 4：一鍵生成 YouTube / Shorts 爆款標題、簡介、Hashtags 與置頂留言
+      - Tab 3：一鍵生成 YouTube / Shorts 爆款標題、簡介、Hashtags 與置頂留言
     """
 
     _statusSig = pyqtSignal(str, str)       # msg, color
@@ -3069,7 +3068,6 @@ class GeminiStudioDialog(QDialog):
         on_vertex_changed: Optional[Callable[[bool, str, str], None]] = None,
         on_apply_lyrics: Optional[Callable[[str, str], None]] = None,
         on_transcribe_ready: Optional[Callable[[dict], None]] = None,
-        on_apply_artwork: Optional[Callable[[str, str], None]] = None,
         initial_tab: int = 0,
         parent: Optional[QWidget] = None,
     ):
@@ -3115,7 +3113,6 @@ class GeminiStudioDialog(QDialog):
 
         import threading
         from core.gemini_studio import (
-            ART_STYLE_PRESETS,
             BILINGUAL_TARGETS,
             GCP_LOCATION_CHOICES,
             resolve_gcp_location,
@@ -3133,12 +3130,9 @@ class GeminiStudioDialog(QDialog):
         self._on_vertex_changed = on_vertex_changed
         self._on_apply_lyrics = on_apply_lyrics
         self._on_transcribe_ready = on_transcribe_ready
-        self._on_apply_artwork = on_apply_artwork
         self._busy = False
         self._pending_lyrics_text: Optional[str] = None
         self._pending_lyrics_label: str = ""
-        self._generated_art_path: str = ""
-        self._generated_art_target: str = "16:9"
 
         self._statusSig.connect(self._set_status)
         self._taskDoneSig.connect(self._on_task_done)
@@ -3343,60 +3337,7 @@ class GeminiStudioDialog(QDialog):
         ta_lay.addStretch()
         self.tabs.addTab(tab_asr, "🎙️ 聽歌補詞")
 
-        # --- Tab 3: AI 生成 MV 背景圖 / 封面 ---
-        tab_art = QWidget()
-        ar_lay = QVBoxLayout(tab_art)
-        ar_lay.setContentsMargins(12, 12, 12, 12)
-        ar_lay.setSpacing(8)
-
-        art_r1 = QHBoxLayout()
-        art_r1.setSpacing(8)
-        self.cb_art_target = QComboBox()
-        self.cb_art_target.addItems([
-            "🖥️ 16:9 主背景圖",
-            "📱 9:16 短片背景圖",
-            "💿 1:1 黑膠 CD 封面",
-        ])
-        self.cb_art_style = QComboBox()
-        self.cb_art_style.addItems(list(ART_STYLE_PRESETS.keys()))
-        art_r1.addWidget(QLabel("用途比例"))
-        art_r1.addWidget(self.cb_art_target, 1)
-        art_r1.addWidget(QLabel("美術風格"))
-        art_r1.addWidget(self.cb_art_style, 1)
-        ar_lay.addLayout(art_r1)
-
-        art_r2 = QHBoxLayout()
-        art_r2.setSpacing(8)
-        self.ent_art_note = QLineEdit()
-        self.ent_art_note.setPlaceholderText("選填額外畫面要求（例如：雨夜東京街頭、霓虹海邊少女背影；留空自動依歌名與歌詞發想）")
-        self.ent_art_note.setFixedHeight(30)
-        self.btn_gen_art = QPushButton("🎨 生成 2K 視覺圖")
-        self.btn_gen_art.setProperty("variant", "cyan")
-        self.btn_gen_art.setFixedHeight(30)
-        self.btn_gen_art.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_gen_art.clicked.connect(self._start_generate_art)
-        art_r2.addWidget(self.ent_art_note, 1)
-        art_r2.addWidget(self.btn_gen_art)
-        ar_lay.addLayout(art_r2)
-
-        self.lbl_art_preview = QLabel("點擊上方「🎨 生成 2K 視覺圖」，Nano Banana 2.1 會依歌曲意境生成高質感無字視覺圖")
-        self.lbl_art_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_art_preview.setMinimumHeight(210)
-        self.lbl_art_preview.setStyleSheet(
-            "background-color: #0B0F18; color: #64748B; border: 1px dashed #26314A; border-radius: 8px; padding: 8px;"
-        )
-        ar_lay.addWidget(self.lbl_art_preview, 1)
-
-        self.btn_apply_art = QPushButton("✅ 套用圖片至工作室（並自動配主題色）")
-        self.btn_apply_art.setProperty("variant", "teal")
-        self.btn_apply_art.setFixedHeight(34)
-        self.btn_apply_art.setEnabled(False)
-        self.btn_apply_art.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_apply_art.clicked.connect(self._apply_generated_art)
-        ar_lay.addWidget(self.btn_apply_art)
-        self.tabs.addTab(tab_art, "🎨 生成視覺圖")
-
-        # --- Tab 4: YouTube / Shorts 發布文案 ---
+        # --- Tab 3: YouTube / Shorts 發布文案 ---
         tab_yt = QWidget()
         yt_lay = QVBoxLayout(tab_yt)
         yt_lay.setContentsMargins(12, 12, 12, 12)
@@ -3536,7 +3477,6 @@ class GeminiStudioDialog(QDialog):
             self.btn_test_key,
             self.btn_translate,
             self.btn_proofread,
-            self.btn_gen_art,
             self.btn_gen_yt,
         ):
             b.setEnabled(not busy)
@@ -3617,30 +3557,6 @@ class GeminiStudioDialog(QDialog):
             ),
         )
 
-    def _start_generate_art(self):
-        from core.gemini_studio import generate_mv_artwork
-        key = self._current_key()
-        akw = self._auth_kwargs()
-        tgt_txt = self.cb_art_target.currentText()
-        ar = "9:16" if "9:16" in tgt_txt else ("1:1" if "1:1" in tgt_txt else "16:9")
-        self._generated_art_target = ar
-        st_lbl = self.cb_art_style.currentText()
-        note = self.ent_art_note.text().strip()
-        self._run_bg(
-            "art",
-            lambda: generate_mv_artwork(
-                song_title=self._song_title,
-                raw_lyrics=self._raw_lyrics,
-                aspect_ratio=ar,
-                art_style_label=st_lbl,
-                custom_prompt=note,
-                output_dir=self._output_dir,
-                api_key=key,
-                progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
-                **akw,
-            ),
-        )
-
     def _start_generate_yt(self):
         from core.gemini_studio import generate_youtube_metadata
         key = self._current_key()
@@ -3691,18 +3607,6 @@ class GeminiStudioDialog(QDialog):
             if self._on_transcribe_ready is not None:
                 self.accept()
                 self._on_transcribe_ready(payload)
-        elif kind == "art":
-            out_path, used_prompt = payload
-            self._generated_art_path = out_path
-            pix = QPixmap(out_path)
-            if not pix.isNull():
-                scaled = pix.scaled(420, 220, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                self.lbl_art_preview.setPixmap(scaled)
-            else:
-                self.lbl_art_preview.setText(f"已生成圖片：{out_path}")
-            self.lbl_art_preview.setToolTip(f"儲存路徑：{out_path}\nPrompt：{used_prompt}")
-            self.btn_apply_art.setEnabled(True)
-            self._set_status(f"🎨 視覺圖已生成：{os.path.basename(out_path)}（可點下方套用）", "#34D399")
         elif kind == "yt":
             titles = payload.get("titles") or []
             desc = payload.get("description") or ""
@@ -3735,11 +3639,6 @@ class GeminiStudioDialog(QDialog):
             self._raw_lyrics = self._pending_lyrics_text
             self.btn_apply_lrc.setEnabled(False)
             self._set_status(f"✅ 已套用「{self._pending_lyrics_label}」至工作室歌詞框！", "#34D399")
-
-    def _apply_generated_art(self):
-        if self._generated_art_path and os.path.exists(self._generated_art_path) and self._on_apply_artwork is not None:
-            self._on_apply_artwork(self._generated_art_path, self._generated_art_target)
-            self._set_status("✅ 已將生成圖片套用至工作室畫布並自動配對主題色！", "#34D399")
 
     def _copy_yt_text(self):
         txt = self.txt_yt_out.toPlainText().strip()

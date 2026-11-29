@@ -39,6 +39,7 @@ except Exception:
         def callback(self, **changes):
             pass
 
+from core.audio_io import load_audio_mono_ffmpeg
 from core.beat_analyzer import (
     analyze_audio_rhythm,
     plan_storyboard_schedule,
@@ -132,8 +133,15 @@ def get_available_ram_gb() -> float:
     return 4.0
 
 
-def choose_parallel_worker_count(duration: float, enable_parallel: bool = True) -> int:
-    """依影片長度、CPU 核心數與可用記憶體，回傳安全的平行 worker 數（1 表示單處理序）。"""
+def choose_parallel_worker_count(
+    duration: float,
+    enable_parallel: bool = True,
+    use_gpu_codec: bool = False,
+) -> int:
+    """
+    依影片長度、CPU 核心數、可用記憶體與編碼器類型，回傳安全的平行 worker 數（1 表示單處理序）。
+    使用 NVENC（h264_nvenc）時將上限收斂至 3，避免觸發消費級 NVIDIA 顯卡的同時編碼 Session 上限或 VRAM 吃緊。
+    """
     if not enable_parallel or duration < 20.0:
         return 1
     cpu_cnt = multiprocessing.cpu_count() or 2
@@ -141,8 +149,31 @@ def choose_parallel_worker_count(duration: float, enable_parallel: bool = True) 
         return 1
     avail_gb = get_available_ram_gb()
     ram_cap = max(1, int(avail_gb // 0.85))
-    workers = min(6, max(1, cpu_cnt // 2), ram_cap)
+    hard_cap = 3 if use_gpu_codec else 6
+    workers = min(hard_cap, max(1, cpu_cnt // 2), ram_cap)
     return workers if workers >= 2 else 1
+
+
+def _safe_close_clip(res) -> None:
+    """安全關閉 MoviePy Clip / GPU Compositor，修補 MoviePy 2.x 在子行程已結束時漏關 pipe 的句柄洩漏。"""
+    if res is None:
+        return
+    reader = getattr(res, "reader", None)
+    proc = getattr(reader, "proc", None) if reader is not None else None
+    if proc is not None:
+        for pipe_name in ("stdout", "stderr", "stdin"):
+            pipe = getattr(proc, pipe_name, None)
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+    close_fn = getattr(res, "close", None) or getattr(res, "release", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
 
 
 def _terminate_process_tree(proc) -> None:
@@ -601,6 +632,148 @@ def _build_frame_renderer(
     return make_frame, open_video_clips
 
 
+def _encode_frames_via_ffmpeg_pipe(
+    make_frame: Callable[[float], np.ndarray],
+    duration: float,
+    fps: int,
+    output_path: str,
+    codec: str,
+    preset: str,
+    ffmpeg_params: List[str],
+    threads: int = 4,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    total_frames_override: Optional[int] = None,
+) -> None:
+    """
+    直接以 FFmpeg rawvideo (rgb24) 管線編碼視訊幀，繞過 MoviePy VideoClip.write_videofile 中間層：
+      - 減少 Python/MoviePy 額外封裝與暫存檔開銷
+      - 背景執行緒持續抽乾 stderr，避免長片編碼 pipe 滿溢死鎖
+      - 逐幀檢查 cancel_check 立即終止 FFmpeg，零殘留程序與句柄
+    """
+    total_frames = (
+        max(1, int(total_frames_override))
+        if total_frames_override is not None
+        else max(1, int(round(max(0.05, float(duration)) * fps)))
+    )
+    if cancel_check and cancel_check():
+        raise InterruptedError("使用者已取消合成。")
+
+    first_frame = make_frame(0.0)
+    if first_frame.ndim != 3 or first_frame.shape[2] != 3:
+        raise ValueError(f"FFmpeg pipe 需要 (H, W, 3) RGB 幀，實際取得：{first_frame.shape}")
+    H, W = int(first_frame.shape[0]), int(first_frame.shape[1])
+
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    ffmpeg = get_ffmpeg_exe()
+    cmd = [
+        ffmpeg, "-y",
+        "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-s", f"{W}x{H}",
+        "-r", str(fps),
+        "-i", "pipe:0",
+        "-an",
+        "-c:v", codec,
+        "-preset", preset,
+        *list(ffmpeg_params or []),
+        "-threads", str(max(1, int(threads))),
+        output_path,
+    ]
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        bufsize=W * H * 3 * 2,
+        creationflags=creationflags,
+    )
+
+    stderr_chunks: List[bytes] = []
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                data = proc.stderr.read(4096)
+                if not data:
+                    break
+                stderr_chunks.append(data)
+        except Exception:
+            pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    try:
+        def _write_frame(arr: np.ndarray):
+            buf = arr if (arr.dtype == np.uint8 and arr.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(arr, dtype=np.uint8)
+            proc.stdin.write(memoryview(buf))
+
+        _write_frame(first_frame)
+        if progress_cb:
+            progress_cb(1, total_frames, (1.0 / total_frames) * 100.0)
+
+        inv_fps = 1.0 / float(fps)
+        for i in range(1, total_frames):
+            if cancel_check and cancel_check():
+                raise InterruptedError("使用者已取消合成。")
+            frame = make_frame(i * inv_fps)
+            _write_frame(frame)
+            if progress_cb and ((i + 1) % 4 == 0 or (i + 1) == total_frames):
+                progress_cb(i + 1, total_frames, ((i + 1) / float(total_frames)) * 100.0)
+
+        try:
+            proc.stdin.flush()
+            proc.stdin.close()
+        except Exception:
+            pass
+
+        ret = proc.wait()
+        err_thread.join(timeout=5.0)
+        if ret != 0:
+            err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg 直寫編碼失敗 ({codec}, exit={ret})：{err_msg}")
+    except InterruptedError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            pass
+        raise
+    except BrokenPipeError:
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        err_thread.join(timeout=3.0)
+        err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"FFmpeg 編碼管線中斷 ({codec})：{err_msg}")
+    finally:
+        for pipe in (proc.stdin, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+
 def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
     """子處理序頂層進入點（支援 Windows spawn）：渲染單一無聲影片分段。"""
     chunk_idx = job["chunk_idx"]
@@ -642,16 +815,18 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
                 except Exception:
                     pass
 
-        clip = VideoClip(make_local_frame, duration=chunk_dur)
-        clip.write_videofile(
-            job["chunk_out_path"],
+        _encode_frames_via_ffmpeg_pipe(
+            make_frame=make_local_frame,
+            duration=chunk_dur,
             fps=fps,
+            output_path=job["chunk_out_path"],
             codec=job["codec"],
-            audio=False,
             preset=job["preset"],
             ffmpeg_params=job["ffmpeg_params"],
             threads=int(job["threads_per_worker"]),
-            logger=_CallbackLogger(_on_prog),
+            cancel_check=mp_cancel_event.is_set,
+            progress_cb=_on_prog,
+            total_frames_override=job.get("chunk_frames"),
         )
         result_q.put(("ok", chunk_idx, job["chunk_out_path"]))
     except InterruptedError:
@@ -661,13 +836,7 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
         result_q.put(("err", chunk_idx, f"{e}\n{traceback.format_exc()}"))
     finally:
         for vc in open_video_clips:
-            try:
-                if hasattr(vc, "release"):
-                    vc.release()
-                elif hasattr(vc, "close"):
-                    vc.close()
-            except Exception:
-                pass
+            _safe_close_clip(vc)
 
 
 def _mux_video_with_audio_and_sfx(
@@ -834,40 +1003,30 @@ def render_mv_video(
         clean_title = clean_filename(song_title if song_title else "MV_Rendered")
         display_title = song_title if song_title else clean_title
 
-        raw_audio_clip, parent_video_clip = _open_audio_clip(audio_path)
-        full_dur = float(raw_audio_clip.duration)
+        sr_vis = 22050
+        y_full, full_dur = load_audio_mono_ffmpeg(audio_path, sr=sr_vis)
+        if full_dur <= 0.0:
+            raise RuntimeError(f"音訊長度為 0，無法合成：{audio_path}")
         full_word_map = build_word_timing_map(style_cfg.get("aligned_lines_cache", []))
 
         if end_sec is not None:
             s_t = max(0.0, min(float(start_sec), max(0.0, full_dur - 0.5)))
             e_t = min(full_dur, max(s_t + 0.5, float(end_sec)))
-            audio_clip = (
-                raw_audio_clip.subclipped(s_t, e_t)
-                if hasattr(raw_audio_clip, "subclipped")
-                else raw_audio_clip.subclip(s_t, e_t)
-            )
             subtitles, word_timing_map = slice_subtitles_and_words(full_subtitles, full_word_map, s_t, e_t)
             duration = float(e_t - s_t)
+            i0 = max(0, int(round(s_t * sr_vis)))
+            i1 = min(len(y_full), max(i0 + 1, int(round(e_t * sr_vis))))
+            y_vis = y_full[i0:i1]
         else:
             s_t = 0.0
-            audio_clip = raw_audio_clip
             subtitles = full_subtitles
             word_timing_map = full_word_map
             duration = full_dur
+            y_vis = y_full
 
         fade_sec = float(style_cfg.get("fade_sec", 0.0) or 0.0)
         if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
             fd = min(fade_sec, duration * 0.25)
-            try:
-                from moviepy.audio.fx import AudioFadeIn, AudioFadeOut
-                if hasattr(audio_clip, "with_effects"):
-                    audio_clip = audio_clip.with_effects([AudioFadeIn(fd), AudioFadeOut(fd)])
-                else:
-                    audio_clip = audio_clip.audio_fadein(fd).audio_fadeout(fd)
-            except Exception:
-                logger.warning("套用音訊淡入淡出時發生相容性警告，改用備援介面", exc_info=True)
-                if hasattr(audio_clip, "audio_fadein"):
-                    audio_clip = audio_clip.audio_fadein(fd).audio_fadeout(fd)
         else:
             fd = 0.0
 
@@ -896,10 +1055,6 @@ def render_mv_video(
                     logger.warning("內建片尾音效合成失敗，改以純畫面收束渲染", exc_info=True)
                     resolved_sfx_path = None
 
-        sr_vis = 22050
-        raw_sound_vis = audio_clip.to_soundarray(fps=sr_vis)
-        y_vis = (raw_sound_vis.mean(axis=1) if raw_sound_vis.ndim > 1 else raw_sound_vis).astype(np.float32)
-
         # 預先分析全曲節拍與副歌段落，並規劃圖影混剪分鏡時間表（支援手動指定切點或自動踩副歌／重拍）
         rhythm_data = analyze_audio_rhythm(y_vis, sr=sr_vis, duration=duration)
         sb_items_cfg = [
@@ -925,7 +1080,11 @@ def render_mv_video(
         x264_params = ["-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] if is_hq else ["-crf", "23", "-pix_fmt", "yuv420p"]
         nvenc_params = ["-cq", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart"] if is_hq else ["-cq", "25", "-pix_fmt", "yuv420p"]
 
-        workers = choose_parallel_worker_count(duration, enable_parallel=enable_parallel)
+        workers = choose_parallel_worker_count(
+            duration,
+            enable_parallel=enable_parallel,
+            use_gpu_codec=(selected_codec == "h264_nvenc"),
+        )
 
         # ==================== 路徑 A：多核心分段平行渲染 ====================
         if workers >= 2:
@@ -968,6 +1127,7 @@ def render_mv_video(
                     "chunk_idx": k,
                     "chunk_start": c_start,
                     "chunk_dur": c_dur,
+                    "chunk_frames": int(f1 - f0),
                     "chunk_out_path": c_out,
                     "y_vis_path": y_vis_path,
                     "sr_vis": sr_vis,
@@ -1063,8 +1223,8 @@ def render_mv_video(
 
             logger.warning("平行渲染部分分段失敗，自動改以單處理序重試：%s", failed)
 
-        # ==================== 路徑 B：單處理序高畫質渲染 ====================
-        logger.info("啟動單處理序高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", output_path, total_video_dur, fps, selected_codec)
+        # ==================== 路徑 B：單處理序 FFmpeg Pipe 直寫高畫質渲染 ====================
+        logger.info("啟動單處理序 FFmpeg 直寫高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", output_path, total_video_dur, fps, selected_codec)
         make_frame, open_video_clips = _build_frame_renderer(
             y_vis=y_vis,
             sr_vis=sr_vis,
@@ -1083,87 +1243,24 @@ def render_mv_video(
             storyboard_schedule=storyboard_schedule,
         )
 
-        visualizer_clip = VideoClip(make_frame, duration=total_video_dur)
         cpu_threads = max(2, (multiprocessing.cpu_count() or 4) - 1)
-
         enable_loudnorm = bool(style_cfg.get("enable_loudnorm", False))
-        if ending_fx_key != "none" or enable_loudnorm:
-            def _stage_prog_fx(idx_f, tot_f, pct):
-                _emit_prog(pct * 0.95, f"⚡ {stage_label} 合成中... {pct * 0.95:.1f}% (第 {idx_f}/{tot_f} 幀)")
 
-            prog_logger = _CallbackLogger(_stage_prog_fx)
-            try:
-                visualizer_clip.write_videofile(
-                    temp_video_path,
-                    fps=fps,
-                    codec=selected_codec,
-                    audio=False,
-                    preset="p4" if selected_codec == "h264_nvenc" else x264_preset,
-                    ffmpeg_params=nvenc_params if selected_codec == "h264_nvenc" else x264_params,
-                    threads=cpu_threads,
-                    logger=prog_logger,
-                )
-            except InterruptedError:
-                raise
-            except Exception:
-                if _is_cancelled():
-                    raise InterruptedError("使用者已取消合成。")
-                if selected_codec != "libx264":
-                    logger.warning("GPU 編碼器 (%s) 寫入失敗，自動改用 CPU libx264 重試", selected_codec, exc_info=True)
-                    visualizer_clip.write_videofile(
-                        temp_video_path,
-                        fps=fps,
-                        codec="libx264",
-                        audio=False,
-                        preset=x264_preset,
-                        ffmpeg_params=x264_params,
-                        threads=cpu_threads,
-                        logger=prog_logger,
-                    )
-                else:
-                    raise
-
-            _emit_prog(97.0, f"🔊 {stage_label} 正在混入片尾收束音效與主音軌...", "#38BDF8")
-            _mux_video_with_audio_and_sfx(
-                video_input_args=["-i", temp_video_path],
-                audio_path=audio_path,
-                output_path=output_path,
-                start_sec=s_t,
-                music_dur=duration,
-                total_video_dur=total_video_dur,
-                fade_sec=fade_sec,
-                ending_fx_key=ending_fx_key,
-                ending_fx_start=ending_fx_start,
-                ending_sfx_path=resolved_sfx_path,
-                enable_loudnorm=enable_loudnorm,
-            )
-            _emit_prog(100.0, f"✅ {stage_label} 合成完成！")
-            return output_path
-
-        final_clip = (
-            visualizer_clip.with_audio(audio_clip)
-            if hasattr(visualizer_clip, "with_audio")
-            else visualizer_clip.set_audio(audio_clip)
-        )
-
-        def _stage_prog(idx_f, tot_f, pct):
-            _emit_prog(pct, f"⚡ {stage_label} 合成中... {pct:.1f}% (第 {idx_f}/{tot_f} 幀)")
-
-        prog_logger = _CallbackLogger(_stage_prog)
+        def _stage_prog_pipe(idx_f, tot_f, pct):
+            _emit_prog(pct * 0.95, f"⚡ {stage_label} 合成中... {pct * 0.95:.1f}% (第 {idx_f}/{tot_f} 幀)")
 
         try:
-            final_clip.write_videofile(
-                output_path,
+            _encode_frames_via_ffmpeg_pipe(
+                make_frame=make_frame,
+                duration=total_video_dur,
                 fps=fps,
+                output_path=temp_video_path,
                 codec=selected_codec,
-                audio_codec="aac",
-                audio_bitrate="192k",
                 preset="p4" if selected_codec == "h264_nvenc" else x264_preset,
                 ffmpeg_params=nvenc_params if selected_codec == "h264_nvenc" else x264_params,
                 threads=cpu_threads,
-                temp_audiofile=temp_audio_path,
-                remove_temp=True,
-                logger=prog_logger,
+                cancel_check=_is_cancelled,
+                progress_cb=_stage_prog_pipe,
             )
         except InterruptedError:
             raise
@@ -1172,30 +1269,40 @@ def render_mv_video(
                 raise InterruptedError("使用者已取消合成。")
             if selected_codec != "libx264":
                 logger.warning("GPU 編碼器 (%s) 寫入失敗，自動改用 CPU libx264 重試", selected_codec, exc_info=True)
-                final_clip.write_videofile(
-                    output_path,
+                _encode_frames_via_ffmpeg_pipe(
+                    make_frame=make_frame,
+                    duration=total_video_dur,
                     fps=fps,
+                    output_path=temp_video_path,
                     codec="libx264",
-                    audio_codec="aac",
-                    audio_bitrate="192k",
                     preset=x264_preset,
                     ffmpeg_params=x264_params,
                     threads=cpu_threads,
-                    temp_audiofile=temp_audio_path,
-                    remove_temp=True,
-                    logger=prog_logger,
+                    cancel_check=_is_cancelled,
+                    progress_cb=_stage_prog_pipe,
                 )
             else:
                 raise
 
+        _emit_prog(97.0, f"🔊 {stage_label} 正在無損封裝視訊與音軌...", "#38BDF8")
+        _mux_video_with_audio_and_sfx(
+            video_input_args=["-i", temp_video_path],
+            audio_path=audio_path,
+            output_path=output_path,
+            start_sec=s_t,
+            music_dur=duration,
+            total_video_dur=total_video_dur,
+            fade_sec=fade_sec,
+            ending_fx_key=ending_fx_key,
+            ending_fx_start=ending_fx_start,
+            ending_sfx_path=resolved_sfx_path,
+            enable_loudnorm=enable_loudnorm,
+        )
+        _emit_prog(100.0, f"✅ {stage_label} 合成完成！")
         return output_path
     finally:
         for res in [audio_clip, raw_audio_clip, parent_video_clip] + list(open_video_clips):
-            if res is not None:
-                try:
-                    res.close()
-                except Exception:
-                    pass
+            _safe_close_clip(res)
         for tmp_p in (temp_audio_path, temp_video_path, temp_sfx_path):
             if tmp_p and os.path.exists(tmp_p):
                 try:

@@ -1,0 +1,968 @@
+# -*- coding: utf-8 -*-
+from datetime import datetime
+import json
+import multiprocessing
+import os
+import subprocess
+import sys
+import threading
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+from PIL import Image, ImageFont
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+
+try:
+    from moviepy import AudioFileClip, VideoClip, VideoFileClip
+except ImportError:
+    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+
+try:
+    import lyrics_aligner
+    HAS_ALIGNER = True
+except Exception:
+    lyrics_aligner = None
+    HAS_ALIGNER = False
+
+from mv_renderer import (
+    ASPECT_PRESETS,
+    BG_MOTION_STYLES,
+    BUILT_IN_PRESETS,
+    CD_SIZE_MAP,
+    COLOR_THEMES,
+    ENDING_EFFECTS,
+    PARTICLE_STYLES,
+    SHORT_CTA_STYLES,
+    SHORT_CTA_TIMINGS,
+    STORYBOARD_TRANSITIONS,
+    SUBTITLE_BACKDROPS,
+    SUBTITLE_EFFECTS,
+    WAVE_STYLES,
+    apply_background_treatment,
+    apply_ending_effect_to_frame,
+    blend_storyboard_frames,
+    build_atmosphere_overlay,
+    build_vinyl_cd_assets,
+    compute_log_spectrum,
+    cover_resize,
+    create_default_studio_backdrop,
+    draw_beat_particles_on_overlay,
+    draw_cd_on_overlay,
+    draw_cinema_letterbox_on_overlay,
+    draw_intro_title_card_on_overlay,
+    draw_progress_bar_on_overlay,
+    draw_short_cta_on_overlay,
+    draw_subtitle_on_overlay,
+    draw_watermark_on_overlay,
+    draw_waveform_on_overlay,
+    get_canvas_size,
+    get_default_layout_positions,
+    get_ending_effect_duration,
+    get_theme_colors,
+    load_font,
+    prepare_animated_bg_base,
+    prepare_watermark_asset,
+    render_animated_bg_frame,
+)
+from ui_widgets import (
+    BatchQueueDialog,
+    GeminiStudioDialog,
+    MissingLyricsDialog,
+    PreflightDialog,
+    ProjectManagerDialog,
+    SessionChoiceDialog,
+    WordTimingEditorDialog,
+)
+from core.beat_analyzer import (
+    analyze_audio_rhythm,
+    plan_storyboard_schedule,
+    sample_rhythm_at,
+    sample_storyboard_blend,
+    sample_storyboard_blend_ex,
+    suggest_preview_10s_range,
+    suggest_short_chorus_range,
+)
+from core.config import (
+    clamp_element_offset,
+    format_offset_px,
+    get_config_paths,
+    get_default_desktop_dir,
+    is_bg_motion_static,
+    label_to_key,
+    load_gemini_api_key_secret,
+    load_json_safe,
+    match_font_size_label,
+    migrate_config_for_ui,
+    normalize_aspect_key,
+    normalize_bg_motion_key,
+    normalize_color_key,
+    normalize_config_for_save,
+    normalize_ending_effect_key,
+    normalize_particle_style_key,
+    normalize_short_cta_style_key,
+    normalize_short_cta_timing_key,
+    normalize_storyboard_transition_key,
+    normalize_sub_backdrop_key,
+    normalize_subtitle_effect_key,
+    normalize_wave_style_key,
+    parse_font_size_int,
+    parse_fps_value,
+    parse_offset_px,
+    resolve_valid_output_dir,
+    save_gemini_api_key_secret,
+    save_json_atomic,
+)
+from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
+from core.hardware import choose_align_device_and_compute
+from core.logging_utils import get_logger
+from core.lyrics_ops import (
+    build_word_timing_map,
+    clean_filename,
+    format_mmss_short,
+    parse_lyrics_with_cache,
+    parse_time_str,
+    slice_export_lines_for_range,
+    slice_subtitles_and_words,
+    sort_lyrics_chronologically,
+    strip_line_timestamp,
+)
+from core.preflight import run_export_preflight
+from core.render_engine import render_mv_video
+from core.thumbnail import generate_youtube_thumbnail
+from core.updater import APP_VERSION, check_github_update
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_FILE, SESSION_FILE = get_config_paths(_PROJECT_ROOT)
+
+logger = get_logger('studio.render')
+
+
+class RenderMixin:
+    """MV 渲染、極速燒錄、字幕匯出、輸出前健檢與批次佇列模組。"""
+
+    def _enqueue_current_workspace_job(self) -> Optional[dict]:
+        a_path = self.ent_audio.text().strip()
+        v_path = self.ent_visual.text().strip()
+        if not a_path or not os.path.exists(a_path) or not v_path or not os.path.exists(v_path):
+            QMessageBox.warning(self, "素材不完整", "請先選擇有效的音樂與背景素材後再加入批次佇列。")
+            return None
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        s_title = self.ent_song_title.text().strip() or "MV_Rendered"
+        clean_title = self._clean_filename(s_title)
+        style_cfg = self._collect_render_style_cfg()
+        subs, _ = self._get_cached_subtitles()
+        short_job = None
+        if self.sw_dual_short.isChecked():
+            spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
+            short_job = {
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "style_cfg": self._build_short_style_cfg(style_cfg, spec),
+                "start_sec": spec["start_sec"],
+                "end_sec": spec["end_sec"],
+            }
+        return self.batch_queue.add_job(
+            title=s_title,
+            audio_path=a_path,
+            visual_path=v_path,
+            cd_cover_path=self.ent_cd_cover.text().strip(),
+            lyrics_text=self.txt_lyrics.toPlainText(),
+            output_path=os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
+            style_cfg=style_cfg,
+            subtitles=list(subs),
+            short_job=short_job,
+        )
+
+    def _enqueue_project_doc(self, doc: dict):
+        sess = doc.get("session") or {}
+        proj_cfg = doc.get("settings") or {}
+        a_path = str(sess.get("audio_path") or "").strip()
+        v_path = str(sess.get("visual_path") or "").strip()
+        if not a_path or not os.path.exists(a_path) or not v_path or not os.path.exists(v_path):
+            QMessageBox.warning(self, "專案素材遺失", f"專案「{doc.get('name', '')}」的音樂或背景檔已不存在。")
+            return
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        s_title = str(sess.get("song_title") or doc.get("name") or "MV_Rendered").strip()
+        clean_title = self._clean_filename(s_title)
+        base_cfg = self._collect_render_style_cfg()
+        base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
+        base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
+        base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
+        lrc_txt = str(sess.get("lyrics_text") or "")
+        subs = parse_lyrics_with_cache(lrc_txt, base_cfg["aligned_lines_cache"])
+
+        # 若專案原本啟用 9:16 雙重輸出，加入批次佇列時同步帶入 9:16 短片任務
+        short_job = None
+        if bool(proj_cfg.get("enable_dual_short", self.sw_dual_short.isChecked())):
+            sv = str(proj_cfg.get("short_visual_path") or "").strip()
+            eff_sv = sv if (sv and os.path.exists(sv)) else v_path
+            spec = self._build_short_job_spec(eff_sv, out_dir, clean_title, suffix="short")
+            s_str = str(proj_cfg.get("short_start_str") or "").strip()
+            e_str = str(proj_cfg.get("short_end_str") or "").strip()
+            ps = self._parse_mmss_to_sec(s_str)
+            pe = self._parse_mmss_to_sec(e_str)
+            if ps is not None and pe is not None and pe > ps + 1.0:
+                spec["start_sec"] = ps
+                spec["end_sec"] = pe
+                tag = f"{int(ps//60):02d}m{int(ps%60):02d}s-{int(pe//60):02d}m{int(pe%60):02d}s"
+                spec["output_path"] = os.path.join(out_dir, f"{clean_title}_short_{tag}.mp4")
+            short_job = {
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "style_cfg": self._build_short_style_cfg(base_cfg, spec),
+                "start_sec": spec["start_sec"],
+                "end_sec": spec["end_sec"],
+            }
+
+        self.batch_queue.add_job(
+            title=s_title,
+            audio_path=a_path,
+            visual_path=v_path,
+            cd_cover_path=str(sess.get("cd_cover_path") or ""),
+            lyrics_text=lrc_txt,
+            output_path=os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
+            style_cfg=base_cfg,
+            subtitles=list(subs),
+            short_job=short_job,
+        )
+
+    def open_batch_queue_dialog(self):
+        if self.is_rendering or self.is_aligning:
+            QMessageBox.warning(self, "任務進行中", "主視窗目前正在渲染或 AI 對齊中，請等待完成或取消後再開啟批次佇列。")
+            return
+        dlg = BatchQueueDialog(
+            queue=self.batch_queue,
+            render_fn=render_mv_video,
+            on_add_current=self._enqueue_current_workspace_job,
+            parent=self,
+        )
+        dlg.exec()
+
+    def parse_lyrics_text(self, text: str) -> List[Tuple[float, float, str]]:
+        if HAS_ALIGNER:
+            return parse_lyrics_with_cache(text, self.aligned_lines_cache)
+        return []
+
+    def _build_export_lines(self) -> List[dict]:
+        subs, word_map = self._get_cached_subtitles()
+        out = []
+        for s_sec, e_sec, txt in subs:
+            words = word_map.get((round(float(s_sec), 2), txt.strip()), [])
+            out.append({"start": float(s_sec), "end": float(e_sec), "text": txt, "words": words})
+        return out
+
+    def _get_ass_font_name(self) -> str:
+        fp = self.ent_font.text().strip()
+        if fp and os.path.exists(fp):
+            try:
+                f = ImageFont.truetype(fp, 32)
+                name = f.getname()[0]
+                if name:
+                    return name
+            except Exception:
+                pass
+        return "Microsoft JhengHei"
+
+    def export_subtitles_file(self, fmt: str = "srt"):
+        if not HAS_ALIGNER:
+            QMessageBox.critical(self, "模組缺少", "找不到 lyrics_aligner.py 模組。")
+            return
+        export_lines = self._build_export_lines()
+        if not export_lines:
+            QMessageBox.warning(self, "沒有時間軸", "目前歌詞欄中沒有有效時間軸！請先貼上歌詞並點擊「✨ AI 強制對齊歌詞」。")
+            return
+        default_name = (self.ent_song_title.text().strip() or "lyrics") + f".{fmt}"
+        path, _ = QFileDialog.getSaveFileName(self, f"匯出 {fmt.upper()} 字幕檔", default_name, f"{fmt.upper()} 字幕檔 (*.{fmt})")
+        if not path:
+            return
+        if fmt == "srt":
+            content = lyrics_aligner.format_srt(export_lines)
+        elif fmt == "lrc":
+            content = lyrics_aligner.format_lrc(export_lines)
+        else:
+            W, H = get_canvas_size(self.cb_aspect.currentText())
+            _, _, c_glow = get_theme_colors(self.cb_color.currentText())
+            content = lyrics_aligner.format_ass(
+                export_lines,
+                width=W,
+                height=H,
+                font_name=self._get_ass_font_name(),
+                font_size=int(self.cb_font_size.currentText().split()[0]),
+                accent_rgb=c_glow,
+                enable_glow=self.sw_glow.isChecked(),
+                subtitle_effect=normalize_subtitle_effect_key(self.cb_sub_effect.currentText()),
+                sub_offset_x=self.sub_offset_x_val,
+                sub_offset_y=self.sub_offset_y_val,
+            )
+        with open(path, "w", encoding="utf-8-sig" if fmt == "ass" else "utf-8") as f:
+            f.write(content)
+        QMessageBox.information(self, "匯出成功", f"已成功匯出 {fmt.upper()} 字幕檔：\n{path}")
+
+    def cancel_current_render(self):
+        if self.is_rendering:
+            self.cancel_render_event.set()
+            self._set_status("⏹ 正在中止渲染任務...", "#F59E0B")
+        if self.is_aligning:
+            self.cancel_align_event.set()
+            self._set_status("⏹ 正在中止 AI 對齊任務...", "#F59E0B")
+
+    def _clean_filename(self, name: str) -> str:
+        return clean_filename(name)
+
+    def _slice_subtitles_and_words(self, subtitles, word_map, start_t: float, end_t: float):
+        return slice_subtitles_and_words(subtitles, word_map, start_t, end_t)
+
+    def _slice_export_lines_for_range(self, export_lines, start_t: float, end_t: float):
+        return slice_export_lines_for_range(export_lines, start_t, end_t)
+
+    def _build_short_job_spec(self, main_v_path: str, out_dir: str, clean_title: str, suffix: str = "short") -> dict:
+        sv = self.ent_short_visual.text().strip()
+        short_v = sv if (sv and os.path.exists(sv)) else main_v_path
+        s_t, e_t = self._get_short_time_range(self.audio_duration)
+        tag = f"{int(s_t // 60):02d}m{int(s_t % 60):02d}s-{int(e_t // 60):02d}m{int(e_t % 60):02d}s"
+        return {
+            "visual_path": short_v,
+            "start_sec": s_t,
+            "end_sec": e_t,
+            "output_path": os.path.join(out_dir, f"{clean_title}_{suffix}_{tag}.mp4"),
+            "font_size": int(self.cb_short_fsize.currentText().split()[0]),
+            "sub_backdrop": self.cb_short_backdrop.currentText(),
+            "enable_cd": self.sw_short_cd.isChecked(),
+            "enable_wave": self.sw_short_wave.isChecked(),
+            "wave_style": self._get_effective_wave_style_key(True),
+            "enable_pb": self.sw_short_pb.isChecked(),
+            "enable_short_cta": self.sw_short_cta.isChecked(),
+            "short_cta_style": normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
+            "short_cta_timing": normalize_short_cta_timing_key(self.cb_short_cta_timing.currentText()),
+            "short_cta_offset_x": self.short_cta_offset_x_val,
+            "short_cta_offset_y": self.short_cta_offset_y_val,
+            "short_cta_sub_offset_x": self.short_cta_sub_offset_x_val,
+            "short_cta_sub_offset_y": self.short_cta_sub_offset_y_val,
+            "fade_sec": 0.8 if self.sw_short_fade.isChecked() else 0.0,
+            "cd_offset_x": self.short_cd_offset_x_val,
+            "cd_offset_y": self.short_cd_offset_y_val,
+            "pb_offset_x": self.short_pb_offset_x_val,
+            "pb_offset_y": self.short_pb_offset_y_val,
+            "sub_offset_x": self.short_sub_offset_x_val,
+            "sub_offset_y": self.short_sub_offset_y_val,
+            "wave_offset_y": self.short_wave_offset_y_val,
+        }
+
+    def _collect_render_style_cfg(self) -> dict:
+        fps = parse_fps_value(self.cb_fps.currentText(), 30)
+        return {
+            "aspect_ratio": normalize_aspect_key(self.cb_aspect.currentText()),
+            "wave_style": normalize_wave_style_key(self.cb_wave_style.currentText()),
+            "wave_color": normalize_color_key(self.cb_color.currentText()),
+            "font_size": parse_font_size_int(self.cb_font_size.currentText(), 50),
+            "custom_font": self.ent_font.text().strip(),
+            "subtitle_effect": normalize_subtitle_effect_key(self.cb_sub_effect.currentText()),
+            "sub_backdrop": normalize_sub_backdrop_key(self.cb_sub_backdrop.currentText()),
+            "enable_glow": self.sw_glow.isChecked(),
+            "enable_gpu": self.sw_gpu.isChecked(),
+            "enable_loudnorm": self.sw_loudnorm.isChecked(),
+            "enable_watermark": self.sw_watermark.isChecked(),
+            "watermark_path": self.ent_watermark.text().strip(),
+            "watermark_size_pct": self.sl_wm_size.value(),
+            "watermark_opacity": self.sl_wm_opacity.value(),
+            "watermark_offset_x": self.watermark_offset_x_val,
+            "watermark_offset_y": self.watermark_offset_y_val,
+            "enable_cd": self.sw_cd.isChecked(),
+            "cd_diameter": CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200),
+            "enable_wave": self.sw_wave.isChecked(),
+            "enable_pb": self.sw_pb.isChecked(),
+            "enable_short_cta": self.sw_short_cta.isChecked(),
+            "short_cta_style": normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
+            "short_cta_timing": normalize_short_cta_timing_key(self.cb_short_cta_timing.currentText()),
+            "short_cta_offset_x": self.short_cta_offset_x_val,
+            "short_cta_offset_y": self.short_cta_offset_y_val,
+            "short_cta_sub_offset_x": self.short_cta_sub_offset_x_val,
+            "short_cta_sub_offset_y": self.short_cta_sub_offset_y_val,
+            "bg_dim": self.sl_dim.value(),
+            "bg_blur": self.sl_blur.value(),
+            "bg_motion": normalize_bg_motion_key(self.cb_bg_motion.currentText()),
+            "particle_style": normalize_particle_style_key(self.cb_particle_style.currentText()),
+            "storyboard_transition": normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
+            "enable_vignette": self.sw_vignette.isChecked(),
+            "enable_scrim": self.sw_scrim.isChecked(),
+            "enable_letterbox": self.sw_letterbox.isChecked(),
+            "enable_intro_card": self.sw_intro_card.isChecked(),
+            "enable_kinetic_chorus": self.sw_kinetic_chorus.isChecked(),
+            "ending_effect": normalize_ending_effect_key(self.cb_ending_effect.currentText()),
+            "enable_ending_sfx": self.sw_ending_sfx.isChecked(),
+            "ending_sfx_path": self.ent_ending_sfx.text().strip(),
+            "enable_end_black_tail": self.sw_end_black_tail.isChecked(),
+            "cd_offset_x": self.cd_offset_x_val,
+            "cd_offset_y": self.cd_offset_y_val,
+            "wave_offset_y": self.wave_offset_y_val,
+            "pb_offset_x": self.pb_offset_x_val,
+            "pb_offset_y": self.pb_offset_y_val,
+            "sub_offset_x": self.sub_offset_x_val,
+            "sub_offset_y": self.sub_offset_y_val,
+            "fps": fps,
+            "quality_mode": label_to_key("quality_mode", self.cb_quality.currentText(), "hq"),
+            "aligned_lines_cache": list(self.aligned_lines_cache),
+            "storyboard_paths": list(self.storyboard_paths),
+            "storyboard_items": [dict(it) for it in self.storyboard_items],
+        }
+
+    def _build_short_style_cfg(self, base_cfg: dict, spec: dict) -> dict:
+        sc = dict(base_cfg)
+        sc["aspect_ratio"] = "9:16"
+        sc["font_size"] = spec["font_size"]
+        sc["sub_backdrop"] = normalize_sub_backdrop_key(spec["sub_backdrop"])
+        sc["enable_cd"] = spec["enable_cd"]
+        sc["enable_wave"] = spec["enable_wave"]
+        if spec.get("wave_style"):
+            sc["wave_style"] = normalize_wave_style_key(spec["wave_style"])
+        sc["enable_pb"] = spec["enable_pb"]
+        sc["enable_short_cta"] = spec.get("enable_short_cta", True)
+        sc["short_cta_style"] = spec.get("short_cta_style", "youtube_red")
+        sc["short_cta_timing"] = spec.get("short_cta_timing", "ending")
+        sc["short_cta_offset_x"] = spec.get("short_cta_offset_x", 0)
+        sc["short_cta_offset_y"] = spec.get("short_cta_offset_y", 0)
+        sc["short_cta_sub_offset_x"] = spec.get("short_cta_sub_offset_x", 0)
+        sc["short_cta_sub_offset_y"] = spec.get("short_cta_sub_offset_y", 0)
+        sc["fade_sec"] = spec.get("fade_sec", 0.0)
+        sc["cd_offset_x"] = spec.get("cd_offset_x", 0)
+        sc["cd_offset_y"] = spec.get("cd_offset_y", 0)
+        sc["wave_offset_y"] = spec.get("wave_offset_y", 0)
+        sc["pb_offset_x"] = spec.get("pb_offset_x", 0)
+        sc["pb_offset_y"] = spec.get("pb_offset_y", 0)
+        sc["sub_offset_x"] = spec.get("sub_offset_x", 0)
+        sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
+        sc["watermark_offset_x"] = self.short_watermark_offset_x_val
+        sc["watermark_offset_y"] = self.short_watermark_offset_y_val
+        return sc
+
+    def _execute_preflight_jump(self, action: str, payload):
+        """依輸出健檢對話框的「跳到那裡」指令，直接跳轉到出錯的歌詞行、分頁或 9:16 預覽。"""
+        tab_idx_map = {"studio": 0, "visual": 1, "layout": 2, "shorts": 3}
+        if action == "lyric_line" and payload is not None:
+            ln = int(payload)
+            self._switch_tab("studio", 0)
+            self.txt_lyrics.scroll_to_line(ln)
+            blk = self.txt_lyrics.document().findBlockByNumber(ln - 1)
+            if blk.isValid() and HAS_ALIGNER:
+                ts = lyrics_aligner.extract_line_timestamp(blk.text())
+                if ts is not None:
+                    self.seek_to(max(0.0, ts - 0.30))
+            self._set_status(f"🎯 已跳至第 {ln} 行歌詞位置供檢核修正", "#22D3EE")
+        elif action == "short_preview":
+            self._switch_tab("shorts", 3)
+            self.set_preview_mode("short")
+            self._set_status("📱 已切換至 9:16 短片預覽，可直接拖曳元件回到安全區", "#34D399")
+        elif action == "storyboard_editor":
+            self._switch_tab("studio", 0)
+            self.open_storyboard_editor()
+        elif action == "tab":
+            t_key = str(payload or "studio")
+            self._switch_tab(t_key, tab_idx_map.get(t_key, 0))
+            self._set_status("🎯 已跳至對應設定分頁供調整", "#22D3EE")
+
+    def _run_preflight_and_confirm(
+        self,
+        include_main: bool,
+        include_short: bool,
+        fast_burn: bool = False,
+    ) -> str:
+        """執行輸出前自動健檢並彈出 PreflightDialog；回傳 'proceed' 或 'cancel'。"""
+        self._get_cached_subtitles()
+        a_path = self.ent_audio.text().strip()
+        v_path = self.ent_visual.text().strip()
+        sv_path = self.ent_short_visual.text().strip()
+        effective_v = (sv_path if (sv_path and os.path.exists(sv_path)) else v_path) if (include_short and not include_main) else v_path
+
+        style_cfg = self._collect_render_style_cfg()
+        s_t, e_t = self._get_short_time_range(self.audio_duration)
+        short_cfg = None
+        if include_short:
+            spec = self._build_short_job_spec(v_path, self.ent_output_dir.text().strip(), "check", suffix="short")
+            short_cfg = self._build_short_style_cfg(style_cfg, spec)
+
+        bg_img = self.cached_short_bg_raw if (include_short and not include_main and self.cached_short_bg_raw is not None) else self.cached_bg_raw
+        report = run_export_preflight(
+            audio_path=a_path,
+            visual_path=effective_v,
+            audio_duration=float(self.audio_duration),
+            subtitles_with_ln=self._cached_subs_with_ln,
+            unmatched_lines=self.unmatched_lines,
+            style_cfg=style_cfg,
+            cd_cover_path=self.ent_cd_cover.text().strip(),
+            short_visual_path=sv_path,
+            storyboard_items=self.storyboard_items,
+            include_main=include_main,
+            include_short=include_short,
+            short_range=(s_t, e_t),
+            short_cfg=short_cfg,
+            bg_preview_image=bg_img,
+            fast_burn=fast_burn,
+        )
+
+        dlg = PreflightDialog(report, allow_10s_preview=(not fast_burn), parent=self)
+        if dlg.exec() != PreflightDialog.DialogCode.Accepted:
+            return "cancel"
+        if dlg.result_action == "jump" and dlg.jump_spec:
+            self._execute_preflight_jump(*dlg.jump_spec)
+            return "cancel"
+        if dlg.result_action == "preview10s":
+            self.start_preview_10s_thread(force_short=(include_short and not include_main))
+            return "cancel"
+        return "proceed" if dlg.result_action == "proceed" else "cancel"
+
+    def start_preview_10s_thread(self, force_short: Optional[bool] = None):
+        """自動挑選第一段副歌 10 秒精華，快速渲染試看檔並直接開啟播放！"""
+        if self.is_aligning or self.is_rendering:
+            return
+        use_short = (self.preview_mode == "short") if force_short is None else bool(force_short)
+        a_path = self.ent_audio.text().strip()
+        sv = self.ent_short_visual.text().strip()
+        v_path = (sv if (use_short and sv and os.path.exists(sv)) else self.ent_visual.text().strip())
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請先選擇有效的音樂檔案！")
+            return
+        if not v_path or not os.path.exists(v_path):
+            QMessageBox.critical(self, "素材缺少", "請先選擇有效的背景圖片或影片！")
+            return
+
+        self.stop_preview_playback()
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+
+        import tempfile
+        s_title = self.ent_song_title.text().strip()
+        clean_title = self._clean_filename(s_title if s_title else "MV_Preview")
+        base_cfg = self._collect_render_style_cfg()
+
+        if use_short:
+            s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+            ps, pe = suggest_preview_10s_range(self.rhythm_data, self.audio_duration, clip_start=s_rng, clip_end=e_rng, preview_len=10.0)
+            spec = self._build_short_job_spec(v_path, tempfile.gettempdir(), clean_title, suffix="preview10s")
+            cfg = self._build_short_style_cfg(base_cfg, spec)
+            mode_tag = "9:16 副歌"
+        else:
+            ps, pe = suggest_preview_10s_range(self.rhythm_data, self.audio_duration, clip_start=0.0, clip_end=None, preview_len=10.0)
+            cfg = dict(base_cfg)
+            mode_tag = "主片副歌"
+
+        cfg["quality_mode"] = "fast"
+        cfg["enable_end_black_tail"] = False
+        out_path = os.path.join(tempfile.gettempdir(), f"Dreamer_10s試看_{clean_title}.mp4")
+
+        self._set_status(
+            f"🎬 正在快速渲染 10 秒{mode_tag}試看（{self._format_mmss_short(ps)} ~ {self._format_mmss_short(pe)}）...",
+            "#22D3EE",
+        )
+        threading.Thread(
+            target=self._process_jobs_worker,
+            args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), [
+                {
+                    "label": f"🎬 10秒{mode_tag}試看",
+                    "visual_path": v_path,
+                    "output_path": out_path,
+                    "style_cfg": cfg,
+                    "start_sec": ps,
+                    "end_sec": pe,
+                    "prog_range": (0.0, 100.0),
+                    "is_preview_10s": True,
+                }
+            ]),
+            daemon=True,
+        ).start()
+
+    def start_fast_burn_thread(self):
+        if not HAS_ALIGNER or self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        v_path = self.ent_visual.text().strip()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        if self._run_preflight_and_confirm(include_main=True, include_short=self.sw_dual_short.isChecked(), fast_burn=True) != "proceed":
+            return
+        export_lines = self._build_export_lines()
+        if not export_lines:
+            QMessageBox.critical(self, "沒有時間軸", "歌詞欄還沒有時間軸！請先按「✨ AI 強制對齊歌詞」。")
+            return
+
+        self.stop_preview_playback()
+        self.save_last_config()
+        W, H = get_canvas_size(self.cb_aspect.currentText())
+        fps = int(self.cb_fps.currentText().replace("fps", "").split()[0])
+        clean_title = self._clean_filename(self.ent_song_title.text().strip() or "MV_Subtitled")
+        output_path = os.path.join(out_dir, f"{clean_title}_fastsub.mp4")
+
+        _, _, c_glow = get_theme_colors(self.cb_color.currentText())
+        ass_content = lyrics_aligner.format_ass(
+            export_lines,
+            width=W,
+            height=H,
+            font_name=self._get_ass_font_name(),
+            font_size=int(self.cb_font_size.currentText().split()[0]),
+            accent_rgb=c_glow,
+            enable_glow=self.sw_glow.isChecked(),
+            subtitle_effect=self.cb_sub_effect.currentText(),
+            sub_offset_x=self.sub_offset_x_val,
+            sub_offset_y=self.sub_offset_y_val,
+        )
+
+        short_fast_job = None
+        if self.sw_dual_short.isChecked():
+            spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short_fastsub")
+            sliced_lines = self._slice_export_lines_for_range(export_lines, spec["start_sec"], spec["end_sec"])
+            short_ass = lyrics_aligner.format_ass(
+                sliced_lines,
+                width=1080,
+                height=1920,
+                font_name=self._get_ass_font_name(),
+                font_size=spec["font_size"],
+                accent_rgb=c_glow,
+                enable_glow=self.sw_glow.isChecked(),
+                subtitle_effect=normalize_subtitle_effect_key(self.cb_sub_effect.currentText()),
+                sub_offset_x=spec["sub_offset_x"],
+                sub_offset_y=spec["sub_offset_y"],
+            )
+            short_fast_job = {
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "ass_content": short_ass,
+                "start_sec": spec["start_sec"],
+                "clip_dur": max(1.0, spec["end_sec"] - spec["start_sec"]),
+                "fade_sec": spec["fade_sec"],
+            }
+
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self._set_status("🚀 啟動雙重極速燒錄（整首主片 + 9:16 短影音）..." if short_fast_job else "🚀 啟動 FFmpeg 極速燒錄引擎...", "#F59E0B")
+
+        threading.Thread(
+            target=self._run_fast_burn,
+            args=(
+                a_path,
+                v_path,
+                output_path,
+                ass_content,
+                W,
+                H,
+                fps,
+                label_to_key("quality_mode", self.cb_quality.currentText(), "hq"),
+                self.sw_gpu.isChecked(),
+                self.sl_dim.value(),
+                normalize_bg_motion_key(self.cb_bg_motion.currentText()),
+                short_fast_job,
+                self.sw_loudnorm.isChecked(),
+            ),
+            daemon=True,
+        ).start()
+
+    def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None, enable_loudnorm=False):
+        has_short = short_fast_job is not None
+
+        def _on_main(pct, msg):
+            mapped = pct * 0.65 if has_short else pct
+            prefix = "[1/2 主片] " if has_short else ""
+            self._signals.progress.emit(mapped, f"{prefix}{msg}", "#34D399")
+
+        def _on_short(pct, msg):
+            self._signals.progress.emit(65.0 + pct * 0.35, f"[2/2 9:16短片] {msg}", "#38BDF8")
+
+        try:
+            lyrics_aligner.fast_burn_subtitles_ffmpeg(
+                audio_path=a_path,
+                visual_path=v_path,
+                output_path=output_path,
+                ass_content=ass_content,
+                width=W,
+                height=H,
+                fps=fps,
+                quality_mode=quality_mode,
+                use_gpu=use_gpu,
+                bg_dim_pct=bg_dim,
+                bg_motion=bg_motion,
+                enable_loudnorm=enable_loudnorm,
+                cancel_event=self.cancel_render_event,
+                progress_callback=_on_main,
+            )
+            outputs = [output_path]
+            if short_fast_job:
+                lyrics_aligner.fast_burn_subtitles_ffmpeg(
+                    audio_path=a_path,
+                    visual_path=short_fast_job["visual_path"],
+                    output_path=short_fast_job["output_path"],
+                    ass_content=short_fast_job["ass_content"],
+                    width=1080,
+                    height=1920,
+                    fps=fps,
+                    quality_mode=quality_mode,
+                    use_gpu=use_gpu,
+                    bg_dim_pct=bg_dim,
+                    bg_motion=bg_motion,
+                    start_sec=short_fast_job["start_sec"],
+                    clip_dur=short_fast_job["clip_dur"],
+                    fade_sec=short_fast_job.get("fade_sec", 0.0),
+                    enable_loudnorm=enable_loudnorm,
+                    cancel_event=self.cancel_render_event,
+                    progress_callback=_on_short,
+                )
+                outputs.append(short_fast_job["output_path"])
+            title_ok = "雙重極速直壓完成" if len(outputs) > 1 else "極速直壓完成"
+            self._signals.renderDone.emit(title_ok, outputs)
+        except InterruptedError:
+            self._signals.renderCancelled.emit("⏹ 已取消極速壓製")
+        except Exception as e:
+            logger.exception("FFmpeg 極速燒錄失敗")
+            self._signals.renderError.emit("壓製失敗", str(e))
+        finally:
+            self._signals.workerFinished.emit("render")
+
+    def start_short_only_thread(self):
+        if self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        sv = self.ent_short_visual.text().strip()
+        v_path = sv if (sv and os.path.exists(sv)) else self.ent_visual.text().strip()
+        if self._run_preflight_and_confirm(include_main=False, include_short=True, fast_burn=False) != "proceed":
+            return
+
+        self.stop_preview_playback()
+        self.save_last_config()
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self._set_status("📱 啟動 9:16 直式短影音切片渲染...", "#38BDF8")
+
+        s_title = self.ent_song_title.text().strip()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        clean_title = self._clean_filename(s_title if s_title else "MV_Rendered")
+        base_cfg = self._collect_render_style_cfg()
+        spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
+        short_cfg = self._build_short_style_cfg(base_cfg, spec)
+
+        threading.Thread(
+            target=self._process_jobs_worker,
+            args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), [
+                {
+                    "label": "📱 9:16 短影音切片",
+                    "visual_path": spec["visual_path"],
+                    "output_path": spec["output_path"],
+                    "style_cfg": short_cfg,
+                    "start_sec": spec["start_sec"],
+                    "end_sec": spec["end_sec"],
+                    "prog_range": (0.0, 100.0),
+                    "is_short_only": True,
+                }
+            ]),
+            daemon=True,
+        ).start()
+
+    def start_processing_thread(self):
+        if self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        v_path = self.ent_visual.text().strip()
+        cd_path = self.ent_cd_cover.text().strip()
+        s_title = self.ent_song_title.text().strip()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        lyrics_text = self.txt_lyrics.toPlainText().strip()
+        dual_on = self.sw_dual_short.isChecked()
+
+        if self._run_preflight_and_confirm(include_main=True, include_short=dual_on, fast_burn=False) != "proceed":
+            return
+
+        self.stop_preview_playback()
+        self.save_last_config()
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+
+        clean_title = self._clean_filename(s_title if s_title else "MV_Rendered")
+        style_cfg = self._collect_render_style_cfg()
+
+        jobs = [
+            {
+                "label": "[1/2 整首主片]" if dual_on else "高畫質 MV",
+                "visual_path": v_path,
+                "output_path": os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
+                "style_cfg": style_cfg,
+                "start_sec": 0.0,
+                "end_sec": None,
+                "prog_range": (0.0, 72.0) if dual_on else (0.0, 100.0),
+            }
+        ]
+        if dual_on:
+            spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
+            jobs.append({
+                "label": "[2/2 9:16短片]",
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "style_cfg": self._build_short_style_cfg(style_cfg, spec),
+                "start_sec": spec["start_sec"],
+                "end_sec": spec["end_sec"],
+                "prog_range": (72.0, 100.0),
+            })
+
+        self._set_status("⚡ 啟動雙重高畫質渲染（整首主片 + 9:16 短片）..." if dual_on else "⚡ 啟動高畫質渲染引擎中...", "#F59E0B")
+        threading.Thread(
+            target=self._process_jobs_worker,
+            args=(a_path, cd_path, s_title, lyrics_text, jobs),
+            daemon=True,
+        ).start()
+
+    def _process_jobs_worker(self, audio_path, cd_cover_path, song_title, lyrics_text, jobs):
+        full_subtitles = self.parse_lyrics_text(lyrics_text)
+        outputs = []
+        is_preview_10s = bool(jobs and all(j.get("is_preview_10s") for j in jobs))
+        is_short_only = bool(jobs and all(j.get("is_short_only") for j in jobs))
+        try:
+            for job in jobs:
+                if self.cancel_render_event.is_set():
+                    raise InterruptedError("使用者已取消合成。")
+                self._render_single_mv(
+                    audio_path=audio_path,
+                    visual_path=job["visual_path"],
+                    cd_cover_path=cd_cover_path,
+                    song_title=song_title,
+                    output_path=job["output_path"],
+                    full_subtitles=full_subtitles,
+                    style_cfg=job["style_cfg"],
+                    start_sec=job["start_sec"],
+                    end_sec=job["end_sec"],
+                    stage_label=job["label"],
+                    prog_range=job["prog_range"],
+                )
+                outputs.append(job["output_path"])
+            if is_preview_10s:
+                title_ok = "10秒副歌試看完成"
+            elif is_short_only:
+                title_ok = "9:16 短片合成完成"
+            else:
+                title_ok = "雙重輸出合成完成" if len(outputs) > 1 else "影片合成完成"
+            self._signals.renderDone.emit(title_ok, outputs)
+        except InterruptedError:
+            self._signals.renderCancelled.emit("⏹ 已取消高畫質合成")
+        except Exception as e:
+            logger.exception("高畫質 MV 渲染任務失敗")
+            self._signals.renderError.emit("合成失敗", str(e))
+        finally:
+            self._signals.workerFinished.emit("render")
+
+    def _on_render_done(self, title: str, outputs: list):
+        self.progress_bar.setValue(1000)
+        if title == "10秒副歌試看完成":
+            prev_path = outputs[0] if outputs else ""
+            self._set_status(f"🎬 10 秒副歌試看已產出並開啟播放！滿意即可點擊「🚀 合成高畫質 MV」輸出整首", "#22D3EE")
+            if prev_path and os.path.exists(prev_path):
+                try:
+                    if sys.platform == "win32":
+                        os.startfile(prev_path)
+                    else:
+                        subprocess.Popen(["xdg-open", prev_path])
+                except Exception:
+                    QMessageBox.information(self, title, f"🎬 10 秒副歌試看已完成：\n{prev_path}")
+            return
+
+        self.session_rendered = True
+        self.session_rendered_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+        extra_outputs: List[str] = []
+        if hasattr(self, "sw_export_extras") and self.sw_export_extras.isChecked():
+            out_dir = self.ent_output_dir.text().strip()
+            s_title = self.ent_song_title.text().strip() or "MV_Rendered"
+            clean_title = self._clean_filename(s_title)
+            is_short_only = (title == "9:16 短片合成完成")
+            main_aspect = normalize_aspect_key(self.cb_aspect.currentText())
+            use_portrait_thumb = is_short_only or (main_aspect == "9:16")
+
+            if out_dir and os.path.isdir(out_dir):
+                # 1. 依實際輸出比例自動產出封面縮圖（9:16 直式 -> 720×1280 Reels/Shorts 封面；橫式 -> 1280×720 YouTube 縮圖）
+                try:
+                    if use_portrait_thumb:
+                        thumb_path = os.path.join(out_dir, f"{clean_title}_short_cover.jpg")
+                        sv = self.ent_short_visual.text().strip()
+                        v_src = (sv if (is_short_only and sv and os.path.exists(sv)) else (self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()))
+                        tw, th = 720, 1280
+                    else:
+                        thumb_path = os.path.join(out_dir, f"{clean_title}_thumb.jpg")
+                        v_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
+                        tw, th = 1280, 720
+                    generate_youtube_thumbnail(
+                        visual_path=v_src,
+                        output_path=thumb_path,
+                        song_title=s_title,
+                        color_key=normalize_color_key(self.cb_color.currentText()),
+                        custom_font_path=self.ent_font.text().strip(),
+                        width=tw,
+                        height=th,
+                    )
+                    extra_outputs.append(thumb_path)
+                except Exception:
+                    logger.warning("自動產生封面縮圖失敗", exc_info=True)
+
+                # 2. 自動存出對應長度的 .srt 字幕檔（單獨輸出 9:16 短片時自動裁切並歸零時間軸！）
+                if HAS_ALIGNER:
+                    try:
+                        exp_lines = self._build_export_lines()
+                        if is_short_only and exp_lines:
+                            s_t, e_t = self._get_short_time_range(self.audio_duration)
+                            exp_lines = self._slice_export_lines_for_range(exp_lines, s_t, e_t)
+                            srt_name = f"{clean_title}_short.srt"
+                        else:
+                            srt_name = f"{clean_title}.srt"
+                        if exp_lines:
+                            srt_path = os.path.join(out_dir, srt_name)
+                            with open(srt_path, "w", encoding="utf-8") as f:
+                                f.write(lyrics_aligner.format_srt(exp_lines))
+                            extra_outputs.append(srt_path)
+                    except Exception:
+                        logger.warning("自動匯出 .srt 字幕檔失敗", exc_info=True)
+
+        self.save_session_state()
+        all_out = list(outputs) + extra_outputs
+        self._set_status(f"✨ {title}（共輸出 {len(all_out)} 個檔案）！", "#34D399")
+        summary = "\n".join(all_out)
+        QMessageBox.information(self, title, f"✨ {title}！\n已儲存至：\n{summary}")
+
+    def _on_render_cancelled(self, msg: str):
+        self.progress_bar.setValue(0)
+        self._set_status(msg, "#F59E0B")
+
+    def _on_render_error(self, title: str, err: str):
+        self._set_status(title, "#F43F5E")
+        QMessageBox.critical(self, title, f"{title}：{err}")
+
+    def _render_single_mv(
+        self,
+        audio_path,
+        visual_path,
+        cd_cover_path,
+        song_title,
+        output_path,
+        full_subtitles,
+        style_cfg,
+        start_sec=0.0,
+        end_sec=None,
+        stage_label="高畫質 MV",
+        prog_range=(0.0, 100.0),
+    ):
+        return render_mv_video(
+            audio_path=audio_path,
+            visual_path=visual_path,
+            cd_cover_path=cd_cover_path,
+            song_title=song_title,
+            output_path=output_path,
+            full_subtitles=full_subtitles,
+            style_cfg=style_cfg,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            stage_label=stage_label,
+            prog_range=prog_range,
+            cancel_event=self.cancel_render_event,
+            progress_callback=lambda pct, msg, color: self._signals.progress.emit(pct, msg, color),
+            enable_parallel=True,
+        )
+

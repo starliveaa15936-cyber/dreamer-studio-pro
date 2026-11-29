@@ -11,6 +11,10 @@ imageio-ffmpeg==0.8.1
 Pillow==11.3.0
 numpy==2.4.6
 
+# --- GPU OpenGL 3.3 Shader 合成加速引擎（v3.0+，無獨顯或未裝時自動退回 CPU） ---
+moderngl==5.13.0
+glcontext==3.1.0
+
 # --- AI 強制歌詞對齊與繁簡正規化 ---
 stable-ts==2.19.1
 faster-whisper==1.2.1

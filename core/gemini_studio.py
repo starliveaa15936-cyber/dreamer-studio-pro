@@ -37,25 +37,12 @@ TEXT_FALLBACK_MODELS: Tuple[str, ...] = (
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 )
-IMAGE_MODEL = "gemini-nano-banana-2.1"
-IMAGE_FALLBACK_MODELS: Tuple[str, ...] = (
-    "gemini-nano-banana-2.1",
-    "gemini-3.1-flash-lite-image",
-)
 
 BILINGUAL_TARGETS: Dict[str, str] = {
     "英文 (English)": "natural, poetic English",
     "繁體中文": "自然優美的台灣繁體中文",
     "日文 (日本語)": "自然で詩的な日本語",
     "韓文 (한국어)": "자연스럽고 시적인 한국어",
-}
-
-ART_STYLE_PRESETS: Dict[str, str] = {
-    "🎬 電影感寫實夜景": "cinematic photography, dramatic atmospheric lighting, shallow depth of field, subtle film grain, moody night colors, ultra detailed 8k",
-    "🌸 日系唯美動漫": "Japanese anime background art, Makoto Shinkai inspired sky and lighting, luminous clouds, rich atmospheric perspective, painterly anime illustration",
-    "🌃 賽博龐克霓虹": "cyberpunk neon night cityscape, wet reflective streets, glowing cyan and magenta bokeh lights, futuristic moody atmosphere, cinematic wide shot",
-    "🎨 夢幻印象油畫": "dreamy painterly digital oil painting, soft glowing brushstrokes, ethereal lighting, rich emotional color palette, fine art album cover style",
-    "🖤 極簡暗黑美學": "minimalist dark luxury editorial visual, subtle volumetric light rays, abstract moody silhouettes, clean negative space for lyrics readability",
 }
 
 _LINE_TS_PREFIX_RE = re.compile(
@@ -862,132 +849,6 @@ def transcribe_lyrics_with_gemini(
         }
     finally:
         _safe_delete_remote_file(client, uploaded)
-
-
-def generate_mv_artwork(
-    song_title: str,
-    raw_lyrics: str,
-    aspect_ratio: str = "16:9",
-    art_style_label: str = "🎬 電影感寫實夜景",
-    custom_prompt: str = "",
-    output_dir: str = "",
-    api_key: str = "",
-    progress_callback: Optional[Callable[[str], None]] = None,
-    *,
-    use_vertexai: bool = True,
-    gcp_project: str = "",
-    gcp_location: str = "",
-) -> Tuple[str, str]:
-    """
-    先用 gemini-4-hydrogen 依歌名與歌詞意境撰寫視覺 Prompt，再由 gemini-nano-banana-2.1 生成高解析度圖檔。
-    回傳 (已儲存 PNG 路徑, 實際使用的英文視覺提示詞)。
-    """
-    client = _create_client(api_key, use_vertexai=use_vertexai, gcp_project=gcp_project, gcp_location=gcp_location)
-    style_desc = ART_STYLE_PRESETS.get(art_style_label, art_style_label)
-    ar = aspect_ratio if aspect_ratio in ("16:9", "9:16", "1:1") else "16:9"
-
-    # 1. 整理歌詞文字（移除時間戳）並生成視覺 Prompt
-    clean_lines = []
-    for ln in (raw_lyrics or "").splitlines():
-        _, body = _split_line_prefix_and_body(ln)
-        if body:
-            clean_lines.append(body.split("||", 1)[0].strip())
-    lyric_excerpt = "\n".join(clean_lines[:24])
-
-    if progress_callback:
-        progress_callback("🧠 正在依歌名與歌詞意境構思視覺分鏡提示詞...")
-
-    prompt_req = (
-        "Write ONE vivid English image-generation prompt (60-95 words) for a music video background / album artwork.\n"
-        f"Song title: {song_title or 'Dreamer Song'}\n"
-        f"Aspect ratio: {ar}\n"
-        f"Visual style direction: {style_desc}\n"
-        f"Extra user notes: {custom_prompt.strip() or '(none)'}\n"
-        f"Lyrics excerpt:\n{lyric_excerpt or '(instrumental dreamy track)'}\n\n"
-        "CRITICAL RULES:\n"
-        "- NO text, NO letters, NO logos, NO watermarks anywhere in the image.\n"
-        "- Leave balanced darker breathing space in the lower-middle region so white MV lyrics remain highly legible.\n"
-        "- Return ONLY the final English image prompt text."
-    )
-    p_res, _ = _create_interaction_with_fallback(
-        client,
-        TEXT_FALLBACK_MODELS,
-        progress_callback=progress_callback,
-        input=prompt_req,
-        store=False,
-    )
-    visual_prompt = str(getattr(p_res, "output_text", "") or "").strip()
-    if not visual_prompt:
-        visual_prompt = f"Atmospheric music video scene inspired by '{song_title or 'Dreamer'}', {style_desc}, no text, no watermark"
-
-    if progress_callback:
-        progress_callback(f"🎨 正在呼叫 {IMAGE_MODEL} 生成 {ar} 高質感視覺圖...")
-
-    img_bytes: Optional[bytes] = None
-    if _is_vertex_client(client):
-        from google.genai import types
-        last_img_exc: Optional[Exception] = None
-        for idx_m, mdl in enumerate(IMAGE_FALLBACK_MODELS):
-            try:
-                img_cfg = types.ImageConfig(aspect_ratio=ar, image_size="2K")
-                resp = client.models.generate_content(
-                    model=mdl,
-                    contents=visual_prompt,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["IMAGE"],
-                        image_config=img_cfg,
-                    ),
-                )
-                cands = getattr(resp, "candidates", None) or []
-                parts = getattr(cands[0].content, "parts", None) or [] if (cands and getattr(cands[0], "content", None)) else []
-                for p in parts:
-                    in_data = getattr(p, "inline_data", None)
-                    raw_d = getattr(in_data, "data", None) if in_data is not None else None
-                    if raw_d:
-                        img_bytes = raw_d if isinstance(raw_d, (bytes, bytearray)) else base64.b64decode(raw_d)
-                        break
-                if img_bytes:
-                    break
-            except Exception as exc:
-                last_img_exc = exc
-                if idx_m + 1 < len(IMAGE_FALLBACK_MODELS):
-                    logger.warning("Vertex AI 生圖模型 %s 失敗 (%s)，切換備援模型 %s", mdl, exc, IMAGE_FALLBACK_MODELS[idx_m + 1])
-                    continue
-                raise
-        if not img_bytes:
-            if last_img_exc is not None:
-                raise last_img_exc
-            raise RuntimeError("Vertex AI 未回傳圖片資料，請調整提示詞或稍後再試。")
-    else:
-        img_res, _ = _create_interaction_with_fallback(
-            client,
-            IMAGE_FALLBACK_MODELS,
-            progress_callback=progress_callback,
-            input=visual_prompt,
-            response_format={
-                "type": "image",
-                "aspect_ratio": ar,
-                "image_size": "2K",
-            },
-            store=False,
-        )
-        out_img = getattr(img_res, "output_image", None)
-        if out_img is None or not getattr(out_img, "data", None):
-            raise RuntimeError("Gemini 未回傳圖片資料，請調整提示詞或稍後再試。")
-        raw_d = out_img.data
-        img_bytes = raw_d if isinstance(raw_d, (bytes, bytearray)) else base64.b64decode(raw_d)
-
-    base_dir = output_dir if (output_dir and os.path.isdir(output_dir)) else tempfile.gettempdir()
-    assets_dir = os.path.join(base_dir, "Dreamer_Gemini_Assets")
-    os.makedirs(assets_dir, exist_ok=True)
-    tag = clean_filename(song_title or "MV_Art")
-    ar_slug = ar.replace(":", "x")
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    out_path = os.path.join(assets_dir, f"{tag}_{ar_slug}_{stamp}.png")
-    with open(out_path, "wb") as f:
-        f.write(img_bytes)
-
-    return out_path, visual_prompt
 
 
 def generate_youtube_metadata(

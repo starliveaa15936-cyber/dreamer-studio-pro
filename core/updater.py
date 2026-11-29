@@ -8,7 +8,7 @@ import re
 import urllib.request
 from typing import Dict, Tuple
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.2.0"
 GITHUB_REPO = "starliveaa15936-cyber/dreamer-studio-pro"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 

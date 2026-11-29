@@ -379,17 +379,19 @@ class GpuFrameCompositor:
         self.renderer_name = str(self.ctx.info.get("GL_RENDERER") or "OpenGL GPU")
         self.prog = self.ctx.program(vertex_shader=_VERT_SRC, fragment_shader=_FRAG_SRC)
 
+        # 直接在 NDC Y 軸輸出 Top-Down 座標，讓 fbo.read_into() 讀回即為正向 RGB，免除每幀 CPU 垂直翻轉拷貝
         quad = np.array([
-            -1.0,  1.0, 0.0, 0.0,
-             1.0,  1.0, 1.0, 0.0,
-            -1.0, -1.0, 0.0, 1.0,
-             1.0, -1.0, 1.0, 1.0,
+            -1.0, -1.0, 0.0, 0.0,
+             1.0, -1.0, 1.0, 0.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0,  1.0, 1.0, 1.0,
         ], dtype="f4")
         self.vbo = self.ctx.buffer(quad.tobytes())
         self.vao = self.ctx.simple_vertex_array(self.prog, self.vbo, "in_pos", "in_uv")
 
         self.fbo_tex = self.ctx.texture((self.W, self.H), 3)
         self.fbo = self.ctx.framebuffer(color_attachments=[self.fbo_tex])
+        self._readback_buf = np.empty((self.H, self.W, 3), dtype=np.uint8)
 
         self._bg_tex = None
         self._bg_key = None
@@ -568,9 +570,8 @@ class GpuFrameCompositor:
 
         import moderngl
         self.vao.render(moderngl.TRIANGLE_STRIP)
-        raw = self.fbo.read(components=3, alignment=1)
-        arr = np.frombuffer(raw, dtype=np.uint8).reshape((self.H, self.W, 3))
-        return np.ascontiguousarray(arr[::-1, :, :])
+        self.fbo.read_into(self._readback_buf, components=3, alignment=1)
+        return self._readback_buf
 
     def release(self) -> None:
         if self._released:

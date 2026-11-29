@@ -1,6 +1,6 @@
-# Dreamer Studio Pro (v2.10.3)
+# Dreamer Studio Pro (v3.2.0)
 
-AI 歌詞對齊、自動掃漏詞、雲端創作助理與高質感 MV 雙重輸出剪輯工作室（Windows / PyQt6 / MoviePy 2 / FFmpeg / Whisper `stable-ts` / Google `google-genai` Vertex AI）。
+AI 歌詞對齊、自動掃漏詞、雲端創作助理與 OpenGL 3.3 全 GPU 統一預覽／FFmpeg 直寫渲染剪輯工作室（Windows / PyQt6 / ModernGL / FFmpeg / Whisper `stable-ts` / Google `google-genai` Vertex AI）。
 
 ## 主要功能
 
@@ -11,16 +11,20 @@ AI 歌詞對齊、自動掃漏詞、雲端創作助理與高質感 MV 雙重輸�
   - 內建 LRCLIB 線上抓詞、Suno 結構標籤清理與 `pythonw.exe` 無主控台穩定防呆。
 - **☁️ Gemini / Vertex AI 雲端創作助理（選用）**：
   - 預設走 **Vertex AI (`vertexai=True` + `gcloud ADC`)** 直接吃 GCP 抵免額（自動偵測 `gcloud` 預設專案），亦可切換 AI Studio API Key 模式；未設定不影響任何本機離線功能。
-  - 四大功能分頁：**一鍵雙語翻譯（保留時間軸）＆ 聽歌智慧校詞**、**多模態雲端聽歌補詞**、**Nano Banana 2.1 2K MV 背景／1:1 黑膠封面生成**（自動配對主題配色）、**YouTube / Shorts 爆款標題／簡介／Hashtags／置頂留言**。
+  - 三大核心功能分頁：**一鍵雙語翻譯（保留時間軸）＆ 聽歌智慧校詞**、**多模態雲端聽歌補詞**、**YouTube / Shorts 爆款標題／簡介／Hashtags／置頂留言**。
 - **📱 16:9 主片 ＋ 9:16 短影音雙重輸出**：
   - 畫布全元件即時拖曳，拖曳時自動顯示三分線與中央十字置中磁吸雷射線（水平青線／垂直粉線）。
   - **9:16 YouTube Shorts 手機版雙點「按讚＋訂閱」動態引導**：對應手機介面原生按讚／訂閱按鈕位置，支援 3 款風格（預設 YouTube 經典紅白）、3 種出現時機（預設結尾 7 秒）、畫布獨立拖曳與「僅預覽顯示」的半透明手機按鈕參考框。
   - 9:16 獨立字級、獨立字幕底框、**獨立直式聲浪樣式**（支援「跟隨主片」或個別指定）、自動鎖定第一段副歌前 1 秒並對齊重拍（30～45 秒）。
-- **🎬 電影級視覺與動態引擎**：
+- **🎬 電影級視覺與全 GPU Shader 動態引擎（v3.1）**：
+  - **ModernGL OpenGL 3.3 單 Pass GPU 合成**：背景運鏡、雙紋理分鏡卡點轉場（淡入淡出／閃白／縮放／推鏡）、4 款節拍粒子（飄雪／火星／花瓣／電影光斑）與 5 款 O(1) SDF 雙色霓虹聲浪於 GPU 原生繪製；無獨顯環境自動退回 Pillow CPU 管線。
   - 多鏡位「圖片＋短片混剪」分鏡故事板（自動踩副歌／重拍或手動切點、無縫跨轉場播放）。
   - 7 套差異化風格主題預設 ＋ **`🔒 保留比例、聲浪與排版位置`** 開關（預設開啟，換主題只換配色與特效，不洗掉已調排版）＋ 依背景圖自動取色配對主題配色。
-  - Apple Music 風格多行平滑滾動歌詞、卡拉 OK 逐字掃光、副歌高潮動態強化（支援句首 `[!]` / `★` 標記）。
-  - 2.35:1 電影寬銀幕黑邊、開場 4 秒歌名標題卡、自動產出 1280×720 YouTube 封面縮圖與 `.srt` 字幕檔。
+  - Apple Music 風格多行平滑滾動歌詞、卡拉 OK 逐字掃光、**逐字時間軸微調編輯器**、彈性跳字字幕、副歌高潮動態強化（支援句首 `[!]` / `★` 標記）。
+  - 2.35:1 電影寬銀幕黑邊、開場 4 秒歌名標題卡、**可拖曳頻道浮水印圖層（16:9 / 9:16 獨立位置）**、自動產出 1280×720 YouTube 封面縮圖與 `.srt` 字幕檔。
+- **🔊 專業母帶級音訊與工作室生產力**：
+  - **EBU R128 `-14 LUFS` 響度標準化**（符合 YouTube / Spotify 串流規範，含透明磚牆限制器防削波）。
+  - **多專案管理庫（`.dsp.json`）**、**批次渲染佇列**（支援 16:9＋9:16 連續輸出與檔名衝突保護）、**全域 `Ctrl+Z` / `Ctrl+Y` 復原與重做**、GitHub 自動檢查更新與 PyInstaller 獨立打包腳本（`打包單檔EXE.bat`）。
 - **🎞️ 電影級片尾收束特效（主片 & 9:16 共用）**：
   - **CRT 電視關機 (`0.45s`)** 與 **中心漩渦坍縮 (`0.60s`)**，內建無爆音立體聲收束音效（亦支援自訂音效檔）＋ 透明磚牆限制器防削波 ＋ 16:9 選用 `2.5s` YouTube 片尾資訊卡純黑緩衝。
 - **🛡️ 輸出前自動健檢 ＋ 10 秒副歌試看**：匯出前自動檢查紅字歌詞、時間超時／重疊、遺失素材、亮背景對比度與 9:16 Shorts 介面遮擋區，每項皆附「跳到那裡」按鈕與預估耗時／檔案大小。
@@ -100,8 +104,18 @@ gcloud auth application-default set-quota-project <你的GCP專案ID>
 
 ---
 
-## 版本摘要 (`v2.10.3`)
+## 版本摘要 (`v3.2.0`)
 
+- **v3.2.0**：
+  - **架構重構**：拆解 `studio_app.py`（瘦身 40%）為 `studio/` 四大領域模組（專案設定、渲染佇列、AI 對齊、即時預覽）。
+  - **統一 GPU Shader 預覽管線**：即時預覽與正式匯出共用同一份 ModernGL OpenGL 3.3 GLSL Shader（背景／分鏡轉場／暗角／節拍粒子／SDF 聲浪），達成所見即所得。
+  - **FFmpeg rawvideo 直寫渲染**：單進程與多核心分段渲染皆改由 Python 直接 pipe 餵幀至 FFmpeg 並無損封裝音軌，略過 MoviePy `VideoClip.write_videofile` 中間層與暫存檔開銷，支援逐幀即時取消。
+  - **穩定性加固**：補齊 `requirements.txt`（`moderngl`/`glcontext`）與 `dreamer_studio.spec`、NVENC 平行編碼併發上限（≤ 3）與 MoviePy 管線句柄安全關閉（單元測試 42/42 全過、0 資源警告）。
+- **v3.1.0**：ModernGL OpenGL 3.3 單 Pass 原生 GLSL 節拍粒子（4 款）與 O(1) SDF 雙色聲浪（5 款）。
+- **v3.0.0 – v3.0.2**：ModernGL GPU Shader 雙紋理分鏡轉場與影片背景合成、全域 Undo/Redo 完整掛鉤、GitHub 自動檢查更新、PyInstaller 打包腳本與 1120px 視窗防擠壓。
+- **v2.13.0**：多專案管理庫（`.dsp.json`）、批次渲染佇列、卡拉 OK 逐字時間微調編輯器。
+- **v2.11.0 – v2.12.0**：`-14 LUFS` 響度標準化、可拖曳頻道浮水印、全域 Undo/Redo、節拍反應粒子、分鏡卡點轉場與彈性跳字字幕。
+- **v2.10.4 – v2.10.8**：DPAPI 本機機密隔離（移出 OneDrive）、Silero VAD 防 Whisper 幻覺與片尾工作人員表濾除、OneDrive 真實桌面路徑偵測、Shorts 片尾 CTA 調整為最後 4 秒。
 - **v2.10.3**：修復 `pythonw.exe` 無主控台下 `tqdm` 進度條 `NoneType.write` 異常（涵蓋 `stable-ts` 與 HuggingFace 模型下載）。
 - **v2.10.0 – v2.10.2**：主題切換預設保留比例／聲浪／排版開關、9:16 獨立聲浪樣式選單、16:9 與 9:16 字幕字級與底框維持獨立可調、補齊 `SubtitleLayerCache.clear()`、強化 Windows CUDA 12 `PATH` 自動註冊。
 - **v2.9.0 – v2.9.2**：Gemini 助理預設升級為 Vertex AI (`vertexai=True` + `gcloud ADC`)，自動偵測預設專案、音訊 inline base64 自動轉檔、Nano Banana 2.1 2K 生圖透過 `models.generate_content` 實測通過。

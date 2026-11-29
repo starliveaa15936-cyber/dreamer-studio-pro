@@ -1,0 +1,542 @@
+# -*- coding: utf-8 -*-
+from datetime import datetime
+import json
+import multiprocessing
+import os
+import subprocess
+import sys
+import threading
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+from PIL import Image, ImageFont
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+
+try:
+    from moviepy import AudioFileClip, VideoClip, VideoFileClip
+except ImportError:
+    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+
+try:
+    import lyrics_aligner
+    HAS_ALIGNER = True
+except Exception:
+    lyrics_aligner = None
+    HAS_ALIGNER = False
+
+from mv_renderer import (
+    ASPECT_PRESETS,
+    BG_MOTION_STYLES,
+    BUILT_IN_PRESETS,
+    CD_SIZE_MAP,
+    COLOR_THEMES,
+    ENDING_EFFECTS,
+    PARTICLE_STYLES,
+    SHORT_CTA_STYLES,
+    SHORT_CTA_TIMINGS,
+    STORYBOARD_TRANSITIONS,
+    SUBTITLE_BACKDROPS,
+    SUBTITLE_EFFECTS,
+    WAVE_STYLES,
+    apply_background_treatment,
+    apply_ending_effect_to_frame,
+    blend_storyboard_frames,
+    build_atmosphere_overlay,
+    build_vinyl_cd_assets,
+    compute_log_spectrum,
+    cover_resize,
+    create_default_studio_backdrop,
+    draw_beat_particles_on_overlay,
+    draw_cd_on_overlay,
+    draw_cinema_letterbox_on_overlay,
+    draw_intro_title_card_on_overlay,
+    draw_progress_bar_on_overlay,
+    draw_short_cta_on_overlay,
+    draw_subtitle_on_overlay,
+    draw_watermark_on_overlay,
+    draw_waveform_on_overlay,
+    get_canvas_size,
+    get_default_layout_positions,
+    get_ending_effect_duration,
+    get_theme_colors,
+    load_font,
+    prepare_animated_bg_base,
+    prepare_watermark_asset,
+    render_animated_bg_frame,
+)
+from ui_widgets import (
+    BatchQueueDialog,
+    GeminiStudioDialog,
+    MissingLyricsDialog,
+    PreflightDialog,
+    ProjectManagerDialog,
+    SessionChoiceDialog,
+    WordTimingEditorDialog,
+)
+from core.beat_analyzer import (
+    analyze_audio_rhythm,
+    plan_storyboard_schedule,
+    sample_rhythm_at,
+    sample_storyboard_blend,
+    sample_storyboard_blend_ex,
+    suggest_preview_10s_range,
+    suggest_short_chorus_range,
+)
+from core.color_matcher import suggest_theme_from_image
+from core.config import (
+    clamp_element_offset,
+    format_offset_px,
+    get_config_paths,
+    get_default_desktop_dir,
+    is_bg_motion_static,
+    label_to_key,
+    load_gemini_api_key_secret,
+    load_json_safe,
+    match_font_size_label,
+    migrate_config_for_ui,
+    normalize_aspect_key,
+    normalize_bg_motion_key,
+    normalize_color_key,
+    normalize_config_for_save,
+    normalize_ending_effect_key,
+    normalize_particle_style_key,
+    normalize_short_cta_style_key,
+    normalize_short_cta_timing_key,
+    normalize_storyboard_transition_key,
+    normalize_sub_backdrop_key,
+    normalize_subtitle_effect_key,
+    normalize_wave_style_key,
+    parse_font_size_int,
+    parse_fps_value,
+    parse_offset_px,
+    resolve_valid_output_dir,
+    save_gemini_api_key_secret,
+    save_json_atomic,
+)
+from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
+from core.hardware import choose_align_device_and_compute
+from core.logging_utils import get_logger
+from core.lyrics_ops import (
+    build_word_timing_map,
+    clean_filename,
+    format_mmss_short,
+    parse_lyrics_with_cache,
+    parse_time_str,
+    slice_export_lines_for_range,
+    slice_subtitles_and_words,
+    sort_lyrics_chronologically,
+    strip_line_timestamp,
+)
+from core.preflight import run_export_preflight
+from core.render_engine import render_mv_video
+from core.thumbnail import generate_youtube_thumbnail
+from core.updater import APP_VERSION, check_github_update
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_FILE, SESSION_FILE = get_config_paths(_PROJECT_ROOT)
+
+logger = get_logger('studio.align')
+
+
+class AlignMixin:
+    """AI 強制對齊、漏詞掃描、雙色審核與 Gemini 雲端助理模組。"""
+
+    def start_ai_align_thread(self):
+        if not HAS_ALIGNER:
+            QMessageBox.critical(self, "模組缺少", "找不到 lyrics_aligner.py 或未安裝 stable-ts。")
+            return
+        if self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        raw_lyrics = self.txt_lyrics.toPlainText().strip()
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請先在左上角選擇音樂檔！")
+            return
+        auto_missing = self.sw_auto_missing.isChecked() if hasattr(self, "sw_auto_missing") else False
+        if not raw_lyrics and not auto_missing:
+            QMessageBox.critical(
+                self,
+                "歌詞空白",
+                "請先在歌詞編輯區貼上純文字歌詞（每行一句），或開啟上方「掃漏詞」開關讓 AI 直接全曲聽寫！",
+            )
+            return
+
+        self.stop_preview_playback()
+        model_size = self.cb_align_model.currentText().split()[0].strip()
+        lang_raw = self.cb_align_lang.currentText().strip()
+        language = "auto" if lang_raw == "自動偵測" else lang_raw.split()[0].strip()
+        only_voice_freq = self.sw_voice_filter.isChecked()
+        vocal_sep = self.sw_vocal_sep.isChecked()
+
+        self.cancel_align_event.clear()
+        self.is_aligning = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        if not raw_lyrics and auto_missing:
+            self._set_status("🎙️ 歌詞欄空白，啟動 AI 全曲人聲聽寫（可隨時點「⏹ 取消」）...", "#2DD4BF")
+        elif auto_missing:
+            self._set_status("✨ 啟動 AI 強制對齊＋同步掃描漏詞（可隨時點「⏹ 取消」）...", "#F59E0B")
+        else:
+            self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「⏹ 取消」）...", "#F59E0B")
+
+        threading.Thread(
+            target=self._run_ai_align,
+            args=(a_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep, auto_missing),
+            daemon=True,
+        ).start()
+
+    def _run_ai_align(self, audio_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep, auto_missing=False):
+        def _on_prog(pct, msg):
+            self._signals.progress.emit(float(pct), msg, "#F59E0B" if pct < 100 else "#34D399")
+
+        try:
+            res = lyrics_aligner.align_lyrics(
+                media_path=audio_path,
+                raw_lyrics=raw_lyrics,
+                language=language,
+                model_size=model_size,
+                only_voice_freq=only_voice_freq,
+                vocal_separation=vocal_sep,
+                detect_missing=bool(auto_missing),
+                cancel_event=self.cancel_align_event,
+                progress_callback=_on_prog,
+            )
+            self._signals.alignDone.emit(res)
+        except InterruptedError:
+            self._signals.alignCancelled.emit()
+        except Exception as e:
+            logger.exception("AI 強制對齊執行緒發生錯誤")
+            self._signals.alignError.emit(str(e))
+        finally:
+            self._signals.workerFinished.emit("align")
+
+    def _on_align_done(self, res: dict):
+        aligned_lines = res["lines"]
+        formatted_text = lyrics_aligner.format_for_app(aligned_lines)
+        self.aligned_lines_cache = aligned_lines
+        self.txt_lyrics.setPlainText(formatted_text)
+        self.progress_bar.setValue(1000)
+        unmatched = res.get("unmatched_indices") or []
+        supplemented = res.get("supplemented_indices") or []
+        recovered = bool(res.get("recovered"))
+        self._apply_unmatched_marks(unmatched)
+        self._apply_supplemented_marks(supplemented)
+
+        detail_blocks = [
+            f"✨ 完成歌詞處理共 {len(aligned_lines)} 句（語言：{res['language']}，模型：{res['model']}）！"
+        ]
+        if supplemented:
+            s_nums = "、".join(str(n) for n in supplemented[:8])
+            if len(supplemented) > 8:
+                s_nums += f" 等共 {len(supplemented)} 句"
+            detail_blocks.append(
+                f"🟦 【AI 自動補詞 {len(supplemented)} 句】第 {s_nums} 行已在歌詞框與時間軸以「青綠色」標註：\n"
+                f"  • 點上方「⬇ 下個」或雙擊該行即可直接試聽原音\n"
+                f"  • 正確要留 → 點「✔ 保留」或「✔ 全留」\n"
+                f"  • 誤辨／雜音 → 點「🗑 刪除」或「🗑 全刪」"
+            )
+        if unmatched:
+            u_nums = "、".join(str(n) for n in unmatched[:8])
+            if len(unmatched) > 8:
+                u_nums += f" 等共 {len(unmatched)} 句"
+            extra_rec = "（已啟動防斷鏈續接後面全部歌詞）" if recovered else ""
+            detail_blocks.append(
+                f"🔴 【疑似未匹配 {len(unmatched)} 句】第 {u_nums} 行以「紅色」標註{extra_rec}：\n"
+                f"  • 多貼／沒唱到 → 點「🗑 刪此行」\n"
+                f"  • 伴奏太重沒對準 → 邊聽邊按「F2」重新打點"
+            )
+        if not supplemented and not unmatched:
+            detail_blocks.append("小技巧：點擊底部時間軸任一字幕色塊、或雙擊左側歌詞行，立刻聽音確認音畫是否對上！")
+
+        if supplemented:
+            self.txt_lyrics.scroll_to_line(supplemented[0])
+            self._set_status(
+                f"✨ 對齊完成共 {len(aligned_lines)} 句 · 🟦 AI 補詞 {len(supplemented)} 句待審（點上方「⬇ 下個」試聽確認）"
+                + (f" · 🔴 紅字 {len(unmatched)} 句" if unmatched else ""),
+                "#5EEAD4",
+            )
+        elif unmatched:
+            self.txt_lyrics.scroll_to_line(unmatched[0])
+            extra_rec = "（已啟動防斷鏈續接後面全部歌詞）" if recovered else ""
+            self._set_status(
+                f"⚠️ 對齊完成！共 {len(aligned_lines)} 句，已用紅字標出 {len(unmatched)} 句疑似未匹配{extra_rec}",
+                "#FDA4AF",
+            )
+        else:
+            self._set_status(f"✨ AI 完美對齊完成！共 {len(aligned_lines)} 句（點下方色塊或按空白鍵即可確認對軸）", "#34D399")
+
+        self.save_session_state()
+        self._refresh_dual_short_ui()
+        self.update_live_preview()
+        QMessageBox.information(self, "AI 對齊＆掃漏詞完成", "\n\n".join(detail_blocks))
+
+    def _on_align_cancelled(self):
+        self.progress_bar.setValue(0)
+        self._set_status("⏹ 已取消 AI 強制對齊", "#F59E0B")
+
+    def _on_align_error(self, err: str):
+        self._set_status("AI 對齊失敗", "#F43F5E")
+        QMessageBox.critical(self, "AI 強制對齊失敗", err)
+
+    def start_missing_lyrics_at_time(self, t_click: float):
+        """從底部時間軸右鍵觸發：自動找出點擊處所屬的空白區段並進行高速局部人聲辨識。"""
+        if self.audio_duration <= 0.2:
+            QMessageBox.warning(self, "尚未載入音訊", "請先載入音樂檔，再使用時間軸 AI 局部補詞。")
+            return
+        subs, _ = self._get_cached_subtitles()
+        dur = float(self.audio_duration)
+        t_c = max(0.0, min(dur, float(t_click)))
+
+        # 找出包圍 t_c 的相鄰歌詞空檔 [prev_e, next_s]
+        prev_e = 0.0
+        next_s = dur
+        for s_t, e_t, _ in subs:
+            if e_t <= t_c + 0.15:
+                prev_e = max(prev_e, float(e_t))
+            elif s_t >= t_c - 0.15:
+                next_s = min(next_s, float(s_t))
+                break
+
+        if next_s - prev_e >= 1.2:
+            ws = max(0.0, prev_e - 0.25)
+            we = min(dur, next_s + 0.25)
+            # 若空檔很長（例如 > 25s），以點擊點為中心取 20s 範圍保持高速回應
+            if we - ws > 24.0:
+                ws = max(ws, t_c - 8.0)
+                we = min(we, t_c + 12.0)
+        else:
+            ws = max(0.0, t_c - 5.0)
+            we = min(dur, t_c + 9.0)
+
+        self.start_missing_lyrics_thread(time_window=(round(ws, 2), round(we, 2)))
+
+    def start_missing_lyrics_thread(self, time_window: Optional[Tuple[float, float]] = None):
+        if not HAS_ALIGNER:
+            QMessageBox.critical(self, "模組缺少", "找不到 lyrics_aligner.py 或未安裝 stable-ts。")
+            return
+        if self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.critical(self, "素材缺少", "請先在左上角選擇音樂檔！")
+            return
+
+        raw_lyrics = self.txt_lyrics.toPlainText().strip()
+        existing_subs, _ = self._get_cached_subtitles()
+
+        # 若使用者貼了純文字歌詞但還沒跑過時間軸對齊，提示先執行強制對齊再掃漏詞
+        if time_window is None and raw_lyrics and not existing_subs:
+            QMessageBox.information(
+                self,
+                "請先產生時間軸",
+                "目前歌詞框內有純文字歌詞但尚未對齊時間軸。\n\n"
+                "• 建議先點擊「✨ AI 強制對齊」，對齊完成後再按「🎙️ AI 補漏詞」掃描空白漏掉的段落。\n"
+                "• 若想直接整首歌由 AI 從零聽寫歌詞，請先清空歌詞框後再按「🎙️ AI 補漏詞」。",
+            )
+            return
+
+        self.stop_preview_playback()
+        model_size = self.cb_align_model.currentText().split()[0].strip()
+        lang_raw = self.cb_align_lang.currentText().strip()
+        language = "auto" if lang_raw == "自動偵測" else lang_raw.split()[0].strip()
+        vocal_sep = self.sw_vocal_sep.isChecked()
+
+        self.cancel_align_event.clear()
+        self.is_aligning = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        if time_window is not None:
+            self._set_status(
+                f"🎙️ 啟動 AI 局部人聲補漏詞（{self._format_mmss_short(time_window[0])} ~ {self._format_mmss_short(time_window[1])}）...",
+                "#38BDF8",
+            )
+        elif existing_subs:
+            self._set_status("🎙️ 正在掃描空白段落人聲並辨識漏掉的歌詞（可隨時按取消）...", "#38BDF8")
+        else:
+            self._set_status("🎙️ 歌詞欄空白，啟動全曲 AI 人聲聽寫模式（可隨時按取消）...", "#38BDF8")
+
+        threading.Thread(
+            target=self._run_missing_lyrics_detect,
+            args=(a_path, list(existing_subs), language, model_size, vocal_sep, time_window),
+            daemon=True,
+        ).start()
+
+    def _run_missing_lyrics_detect(self, audio_path, existing_subs, language, model_size, vocal_sep, time_window):
+        def _on_prog(pct, msg):
+            self._signals.progress.emit(float(pct), msg, "#38BDF8" if pct < 100 else "#34D399")
+
+        try:
+            res = lyrics_aligner.detect_missing_lyrics(
+                media_path=audio_path,
+                existing_subtitles=existing_subs,
+                language=language,
+                model_size=model_size,
+                vocal_separation=vocal_sep,
+                time_window=time_window,
+                cancel_event=self.cancel_align_event,
+                progress_callback=_on_prog,
+            )
+            self._signals.missingLyricsDone.emit(res)
+        except InterruptedError:
+            self._signals.alignCancelled.emit()
+        except Exception as e:
+            logger.exception("AI 人聲補漏詞執行緒發生錯誤")
+            self._signals.missingLyricsError.emit(str(e))
+        finally:
+            self._signals.workerFinished.emit("align")
+
+    def _preview_missing_lyric_snippet(self, s_t: float, e_t: float):
+        """供 MissingLyricsDialog 內按「▶ 試聽」即時定位並播放該段原音核對（不與 9:16 循環衝突，播完自動停）。"""
+        if self.audio_duration <= 0 or not self.ent_audio.text().strip():
+            return
+        pre = max(0.0, float(s_t) - 0.25)
+        stop_at = min(float(self.audio_duration), max(pre + 0.6, float(e_t) + 0.35))
+        self.seek_to(pre)
+        self._snippet_stop_at = stop_at
+        self.start_preview_playback()
+        self._set_status(f"🎧 試聽 AI 辨識句（{self._format_mmss_short(s_t)} ~ {self._format_mmss_short(e_t)}）", "#34D399")
+
+    def _insert_detected_missing_lyrics(
+        self,
+        chosen_items: List[dict],
+        mark_as_review: bool = True,
+        mark_as_supplemented: bool = False,
+    ):
+        """將 AI 辨識漏詞依時間順序寫入歌詞框，精準保留既有紅字與青綠補詞標記並更新逐字快取。"""
+        if not chosen_items:
+            return
+
+        orig_all = self.txt_lyrics.toPlainText().splitlines()
+        raw_lines: List[str] = []
+        existing_unmatched: Set[int] = set()
+        existing_supp: Set[int] = set()
+        for old_ln, ln in enumerate(orig_all, start=1):
+            if ln.strip():
+                raw_lines.append(ln)
+                if old_ln in self.unmatched_lines:
+                    existing_unmatched.add(len(raw_lines))
+                if old_ln in self.supplemented_lines:
+                    existing_supp.add(len(raw_lines))
+        new_unmatched_set: Set[int] = set()
+        new_supp_set: Set[int] = set()
+
+        new_cache_entries: List[dict] = list(self.aligned_lines_cache or [])
+        for it in chosen_items:
+            s_t = max(0.0, float(it["start"]))
+            e_t = max(s_t + 0.25, float(it["end"]))
+            txt = str(it["text"]).strip()
+            if not txt:
+                continue
+            ts_s = lyrics_aligner.format_timestamp_mmss(s_t, with_ms=True)
+            ts_e = lyrics_aligner.format_timestamp_mmss(e_t, with_ms=True)
+            raw_lines.append(f"{ts_s}-{ts_e}, {txt}")
+            new_ln_no = len(raw_lines)
+            if mark_as_supplemented:
+                new_supp_set.add(new_ln_no)
+            elif mark_as_review:
+                new_unmatched_set.add(new_ln_no)
+            new_cache_entries.append({
+                "start": round(s_t, 2),
+                "end": round(e_t, 2),
+                "text": txt,
+                "words": list(it.get("words") or []),
+                "unmatched": bool(mark_as_review and not mark_as_supplemented),
+                "supplemented": bool(mark_as_supplemented),
+            })
+
+        combined_unmatched = existing_unmatched | new_unmatched_set
+        combined_supp = existing_supp | new_supp_set
+        sorted_lines, remapped_unmatched, remapped_supp, _ = self._sort_lyrics_with_marks(
+            raw_lines, combined_unmatched, combined_supp
+        )
+        new_cache_entries.sort(key=lambda x: float(x.get("start", 0.0)))
+
+        self.aligned_lines_cache = new_cache_entries
+        self.session_rendered = False
+        self.txt_lyrics.setPlainText("\n".join(sorted_lines))
+        self._apply_unmatched_marks(sorted(remapped_unmatched))
+        self._apply_supplemented_marks(sorted(remapped_supp))
+        self._sync_timeline()
+        self.save_session_state()
+        self._refresh_dual_short_ui(sync_tl=False)
+        self.update_live_preview()
+
+        if mark_as_supplemented and remapped_supp:
+            first_new = min(remapped_supp)
+            self.txt_lyrics.scroll_to_line(first_new)
+            self._set_status(f"✨ 已直接補入 {len(chosen_items)} 句青綠標註 AI 補詞（點上方「⬇ 下個」試聽保留或刪除）", "#5EEAD4")
+        else:
+            if mark_as_review and remapped_unmatched:
+                first_new = min(remapped_unmatched)
+                self.txt_lyrics.scroll_to_line(first_new)
+            self._set_status(f"🎙️ 已成功補入 {len(chosen_items)} 句 AI 辨識歌詞並依時間排序！", "#34D399")
+
+    def _on_missing_lyrics_done(self, res: dict):
+        self.progress_bar.setValue(1000)
+        candidates = res.get("candidates") or []
+        if not candidates:
+            self._set_status("🎙️ 掃描完成：沒有在空白段落偵測到漏掉的人聲歌詞", "#34D399")
+            QMessageBox.information(
+                self,
+                "沒有偵測到漏詞",
+                "AI 已掃描空白時段，未偵測到漏掉的人聲歌詞！\n\n"
+                "若確定某段有歌聲但伴奏太重沒聽清楚，建議開啟「分離 (Demucs)」或改用 medium / large-v3-turbo 模型再掃描一次。",
+            )
+            return
+
+        # 方式 B：不跳視窗打斷，直接依時間順序插入編輯框與時間軸並標上「青綠色 AI 補詞」供即時試聽保留／刪除！
+        self._insert_detected_missing_lyrics(candidates, mark_as_review=False, mark_as_supplemented=True)
+        first_s = float(candidates[0].get("start", 0.0))
+        if self.audio_duration > 0:
+            self.seek_to(max(0.0, first_s - 0.30))
+
+    def _on_missing_lyrics_error(self, err: str):
+        self._set_status("AI 補漏詞失敗", "#F43F5E")
+        QMessageBox.critical(self, "AI 補漏詞失敗", err)
+
+    def open_gemini_studio_dialog(self, initial_tab: int = 0):
+        """開啟 Gemini AI 創作助理對話框（翻譯、校詞、雲端聽歌補詞、生成 MV 視覺圖與 YouTube 文案）。"""
+        self.stop_preview_playback()
+        existing_subs, _ = self._get_cached_subtitles()
+        lang_raw = self.cb_align_lang.currentText().strip()
+        lang_hint = "auto" if lang_raw == "自動偵測" else lang_raw.split()[0].strip()
+
+        def _on_key_changed(new_key: str):
+            self.gemini_api_key = new_key
+
+        def _on_vertex_changed(use_vx: bool, proj: str, loc: str):
+            self.gemini_use_vertexai = bool(use_vx)
+            self.gemini_gcp_project = proj.strip()
+            self.gemini_gcp_location = loc.strip() or "global"
+
+        def _on_apply_lyrics(new_text: str, label: str):
+            self.session_rendered = False
+            self.txt_lyrics.setPlainText(new_text)
+            self._sync_timeline()
+            self.save_session_state()
+            self._refresh_dual_short_ui(sync_tl=False)
+            self.update_live_preview()
+            self._set_status(f"✨ 已套用 Gemini {label}至歌詞編輯框", "#34D399")
+
+        dlg = GeminiStudioDialog(
+            api_key=self.gemini_api_key,
+            use_vertexai=self.gemini_use_vertexai,
+            gcp_project=self.gemini_gcp_project,
+            gcp_location=self.gemini_gcp_location,
+            song_title=self.ent_song_title.text().strip(),
+            raw_lyrics=self.txt_lyrics.toPlainText(),
+            audio_path=self.ent_audio.text().strip(),
+            existing_subtitles=list(existing_subs),
+            output_dir=self.ent_output_dir.text().strip(),
+            language_hint=lang_hint,
+            on_key_changed=_on_key_changed,
+            on_vertex_changed=_on_vertex_changed,
+            on_apply_lyrics=_on_apply_lyrics,
+            on_transcribe_ready=self._on_missing_lyrics_done,
+            initial_tab=initial_tab,
+            parent=self,
+        )
+        dlg.exec()
+        self.save_last_config()
+

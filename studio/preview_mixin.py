@@ -1,0 +1,840 @@
+# -*- coding: utf-8 -*-
+from datetime import datetime
+import json
+import multiprocessing
+import os
+import subprocess
+import sys
+import threading
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+from PIL import Image, ImageFont
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+
+try:
+    from moviepy import AudioFileClip, VideoClip, VideoFileClip
+except ImportError:
+    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+
+try:
+    import lyrics_aligner
+    HAS_ALIGNER = True
+except Exception:
+    lyrics_aligner = None
+    HAS_ALIGNER = False
+
+from mv_renderer import (
+    ASPECT_PRESETS,
+    BG_MOTION_STYLES,
+    BUILT_IN_PRESETS,
+    CD_SIZE_MAP,
+    COLOR_THEMES,
+    ENDING_EFFECTS,
+    PARTICLE_STYLES,
+    SHORT_CTA_STYLES,
+    SHORT_CTA_TIMINGS,
+    STORYBOARD_TRANSITIONS,
+    SUBTITLE_BACKDROPS,
+    SUBTITLE_EFFECTS,
+    WAVE_STYLES,
+    apply_background_treatment,
+    apply_ending_effect_to_frame,
+    blend_storyboard_frames,
+    build_atmosphere_overlay,
+    build_vinyl_cd_assets,
+    compute_log_spectrum,
+    cover_resize,
+    create_default_studio_backdrop,
+    draw_beat_particles_on_overlay,
+    draw_cd_on_overlay,
+    draw_cinema_letterbox_on_overlay,
+    draw_intro_title_card_on_overlay,
+    draw_progress_bar_on_overlay,
+    draw_short_cta_on_overlay,
+    draw_subtitle_on_overlay,
+    draw_watermark_on_overlay,
+    draw_waveform_on_overlay,
+    get_canvas_size,
+    get_default_layout_positions,
+    get_ending_effect_duration,
+    get_theme_colors,
+    load_font,
+    prepare_animated_bg_base,
+    prepare_watermark_asset,
+    render_animated_bg_frame,
+)
+from ui_widgets import (
+    BatchQueueDialog,
+    GeminiStudioDialog,
+    MissingLyricsDialog,
+    PreflightDialog,
+    ProjectManagerDialog,
+    SessionChoiceDialog,
+    WordTimingEditorDialog,
+)
+from core.beat_analyzer import (
+    analyze_audio_rhythm,
+    plan_storyboard_schedule,
+    sample_rhythm_at,
+    sample_storyboard_blend,
+    sample_storyboard_blend_ex,
+    suggest_preview_10s_range,
+    suggest_short_chorus_range,
+)
+from core.config import (
+    clamp_element_offset,
+    format_offset_px,
+    get_config_paths,
+    get_default_desktop_dir,
+    is_bg_motion_static,
+    label_to_key,
+    load_gemini_api_key_secret,
+    load_json_safe,
+    match_font_size_label,
+    migrate_config_for_ui,
+    normalize_aspect_key,
+    normalize_bg_motion_key,
+    normalize_color_key,
+    normalize_config_for_save,
+    normalize_ending_effect_key,
+    normalize_particle_style_key,
+    normalize_short_cta_style_key,
+    normalize_short_cta_timing_key,
+    normalize_storyboard_transition_key,
+    normalize_sub_backdrop_key,
+    normalize_subtitle_effect_key,
+    normalize_wave_style_key,
+    parse_font_size_int,
+    parse_fps_value,
+    parse_offset_px,
+    resolve_valid_output_dir,
+    save_gemini_api_key_secret,
+    save_json_atomic,
+)
+from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
+from core.hardware import choose_align_device_and_compute
+from core.logging_utils import get_logger
+from core.lyrics_ops import (
+    build_word_timing_map,
+    clean_filename,
+    format_mmss_short,
+    parse_lyrics_with_cache,
+    parse_time_str,
+    slice_export_lines_for_range,
+    slice_subtitles_and_words,
+    sort_lyrics_chronologically,
+    strip_line_timestamp,
+)
+from core.preflight import run_export_preflight
+from core.render_engine import render_mv_video
+from core.thumbnail import generate_youtube_thumbnail
+from core.updater import APP_VERSION, check_github_update
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_FILE, SESSION_FILE = get_config_paths(_PROJECT_ROOT)
+
+logger = get_logger('studio.preview')
+
+
+class PreviewMixin:
+    """即時預覽渲染管線模組（支援 GPU Shader 統一渲染與 CPU Pillow 備援）。"""
+
+    def _build_word_timing_map(self, cache_list) -> Dict:
+        return build_word_timing_map(cache_list)
+
+    def _get_cached_font(self, font_path: str, size: int):
+        size = max(10, int(size))
+        key = (font_path or "", size)
+        f = self._font_cache.get(key)
+        if f is None:
+            f = load_font(font_path, size)
+            if len(self._font_cache) > 64:
+                self._font_cache.clear()
+            self._font_cache[key] = f
+        return f
+
+    def _get_cached_subtitles(self):
+        raw_txt = self.txt_lyrics.toPlainText().strip()
+        cache_id = id(self.aligned_lines_cache)
+        if raw_txt != self._cached_subs_text or cache_id != self._cached_subs_cache_id:
+            subs = self.parse_lyrics_text(raw_txt)
+            self._cached_subs = subs
+            # 建立附行號的色塊陣列供底部時間軸顯示
+            with_ln = []
+            if HAS_ALIGNER and raw_txt:
+                lines = self.txt_lyrics.toPlainText().splitlines()
+                line_entries = []
+                for idx_l, ln in enumerate(lines, start=1):
+                    ts = lyrics_aligner.extract_line_timestamp(ln)
+                    if ts is not None:
+                        line_entries.append((round(ts, 2), self._strip_line_timestamp(ln), idx_l))
+                used_idx = set()
+                for s_sec, e_sec, ly_txt in subs:
+                    matched_ln = 1
+                    # 先以「時間＋文字」精準配對，避免亂序或紅字行對應錯行號！
+                    found = False
+                    for j, (lts, ltxt, lno) in enumerate(line_entries):
+                        if j not in used_idx and abs(lts - round(s_sec, 2)) <= 0.06 and ltxt == ly_txt.strip():
+                            matched_ln = lno
+                            used_idx.add(j)
+                            found = True
+                            break
+                    if not found:
+                        for j, (lts, _, lno) in enumerate(line_entries):
+                            if j not in used_idx and abs(lts - round(s_sec, 2)) <= 0.06:
+                                matched_ln = lno
+                                used_idx.add(j)
+                                break
+                    with_ln.append((s_sec, e_sec, ly_txt, matched_ln))
+            else:
+                with_ln = [(s, e, t, i + 1) for i, (s, e, t) in enumerate(subs)]
+            self._cached_subs_with_ln = with_ln
+            self._cached_word_map = self._build_word_timing_map(self.aligned_lines_cache)
+            self._cached_subs_text = raw_txt
+            self._cached_subs_cache_id = cache_id
+        return self._cached_subs, self._cached_word_map
+
+    def _get_preview_video_frame(self, video_path: str, t: float, PW: int, PH: int):
+        try:
+            if self._preview_vid_path != video_path or self._preview_vid_clip is None:
+                self._close_preview_video()
+                self._preview_vid_clip = VideoFileClip(video_path).without_audio()
+                self._preview_vid_dur = max(0.1, float(self._preview_vid_clip.duration or 1.0))
+                self._preview_vid_path = video_path
+                self._preview_vid_last_bucket = -1
+            t_bg = t % self._preview_vid_dur
+            bucket = int(t_bg * 10.0)
+            if bucket != self._preview_vid_last_bucket or self._preview_vid_frame_rgba is None or self._preview_vid_frame_rgba.size != (PW, PH):
+                arr = self._preview_vid_clip.get_frame(t_bg)
+                raw = Image.fromarray(arr).convert("RGBA")
+                self._preview_vid_frame_rgba = cover_resize(raw, PW, PH, resample=Image.BILINEAR)
+                self._preview_vid_last_bucket = bucket
+            return self._preview_vid_frame_rgba
+        except Exception:
+            return None
+
+    def _get_preview_cd_assets(self, disc_diameter: int, accent_rgb):
+        cd_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
+        key = (cd_src, disc_diameter, accent_rgb)
+        if self.cached_cd_key == key and self.cached_cd_assets is not None:
+            return self.cached_cd_assets
+        cover_img = None
+        try:
+            if self.ent_cd_cover.text().strip() and os.path.exists(self.ent_cd_cover.text().strip()):
+                cover_img = Image.open(self.ent_cd_cover.text().strip()).convert("RGBA")
+            elif self.cached_bg_raw is not None:
+                cover_img = self.cached_bg_raw
+        except Exception:
+            cover_img = None
+        self.cached_cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=disc_diameter, accent_rgb=accent_rgb)
+        self.cached_cd_key = key
+        return self.cached_cd_assets
+
+    def _compute_preview_spectrum(self, t: float, num_bars: int = 72):
+        """計算即時預覽的音訊頻譜與峰值（未載入音訊時回傳動態示範波形）。"""
+        if self.cached_audio_data is not None and len(self.cached_audio_data) > 2048:
+            f_idx = int(t * self.cached_sr)
+            chunk = self.cached_audio_data[f_idx : f_idx + 2048]
+            target_h = compute_log_spectrum(chunk, self.cached_sr, num_bars, scale=1.0)
+            if self.audio_player.is_playing:
+                return self.preview_peak_tracker.update(target_h, gravity=0.95)
+            return target_h, np.clip(target_h + 6.0, 0.0, 100.0)
+
+        xs = np.linspace(0.0, np.pi * 4.0, num_bars)
+        env_demo = np.sin(np.linspace(0.08, np.pi - 0.08, num_bars)) ** 0.7
+        wave_demo = (
+            38.0
+            + 28.0 * np.abs(np.sin(xs * 1.15 + t * 2.2))
+            + 22.0 * np.abs(np.cos(xs * 2.7 - t * 1.4))
+        ) * env_demo
+        cur_h = np.clip(wave_demo, 6.0, 96.0).astype(np.float32)
+        cur_p = np.clip(cur_h + 10.0, 0.0, 102.0).astype(np.float32)
+        return cur_h, cur_p
+
+    def _render_preview_background(
+        self,
+        is_short_prev: bool,
+        t: float,
+        PW: int,
+        PH: int,
+        r_scale: float,
+        blur_val: int,
+        bass_energy: float,
+        c_primary: Tuple[int, int, int],
+        beat_pulse: float = 0.0,
+        is_chorus: bool = False,
+    ) -> Image.Image:
+        """取得即時預覽背景幀（影片自動略過圖片動態，靜態圖片支援多圖故事板跨段落平滑轉場與副歌律動）。"""
+        active_vid_path = None
+        if is_short_prev:
+            sv = self.ent_short_visual.text().strip()
+            if sv and os.path.exists(sv) and sv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                active_vid_path = sv
+        if active_vid_path is None:
+            mv = self.ent_visual.text().strip()
+            if mv and os.path.exists(mv) and mv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                if not (is_short_prev and self.cached_short_bg_raw is not None):
+                    active_vid_path = mv
+
+        vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if active_vid_path else None
+        if vid_rgba is not None:
+            blur_scaled = max(0, int(round(blur_val * r_scale)))
+            return apply_background_treatment(vid_rgba, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
+
+        bg_motion_key = normalize_bg_motion_key(self.cb_bg_motion.currentText())
+        is_static_only = is_bg_motion_static(bg_motion_key)
+        blur_scaled = max(0, int(round(blur_val * r_scale)))
+
+        # 若主畫面已啟用多鏡位分鏡故事板（圖片與短片混剪 >= 2 鏡），即時預覽同步展示平滑 Crossfade 切換！
+        if (not is_short_prev) and len(self.cached_storyboard_raws) >= 2 and self.storyboard_schedule:
+            all_raws = self.cached_storyboard_raws
+            sb_key = (PW, PH, tuple(id(im) for im in all_raws), blur_val, is_static_only)
+            if self.cached_storyboard_key != sb_key or len(self.cached_storyboard_treated) != len(all_raws):
+                treated_list = []
+                for src in all_raws:
+                    if is_static_only:
+                        bf = cover_resize(src, PW, PH, resample=Image.BILINEAR)
+                        treated_list.append(apply_background_treatment(bf, blur_radius=blur_scaled, atmosphere_overlay=None))
+                    else:
+                        treated_list.append(prepare_animated_bg_base(src, PW, PH, blur_radius=blur_scaled, overscan=1.14))
+                self.cached_storyboard_treated = treated_list
+                self.cached_storyboard_key = sb_key
+
+            idx_a, idx_b, blend_a = sample_storyboard_blend(self.storyboard_schedule, t, crossfade_sec=0.95)
+            img = render_animated_bg_frame(
+                overscan_bg=self.cached_storyboard_treated[idx_a % len(self.cached_storyboard_treated)],
+                W=PW, H=PH, t=t, motion_style=bg_motion_key,
+                atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
+                accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
+            )
+            if idx_b is not None and blend_a > 0.01:
+                img_b = render_animated_bg_frame(
+                    overscan_bg=self.cached_storyboard_treated[idx_b % len(self.cached_storyboard_treated)],
+                    W=PW, H=PH, t=t, motion_style=bg_motion_key,
+                    atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
+                    accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
+                )
+                img = blend_storyboard_frames(
+                    img, img_b, blend_a,
+                    transition=normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
+                )
+            return img
+
+        bg_source = None
+        bg_id = "default"
+        if is_short_prev and self.cached_short_bg_raw is not None:
+            bg_source = self.cached_short_bg_raw
+            bg_id = f"short_{id(self.cached_short_bg_raw)}"
+        elif self.cached_bg_raw is not None:
+            bg_source = self.cached_bg_raw
+            bg_id = f"main_{id(self.cached_bg_raw)}"
+
+        treated_key = (PW, PH, bg_id, blur_val, is_static_only)
+        if self.cached_bg_treated_key != treated_key or self.cached_bg_treated_prev is None:
+            if bg_source is not None:
+                raw_src = bg_source
+            else:
+                if self.cached_default_bg is None or self.cached_default_bg_size != (PW, PH):
+                    self.cached_default_bg = create_default_studio_backdrop(PW, PH)
+                    self.cached_default_bg_size = (PW, PH)
+                raw_src = self.cached_default_bg
+            if is_static_only:
+                base_fit = cover_resize(raw_src, PW, PH, resample=Image.BILINEAR)
+                self.cached_bg_treated_prev = apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None)
+            else:
+                self.cached_bg_treated_prev = prepare_animated_bg_base(raw_src, PW, PH, blur_radius=blur_scaled, overscan=1.14)
+            self.cached_bg_treated_key = treated_key
+
+        return render_animated_bg_frame(
+            overscan_bg=self.cached_bg_treated_prev,
+            W=PW,
+            H=PH,
+            t=t,
+            motion_style=bg_motion_key,
+            atmosphere_overlay=self.cached_atmo_overlay,
+            bass_energy=bass_energy,
+            accent_rgb=c_primary,
+            beat_pulse=beat_pulse,
+            is_chorus=is_chorus,
+        )
+
+    def _get_preview_gpu_compositor(self, PW: int, PH: int):
+        """取得或重建即時預覽用的 ModernGL GPU 合成器（與匯出共用同一份 GLSL Shader，失敗自動退回 CPU）。"""
+        if getattr(self, "_preview_gpu_disabled", False):
+            return None
+        if hasattr(self, "sw_gpu") and not self.sw_gpu.isChecked():
+            return None
+        comp = getattr(self, "_preview_gpu_comp", None)
+        size = getattr(self, "_preview_gpu_size", None)
+        if comp is not None and size == (PW, PH):
+            return comp
+        self._release_preview_gpu_compositor()
+        comp = create_gpu_compositor(PW, PH)
+        if comp is None:
+            self._preview_gpu_disabled = True
+            return None
+        self._preview_gpu_comp = comp
+        self._preview_gpu_size = (PW, PH)
+        return comp
+
+    def _release_preview_gpu_compositor(self) -> None:
+        """釋放即時預覽 GPU OpenGL Context。"""
+        comp = getattr(self, "_preview_gpu_comp", None)
+        if comp is not None:
+            try:
+                comp.release()
+            except Exception:
+                pass
+        self._preview_gpu_comp = None
+        self._preview_gpu_size = None
+
+    def _prepare_gpu_preview_bg_image(self, src: Image.Image, PW: int, PH: int, blur_scaled: int) -> Image.Image:
+        """預備上傳至 GPU Texture 的背景圖（含選用高斯模糊快取，避免播放時每幀重複 CPU 濾鏡）。"""
+        if blur_scaled > 0:
+            cache = getattr(self, "_gpu_blur_bg_cache", None)
+            if cache is None:
+                cache = {}
+                self._gpu_blur_bg_cache = cache
+            ckey = (id(src), PW, PH, blur_scaled)
+            hit = cache.get(ckey)
+            if hit is not None:
+                return hit
+            base_fit = cover_resize(src, PW, PH, resample=Image.BILINEAR)
+            blurred = apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None).convert("RGB")
+            if len(cache) >= 8:
+                cache.clear()
+            cache[ckey] = blurred
+            return blurred
+        return src.convert("RGB") if src.mode != "RGB" else src
+
+    def _draw_preview_overlays(
+        self,
+        overlay: Image.Image,
+        W: int,
+        H: int,
+        PW: int,
+        PH: int,
+        r_scale: float,
+        t: float,
+        is_short_prev: bool,
+        color_key: str,
+        c_primary: Tuple[int, int, int],
+        c_glow: Tuple[int, int, int],
+        current_heights: np.ndarray,
+        current_peaks: np.ndarray,
+        offsets: Tuple[int, int, int, int, int, int, int],
+        flags: Tuple[bool, bool, bool],
+        is_chorus: bool = False,
+        beat_pulse: float = 0.0,
+        skip_cpu_wave: bool = False,
+    ) -> None:
+        """在透明圖層繪製寬銀幕黑邊、聲浪、旋轉 CD、進度條、開場標題卡與即時字幕，並更新拖曳命中框。"""
+        off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_sub_x, off_sub_y, off_wave_y = offsets
+        use_cd, use_wave, use_pb = flags
+
+        if (not is_short_prev) and hasattr(self, "sw_letterbox") and self.sw_letterbox.isChecked():
+            draw_cinema_letterbox_on_overlay(overlay, PW, PH, accent_rgb=c_primary)
+
+        cd_diam_full = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
+        cd_diam_s = max(48, int(round(cd_diam_full * r_scale)))
+        cd_x_f, cd_y_f, pb_x1_f, pb_y_f, pb_w_f, wave_cy_f, wave_bot_y_f = get_default_layout_positions(
+            W, H, off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_wave_y, cd_diameter=cd_diam_full
+        )
+        cd_x = int(round(cd_x_f * r_scale))
+        cd_y = int(round(cd_y_f * r_scale))
+        pb_x1 = int(round(pb_x1_f * r_scale))
+        pb_y = int(round(pb_y_f * r_scale))
+        pb_w = max(60, int(round(pb_w_f * r_scale)))
+        wave_cy = int(round(wave_cy_f * r_scale))
+        wave_bot_y = int(round(wave_bot_y_f * r_scale))
+
+        if use_wave:
+            w_key = self._get_effective_wave_style_key(is_short_prev)
+            if not skip_cpu_wave:
+                draw_waveform_on_overlay(
+                    overlay=overlay,
+                    W=PW,
+                    H=PH,
+                    heights=current_heights,
+                    wave_style=w_key,
+                    color_label=color_key,
+                    cd_center_x=cd_x + cd_diam_s // 2,
+                    cd_center_y=cd_y + cd_diam_s // 2,
+                    cd_diameter=cd_diam_s,
+                    enable_cd=use_cd,
+                    wave_cy=wave_cy,
+                    wave_bot_y=wave_bot_y,
+                    peaks=current_peaks,
+                )
+            if w_key == "circular_cd":
+                self.last_wave_bbox = None
+            elif w_key == "bottom_spectrum":
+                self.last_wave_bbox = (int(W * 0.05), max(0, wave_bot_y_f - 150), int(W * 0.95), min(H, wave_bot_y_f + 26))
+            else:
+                self.last_wave_bbox = (int(W * 0.05), max(0, wave_cy_f - 90), int(W * 0.95), min(H, wave_cy_f + 90))
+        else:
+            self.last_wave_bbox = None
+
+        if use_cd:
+            cd_assets = self._get_preview_cd_assets(cd_diam_s, c_primary)
+            s_title = self.ent_song_title.text().strip() or "Dreamer Studio"
+            f_title = self._get_cached_font(self.ent_font.text().strip(), max(11, int(round(26 * r_scale))))
+            cd_bbox_s = draw_cd_on_overlay(
+                overlay=overlay,
+                cd_x=cd_x,
+                cd_y=cd_y,
+                disc_diameter=cd_diam_s,
+                t=t,
+                disc_assets=cd_assets,
+                song_title=s_title,
+                font_title=f_title,
+                accent_rgb=c_primary,
+            )
+            self.last_cd_bbox = tuple(int(round(v / r_scale)) for v in cd_bbox_s)
+        else:
+            self.last_cd_bbox = None
+
+        if use_pb:
+            font_time = self._get_cached_font("arialbd.ttf", max(11, int(round(30 * r_scale))))
+            if is_short_prev:
+                s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+                pb_t_show = max(0.0, t - s_rng)
+                pb_dur_show = max(1.0, e_rng - s_rng)
+            else:
+                pb_t_show = t if self.audio_duration > 0 else 74.0
+                pb_dur_show = self.audio_duration if self.audio_duration > 0 else 210.0
+            pb_bbox_s = draw_progress_bar_on_overlay(
+                overlay=overlay,
+                pb_x1=pb_x1,
+                pb_y=pb_y,
+                pb_w=pb_w,
+                t=pb_t_show,
+                duration=pb_dur_show,
+                color_label=color_key,
+                font_time=font_time,
+            )
+            self.last_pb_bbox = tuple(int(round(v / r_scale)) for v in pb_bbox_s)
+        else:
+            self.last_pb_bbox = None
+
+        subtitles, word_map = self._get_cached_subtitles()
+        f_sz_txt = self.cb_short_fsize.currentText() if is_short_prev else self.cb_font_size.currentText()
+        f_size_full = parse_font_size_int(f_sz_txt, 50)
+        f_size_s = max(13, int(round(f_size_full * r_scale)))
+        font_main = self._get_cached_font(self.ent_font.text().strip(), f_size_s)
+        font_sub = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.62))))
+        font_prev = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.72))))
+        bd_key = normalize_sub_backdrop_key(
+            self.cb_short_backdrop.currentText() if is_short_prev else self.cb_sub_backdrop.currentText()
+        )
+        eff_key = normalize_subtitle_effect_key(self.cb_sub_effect.currentText())
+
+        # 播放中、或已有字幕且時間已離開 0 秒起點時，100% 依真實時間軸顯示（零幽靈字幕！）
+        show_sub_fallback = (not self.audio_player.is_playing) and (not subtitles or t < 0.05)
+
+        if hasattr(self, "sw_intro_card") and self.sw_intro_card.isChecked():
+            t_intro = t if t > 0.05 else 1.5
+            if t <= 4.3:
+                draw_intro_title_card_on_overlay(
+                    overlay=overlay,
+                    W=PW,
+                    H=PH,
+                    t=t_intro,
+                    song_title=self.ent_song_title.text().strip() or "Dreamer Studio",
+                    font_title=font_main,
+                    font_sub=font_sub,
+                    accent_rgb=c_primary,
+                    glow_rgb=c_glow,
+                )
+
+        kinetic_on = hasattr(self, "sw_kinetic_chorus") and self.sw_kinetic_chorus.isChecked()
+        sub_bbox_s = draw_subtitle_on_overlay(
+            overlay=overlay,
+            W=PW,
+            H=PH,
+            t=t,
+            subtitles=subtitles,
+            word_timing_map=word_map,
+            font_main=font_main,
+            font_sub=font_sub,
+            font_preview=font_prev,
+            subtitle_effect=eff_key,
+            enable_glow=self.sw_glow.isChecked(),
+            accent_rgb=c_primary,
+            sub_offset_x=int(round(off_sub_x * r_scale)),
+            sub_offset_y=int(round(off_sub_y * r_scale)),
+            cache=self.preview_sub_cache,
+            is_live_preview=show_sub_fallback,
+            sub_backdrop=bd_key,
+            glow_rgb_override=c_glow,
+            is_chorus=(is_chorus and kinetic_on),
+            beat_pulse=(beat_pulse if kinetic_on else 0.0),
+        )
+        self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
+
+        # 9:16 直式右側「訂閱／按讚」動態引導（暫停預覽時一律顯示以便拖曳排版；播放時依實際時機平滑滑入）
+        if H > W and hasattr(self, "sw_short_cta") and self.sw_short_cta.isChecked():
+            if is_short_prev:
+                s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+                cta_t = max(0.0, t - s_rng)
+                cta_dur = max(1.0, e_rng - s_rng)
+            else:
+                cta_t = t
+                cta_dur = self.audio_duration if self.audio_duration > 0 else 30.0
+            font_cta = self._get_cached_font(self.ent_font.text().strip(), max(11, int(round(28 * r_scale))))
+            cta_bboxes_s = draw_short_cta_on_overlay(
+                overlay=overlay,
+                W=PW,
+                H=PH,
+                t=cta_t,
+                duration=cta_dur,
+                font_cta=font_cta,
+                cta_style=normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
+                cta_timing=normalize_short_cta_timing_key(self.cb_short_cta_timing.currentText()),
+                accent_rgb=c_primary,
+                glow_rgb=c_glow,
+                offset_x=int(round(self.short_cta_offset_x_val * r_scale)),
+                offset_y=int(round(self.short_cta_offset_y_val * r_scale)),
+                sub_offset_x=int(round(self.short_cta_sub_offset_x_val * r_scale)),
+                sub_offset_y=int(round(self.short_cta_sub_offset_y_val * r_scale)),
+                beat_pulse=beat_pulse,
+                is_live_preview=(not self.audio_player.is_playing),
+            )
+            if cta_bboxes_s:
+                self.last_cta_like_bbox = tuple(int(round(v / r_scale)) for v in cta_bboxes_s["like"])
+                self.last_cta_sub_bbox = tuple(int(round(v / r_scale)) for v in cta_bboxes_s["sub"])
+            else:
+                self.last_cta_like_bbox = None
+                self.last_cta_sub_bbox = None
+        else:
+            self.last_cta_like_bbox = None
+            self.last_cta_sub_bbox = None
+
+        # 頻道 Logo / 浮水印（16:9 與 9:16 各自獨立可拖曳）
+        wm_path = self.ent_watermark.text().strip() if hasattr(self, "ent_watermark") else ""
+        if hasattr(self, "sw_watermark") and self.sw_watermark.isChecked() and wm_path and os.path.isfile(wm_path):
+            wm_pct = self.sl_wm_size.value()
+            wm_op = self.sl_wm_opacity.value()
+            wm_tw = max(24, int(round(min(PW, PH) * (wm_pct / 100.0))))
+            wm_key = (wm_path, wm_tw, wm_op)
+            if self._watermark_preview_cache_key != wm_key:
+                self._watermark_preview_cache_img = prepare_watermark_asset(wm_path, target_width=wm_tw, opacity_pct=wm_op)
+                self._watermark_preview_cache_key = wm_key
+            wm_ox = int(round((self.short_watermark_offset_x_val if is_short_prev else self.watermark_offset_x_val) * r_scale))
+            wm_oy = int(round((self.short_watermark_offset_y_val if is_short_prev else self.watermark_offset_y_val) * r_scale))
+            wm_bbox_s = draw_watermark_on_overlay(
+                overlay=overlay, W=PW, H=PH, watermark_img=self._watermark_preview_cache_img,
+                offset_x=wm_ox, offset_y=wm_oy,
+            )
+            self.last_watermark_bbox = tuple(int(round(v / r_scale)) for v in wm_bbox_s) if wm_bbox_s else None
+        else:
+            self.last_watermark_bbox = None
+
+    def update_live_preview(self):
+        try:
+            (
+                aspect_str,
+                off_cd_x,
+                off_cd_y,
+                off_pb_x,
+                off_pb_y,
+                off_sub_x,
+                off_sub_y,
+                off_wave_y,
+                use_cd,
+                use_wave,
+                use_pb,
+            ) = self._get_active_aspect_and_offsets()
+            is_short_prev = self.preview_mode == "short"
+            W, H = get_canvas_size(normalize_aspect_key(aspect_str))
+
+            box_w = max(460, self.canvas.width() - 20)
+            box_h = max(270, self.canvas.height() - 20)
+            r_scale = min(0.55, max(min(box_w / W, box_h / H), 0.36))
+            PW = max(160, int(round(W * r_scale)))
+            PH = max(160, int(round(H * r_scale)))
+
+            t = float(self.preview_time)
+            dim_val = self.sl_dim.value()
+            blur_val = self.sl_blur.value()
+            vig_on = self.sw_vignette.isChecked()
+            scrim_on = self.sw_scrim.isChecked()
+            color_key = normalize_color_key(self.cb_color.currentText())
+            c_primary, c_secondary, c_glow = get_theme_colors(color_key)
+
+            beat_pulse, is_chorus = sample_rhythm_at(self.rhythm_data, t)
+            current_heights, current_peaks = self._compute_preview_spectrum(t, num_bars=72)
+            if is_chorus:
+                current_heights = np.clip(current_heights * (1.16 + 0.06 * beat_pulse), 0.0, 100.0)
+                current_peaks = np.clip(current_peaks * 1.12, 0.0, 102.0)
+            bass_energy = float(np.mean(current_heights[:9]))
+
+            p_key = normalize_particle_style_key(self.cb_particle_style.currentText()) if hasattr(self, "cb_particle_style") else "none"
+            gpu_comp = self._get_preview_gpu_compositor(PW, PH)
+            overlay = Image.new("RGBA", (PW, PH), (0, 0, 0, 0))
+
+            if gpu_comp is not None:
+                # 統一 GPU Shader 預覽管線（與正式匯出共用同一份 GLSL Shader：背景/轉場/暗角/粒子/SDF 聲浪）
+                self._draw_preview_overlays(
+                    overlay=overlay,
+                    W=W,
+                    H=H,
+                    PW=PW,
+                    PH=PH,
+                    r_scale=r_scale,
+                    t=t,
+                    is_short_prev=is_short_prev,
+                    color_key=color_key,
+                    c_primary=c_primary,
+                    c_glow=c_glow,
+                    current_heights=current_heights,
+                    current_peaks=current_peaks,
+                    offsets=(off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_sub_x, off_sub_y, off_wave_y),
+                    flags=(use_cd, use_wave, use_pb),
+                    is_chorus=is_chorus,
+                    beat_pulse=beat_pulse,
+                    skip_cpu_wave=True,
+                )
+
+                bg_motion_key = normalize_bg_motion_key(self.cb_bg_motion.currentText())
+                blur_scaled = max(0, int(round(blur_val * r_scale)))
+                active_vid_path = None
+                if is_short_prev:
+                    sv = self.ent_short_visual.text().strip()
+                    if sv and os.path.exists(sv) and sv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                        active_vid_path = sv
+                if active_vid_path is None:
+                    mv = self.ent_visual.text().strip()
+                    if mv and os.path.exists(mv) and mv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                        if not (is_short_prev and self.cached_short_bg_raw is not None):
+                            active_vid_path = mv
+
+                vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if active_vid_path else None
+                blend_ratio = 0.0
+                trans_key = normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()) if hasattr(self, "cb_storyboard_transition") else "crossfade"
+                if vid_rgba is not None:
+                    vid_img = self._prepare_gpu_preview_bg_image(vid_rgba, PW, PH, blur_scaled)
+                    gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=None, slot="a")
+                    z_a, px_a, py_a = 1.0, 0.0, 0.0
+                elif (not is_short_prev) and len(self.cached_storyboard_raws) >= 2 and self.storyboard_schedule:
+                    all_raws = self.cached_storyboard_raws
+                    idx_a, idx_b, blend_ratio = sample_storyboard_blend(self.storyboard_schedule, t, crossfade_sec=0.95)
+                    raw_a = all_raws[idx_a % len(all_raws)]
+                    img_a = self._prepare_gpu_preview_bg_image(raw_a, PW, PH, blur_scaled)
+                    gpu_comp.set_background_image(img_a, key=(id(raw_a), PW, PH, blur_scaled), slot="a")
+                    if idx_b is not None and blend_ratio > 0.005:
+                        raw_b = all_raws[idx_b % len(all_raws)]
+                        img_b = self._prepare_gpu_preview_bg_image(raw_b, PW, PH, blur_scaled)
+                        gpu_comp.set_background_image(img_b, key=(id(raw_b), PW, PH, blur_scaled), slot="b")
+                    else:
+                        blend_ratio = 0.0
+                    z_a, px_a, py_a = compute_motion_uv_params(t, bg_motion_key, bass_energy, beat_pulse, is_chorus)
+                else:
+                    if is_short_prev and self.cached_short_bg_raw is not None:
+                        raw_src = self.cached_short_bg_raw
+                    elif self.cached_bg_raw is not None:
+                        raw_src = self.cached_bg_raw
+                    else:
+                        if self.cached_default_bg is None or self.cached_default_bg_size != (PW, PH):
+                            self.cached_default_bg = create_default_studio_backdrop(PW, PH)
+                            self.cached_default_bg_size = (PW, PH)
+                        raw_src = self.cached_default_bg
+                    img_a = self._prepare_gpu_preview_bg_image(raw_src, PW, PH, blur_scaled)
+                    gpu_comp.set_background_image(img_a, key=(id(raw_src), PW, PH, blur_scaled), slot="a")
+                    z_a, px_a, py_a = compute_motion_uv_params(t, bg_motion_key, bass_energy, beat_pulse, is_chorus)
+
+                cd_diam_full = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
+                cd_diam_s = max(48, int(round(cd_diam_full * r_scale)))
+                cd_x_f, cd_y_f, _, _, _, wave_cy_f, wave_bot_y_f = get_default_layout_positions(
+                    W, H, off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_wave_y, cd_diameter=cd_diam_full
+                )
+                w_key = self._get_effective_wave_style_key(is_short_prev) if use_wave else "none"
+                flash_alpha = (0.14 * beat_pulse) if is_chorus else (0.04 * beat_pulse if beat_pulse > 0.6 else 0.0)
+                frame_rgb = gpu_comp.compose_frame(
+                    overlay_rgba=overlay,
+                    zoom=z_a,
+                    pan_x_norm=px_a,
+                    pan_y_norm=py_a,
+                    blend_ratio=blend_ratio,
+                    transition=trans_key,
+                    bg_dim_pct=dim_val,
+                    enable_vignette=vig_on,
+                    enable_scrim=scrim_on,
+                    flash_rgb=c_primary,
+                    flash_alpha=flash_alpha,
+                    t=t,
+                    beat_pulse=beat_pulse,
+                    is_chorus=is_chorus,
+                    particle_style=p_key,
+                    color_primary=c_primary,
+                    color_secondary=c_secondary,
+                    color_glow=c_glow,
+                    wave_style=w_key,
+                    wave_heights=current_heights if use_wave else None,
+                    wave_peaks=current_peaks if use_wave else None,
+                    wave_cy=float(wave_cy_f * r_scale),
+                    wave_bot_y=float(wave_bot_y_f * r_scale),
+                    cd_center=(float(cd_x_f * r_scale + cd_diam_s * 0.5), float(cd_y_f * r_scale + cd_diam_s * 0.5)),
+                    cd_rad=float(cd_diam_s * 0.5),
+                )
+                composed = Image.fromarray(frame_rgb)
+            else:
+                atmo_key = (PW, PH, dim_val, vig_on, scrim_on)
+                if self.cached_atmo_key != atmo_key or self.cached_atmo_overlay is None:
+                    self.cached_atmo_overlay = build_atmosphere_overlay(PW, PH, bg_dim_pct=dim_val, enable_vignette=vig_on, enable_scrim=scrim_on)
+                    self.cached_atmo_key = atmo_key
+
+                img = self._render_preview_background(
+                    is_short_prev, t, PW, PH, r_scale, blur_val, bass_energy, c_primary,
+                    beat_pulse=beat_pulse, is_chorus=is_chorus,
+                )
+                if p_key != "none":
+                    draw_beat_particles_on_overlay(
+                        overlay=overlay, W=PW, H=PH, t=t, particle_style=p_key,
+                        accent_rgb=c_primary, glow_rgb=c_glow, beat_pulse=beat_pulse, is_chorus=is_chorus,
+                    )
+                self._draw_preview_overlays(
+                    overlay=overlay,
+                    W=W,
+                    H=H,
+                    PW=PW,
+                    PH=PH,
+                    r_scale=r_scale,
+                    t=t,
+                    is_short_prev=is_short_prev,
+                    color_key=color_key,
+                    c_primary=c_primary,
+                    c_glow=c_glow,
+                    current_heights=current_heights,
+                    current_peaks=current_peaks,
+                    offsets=(off_cd_x, off_cd_y, off_pb_x, off_pb_y, off_sub_x, off_sub_y, off_wave_y),
+                    flags=(use_cd, use_wave, use_pb),
+                    is_chorus=is_chorus,
+                    beat_pulse=beat_pulse,
+                )
+                composed = Image.alpha_composite(img, overlay).convert("RGB")
+            # 若時間遊標進入最後 0.45s / 0.60s，即時預覽真實 CRT 電視關機／中心漩渦坍縮動畫！
+            if hasattr(self, "cb_ending_effect"):
+                end_fx_key = normalize_ending_effect_key(self.cb_ending_effect.currentText())
+                end_fx_dur = get_ending_effect_duration(end_fx_key)
+                if end_fx_dur > 0.0:
+                    if is_short_prev:
+                        _, clip_end = self._get_short_time_range(self.audio_duration)
+                    else:
+                        clip_end = float(self.audio_duration)
+                    if clip_end > end_fx_dur and t >= (clip_end - end_fx_dur):
+                        fx_arr = apply_ending_effect_to_frame(
+                            np.array(composed), t=t, effect_start=(clip_end - end_fx_dur), ending_effect=end_fx_key
+                        )
+                        composed = Image.fromarray(fx_arr)
+            self.canvas.set_frame_pil(composed, (W, H), is_short_mode=is_short_prev)
+            self._last_preview_error_sig = None
+        except Exception as exc:
+            # 同一種錯誤在 25fps 預覽下只記錄一次完整 traceback，防止洗爆 dreamer.log
+            sig = f"{type(exc).__name__}:{exc}"
+            if self._last_preview_error_sig != sig:
+                self._last_preview_error_sig = sig
+                logger.exception("即時預覽畫面渲染失敗（相同錯誤僅記錄一次）")
+
