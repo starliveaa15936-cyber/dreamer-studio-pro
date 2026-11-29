@@ -395,7 +395,7 @@ def run_export_preflight(
     if not fast_burn and bg_preview_image is not None:
         bright_cfg = (short_cfg or style_cfg) if short_only else style_cfg
         bd_key = normalize_sub_backdrop_key(bright_cfg.get("sub_backdrop", "none"))
-        if bd_key == "none":
+        if bd_key == "none" and (short_only or bool(bright_cfg.get("enable_subtitles", True))):
             luma = estimate_subtitle_region_brightness(
                 bg_preview_image,
                 aspect_ratio="9:16" if short_only else str(bright_cfg.get("aspect_ratio", "16:9")),

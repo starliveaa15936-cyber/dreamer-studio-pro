@@ -357,7 +357,6 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.cancel_align_event = threading.Event()
         self._scrub_was_playing = False
         self._snippet_stop_at: Optional[float] = None
-        self.gemini_removed = True
         self._suppress_ui_events = False
         self.session_rendered: bool = False
         self.session_rendered_at: str = ""
@@ -1313,8 +1312,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.setSpacing(9)
 
         c_mod, mod_lay = make_card("🧩 主片視覺模組開關", "自由組合黑膠唱片、聲浪、進度條與主片歌詞（關歌詞仍會匯出 .srt）")
-        m_row = QHBoxLayout()
-        m_row.setSpacing(10)
+        m_grid = QGridLayout()
+        m_grid.setHorizontalSpacing(12)
+        m_grid.setVerticalSpacing(6)
         self.sw_cd = ToggleSwitch("💿 黑膠 CD", accent="#7C6BF5")
         self.sw_cd.setChecked(True)
         self.sw_cd.toggled.connect(lambda: self.update_live_preview())
@@ -1328,12 +1328,11 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.sw_subtitles.setChecked(True)
         self.sw_subtitles.setToolTip("控制主片是否將歌詞燒錄在畫面上；關閉則輸出純淨畫面，搭配 .srt 上傳 YouTube CC（不影響 9:16 短片顯示歌詞）")
         self.sw_subtitles.toggled.connect(lambda: self.update_live_preview())
-        m_row.addWidget(self.sw_cd)
-        m_row.addWidget(self.sw_wave)
-        m_row.addWidget(self.sw_pb)
-        m_row.addWidget(self.sw_subtitles)
-        m_row.addStretch()
-        mod_lay.addLayout(m_row)
+        m_grid.addWidget(self.sw_cd, 0, 0)
+        m_grid.addWidget(self.sw_wave, 0, 1)
+        m_grid.addWidget(self.sw_pb, 1, 0)
+        m_grid.addWidget(self.sw_subtitles, 1, 1)
+        mod_lay.addLayout(m_grid)
         lay.addWidget(c_mod)
 
         c_pos, pos_lay = make_card("📐 元件精準座標微調", "也可直接在右側預覽畫面滑鼠拖曳")

@@ -593,8 +593,9 @@ class RenderMixin:
         output_path = os.path.join(out_dir, f"{clean_title}_fastsub.mp4")
 
         _, _, c_glow = get_theme_colors(self.cb_color.currentText())
+        main_burn_lines = export_lines if (not hasattr(self, "sw_subtitles") or self.sw_subtitles.isChecked()) else []
         ass_content = lyrics_aligner.format_ass(
-            export_lines,
+            main_burn_lines,
             width=W,
             height=H,
             font_name=self._get_ass_font_name(),
