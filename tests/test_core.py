@@ -2649,6 +2649,47 @@ class TestStoryboardTimingAndPreview(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_cd_cover_from_video_main_background_with_image_first_shot(self):
+        """主背景為影片＋CD 開啟＋無封面＋分鏡第一鏡為圖片：舊版把 .mp4 當圖片開而整支合成失敗。"""
+        import cli as dreamer_cli
+
+        td = tempfile.mkdtemp()
+        try:
+            img, vid = self._make_media(td)
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="16:9", fps=10, quality_mode="fast", enable_gpu=False, enable_subtitles=False,
+            )
+            cfg.update({
+                "storyboard_items": [{"path": img, "start_sec": 0.0}, {"path": vid, "start_sec": 21.0}],
+                "enable_cd": True, "enable_wave": False, "enable_pb": False,
+            })
+            y = np.zeros(22050 * 30, dtype=np.float32)
+            for cover in ("", os.path.join(td, "missing_cover.png")):
+                mf, clips = render_engine._build_frame_renderer(
+                    y_vis=y, sr_vis=22050, duration=30.0, visual_path=vid, cd_cover_path=cover,
+                    display_title="x", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                    fd=0.0, cancel_check=lambda: False, fps=10,
+                )
+                try:
+                    self.assertEqual(mf(1.0).shape, (1080, 1920, 3))
+                finally:
+                    for c in clips:
+                        render_engine._safe_close_clip(c)
+            # 影片取第 0 秒（藍）作為封面；壞掉的封面檔則退回預設唱片而不拋錯
+            self.assertEqual(self._dominant(render_engine._load_cover_image(vid)), "blue")
+            broken = os.path.join(td, "broken.png")
+            with open(broken, "wb") as fh:
+                fh.write(b"not an image")
+            mf, clips = render_engine._build_frame_renderer(
+                y_vis=y, sr_vis=22050, duration=30.0, visual_path=vid, cd_cover_path=broken,
+                display_title="x", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                fd=0.0, cancel_check=lambda: False, fps=10,
+            )
+            for c in clips:
+                render_engine._safe_close_clip(c)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
     def test_preview_storyboard_priority_video_playback_and_short_visual(self):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PyQt6.QtWidgets import QApplication
