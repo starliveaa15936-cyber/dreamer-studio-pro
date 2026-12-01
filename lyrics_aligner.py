@@ -801,7 +801,10 @@ def fast_burn_subtitles_ffmpeg(
 
     af_chain: List[str] = []
     if enable_loudnorm:
-        af_chain.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+        from core.render_engine import _build_loudnorm_filter
+        ln_start = max(0.0, start_sec) if (clip_dur is not None and clip_dur > 0) else 0.0
+        ln_dur = float(clip_dur) if (clip_dur is not None and clip_dur > 0) else max(0.5, float(duration))
+        af_chain.append(_build_loudnorm_filter(audio_path, ln_start, ln_dur, target_sr=48000))
     if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
         fd = min(fade_sec, duration * 0.25)
         out_st = max(fd, duration - fd)

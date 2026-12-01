@@ -1,6 +1,6 @@
 # Dreamer Studio Pro (v3.2.0)
 
-100% 純本機免費離線：AI 歌詞對齊、自動掃漏詞與 OpenGL 3.3 全 GPU 統一預覽／FFmpeg 直寫渲染 MV 雙重輸出剪輯工作室（Windows / PyQt6 / ModernGL / FFmpeg / Whisper `stable-ts`）。
+核心功能可純本機免費離線執行（LRCLIB 抓詞與 GitHub 檢查更新需連網）：AI 歌詞對齊、自動掃漏詞與 OpenGL 3.3 全 GPU 統一預覽／FFmpeg 直寫渲染 MV 雙重輸出剪輯工作室（Windows / PyQt6 / ModernGL / FFmpeg / Whisper `stable-ts`）。
 
 ## 主要功能
 
@@ -20,7 +20,7 @@
   - Apple Music 風格多行平滑滾動歌詞、卡拉 OK 逐字掃光、**逐字時間軸微調編輯器**、彈性跳字字幕、副歌高潮動態強化（支援句首 `[!]` / `★` 標記）。
   - 2.35:1 電影寬銀幕黑邊、開場 4 秒歌名標題卡、**可拖曳頻道浮水印圖層（16:9 / 9:16 獨立位置）**、自動產出 1280×720 YouTube 封面縮圖與 `.srt` 字幕檔。
 - **🔊 專業母帶級音訊與工作室生產力**：
-  - **EBU R128 `-14 LUFS` 響度標準化**（符合 YouTube / Spotify 串流規範，含透明磚牆限制器防削波）。
+  - **EBU R128 `-14 LUFS` Two-Pass 線性響度標準化（48 kHz 輸出）**（符合 YouTube / Spotify 串流規範，含透明磚牆限制器防削波）。
   - **多專案管理庫（`.dsp.json`）**、**批次渲染佇列**（支援 16:9＋9:16 連續輸出與檔名衝突保護）、**全域 `Ctrl+Z` / `Ctrl+Y` 復原與重做**、GitHub 自動檢查更新與 PyInstaller 獨立打包腳本（`打包單檔EXE.bat`）。
 - **🎞️ 電影級片尾收束特效（主片 & 9:16 共用）**：
   - **CRT 電視關機 (`0.45s`)** 與 **中心漩渦坍縮 (`0.60s`)**，內建無爆音立體聲收束音效（亦支援自訂音效檔）＋ 透明磚牆限制器防削波 ＋ 16:9 選用 `2.5s` YouTube 片尾資訊卡純黑緩衝。
@@ -111,7 +111,7 @@
   - **架構重構**：拆解 `studio_app.py`（瘦身 40%）為 `studio/` 四大領域模組（專案設定、渲染佇列、AI 對齊、即時預覽）。
   - **統一 GPU Shader 預覽管線**：即時預覽與正式匯出共用同一份 ModernGL OpenGL 3.3 GLSL Shader（背景／分鏡轉場／暗角／節拍粒子／SDF 聲浪），達成所見即所得。
   - **FFmpeg rawvideo 直寫渲染**：單進程與多核心分段渲染皆改由 Python 直接 pipe 餵幀至 FFmpeg 並無損封裝音軌，略過 MoviePy `VideoClip.write_videofile` 中間層與暫存檔開銷，支援逐幀即時取消。
-  - **穩定性加固**：補齊 `requirements.txt`（`moderngl`/`glcontext`）與 `dreamer_studio.spec`、NVENC 平行編碼併發上限（≤ 3）與 MoviePy 管線句柄安全關閉（單元測試 42/42 全過、0 資源警告）。
+  - **穩定性加固**：補齊 `requirements.txt`（`moderngl`/`glcontext`）與 `dreamer_studio.spec`、NVENC 平行編碼併發上限（≤ 3）、Two-Pass 線性 `-14 LUFS` 48 kHz 響度標準化、CPU/GPU 環形聲浪統一規則與 MoviePy 管線句柄安全關閉（單元測試 51/51 全過、0 資源警告）。
 - **v3.1.0**：ModernGL OpenGL 3.3 單 Pass 原生 GLSL 節拍粒子（4 款）與 O(1) SDF 雙色聲浪（5 款）。
 - **v3.0.0 – v3.0.2**：ModernGL GPU Shader 雙紋理分鏡轉場與影片背景合成、全域 Undo/Redo 完整掛鉤、GitHub 自動檢查更新、PyInstaller 打包腳本與 1120px 視窗防擠壓。
 - **v2.13.0**：多專案管理庫（`.dsp.json`）、批次渲染佇列、卡拉 OK 逐字時間微調編輯器。

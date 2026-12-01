@@ -804,6 +804,12 @@ class PeakHoldTracker:
         self.peaks = np.zeros(num_bars, dtype=np.float32)
         self.peak_vel = np.zeros(num_bars, dtype=np.float32)
 
+    def reset(self) -> None:
+        """重置波形高度與慣性峰值紀錄（供編碼器 fallback 重試時從頭起算）。"""
+        self.heights.fill(0.0)
+        self.peaks.fill(0.0)
+        self.peak_vel.fill(0.0)
+
     def update(self, target: np.ndarray, gravity: float = 0.85) -> Tuple[np.ndarray, np.ndarray]:
         if len(target) != self.num_bars:
             self.num_bars = len(target)
@@ -870,6 +876,11 @@ def draw_waveform_on_overlay(
     if num_bars <= 0:
         return
 
+    wave_key = normalize_wave_style_key(wave_style)
+    # 統一規則（CPU / GPU / 預覽一致）：「圍繞 CD 環形聲浪」在關閉 CD 時不繪製
+    if wave_key == "circular_cd" and not enable_cd:
+        return
+
     scale_k = min(W, H) / 1080.0
     # 統一把 0~100 標準能量等比映射到當前畫布解析度（解決預覽與正式輸出比例不一致問題！）
     h_arr = np.asarray(heights, dtype=np.float32) * scale_k
@@ -883,7 +894,6 @@ def draw_waveform_on_overlay(
     glow_canvas = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow_canvas)
 
-    wave_key = normalize_wave_style_key(wave_style)
     # 僅 silk_dual 含多層半透明重疊多邊形需獨立 core_layer；其餘模式先疊好光暈再直畫 overlay 省去全螢幕合成！
     use_separate_core = (wave_key == "silk_dual")
     core_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0)) if use_separate_core else None
@@ -939,7 +949,7 @@ def draw_waveform_on_overlay(
         draw = _DeferredDraw()
 
     if wave_key == "circular_cd":
-        base_r = (cd_diameter // 2 + max(5, int(round(14 * scale_k)))) if enable_cd else max(40, int(round(92 * scale_k)))
+        base_r = cd_diameter // 2 + max(5, int(round(14 * scale_k)))
         # 依 CD 圓心到最近畫布邊緣的距離自動夾緊最大光柱長度，絕不衝出畫面被裁切！
         edge_clear = min(cd_center_x, W - cd_center_x, cd_center_y, H - cd_center_y) - base_r - max(10, int(round(20 * scale_k)))
         max_h = max(18, min(max(30, int(round(96 * scale_k))), int(edge_clear)))
