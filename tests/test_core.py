@@ -2526,5 +2526,162 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertLessEqual(bad_idx, 4)
 
 
+class TestStoryboardTimingAndPreview(unittest.TestCase):
+    """分鏡故事板：9:16 短片以整首歌時間切換、即時預覽以分鏡優先並實際播放影片鏡位。"""
+
+    @staticmethod
+    def _dominant(arr_rgb) -> str:
+        a = np.asarray(arr_rgb)[..., :3].astype(np.float32)
+        h, w = a.shape[:2]
+        c = a[h // 4 : h * 3 // 4, w // 4 : w * 3 // 4].reshape(-1, 3).mean(axis=0)
+        return ("red", "green", "blue")[int(np.argmax(c))]
+
+    def _make_media(self, td):
+        from lyrics_aligner import get_ffmpeg_exe
+        import subprocess
+        img = os.path.join(td, "red.png")
+        Image.new("RGB", (320, 180), (230, 20, 20)).save(img)
+        vid = os.path.join(td, "blue_then_green.mp4")
+        subprocess.run(
+            [
+                get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=0x1428E6:s=320x180:r=10:d=4",
+                "-f", "lavfi", "-i", "color=c=0x14C814:s=320x180:r=10:d=4",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1[v]", "-map", "[v]",
+                "-pix_fmt", "yuv420p", vid,
+            ],
+            check=True,
+        )
+        return img, vid
+
+    def test_export_short_clip_uses_song_time_for_storyboard(self):
+        from core.beat_analyzer import plan_storyboard_schedule
+        import cli as dreamer_cli
+
+        td = tempfile.mkdtemp()
+        try:
+            img, vid = self._make_media(td)
+            sched = plan_storyboard_schedule(2, 60.0, None, manual_starts=[0.0, 21.0])
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="9:16", fps=10, quality_mode="fast", enable_gpu=False, enable_subtitles=False,
+            )
+            cfg.update({
+                "storyboard_items": [{"path": img, "start_sec": 0.0}, {"path": vid, "start_sec": 21.0}],
+                "enable_wave": False, "enable_cd": False, "enable_pb": False,
+                "enable_vignette": False, "enable_scrim": False, "bg_dim": 0, "bg_motion": "static",
+            })
+            y = np.zeros(22050 * 30, dtype=np.float32)
+
+            def _frame_at(offset, t_local):
+                mf, clips = render_engine._build_frame_renderer(
+                    y_vis=y, sr_vis=22050, duration=30.0, visual_path=img, cd_cover_path="",
+                    display_title="x", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                    fd=0.0, cancel_check=lambda: False, fps=10,
+                    storyboard_schedule=sched, storyboard_time_offset=offset,
+                )
+                try:
+                    return mf(t_local)
+                finally:
+                    for c in clips:
+                        render_engine._safe_close_clip(c)
+
+            # 短片從 10s 起剪：短片第 5 秒 = 歌曲 15s（圖片），短片第 15 秒 = 歌曲 25s（影片，已播放約 4.95s → 綠）
+            self.assertEqual(self._dominant(_frame_at(10.0, 5.0)), "red")
+            self.assertEqual(self._dominant(_frame_at(10.0, 15.0)), "green")
+            # 短片從副歌 56.8s 起剪：整段都已過 21s 切點，第 0 秒就必須是影片鏡位，而不是圖片
+            self.assertNotEqual(self._dominant(_frame_at(56.8, 0.0)), "red")
+
+            # 端到端：render_mv_video 裁切 12~16s，手動切點 14s → 開頭為圖片、結尾為影片
+            sr = 22050
+            wav_p = os.path.join(td, "silence.wav")
+            with wave.open(wav_p, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(np.zeros(sr * 20, dtype=np.int16).tobytes())
+            cfg2 = dict(cfg)
+            cfg2["fps"] = 5
+            cfg2["storyboard_items"] = [{"path": img, "start_sec": 0.0}, {"path": vid, "start_sec": 14.0}]
+            out_p = os.path.join(td, "short.mp4")
+            render_engine.render_mv_video(
+                audio_path=wav_p, visual_path=img, cd_cover_path="", song_title="SB",
+                output_path=out_p, full_subtitles=[], style_cfg=cfg2,
+                start_sec=12.0, end_sec=16.0, enable_parallel=False,
+            )
+            from lyrics_aligner import get_ffmpeg_exe
+            import subprocess
+
+            def _grab(sec):
+                png = os.path.join(td, f"g_{sec}.png")
+                subprocess.run([get_ffmpeg_exe(), "-y", "-loglevel", "error", "-ss", str(sec), "-i", out_p,
+                                "-frames:v", "1", png], check=True)
+                return np.array(Image.open(png).convert("RGB"))
+
+            self.assertEqual(self._dominant(_grab(0.2)), "red")
+            self.assertEqual(self._dominant(_grab(3.6)), "blue")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_preview_storyboard_priority_video_playback_and_short_visual(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        import studio_app
+
+        app = QApplication.instance() or QApplication([])  # noqa: F841
+        td = tempfile.mkdtemp()
+        win = studio_app.DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            img, vid = self._make_media(td)
+            # 主背景欄位放的是影片：舊版預覽會整首都播這段影片而忽略分鏡
+            win.ent_visual.setText(vid)
+            win.audio_duration = 60.0
+            win.storyboard_items = [{"path": img, "start_sec": 0.0}, {"path": vid, "start_sec": 21.0}]
+            win._reload_storyboard_cache()
+            win._refresh_storyboard_schedule()
+            win.cached_atmo_overlay = None
+
+            def _bg(is_short, t):
+                return win._render_preview_background(is_short, t, 320, 180, 0.25, 0, 0.0, (255, 255, 255))
+
+            self.assertEqual(self._dominant(_bg(False, 5.0)), "red")
+            # 歌曲 25s：影片鏡位已實際播放約 4.95s（藍 4 秒後轉綠），不能是凍結在 0.5s 的靜止畫面
+            self.assertEqual(self._dominant(_bg(False, 25.0)), "green")
+            # 9:16 預覽沒有專屬背景時同樣跟隨分鏡
+            self.assertEqual(self._dominant(_bg(True, 5.0)), "red")
+
+            # GPU 預覽上傳：影片鏡位走 set_background_array 且不套運鏡；圖片鏡位走 set_background_image
+            calls = []
+
+            class _FakeGpu:
+                def set_background_array(self, arr, key=None, slot="a"):
+                    calls.append(("array", slot))
+
+                def set_background_image(self, im, key=None, slot="a"):
+                    calls.append(("image", slot))
+
+            self.assertFalse(win._upload_preview_storyboard_slot(_FakeGpu(), 1, 20.05, 25.0, 320, 180, 0, "b"))
+            self.assertTrue(win._upload_preview_storyboard_slot(_FakeGpu(), 0, 0.0, 5.0, 320, 180, 0, "a"))
+            self.assertEqual(calls, [("array", "b"), ("image", "a")])
+
+            # 有 9:16 專屬背景時：預覽不套分鏡，匯出設定也清空分鏡
+            yellow = os.path.join(td, "short_bg.png")
+            Image.new("RGB", (180, 320), (20, 20, 230)).save(yellow)
+            win.ent_short_visual.setText(yellow)
+            self.assertFalse(win._is_storyboard_preview_active(True))
+            self.assertTrue(win._is_storyboard_preview_active(False))
+            base = {"storyboard_items": list(win.storyboard_items), "storyboard_paths": [img, vid]}
+            spec = {"font_size": 48, "sub_backdrop": "none", "enable_cd": False, "enable_wave": False,
+                    "enable_pb": False, "has_dedicated_visual": True}
+            self.assertEqual(win._build_short_style_cfg(base, spec)["storyboard_items"], [])
+            spec["has_dedicated_visual"] = False
+            self.assertEqual(len(win._build_short_style_cfg(base, spec)["storyboard_items"]), 2)
+        finally:
+            win._close_preview_video()
+            win.close()
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

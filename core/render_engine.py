@@ -266,8 +266,14 @@ def _build_frame_renderer(
     fps: int = 30,
     rhythm_data: Optional[Dict] = None,
     storyboard_schedule: Optional[List[Tuple[float, float, int]]] = None,
+    storyboard_time_offset: float = 0.0,
 ):
-    """建立高畫質單幀繪製函式 make_frame(t_global)（含多圖故事板平滑轉場與副歌／重拍視覺聯動）。"""
+    """
+    建立高畫質單幀繪製函式 make_frame(t_global)（含多圖故事板平滑轉場與副歌／重拍視覺聯動）。
+
+    storyboard_time_offset：分鏡時間表以「整首歌時間」表示時（例如 9:16 短片從副歌 56.8s 起剪），
+    傳入片段起點秒數，讓分鏡切換點與整首歌對齊，而不是從短片第 0 秒重新起算。
+    """
     W, H = get_canvas_size(style_cfg["aspect_ratio"])
     atmo_overlay = build_atmosphere_overlay(
         W, H,
@@ -330,6 +336,13 @@ def _build_frame_renderer(
                     media_entries.append(ent)
 
     active_schedule = storyboard_schedule if (storyboard_schedule and len(media_entries) > 1) else None
+    sb_time_offset = max(0.0, float(storyboard_time_offset or 0.0))
+
+    def _sample_storyboard(t_local: float):
+        """以整首歌時間查詢分鏡，再把各鏡位起點換回本片段的區域時間（影片鏡位的播放位置因此與主片一致）。"""
+        ia, sa, ib, sb, alpha = sample_storyboard_blend_ex(active_schedule, t_local + sb_time_offset, crossfade_sec=0.95)
+        return ia, sa - sb_time_offset, ib, sb - sb_time_offset, alpha
+
     enable_letterbox = bool(style_cfg.get("enable_letterbox", False))
     enable_intro_card = bool(style_cfg.get("enable_intro_card", False))
     enable_kinetic_chorus = bool(style_cfg.get("enable_kinetic_chorus", True))
@@ -504,7 +517,7 @@ def _build_frame_renderer(
         if gpu_comp is not None:
             img = None
         elif active_schedule is not None:
-            idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t_audio, crossfade_sec=0.95)
+            idx_a, start_a, idx_b, start_b, blend_a = _sample_storyboard(t_audio)
             img = _render_bg_index(idx_a, t_audio, start_a, bass_e, beat_pulse, is_chorus)
             if idx_b is not None and blend_a > 0.01:
                 img_b = _render_bg_index(idx_b, t_audio, start_b, bass_e, beat_pulse, is_chorus)
@@ -582,7 +595,7 @@ def _build_frame_renderer(
 
         if gpu_comp is not None:
             if active_schedule is not None:
-                idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t_audio, crossfade_sec=0.95)
+                idx_a, start_a, idx_b, start_b, blend_a = _sample_storyboard(t_audio)
             else:
                 idx_a, start_a, idx_b, start_b, blend_a = 0, 0.0, None, 0.0, 0.0
             mot_a, atmo_a = _upload_bg_entry_to_gpu(idx_a, t_audio, start_a, "a")
@@ -823,6 +836,7 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
             fps=fps,
             rhythm_data=job.get("rhythm_data"),
             storyboard_schedule=job.get("storyboard_schedule"),
+            storyboard_time_offset=float(job.get("storyboard_time_offset", 0.0) or 0.0),
         )
 
         def make_local_frame(t_local: float):
@@ -1178,16 +1192,22 @@ def render_mv_video(
             it for it in (style_cfg.get("storyboard_items") or [])
             if isinstance(it, dict) and it.get("path") and os.path.exists(it["path"])
         ]
+        # 分鏡時間表一律以「整首歌」規劃：裁切片段（如 9:16 副歌短片）時，再用 storyboard_time_offset
+        # 對齊到片段起點，確保短片裡的換景點與主片同一個歌曲時間（手動切入時間也以整首歌為準）。
+        is_clip = end_sec is not None and s_t > 0.0
+        sb_plan_dur = full_dur if is_clip else duration
+        sb_rhythm = analyze_audio_rhythm(y_full, sr=sr_vis, duration=full_dur) if is_clip else rhythm_data
+        storyboard_time_offset = s_t if is_clip else 0.0
         if len(sb_items_cfg) >= 2:
             manual_starts = [it.get("start_sec") for it in sb_items_cfg]
-            storyboard_schedule = plan_storyboard_schedule(len(sb_items_cfg), duration, rhythm_data, manual_starts=manual_starts)
+            storyboard_schedule = plan_storyboard_schedule(len(sb_items_cfg), sb_plan_dur, sb_rhythm, manual_starts=manual_starts)
         else:
             sb_extra = [
                 p for p in (style_cfg.get("storyboard_paths") or [])
                 if p and os.path.exists(p) and os.path.abspath(p) != os.path.abspath(visual_path)
             ]
             total_sb = 1 + len(sb_extra)
-            storyboard_schedule = plan_storyboard_schedule(total_sb, duration, rhythm_data) if total_sb >= 2 else None
+            storyboard_schedule = plan_storyboard_schedule(total_sb, sb_plan_dur, sb_rhythm) if total_sb >= 2 else None
 
         fps = int(style_cfg.get("fps", 30))
         use_gpu = bool(style_cfg.get("enable_gpu", True)) and _check_nvenc_available()
@@ -1263,6 +1283,7 @@ def render_mv_video(
                     "threads_per_worker": threads_per_worker,
                     "rhythm_data": rhythm_data,
                     "storyboard_schedule": storyboard_schedule,
+                    "storyboard_time_offset": storyboard_time_offset,
                 }
                 p = ctx.Process(target=_render_chunk_worker, args=(job, prog_q, result_q, mp_cancel), daemon=True)
                 p.start()
@@ -1358,6 +1379,7 @@ def render_mv_video(
             fps=fps,
             rhythm_data=rhythm_data,
             storyboard_schedule=storyboard_schedule,
+            storyboard_time_offset=storyboard_time_offset,
         )
 
         cpu_threads = max(2, (multiprocessing.cpu_count() or 4) - 1)

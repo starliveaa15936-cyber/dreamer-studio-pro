@@ -109,6 +109,8 @@ class RenderMixin:
             sv = str(proj_cfg.get("short_visual_path") or "").strip()
             eff_sv = sv if (sv and os.path.exists(sv)) else v_path
             spec = self._build_short_job_spec(eff_sv, out_dir, clean_title, suffix="short")
+            if sv and os.path.exists(sv):
+                spec["has_dedicated_visual"] = True
             s_str = str(proj_cfg.get("short_start_str") or "").strip()
             e_str = str(proj_cfg.get("short_end_str") or "").strip()
             ps = self._parse_time_str(s_str)
@@ -234,6 +236,8 @@ class RenderMixin:
         tag = f"{int(s_t // 60):02d}m{int(s_t % 60):02d}s-{int(e_t // 60):02d}m{int(e_t % 60):02d}s"
         return {
             "visual_path": short_v,
+            # 有指定 9:16 專屬背景時，短片改用該背景，不套用主片分鏡（與即時預覽規則一致）
+            "has_dedicated_visual": bool(sv and os.path.exists(sv)),
             "start_sec": s_t,
             "end_sec": e_t,
             "output_path": os.path.join(out_dir, f"{clean_title}_{suffix}_{tag}.mp4"),
@@ -347,6 +351,9 @@ class RenderMixin:
         sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
         sc["watermark_offset_x"] = self.short_watermark_offset_x_val
         sc["watermark_offset_y"] = self.short_watermark_offset_y_val
+        if spec.get("has_dedicated_visual"):
+            sc["storyboard_items"] = []
+            sc["storyboard_paths"] = []
         return sc
 
     def _execute_preflight_jump(self, action: str, payload):
