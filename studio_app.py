@@ -2101,6 +2101,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             self._set_status(f"🎞️ 分鏡時間軸已更新（共 {len(self.storyboard_items)} 個鏡位）", "#34D399")
 
     def clear_storyboard_images(self):
+        self._close_storyboard_preview_videos()
         self.storyboard_items = []
         self.storyboard_paths = []
         self.cached_storyboard_raws = []
@@ -2112,6 +2113,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._set_status("🎞️ 已切回單鏡背景模式", "#CBD5E1")
 
     def _reload_storyboard_cache(self):
+        self._close_storyboard_preview_videos()
         self.cached_storyboard_raws = []
         self.cached_storyboard_treated = []
         self.cached_storyboard_key = None
@@ -3153,6 +3155,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._preview_vid_path = None
         self._preview_vid_last_bucket = -1
         self._preview_vid_frame_rgba = None
+        if hasattr(self, "_close_storyboard_preview_videos"):
+            self._close_storyboard_preview_videos()
 
     # ==================== 視覺風格與排版回調 ====================
     def _refresh_color_swatch(self):
