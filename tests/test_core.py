@@ -2526,6 +2526,86 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertLessEqual(bad_idx, 4)
 
 
+class TestWheelGuard(unittest.TestCase):
+    """捲動設定面板時，滑過下拉選單／滑桿不能誤改數值；點選後才可用滾輪調整。"""
+
+    def test_unfocused_combo_and_slider_ignore_wheel_and_panel_scrolls(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtCore import QPoint, QPointF, Qt
+        from PyQt6.QtGui import QWheelEvent
+        from PyQt6.QtWidgets import QAbstractScrollArea, QApplication, QComboBox, QScrollArea, QSlider, QStackedWidget
+        import studio_app
+
+        app = QApplication.instance() or QApplication([])
+        win = studio_app.DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            win.show()
+            app.processEvents()
+            # 切到下拉選單最多、且內容超出高度的設定分頁（如視覺特效分頁）
+            areas = [a for a in win.findChildren(QScrollArea) if a.verticalScrollBar().maximum() > 0]
+            self.assertTrue(areas, "找不到需要捲動的設定面板")
+            best = max(areas, key=lambda a: len(a.findChildren(QComboBox)))
+            page = best
+            while page.parentWidget() is not None and not isinstance(page.parentWidget(), QStackedWidget):
+                page = page.parentWidget()
+            if isinstance(page.parentWidget(), QStackedWidget):
+                page.parentWidget().setCurrentWidget(page)
+            app.processEvents()
+
+            def _in_scroll_area(w):
+                p = w.parentWidget()
+                while p is not None:
+                    if isinstance(p, QAbstractScrollArea) and p.verticalScrollBar().maximum() > 0:
+                        return p
+                    p = p.parentWidget()
+                return None
+
+            def _wheel(w, dy=-120):
+                ev = QWheelEvent(
+                    QPointF(5, 5), QPointF(w.mapToGlobal(QPoint(5, 5))), QPoint(0, 0), QPoint(0, dy),
+                    Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+                )
+                QApplication.sendEvent(w, ev)
+                app.processEvents()
+
+            combos = [c for c in win.findChildren(QComboBox) if c.isVisible() and c.count() > 1 and _in_scroll_area(c)]
+            self.assertTrue(combos, "找不到位於可捲動面板內的下拉選單")
+            combo = combos[0]
+            area = _in_scroll_area(combo)
+            combo.setCurrentIndex(0)
+            area.verticalScrollBar().setValue(0)
+            win.setFocus()
+            app.processEvents()
+            self.assertFalse(combo.hasFocus())
+            self.assertNotEqual(combo.focusPolicy(), Qt.FocusPolicy.WheelFocus)
+
+            _wheel(combo)
+            self.assertEqual(combo.currentIndex(), 0, "未點選的下拉選單被滾輪改到了")
+            self.assertGreater(area.verticalScrollBar().value(), 0, "滾輪沒有改為捲動外層面板")
+
+            sliders = [s for s in win.findChildren(QSlider) if s.isVisible() and s.maximum() > s.minimum()]
+            if sliders:
+                sl = sliders[0]
+                sl.setValue(sl.minimum() + (sl.maximum() - sl.minimum()) // 2)
+                before = sl.value()
+                win.setFocus()
+                app.processEvents()
+                _wheel(sl)
+                self.assertEqual(sl.value(), before, "未點選的滑桿被滾輪改到了")
+
+            # 點選（取得焦點）後，滾輪照常可調整
+            win.activateWindow()
+            combo.setFocus()
+            app.processEvents()
+            if combo.hasFocus():
+                _wheel(combo)
+                self.assertNotEqual(combo.currentIndex(), 0, "已點選的下拉選單應可用滾輪調整")
+        finally:
+            win.close()
+
+
 class TestStartupStaysLight(unittest.TestCase):
     """啟動不可為了查模型快取而載入 faster_whisper / torch（會讓視窗卡住 8 秒以上）。"""
 
