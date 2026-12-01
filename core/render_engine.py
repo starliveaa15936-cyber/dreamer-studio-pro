@@ -11,8 +11,11 @@ Dreamer Studio Pro — 高畫質 MV 渲染引擎（單處理序 + 多核心分�
 """
 
 import ctypes
+import json
+import math
 import multiprocessing
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -401,14 +404,29 @@ def _build_frame_renderer(
     render_sub_cache = SubtitleLayerCache(max_items=48)
     peak_tracker = PeakHoldTracker(num_bars)
 
-    if warmup_start_t > 0.0 and fps > 0:
-        dt = 1.0 / float(fps)
-        for k in range(10, 0, -1):
-            wt = max(0.0, warmup_start_t - k * dt)
-            w_idx = int(wt * sr_vis)
-            w_chunk = y_vis[w_idx : w_idx + 2048]
-            w_heights = compute_log_spectrum(w_chunk, sr_vis, num_bars, scale=1.0)
-            peak_tracker.update(w_heights, gravity=0.95)
+    def _run_peak_warmup() -> None:
+        if warmup_start_t > 0.0 and fps > 0:
+            dt = 1.0 / float(fps)
+            for k in range(10, 0, -1):
+                wt = max(0.0, warmup_start_t - k * dt)
+                w_idx = int(wt * sr_vis)
+                w_chunk = y_vis[w_idx : w_idx + 2048]
+                w_heights = compute_log_spectrum(w_chunk, sr_vis, num_bars, scale=1.0)
+                peak_tracker.update(w_heights, gravity=0.95)
+
+    _run_peak_warmup()
+
+    def _reset_state() -> None:
+        """重置波形峰值狀態與字幕快取（供編碼器 fallback 重試時從頭起算）。"""
+        peak_tracker.reset()
+        render_sub_cache.clear()
+        _run_peak_warmup()
+
+    # 預先渲染不隨時間改變的靜態底層疊加層（2.35:1 電影黑邊），避免每幀重複繪製
+    static_overlay: Optional[Image.Image] = None
+    if enable_letterbox:
+        static_overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw_cinema_letterbox_on_overlay(static_overlay, W, H, accent_rgb=c_primary)
 
     flash_solid_rgb = Image.new("RGB", (W, H), c_primary)
 
@@ -500,14 +518,12 @@ def _build_frame_renderer(
             if flash_alpha > 0.008:
                 img = Image.blend(img, flash_solid_rgb, min(0.35, flash_alpha))
 
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        overlay = static_overlay.copy() if static_overlay is not None else Image.new("RGBA", (W, H), (0, 0, 0, 0))
         if gpu_comp is None and particle_style_key != "none":
             draw_beat_particles_on_overlay(
                 overlay=overlay, W=W, H=H, t=t_audio, particle_style=particle_style_key,
                 accent_rgb=c_primary, glow_rgb=c_glow, beat_pulse=beat_pulse, is_chorus=is_chorus,
             )
-        if enable_letterbox:
-            draw_cinema_letterbox_on_overlay(overlay, W, H, accent_rgb=c_primary)
         if gpu_comp is None and enable_wave:
             draw_waveform_on_overlay(
                 overlay=overlay, W=W, H=H, heights=current_heights,
@@ -633,6 +649,7 @@ def _build_frame_renderer(
 
         return frame_rgb
 
+    make_frame.reset_state = _reset_state
     return make_frame, open_video_clips
 
 
@@ -755,14 +772,16 @@ def _encode_frames_via_ffmpeg_pipe(
         except Exception:
             pass
         raise
-    except BrokenPipeError:
+    except (BrokenPipeError, OSError) as pipe_err:
+        # Windows 上 FFmpeg 異常退出時寫入 stdin 常拋出 OSError [Errno 22]，一併攔截以帶出真實 stderr
         try:
             proc.wait(timeout=5.0)
         except Exception:
             pass
         err_thread.join(timeout=3.0)
         err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"FFmpeg 編碼管線中斷 ({codec})：{err_msg}")
+        detail = err_msg if err_msg else str(pipe_err)
+        raise RuntimeError(f"FFmpeg 編碼管線中斷 ({codec})：{detail}") from pipe_err
     finally:
         for pipe in (proc.stdin, proc.stderr):
             if pipe is not None:
@@ -843,6 +862,100 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
             _safe_close_clip(vc)
 
 
+def _measure_loudnorm_stats(
+    audio_path: str,
+    start_sec: float,
+    music_dur: float,
+    target_i: float = -14.0,
+    target_tp: float = -1.5,
+    target_lra: float = 11.0,
+) -> Optional[Dict[str, float]]:
+    """
+    EBU R128 Two-Pass 響度標準化 Pass 1：量測整段音訊實際響度參數，
+    供 Pass 2 以 linear=true 固定線性增益處理（避免單次動態模式讓大動態歌曲音量忽大忽小）。
+    """
+    ffmpeg = get_ffmpeg_exe()
+    cmd = [ffmpeg, "-hide_banner", "-nostats"]
+    if start_sec > 0.0:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    cmd.extend([
+        "-t", f"{music_dur:.3f}",
+        "-i", audio_path,
+        "-vn",
+        "-af", f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json",
+        "-f", "null",
+        "-",
+    ])
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            creationflags=creationflags,
+        )
+    except Exception:
+        logger.warning("loudnorm Pass 1 量測逾時或失敗，將退回單次動態模式", exc_info=True)
+        return None
+    if proc.returncode != 0:
+        logger.warning("loudnorm Pass 1 返回非零代碼 (%s)，將退回單次動態模式", proc.returncode)
+        return None
+
+    # 解析 FFmpeg stderr 最後一段 JSON 物件
+    matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", proc.stderr or "", flags=re.DOTALL)
+    if not matches:
+        return None
+    try:
+        raw = json.loads(matches[-1])
+        stats = {
+            "measured_I": float(raw["input_i"]),
+            "measured_TP": float(raw["input_tp"]),
+            "measured_LRA": float(raw["input_lra"]),
+            "measured_thresh": float(raw["input_thresh"]),
+            "offset": float(raw["target_offset"]),
+        }
+    except (ValueError, KeyError, TypeError):
+        return None
+
+    # 排除純靜音（-inf / nan）或異常量測值
+    if not all(math.isfinite(v) for v in stats.values()):
+        return None
+    if stats["measured_I"] <= -70.0:
+        return None
+    return stats
+
+
+def _build_loudnorm_filter(
+    audio_path: str,
+    start_sec: float,
+    music_dur: float,
+    target_sr: int = 48000,
+) -> str:
+    """
+    組裝 EBU R128 響度標準化濾鏡字串：
+      - 優先使用 Two-Pass linear=true（母帶級線性增益）
+      - 若量測失敗或靜音軌則自動退回單次動態模式
+      - 末端強制串接 aresample=48000，修正 FFmpeg loudnorm 內部升頻至 192kHz 導致 AAC 停在 96kHz 的問題
+    """
+    stats = _measure_loudnorm_stats(audio_path, start_sec, music_dur)
+    if stats is not None:
+        ln = (
+            f"loudnorm=I=-14:TP=-1.5:LRA=11"
+            f":measured_I={stats['measured_I']:.2f}"
+            f":measured_TP={stats['measured_TP']:.2f}"
+            f":measured_LRA={stats['measured_LRA']:.2f}"
+            f":measured_thresh={stats['measured_thresh']:.2f}"
+            f":offset={stats['offset']:.2f}"
+            f":linear=true"
+        )
+    else:
+        ln = "loudnorm=I=-14:TP=-1.5:LRA=11"
+    return f"{ln},aresample={int(target_sr)}"
+
+
 def _mux_video_with_audio_and_sfx(
     video_input_args: List[str],
     audio_path: str,
@@ -879,7 +992,7 @@ def _mux_video_with_audio_and_sfx(
     # 組裝主音軌濾鏡鏈（loudnorm 優先於 fade 與 apad，確保淡入淡出曲線與尾段靜音不被拉升）
     a_filters: List[str] = []
     if enable_loudnorm:
-        a_filters.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+        a_filters.append(_build_loudnorm_filter(audio_path, start_sec, music_dur, target_sr=48000))
     if fade_sec > 0.05 and music_dur > fade_sec * 2.0 + 0.4:
         fd_in = min(fade_sec, music_dur * 0.25)
         a_filters.append(f"afade=t=in:st=0:d={fd_in:.3f}")
@@ -1273,6 +1386,9 @@ def render_mv_video(
                 raise InterruptedError("使用者已取消合成。")
             if selected_codec != "libx264":
                 logger.warning("GPU 編碼器 (%s) 寫入失敗，自動改用 CPU libx264 重試", selected_codec, exc_info=True)
+                reset_fn = getattr(make_frame, "reset_state", None)
+                if callable(reset_fn):
+                    reset_fn()
                 _encode_frames_via_ffmpeg_pipe(
                     make_frame=make_frame,
                     duration=total_video_dur,

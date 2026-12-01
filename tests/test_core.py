@@ -2220,6 +2220,311 @@ class TestV22NewFeatures(unittest.TestCase):
                 for c in clips:
                     render_engine._safe_close_clip(c)
 
+    def test_loudnorm_two_pass_and_48khz_sample_rate(self):
+        """驗證響度標準化採 Two-Pass linear=true 且輸出音訊取樣率為 48000 Hz（非 96000 Hz）。"""
+        import subprocess
+        import re as _re
+        from lyrics_aligner import get_ffmpeg_exe
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_tone = os.path.join(td, "tone.wav")
+            wav_silent = os.path.join(td, "silent.wav")
+            vid_in = os.path.join(td, "v.mp4")
+            mp4_out = os.path.join(td, "out_ln.mp4")
+
+            sr = 44100
+            t_arr = np.linspace(0.0, 2.0, sr * 2, endpoint=False)
+            pcm_tone = (np.sin(2.0 * np.pi * 440.0 * t_arr) * 8000.0).astype(np.int16)
+            with wave.open(wav_tone, "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(np.repeat(pcm_tone[:, None], 2, axis=1).tobytes())
+
+            pcm_zero = np.zeros(sr * 2, dtype=np.int16)
+            with wave.open(wav_silent, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm_zero.tobytes())
+
+            # 1. 有聲訊號應走 Two-Pass linear=true + aresample=48000
+            flt_tone = render_engine._build_loudnorm_filter(wav_tone, 0.0, 2.0, target_sr=48000)
+            self.assertIn("linear=true", flt_tone)
+            self.assertIn("measured_I=", flt_tone)
+            self.assertTrue(flt_tone.endswith("aresample=48000"))
+
+            # 2. 純靜音應安全退回單次模式，且仍強制重取樣回 48000 Hz
+            flt_silent = render_engine._build_loudnorm_filter(wav_silent, 0.0, 2.0, target_sr=48000)
+            self.assertNotIn("linear=true", flt_silent)
+            self.assertTrue(flt_silent.endswith("aresample=48000"))
+
+            # 3. 實際走 _mux_video_with_audio_and_sfx 封裝並驗證輸出音軌為 48000 Hz
+            ffmpeg = get_ffmpeg_exe()
+            creationflags = 0x08000000 if os.name == "nt" else 0
+            subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "color=c=black:s=160x90:r=15:d=2.0",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", vid_in],
+                check=True,
+                creationflags=creationflags,
+            )
+            render_engine._mux_video_with_audio_and_sfx(
+                video_input_args=["-i", vid_in],
+                audio_path=wav_tone,
+                output_path=mp4_out,
+                start_sec=0.0,
+                music_dur=2.0,
+                total_video_dur=2.0,
+                fade_sec=0.0,
+                enable_loudnorm=True,
+            )
+            self.assertTrue(os.path.isfile(mp4_out))
+            probe = subprocess.run(
+                [ffmpeg, "-hide_banner", "-i", mp4_out],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=creationflags,
+            )
+            m_sr = _re.search(r"Audio:\s*aac[^,\n]*,\s*(\d+)\s*Hz", probe.stderr)
+            self.assertIsNotNone(m_sr, f"Unable to find AAC audio stream in ffmpeg output:\n{probe.stderr}")
+            self.assertEqual(int(m_sr.group(1)), 48000)
+
+    def test_cpu_and_gpu_render_parity_and_circular_cd_rule(self):
+        """強制驗證 CPU 與 GPU 兩條渲染路徑的一致性（含無 CD 不畫環形聲浪與視覺像素差異容許度）。"""
+        import cli as dreamer_cli
+        from core.gpu_compositor import create_gpu_compositor
+
+        with tempfile.TemporaryDirectory() as td:
+            bg_black = os.path.join(td, "black.png")
+            bg_grad = os.path.join(td, "grad.png")
+            Image.new("RGB", (640, 360), (0, 0, 0)).save(bg_black)
+            # 產生漸層背景圖用於比對 CPU / GPU 合成結果
+            gx = np.linspace(20, 120, 640, dtype=np.uint8)[None, :]
+            gy = np.linspace(30, 90, 360, dtype=np.uint8)[:, None]
+            grad_arr = np.stack([
+                np.broadcast_to(gx, (360, 640)),
+                np.broadcast_to(gy, (360, 640)),
+                np.full((360, 640), 75, dtype=np.uint8),
+            ], axis=-1)
+            Image.fromarray(grad_arr).save(bg_grad)
+
+            t_arr = np.linspace(0.0, 1.0, 22050, endpoint=False)
+            y_tone = (np.sin(2.0 * np.pi * 220.0 * t_arr) * 0.8).astype(np.float32)
+
+            # 1. 無論 CPU 或 GPU：circular_cd 且 enable_cd=False 都不得畫出環形聲浪
+            for flag_gpu in (False, True):
+                cfg = dreamer_cli.build_default_style_cfg(
+                    aspect_ratio="16:9", fps=15, quality_mode="fast", enable_gpu=flag_gpu,
+                    wave_style="circular_cd", enable_subtitles=False,
+                )
+                cfg.update({
+                    "enable_cd": False, "enable_wave": True, "enable_pb": False,
+                    "enable_vignette": False, "enable_scrim": False, "bg_dim": 0, "bg_motion": "static",
+                })
+                make_f, clips = render_engine._build_frame_renderer(
+                    y_vis=y_tone, sr_vis=22050, duration=1.0, visual_path=bg_black, cd_cover_path="",
+                    display_title="NoCD", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                    fd=0.0, cancel_check=lambda: False, fps=15,
+                )
+                try:
+                    frame = make_f(0.5)
+                    self.assertEqual(int(frame.max()), 0, f"circular_cd without CD must be blank (enable_gpu={flag_gpu})")
+                finally:
+                    for c in clips:
+                        render_engine._safe_close_clip(c)
+
+            # 2. 若環境支援 ModernGL，強制對比同一設定在 CPU 與 GPU 渲染出的單幀差異
+            probe_gpu = create_gpu_compositor(320, 180)
+            if probe_gpu is not None:
+                render_engine._safe_close_clip(probe_gpu)
+                frames = {}
+                for flag_gpu in (False, True):
+                    cfg = dreamer_cli.build_default_style_cfg(
+                        aspect_ratio="16:9", fps=15, quality_mode="fast", enable_gpu=flag_gpu,
+                        wave_style="symmetric_neon", enable_subtitles=True,
+                    )
+                    cfg.update({
+                        "enable_cd": True, "enable_wave": True, "enable_pb": True,
+                        "enable_vignette": True, "enable_scrim": True, "bg_dim": 20,
+                        "bg_motion": "static", "enable_letterbox": True,
+                    })
+                    make_f, clips = render_engine._build_frame_renderer(
+                        y_vis=y_tone, sr_vis=22050, duration=1.0, visual_path=bg_grad, cd_cover_path="",
+                        display_title="Parity", subtitles=[(0.0, 1.0, "測試 CPU GPU 一致性")],
+                        word_timing_map={}, style_cfg=cfg, fd=0.0, cancel_check=lambda: False, fps=15,
+                    )
+                    try:
+                        frames[flag_gpu] = make_f(0.4)
+                    finally:
+                        for c in clips:
+                            render_engine._safe_close_clip(c)
+                self.assertEqual(frames[False].shape, frames[True].shape)
+                mae = float(np.mean(np.abs(frames[False].astype(np.float32) - frames[True].astype(np.float32))))
+                self.assertLess(mae, 18.0, f"CPU vs GPU parity MAE too high: {mae:.2f}")
+
+    def test_ffmpeg_pipe_windows_oserror_and_fallback_peak_reset(self):
+        """驗證 Windows OSError(22) 能帶出 FFmpeg stderr，以及 CPU fallback 重試前波形狀態會重置。"""
+        import io
+        import cli as dreamer_cli
+
+        # 1. 模擬 Windows 下 proc.stdin.write 拋出 OSError(22, 'Invalid argument')
+        class _FakePipeStdin:
+            def write(self, _data):
+                raise OSError(22, "Invalid argument")
+            def flush(self):
+                pass
+            def close(self):
+                pass
+
+        class _FakeProc:
+            def __init__(self):
+                self.stdin = _FakePipeStdin()
+                self.stderr = io.BytesIO(b"nvenc init failed: unsupported device\n")
+            def wait(self, timeout=None):
+                return 1
+            def poll(self):
+                return 1
+            def kill(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            out_p = os.path.join(td, "fail.mp4")
+            with mock.patch("core.render_engine.subprocess.Popen", return_value=_FakeProc()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    render_engine._encode_frames_via_ffmpeg_pipe(
+                        make_frame=lambda _t: np.zeros((64, 64, 3), dtype=np.uint8),
+                        duration=0.2, fps=15, output_path=out_p,
+                        codec="h264_nvenc", preset="p4", ffmpeg_params=[],
+                    )
+            self.assertIn("nvenc init failed: unsupported device", str(ctx.exception))
+
+            # 2. 驗證 reset_state() 能徹底重置波形峰值紀錄，避免重試開頭延續前次狀態
+            bg_p = os.path.join(td, "bg.png")
+            Image.new("RGB", (320, 180), (10, 12, 20)).save(bg_p)
+            t_arr = np.linspace(0.0, 1.0, 22050, endpoint=False)
+            y_tone = (np.sin(2.0 * np.pi * 300.0 * t_arr) * 0.9).astype(np.float32)
+            y_tone[:4000] = 0.0  # 開頭靜音，後段大音量
+
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="16:9", fps=15, quality_mode="fast", enable_gpu=False,
+                wave_style="bottom_spectrum", enable_subtitles=False,
+            )
+            cfg.update({"enable_cd": False, "enable_wave": True, "enable_pb": False, "bg_motion": "static"})
+            make_f, clips = render_engine._build_frame_renderer(
+                y_vis=y_tone, sr_vis=22050, duration=1.0, visual_path=bg_p, cd_cover_path="",
+                display_title="ResetTest", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                fd=0.0, cancel_check=lambda: False, fps=15,
+            )
+            try:
+                f0_fresh = make_f(0.0).copy()
+                # 渲染多幀高能量片段，把 peak_tracker 推高
+                for ts in (0.3, 0.4, 0.5, 0.6):
+                    _ = make_f(ts)
+                # 若不重置，回到 t=0.0 會殘留高能量波形；呼叫 reset_state() 後應與全新第 0 幀完全一致
+                make_f.reset_state()
+                f0_after_reset = make_f(0.0)
+                self.assertTrue(np.array_equal(f0_fresh, f0_after_reset))
+            finally:
+                for c in clips:
+                    render_engine._safe_close_clip(c)
+
+    def test_preflight_gpu_disabled_hint(self):
+        """驗證輸出前健檢在未開啟 GPU 時顯示建議開啟 GPU 的提示。"""
+        from core import preflight
+
+        with tempfile.TemporaryDirectory() as td:
+            aud_p = os.path.join(td, "a.wav")
+            bg_p = os.path.join(td, "b.png")
+            with open(aud_p, "wb") as f:
+                f.write(b"RIFF")
+            Image.new("RGB", (320, 180), (15, 20, 30)).save(bg_p)
+
+            rep_cpu = preflight.run_export_preflight(
+                audio_path=aud_p, visual_path=bg_p, audio_duration=180.0,
+                subtitles_with_ln=[(1.0, 4.0, "第一句", 1)], unmatched_lines=set(),
+                style_cfg={"enable_gpu": False, "aspect_ratio": "16:9", "fps": 30},
+            )
+            codes_cpu = [i.code for i in rep_cpu.issues]
+            self.assertIn("gpu_disabled_hint", codes_cpu)
+
+            rep_gpu = preflight.run_export_preflight(
+                audio_path=aud_p, visual_path=bg_p, audio_duration=180.0,
+                subtitles_with_ln=[(1.0, 4.0, "第一句", 1)], unmatched_lines=set(),
+                style_cfg={"enable_gpu": True, "aspect_ratio": "16:9", "fps": 30},
+            )
+            codes_gpu = [i.code for i in rep_gpu.issues]
+            self.assertNotIn("gpu_disabled_hint", codes_gpu)
+
+    def test_alignment_accuracy_benchmark_suite(self):
+        """對齊準確度量化基準測試集：檢驗時間單調性、起始時間 MAE、錨點匹配命中率與崩潰偵測。"""
+        # 1. 合成 10 句中英混合 ground-truth 歌詞與帶輕微時間抖動／同音雜訊的 ASR 詞級錨點
+        gt_lines = [
+            (2.00, 5.20, "繁星點亮這片寂靜夜空"),
+            (5.60, 8.90, "微風輕輕吹過你的側臉"),
+            (9.40, 12.80, "We run through the neon rain tonight"),
+            (13.20, 16.50, "Hold my hand until the morning light"),
+            (20.00, 23.40, "在夢境邊緣聽見心跳回響"),
+            (23.80, 27.10, "不管距離多遠都要奔向你"),
+            (27.60, 31.00, "Stars illuminate the endless sky"),
+            (31.50, 34.80, "Never let this golden dream fade away"),
+            (36.00, 39.20, "繁星點亮這片寂靜夜空"),
+            (39.60, 43.00, "直到天明依然守在你身旁"),
+        ]
+
+        # 模擬帶 ±0.08s 抖動的 ASR 詞級序列（含中英文切詞與少量間奏雜詞）
+        asr_words = []
+        jitter = [0.04, -0.05, 0.06, -0.03, 0.05, -0.04, 0.07, -0.06, 0.03, -0.05]
+        for idx, (s_t, e_t, txt) in enumerate(gt_lines):
+            j = jitter[idx]
+            if any("\u4e00" <= ch <= "\u9fff" for ch in txt):
+                toks = [txt[k : k + 2] for k in range(0, len(txt), 2)]
+            else:
+                toks = txt.split(" ")
+            step = (e_t - s_t) / max(1, len(toks))
+            for k, tok in enumerate(toks):
+                ws = max(0.0, s_t + k * step + j)
+                we = max(ws + 0.05, s_t + (k + 1) * step + j)
+                asr_words.append((tok, round(ws, 3), round(we, 3)))
+            if idx == 3:
+                # 模擬間奏期間的 ASR 雜訊詞
+                asr_words.append(("oh", 17.8, 18.2))
+
+        primary_lines = [t for _, _, t in gt_lines]
+        matched = lyrics_aligner._match_lines_to_asr_anchors(primary_lines, asr_words)
+        self.assertEqual(len(matched), len(gt_lines))
+
+        hits = 0
+        start_errors = []
+        prev_start = -1.0
+        for (gt_s, gt_e, _), m in zip(gt_lines, matched):
+            if m is not None:
+                hits += 1
+                ms, me = float(m[0]), float(m[1])
+                self.assertGreaterEqual(ms, prev_start, "Aligned anchor timestamps must be monotonic")
+                self.assertGreater(me, ms)
+                prev_start = ms
+                start_errors.append(abs(ms - gt_s))
+
+        hit_rate = hits / float(len(gt_lines))
+        mae_start = float(np.mean(start_errors)) if start_errors else 999.0
+        self.assertGreaterEqual(hit_rate, 0.90, f"Alignment anchor hit rate regressed: {hit_rate:.2%}")
+        self.assertLessEqual(mae_start, 0.25, f"Alignment start MAE regressed: {mae_start:.3f}s")
+
+        # 2. 驗證崩潰偵測：正常對齊不誤報，尾端擠壓壞結果能準確偵測並回傳崩潰起點
+        good_aligned = [{"text": t, "start": s, "end": e, "words": []} for s, e, t in gt_lines]
+        self.assertIsNone(lyrics_aligner._detect_alignment_collapse(good_aligned, primary_lines, duration=48.0))
+
+        collapsed = [
+            {"text": t, "start": s, "end": e, "words": []}
+            for s, e, t in gt_lines[:3]
+        ] + [
+            {"text": t, "start": 47.2 + 0.05 * k, "end": 47.24 + 0.05 * k, "words": []}
+            for k, (_, _, t) in enumerate(gt_lines[3:])
+        ]
+        bad_idx = lyrics_aligner._detect_alignment_collapse(collapsed, primary_lines, duration=48.0)
+        self.assertIsNotNone(bad_idx)
+        self.assertLessEqual(bad_idx, 4)
+
 
 if __name__ == "__main__":
     unittest.main()
