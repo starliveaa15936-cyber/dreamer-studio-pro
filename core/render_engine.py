@@ -250,6 +250,22 @@ def _open_audio_clip(audio_path: str):
         return parent_v.audio, parent_v
 
 
+_VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+
+
+def _load_cover_image(path: str) -> Optional[Image.Image]:
+    """讀取 CD 封面來源：圖片直接開啟；影片取第 0 秒畫面（與即時預覽 load_visual_cache 相同）。"""
+    if not path or not os.path.exists(path):
+        return None
+    if path.lower().endswith(_VIDEO_EXTS):
+        vc = VideoFileClip(path)
+        try:
+            return Image.fromarray(vc.get_frame(0)).convert("RGBA")
+        finally:
+            _safe_close_clip(vc)
+    return Image.open(path).convert("RGBA")
+
+
 def _build_frame_renderer(
     y_vis: np.ndarray,
     sr_vis: int,
@@ -282,7 +298,6 @@ def _build_frame_renderer(
         enable_scrim=style_cfg["enable_scrim"],
     )
 
-    is_bg_video = visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
     bg_motion = style_cfg.get("bg_motion", "breathe")
     is_static = is_bg_motion_static(bg_motion)
     bg_video_clip = None
@@ -395,13 +410,17 @@ def _build_frame_renderer(
 
     cd_assets = None
     if enable_cd:
-        if cd_cover_path and os.path.exists(cd_cover_path):
-            cover_img = Image.open(cd_cover_path).convert("RGBA")
-        elif is_bg_video and media_entries and media_entries[0]["type"] == "video":
-            vc0 = _ensure_video_open(media_entries[0])
-            cover_img = Image.fromarray(vc0.get_frame(0)).convert("RGBA")
-        else:
-            cover_img = Image.open(visual_path).convert("RGBA")
+        # CD 封面與即時預覽同一規則：優先 CD 封面圖，否則取主背景（影片取第 0 秒畫面）。
+        # 讀不到時退回預設唱片，不讓整支 MV 合成失敗（舊版主背景為影片、分鏡第一鏡為圖片時會把 .mp4 當圖片開）。
+        cover_img = None
+        for cover_src in (cd_cover_path, visual_path):
+            try:
+                cover_img = _load_cover_image(cover_src)
+            except Exception:
+                logger.warning("讀取 CD 封面來源失敗，改用下一個來源：%s", cover_src, exc_info=True)
+                cover_img = None
+            if cover_img is not None:
+                break
         cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=cd_diam, accent_rgb=c_primary)
 
     num_bars = 84 if W >= H else 60
