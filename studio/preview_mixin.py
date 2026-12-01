@@ -573,6 +573,7 @@ class PreviewMixin:
                 glow_rgb_override=c_glow,
                 is_chorus=(is_chorus and kinetic_on),
                 beat_pulse=(beat_pulse if kinetic_on else 0.0),
+                enable_section_styles=(self.sw_section_styles.isChecked() if hasattr(self, "sw_section_styles") else False),
             )
             self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
         else:

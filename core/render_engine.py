@@ -70,6 +70,7 @@ from mv_renderer import (
     build_vinyl_cd_assets,
     compute_log_spectrum,
     cover_resize,
+    detect_smart_focal_point,
     draw_beat_particles_on_overlay,
     draw_cd_on_overlay,
     draw_cinema_letterbox_on_overlay,
@@ -92,6 +93,168 @@ from mv_renderer import (
 logger = get_logger("render_engine")
 
 _NVENC_CACHE: Optional[bool] = None
+
+
+def compute_video_loop_sample(
+    t_local: float,
+    dur: float,
+    loop_mode: str = "crossfade",
+    fade_sec: float = 0.6,
+) -> Tuple[float, Optional[float], float]:
+    """
+    計算短片背景的無縫循環取樣時間：
+    - 'loop'      : 標準從頭重播（t % dur）
+    - 'pingpong'  : 來回無縫循環（0 -> dur -> 0，完全消除跳幀且零額外取幀開銷）
+    - 'crossfade' : 頭尾柔化接縫循環（結尾 fade_sec 與開頭平滑淡入淡出融合）
+    回傳：(t_primary, t_secondary_or_None, blend_alpha_0_to_1)
+    """
+    d = max(0.05, float(dur))
+    t_pos = max(0.0, float(t_local))
+    safe_max = max(0.0, d - 0.03)
+    mode = str(loop_mode or "crossfade").strip().lower()
+
+    if mode == "pingpong":
+        span = max(0.05, safe_max)
+        cyc = t_pos % (2.0 * span)
+        t_pp = cyc if cyc <= span else (2.0 * span - cyc)
+        return min(safe_max, max(0.0, t_pp)), None, 0.0
+
+    if mode == "crossfade":
+        f = min(float(fade_sec), d * 0.25)
+        if f >= 0.12 and d > f * 2.2:
+            eff = d - f
+            pos = t_pos % eff
+            if t_pos >= eff - f and pos >= eff - f:
+                raw_a = (pos - (eff - f)) / f
+                raw_a = max(0.0, min(1.0, raw_a))
+                alpha = raw_a * raw_a * (3.0 - 2.0 * raw_a)
+                t2 = min(safe_max, max(0.0, pos - (eff - f)))
+                return min(safe_max, pos), t2, float(alpha)
+            return min(safe_max, pos), None, 0.0
+
+    return min(safe_max, t_pos % d), None, 0.0
+
+
+def probe_media_info(media_path: str) -> Dict:
+    """
+    使用內建 FFmpeg 探測影音檔資訊（不依賴獨立 ffprobe.exe，100% 離線相容）：
+    回傳：{'exists', 'size_bytes', 'duration', 'has_video', 'has_audio', 'is_hdr'}
+    """
+    info: Dict = {
+        "exists": False,
+        "size_bytes": 0,
+        "duration": 0.0,
+        "has_video": False,
+        "has_audio": False,
+        "is_hdr": False,
+    }
+    if not media_path or not os.path.exists(media_path):
+        return info
+    info["exists"] = True
+    try:
+        info["size_bytes"] = int(os.path.getsize(media_path))
+    except OSError:
+        info["size_bytes"] = 0
+
+    ffmpeg_exe = get_ffmpeg_exe()
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", media_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+            timeout=15,
+        )
+        stderr_txt = proc.stderr.decode("utf-8", errors="ignore")
+    except Exception:
+        return info
+
+    import re as _re
+    m_dur = _re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr_txt)
+    if m_dur:
+        info["duration"] = int(m_dur.group(1)) * 3600.0 + int(m_dur.group(2)) * 60.0 + float(m_dur.group(3))
+    info["has_video"] = bool(_re.search(r"Stream\s+#\d+:\d+.*Video:", stderr_txt))
+    info["has_audio"] = bool(_re.search(r"Stream\s+#\d+:\d+.*Audio:", stderr_txt))
+
+    low_err = stderr_txt.lower()
+    hdr_markers = ("smpte2084", "arib-std-b67", "bt2020nc", "bt2020ncl", "yuv420p10le", "p010le", "hdr10")
+    info["is_hdr"] = info["has_video"] and any(mk in low_err for mk in hdr_markers)
+    return info
+
+
+def convert_hdr_video_to_sdr(src_path: str, dst_path: str) -> str:
+    """
+    將 10-bit HDR 背景影片轉為標準 BT.709 SDR（防止直接合成發灰褪色，借鏡 ffmpeg-skill）。
+    優先使用 zscale + Hable 色調映射，若編譯版不支援 zscale 則自動退回安全色彩轉換。
+    """
+    ffmpeg_exe = get_ffmpeg_exe()
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    vf_candidates = [
+        "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable,zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
+        "format=yuv420p,eq=contrast=1.08:saturation=1.18",
+    ]
+    for vf in vf_candidates:
+        cmd = [
+            ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", src_path,
+            "-an",
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+            "-pix_fmt", "yuv420p",
+            dst_path,
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags, timeout=180)
+            if proc.returncode == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 1024:
+                return dst_path
+        except Exception:
+            continue
+    return src_path
+
+
+def verify_rendered_mp4(
+    output_path: str,
+    expected_duration: float = 0.0,
+    require_audio: bool = True,
+) -> Dict:
+    """
+    輸出自動驗片閉環（借鏡 ffmpeg-skill 的 probe → verify 流程）：
+    驗證產出的 MP4 存在、非空、含有效視訊／音訊軌，且時長符合預期。
+    """
+    info = probe_media_info(output_path)
+    if not info["exists"] or info["size_bytes"] <= 1024:
+        raise RuntimeError(f"輸出驗片失敗：檔案不存在或大小異常（{output_path}）")
+    if not info["has_video"]:
+        raise RuntimeError(f"輸出驗片失敗：成品缺少有效視訊軌（{output_path}）")
+    if require_audio and not info["has_audio"]:
+        raise RuntimeError(f"輸出驗片失敗：成品缺少有效音訊軌（{output_path}）")
+    if expected_duration > 1.0 and info["duration"] > 0.0:
+        tol = max(2.5, expected_duration * 0.08)
+        if abs(info["duration"] - expected_duration) > tol:
+            logger.warning(
+                "輸出驗片提醒：成品時長 %.2fs 與預期 %.2fs 差距超過 %.1fs（%s）",
+                info["duration"], expected_duration, tol, output_path,
+            )
+    mb = info["size_bytes"] / (1024.0 * 1024.0)
+    logger.info(
+        "✅ 輸出自動驗片通過：%s（%.2fs, %.2f MB, video=%s, audio=%s）",
+        os.path.basename(output_path), info["duration"], mb, info["has_video"], info["has_audio"],
+    )
+    return info
+
+
+def _sample_video_loop_frame(vc, t_local: float, dur: float, loop_mode: str = "crossfade") -> np.ndarray:
+    """依指定無縫循環模式從 VideoFileClip 取得當前影格 (uint8 RGB)。"""
+    t1, t2, alpha = compute_video_loop_sample(t_local, dur, loop_mode=loop_mode)
+    f1 = vc.get_frame(t1)
+    if t2 is None or alpha <= 0.001:
+        return f1
+    if alpha >= 0.999:
+        return vc.get_frame(t2)
+    f2 = vc.get_frame(t2)
+    blended = f1.astype(np.float32) * (1.0 - alpha) + f2.astype(np.float32) * alpha
+    return np.clip(blended, 0.0, 255.0).astype(np.uint8)
 
 
 class _CallbackLogger(BASE_LOGGER):
@@ -304,9 +467,32 @@ def _build_frame_renderer(
 
     def _ensure_video_open(ent: dict):
         if ent["asset"] is None:
-            vc = VideoFileClip(ent["path"]).without_audio()
+            src_p = ent["path"]
+            # HDR -> SDR 自動防褪色（偵測 10-bit PQ/HLG HDR 影片時先轉 BT.709 SDR）
+            try:
+                p_info = probe_media_info(src_p)
+                if p_info.get("is_hdr"):
+                    sdr_tmp = os.path.join(
+                        tempfile.gettempdir(),
+                        f"dreamer_sdr_{abs(hash(src_p)) & 0xFFFFFF:06x}_{os.getpid()}.mp4",
+                    )
+                    logger.info("偵測到 HDR 影片背景，自動執行 HDR→SDR 色調映射：%s", os.path.basename(src_p))
+                    src_p = convert_hdr_video_to_sdr(src_p, sdr_tmp)
+            except Exception:
+                logger.warning("HDR 偵測／轉換略過，改用原影片開啟", exc_info=True)
+
+            vc = VideoFileClip(src_p).without_audio()
             ent["asset"] = vc
             ent["dur"] = max(0.1, float(vc.duration or 1.0))
+            # 橫向影片轉 9:16 直式時，於首幀鎖定單一智慧主體焦點 X，確保全段構圖穩定不晃動
+            if H > W:
+                try:
+                    f0 = vc.get_frame(min(0.5, ent["dur"] * 0.2))
+                    im0 = Image.fromarray(f0)
+                    if im0.width > im0.height:
+                        ent["focal_x"] = detect_smart_focal_point(im0)[0]
+                except Exception:
+                    ent["focal_x"] = None
             open_video_clips.append(vc)
         return ent["asset"]
 
@@ -422,14 +608,20 @@ def _build_frame_renderer(
     if gpu_comp is not None:
         open_video_clips.append(gpu_comp)  # 透過既有 finally close/release 機制自動釋放 GL Context
 
+    video_loop_mode = str(style_cfg.get("video_loop_mode") or "crossfade").strip().lower()
+
     def _upload_bg_entry_to_gpu(idx: int, t: float, seg_start: float, slot: str) -> Tuple[bool, bool]:
         """將指定鏡位上載至 GPU 紋理槽 ('a'|'b')，回傳 (needs_motion_uv, needs_atmo_shader)。"""
         ent = media_entries[idx % len(media_entries)]
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
-            t_bg = max(0.0, t - seg_start) % ent["dur"]
-            frame = vc.get_frame(t_bg)
-            gpu_comp.set_background_array(frame, key=None, slot=slot)
+            frame = _sample_video_loop_frame(vc, max(0.0, t - seg_start), ent["dur"], loop_mode=video_loop_mode)
+            fx = ent.get("focal_x")
+            if H > W and fx is not None and frame.shape[1] > frame.shape[0]:
+                cropped = cover_resize(Image.fromarray(frame), W, H, resample=Image.BILINEAR, focal_x=fx)
+                gpu_comp.set_background_array(np.asarray(cropped), key=None, slot=slot)
+            else:
+                gpu_comp.set_background_array(frame, key=None, slot=slot)
             return False, True
         gpu_comp.set_background_image(ent["asset"], key=id(ent["asset"]), slot=slot)
         if ent["type"] == "overscan":
@@ -440,13 +632,12 @@ def _build_frame_renderer(
         ent = media_entries[idx % len(media_entries)]
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
-            # 分鏡影片從該鏡位切入點 (0.0s) 從頭起播，而非取整首歌時間的餘數！
-            t_bg = max(0.0, t - seg_start) % ent["dur"]
-            frame = vc.get_frame(t_bg)
+            # 分鏡影片從該鏡位切入點 (0.0s) 起播，並依無縫循環模式（Crossfade / Ping-Pong）平滑銜接！
+            frame = _sample_video_loop_frame(vc, max(0.0, t - seg_start), ent["dur"], loop_mode=video_loop_mode)
             raw_bg = Image.fromarray(frame)
             if raw_bg.mode != "RGB":
                 raw_bg = raw_bg.convert("RGB")
-            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR) if raw_bg.size != (W, H) else raw_bg
+            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR, focal_x=ent.get("focal_x")) if raw_bg.size != (W, H) else raw_bg
             return apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
         if ent["type"] == "overscan":
             return render_animated_bg_frame(
@@ -541,6 +732,7 @@ def _build_frame_renderer(
                 sub_backdrop=style_cfg["sub_backdrop"], glow_rgb_override=c_glow,
                 is_chorus=(is_chorus and enable_kinetic_chorus),
                 beat_pulse=(beat_pulse if enable_kinetic_chorus else 0.0),
+                enable_section_styles=bool(style_cfg.get("enable_section_styles", False)),
             )
         if enable_short_cta:
             draw_short_cta_on_overlay(
@@ -1302,6 +1494,7 @@ def render_mv_video(
             ending_sfx_path=resolved_sfx_path,
             enable_loudnorm=enable_loudnorm,
         )
+        verify_rendered_mp4(output_path, expected_duration=total_video_dur, require_audio=True)
         _emit_prog(100.0, f"✅ {stage_label} 合成完成！")
         return output_path
     finally:

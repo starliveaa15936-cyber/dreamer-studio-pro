@@ -128,6 +128,7 @@ from ui_widgets import (
     ProjectManagerDialog,
     SessionChoiceDialog,
     StoryboardEditorDialog,
+    StudioProxyStyle,
     StudioTimelineWidget,
     ToggleSwitch,
     WordTimingEditorDialog,
@@ -218,6 +219,8 @@ class _WorkerSignals(QObject):
     alignCancelled = pyqtSignal()
     missingLyricsDone = pyqtSignal(dict)
     missingLyricsError = pyqtSignal(str)
+    realignSingleDone = pyqtSignal(int, dict)
+    realignSingleError = pyqtSignal(str)
     renderDone = pyqtSignal(str, list)  # title, outputs
     renderError = pyqtSignal(str, str)  # title, err
     renderCancelled = pyqtSignal(str)
@@ -434,6 +437,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.timeline.contextStampCursorRequested.connect(self._stamp_cursor_line_to_time)
         self.timeline.contextDetectMissingRequested.connect(self.start_missing_lyrics_at_time)
         self.timeline.contextEditClipRequested.connect(self._edit_lyric_line_text)
+        self.timeline.contextRealignClipRequested.connect(self.start_realign_single_line)
         self.timeline.contextDeleteClipRequested.connect(self._delete_lyric_line_by_no)
         self.timeline.shortRangeChanged.connect(self._on_timeline_short_range_dragged)
         tl_lay.addWidget(self.timeline)
@@ -475,12 +479,16 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         title.setObjectName("BrandTitle")
         lay.addWidget(title)
 
+        ver_badge = QLabel(f"v{APP_VERSION}")
+        ver_badge.setObjectName("VersionBadge")
+        lay.addWidget(ver_badge)
+
         sub = QLabel("AI 歌詞對軸 · 雙重輸出 MV")
         sub.setObjectName("BrandSub")
         lay.addWidget(sub)
 
         lay.addSpacing(4)
-        audio_pill = QLabel(f"🔊 {self.audio_player.backend_name}")
+        audio_pill = QLabel(f"● {self.audio_player.backend_name}")
         audio_pill.setObjectName("StatusPill")
         lay.addWidget(audio_pill)
 
@@ -508,18 +516,18 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.addWidget(self.btn_redo)
 
         # 批次佇列渲染快捷鍵
-        btn_batch = QPushButton("📦 佇列")
+        btn_batch = QPushButton("批次佇列")
         btn_batch.setProperty("variant", "ghost")
-        btn_batch.setStyleSheet("padding: 4px 8px; font-size: 11.5px;")
+        btn_batch.setStyleSheet("padding: 4px 9px; font-size: 11.5px;")
         btn_batch.setToolTip("開啟多曲批次佇列渲染：一次排入多首 MV 依序自動算完")
         btn_batch.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_batch.clicked.connect(self.open_batch_queue_dialog)
         lay.addWidget(btn_batch)
 
-        # 收納式「📁 專案 ▾」功能選單（避免 1120px / 1280px 視窗頂部按鈕擠扁截斷！）
-        btn_proj_menu = QPushButton("📁 專案 ▾")
+        # 收納式「專案 ▾」功能選單
+        btn_proj_menu = QPushButton("專案 ▾")
         btn_proj_menu.setProperty("variant", "ghost")
-        btn_proj_menu.setStyleSheet("padding: 4px 8px; font-size: 11.5px;")
+        btn_proj_menu.setStyleSheet("padding: 4px 9px; font-size: 11.5px;")
         btn_proj_menu.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         proj_menu = QMenu(btn_proj_menu)
         proj_menu.setStyleSheet(
@@ -529,6 +537,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             "QMenu::separator { height: 1px; background: #25304A; margin: 4px 8px; }"
         )
         proj_menu.addAction("📁 多歌曲專案庫 (.dsp.json)", self.open_project_manager_dialog)
+        proj_menu.addAction("📺 YouTube 上架文案與大字縮圖套件...", self.open_youtube_publish_dialog)
         proj_menu.addAction("✨ 開啟全新工作區（保留風格）", lambda: self.start_new_workspace(confirm=True, keep_style=True, persist=True))
         proj_menu.addSeparator()
         proj_menu.addAction("💾 儲存目前風格設定", self.save_preset)
@@ -600,10 +609,10 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         self._tab_btns: Dict[str, QPushButton] = {}
         tabs_meta = [
-            ("studio", "🎵 素材與歌詞"),
-            ("visual", "✨ 視覺與特效"),
-            ("layout", "🎛️ 排版與微調"),
-            ("shorts", "📱 9:16 短片"),
+            ("studio", "素材與歌詞"),
+            ("visual", "視覺與特效"),
+            ("layout", "排版與微調"),
+            ("shorts", "9:16 短片"),
         ]
         for idx, (tid, text) in enumerate(tabs_meta):
             btn = QPushButton(text)
@@ -652,8 +661,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         if clear_cb:
             btn_c = QPushButton("✕")
             btn_c.setFixedSize(28, 28)
-            btn_c.setProperty("variant", "danger")
-            btn_c.setStyleSheet("padding: 0px; font-size: 12px;")
+            btn_c.setProperty("variant", "chip")
+            btn_c.setStyleSheet("padding: 0px; font-size: 11px; color: #94A3B8;")
+            btn_c.setToolTip("清除此欄位")
             btn_c.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             btn_c.clicked.connect(clear_cb)
             row.addWidget(btn_c)
@@ -664,10 +674,10 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(9)
+        lay.setSpacing(10)
 
         # Card 1: 素材檔案
-        c_media, m_lay = make_card("📁 素材檔案與歌名", "支援直接拖放檔案至輸入框")
+        c_media, m_lay = make_card("素材檔案與歌名")
 
         g = QGridLayout()
         g.setHorizontalSpacing(8)
@@ -726,86 +736,88 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         m_lay.addLayout(g)
         m_lay.addLayout(sub_row)
 
-        # 多圖／短片分鏡故事板 + 節拍副歌偵測摘要列
-        sb_row = QHBoxLayout()
-        sb_row.setSpacing(5)
-        lbl_sb_t = QLabel("🎞️ 分鏡故事板")
+        # 多圖／短片分鏡故事板 + 節拍副歌偵測摘要列（標題按鈕與摘要分行，避免長文字撞到按鈕截斷）
+        sb_hdr = QHBoxLayout()
+        sb_hdr.setSpacing(5)
+        lbl_sb_t = QLabel("分鏡故事板")
         lbl_sb_t.setObjectName("FieldLabel")
-        sb_row.addWidget(lbl_sb_t)
-
-        self.lbl_storyboard_info = QLabel("單鏡模式（可加圖／短片踩副歌平滑切換）")
-        self.lbl_storyboard_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
-        sb_row.addWidget(self.lbl_storyboard_info, 1)
+        sb_hdr.addWidget(lbl_sb_t)
+        sb_hdr.addStretch()
 
         btn_sb_add = QPushButton("＋ 加圖影")
         btn_sb_add.setProperty("variant", "chip")
         btn_sb_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_sb_add.setToolTip("加入 1~7 個額外圖片或短片，自動依副歌／重拍平滑淡入淡出切換")
         btn_sb_add.clicked.connect(self.add_storyboard_images)
-        sb_row.addWidget(btn_sb_add)
+        sb_hdr.addWidget(btn_sb_add)
 
         btn_sb_edit = QPushButton("編輯分鏡")
         btn_sb_edit.setProperty("variant", "chip")
         btn_sb_edit.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_sb_edit.setToolTip("開啟分鏡時間軸編輯器：支援圖片與短片混剪、排序、手動指定每鏡切入時間")
         btn_sb_edit.clicked.connect(self.open_storyboard_editor)
-        sb_row.addWidget(btn_sb_edit)
+        sb_hdr.addWidget(btn_sb_edit)
 
         btn_sb_clr = QPushButton("清空")
         btn_sb_clr.setProperty("variant", "chip")
         btn_sb_clr.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_sb_clr.clicked.connect(self.clear_storyboard_images)
-        sb_row.addWidget(btn_sb_clr)
-        m_lay.addLayout(sb_row)
+        sb_hdr.addWidget(btn_sb_clr)
+        m_lay.addLayout(sb_hdr)
+
+        self.lbl_storyboard_info = QLabel("單鏡模式（可加圖／短片踩副歌平滑切換）")
+        self.lbl_storyboard_info.setStyleSheet("color: #6B7794; font-size: 11px; padding-left: 1px;")
+        self.lbl_storyboard_info.setWordWrap(True)
+        m_lay.addWidget(self.lbl_storyboard_info)
 
         lay.addWidget(c_media)
 
         # Card 2: AI 強制對齊與歌詞工作室
-        c_lrc, l_lay = make_card("✨ AI 強制對齊 & 歌詞時間軸", "雙語以 || 分隔 · 雙擊句即聽對軸")
+        c_lrc, l_lay = make_card("AI 對齊與歌詞時間軸")
 
-        # AI 模型參數列
+        # AI 模型與語言列（完整顯示模型與語言名稱，不再被開關擠壓截斷）
         ai_row1 = QHBoxLayout()
-        ai_row1.setSpacing(5)
+        ai_row1.setSpacing(6)
         self.cb_align_model = QComboBox()
         self.cb_align_model.addItems(self._build_model_choices())
         idx_small = next((i for i in range(self.cb_align_model.count()) if self.cb_align_model.itemText(i).startswith("small")), 0)
         self.cb_align_model.setCurrentIndex(idx_small)
-        self.cb_align_model.setMinimumWidth(116)
+        self.cb_align_model.setMinimumWidth(160)
         self.cb_align_model.currentIndexChanged.connect(self._refresh_align_device_badge)
         ai_row1.addWidget(self.cb_align_model, 1)
 
         self.cb_align_lang = QComboBox()
         self.cb_align_lang.addItems(["自動偵測", "zh (中文)", "en (英文)", "ja (日文)", "ko (韓文)"])
-        self.cb_align_lang.setFixedWidth(92)
+        self.cb_align_lang.setMinimumWidth(112)
         ai_row1.addWidget(self.cb_align_lang)
+        l_lay.addLayout(ai_row1)
 
-        self.sw_voice_filter = ToggleSwitch("濾波", accent="#06B6D4")
+        # AI 前處理開關 + 推論裝置徽章（統一青藍色系，兼具呼吸感且替歌詞編輯區騰出空間）
+        ai_sw_row = QHBoxLayout()
+        ai_sw_row.setSpacing(10)
+        self.sw_voice_filter = ToggleSwitch("濾波", accent="#38BDF8")
         self.sw_voice_filter.setChecked(True)
         self.sw_voice_filter.setToolTip("只保留人聲頻段進行對齊")
-        ai_row1.addWidget(self.sw_voice_filter)
+        ai_sw_row.addWidget(self.sw_voice_filter)
 
-        self.sw_vocal_sep = ToggleSwitch("分離", accent="#F59E0B")
+        self.sw_vocal_sep = ToggleSwitch("人聲分離", accent="#38BDF8")
         self.sw_vocal_sep.setChecked(False)
         self.sw_vocal_sep.setToolTip("使用 HTDemucs AI 剝離重鼓點與重金屬伴奏（對齊更準，多耗約 15~30 秒）")
-        ai_row1.addWidget(self.sw_vocal_sep)
+        ai_sw_row.addWidget(self.sw_vocal_sep)
 
-        self.sw_auto_missing = ToggleSwitch("掃漏詞", accent="#2DD4BF")
-        self.sw_auto_missing.setChecked(True)
+        self.sw_auto_missing = ToggleSwitch("掃漏詞", accent="#38BDF8")
+        self.sw_auto_missing.setChecked(False)
         self.sw_auto_missing.setToolTip(
             "對齊後共用同一個 AI 模型自動掃描空白時段人聲，把漏唱歌詞以青綠色標註進編輯框與時間軸供審核（歌詞框留空時自動全曲聽寫）"
         )
         self.sw_auto_missing.toggled.connect(self._sync_align_button_label)
-        ai_row1.addWidget(self.sw_auto_missing)
-        l_lay.addLayout(ai_row1)
+        ai_sw_row.addWidget(self.sw_auto_missing)
 
-        # 硬體推論裝置徽章列（清楚告知目前跑 GPU CUDA 或 CPU 防呆）
-        dev_row = QHBoxLayout()
-        dev_row.setSpacing(6)
+        ai_sw_row.addStretch()
         self.lbl_align_device = QLabel("")
-        self.lbl_align_device.setStyleSheet("color: #38BDF8; font-size: 10.5px; font-weight: 600;")
-        dev_row.addWidget(self.lbl_align_device)
-        dev_row.addStretch()
-        l_lay.addLayout(dev_row)
+        self.lbl_align_device.setStyleSheet("color: #64748B; font-size: 10.5px; font-weight: 600;")
+        ai_sw_row.addWidget(self.lbl_align_device)
+        l_lay.addLayout(ai_sw_row)
         self._refresh_align_device_badge()
 
         # 主動作列（合一「AI 對齊＆掃漏詞」，純本機免費離線運作）
@@ -813,86 +825,75 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         ai_row2.setSpacing(6)
         self.btn_ai_align = QPushButton("✨ AI 對齊＆掃漏詞")
         self.btn_ai_align.setProperty("variant", "cyan")
-        self.btn_ai_align.setStyleSheet("padding: 5px 10px; font-size: 11.5px;")
+        self.btn_ai_align.setFixedHeight(32)
+        self.btn_ai_align.setStyleSheet("font-size: 12px;")
         self.btn_ai_align.setToolTip("一鍵對齊歌詞並自動掃描空白段落漏唱人聲（補入句以青綠色標註供保留或刪除；歌詞框留空時自動全曲 AI 聽寫）")
         self.btn_ai_align.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_ai_align.clicked.connect(self.start_ai_align_thread)
         ai_row2.addWidget(self.btn_ai_align, 1)
         l_lay.addLayout(ai_row2)
 
+        # 精簡單排歌詞工具列（將偏移微調、逐字微調、清標籤與匯出格式收納至下拉選單，大幅減輕視覺雜訊）
+        _menu_qss = (
+            "QMenu { background-color: #141926; color: #E2E8F0; border: 1px solid #2A3550; border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; }"
+            "QMenu::item:selected { background-color: #1E293B; color: #38BDF8; }"
+            "QMenu::separator { height: 1px; background: #25304A; margin: 4px 8px; }"
+        )
         lrc_tool_row = QHBoxLayout()
         lrc_tool_row.setSpacing(5)
-        btn_lrclib = QPushButton("🌐 抓歌詞")
-        btn_lrclib.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+
+        btn_lrclib = QPushButton("抓歌詞")
+        btn_lrclib.setStyleSheet("padding: 4px 9px; font-size: 11px;")
         btn_lrclib.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_lrclib.setToolTip("從 LRCLIB 免費公開庫依歌名搜尋同步或純文字歌詞")
         btn_lrclib.clicked.connect(self.open_lrclib_search_dialog)
         lrc_tool_row.addWidget(btn_lrclib)
 
-        btn_tr = QPushButton("🈶 翻譯")
-        btn_tr.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_tr = QPushButton("雙語翻譯")
+        btn_tr.setStyleSheet("padding: 4px 9px; font-size: 11px;")
         btn_tr.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_tr.setToolTip("100% 免費離線雙語翻譯（直連本機 Ollama / LM Studio，保留全部時間軸）")
         btn_tr.clicked.connect(self.open_local_translate_dialog)
         lrc_tool_row.addWidget(btn_tr)
 
-        btn_imp = QPushButton("📂 匯入")
-        btn_imp.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        btn_imp = QPushButton("匯入")
+        btn_imp.setStyleSheet("padding: 4px 9px; font-size: 11px;")
         btn_imp.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_imp.setToolTip("匯入 .lrc / .srt / .txt 歌詞檔")
         btn_imp.clicked.connect(self.import_lyrics_file)
         lrc_tool_row.addWidget(btn_imp)
 
-        btn_cln = QPushButton("🧹 清標籤")
-        btn_cln.setStyleSheet("padding: 4px 8px; font-size: 11px;")
-        btn_cln.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_cln.clicked.connect(self.clean_suno_tags_action)
-        lrc_tool_row.addWidget(btn_cln)
-
-        btn_wt = QPushButton("🔤 逐字")
-        btn_wt.setStyleSheet("padding: 4px 8px; font-size: 11px;")
-        btn_wt.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_wt.setToolTip("微調卡拉 OK 逐字掃光的單字起迄秒數（0.01s 精度）")
-        btn_wt.clicked.connect(self.open_word_timing_editor)
-        lrc_tool_row.addWidget(btn_wt)
-
         lrc_tool_row.addStretch()
 
-        lbl_ex = QLabel("匯出")
-        lbl_ex.setObjectName("MutedHint")
-        lrc_tool_row.addWidget(lbl_ex)
-        for fmt in ("srt", "lrc", "ass"):
-            b = QPushButton(fmt.upper())
-            b.setProperty("variant", "chip")
-            b.setStyleSheet("padding: 3px 6px; font-size: 10.5px;")
-            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            b.clicked.connect(lambda _=False, f=fmt: self.export_subtitles_file(f))
-            lrc_tool_row.addWidget(b)
-        l_lay.addLayout(lrc_tool_row)
+        btn_time_menu = QPushButton("時間軸 ▾")
+        btn_time_menu.setStyleSheet("padding: 4px 9px; font-size: 11px;")
+        btn_time_menu.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_time_menu.setToolTip("全體時間偏移、逐字掃光微調與 Suno 結構標籤清理")
+        time_menu = QMenu(btn_time_menu)
+        time_menu.setStyleSheet(_menu_qss)
+        time_menu.addAction("🎯 AI 局部重對齊目前游標行", lambda: self.start_realign_single_line(self.txt_lyrics.textCursor().blockNumber() + 1))
+        time_menu.addAction("🔤 逐字時間軸微調（0.01s 精度）", self.open_word_timing_editor)
+        time_menu.addAction("🧹 清理 Suno 結構標籤 ([Verse] / [Chorus])", self.clean_suno_tags_action)
+        time_menu.addSeparator()
+        for lab, d in [("提前 0.5 秒 (-0.5s)", -0.5), ("提前 0.2 秒 (-0.2s)", -0.2), ("提前 0.1 秒 (-0.1s)", -0.1), ("延後 0.1 秒 (+0.1s)", 0.1), ("延後 0.2 秒 (+0.2s)", 0.2), ("延後 0.5 秒 (+0.5s)", 0.5)]:
+            time_menu.addAction(f"⏱ 全體偏移：{lab}", lambda _=False, delta=d: self.shift_all_timestamps(delta))
+        btn_time_menu.setMenu(time_menu)
+        lrc_tool_row.addWidget(btn_time_menu)
 
-        # 全體時間軸微調條
-        shift_row = QHBoxLayout()
-        shift_row.setSpacing(3)
-        lbl_sh = QLabel("偏移")
-        lbl_sh.setObjectName("FieldLabel")
-        lbl_sh.setToolTip("全體歌詞時間軸統一提前／延後（單位：秒）")
-        shift_row.addWidget(lbl_sh)
-        for lab, d in [("-0.5", -0.5), ("-0.2", -0.2), ("-0.1", -0.1), ("+0.1", 0.1), ("+0.2", 0.2), ("+0.5", 0.5)]:
-            b = QPushButton(lab)
-            b.setProperty("variant", "chip")
-            b.setStyleSheet("padding: 3px 4px; font-size: 10px;")
-            b.setToolTip(f"全體歌詞時間軸偏移 {lab} 秒")
-            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            b.clicked.connect(lambda _=False, delta=d: self.shift_all_timestamps(delta))
-            shift_row.addWidget(b)
-        shift_row.addStretch()
-        btn_f2 = QPushButton("📍 打點")
-        btn_f2.setProperty("variant", "indigo")
-        btn_f2.setStyleSheet("padding: 4px 7px; font-size: 11px;")
-        btn_f2.setToolTip("將游標所在歌詞行設為目前預覽時間並跳至下一行 [F2]")
-        btn_f2.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_f2.clicked.connect(self.stamp_cursor_line_time)
-        shift_row.addWidget(btn_f2)
-        l_lay.addLayout(shift_row)
+        btn_exp_menu = QPushButton("匯出 ▾")
+        btn_exp_menu.setStyleSheet("padding: 4px 9px; font-size: 11px;")
+        btn_exp_menu.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_exp_menu.setToolTip("單獨匯出 SRT / LRC / ASS 字幕檔")
+        exp_menu = QMenu(btn_exp_menu)
+        exp_menu.setStyleSheet(_menu_qss)
+        exp_menu.addAction("匯出 .SRT（YouTube / 剪輯軟體標準）", lambda: self.export_subtitles_file("srt"))
+        exp_menu.addAction("匯出 .LRC（音樂播放器動態歌詞）", lambda: self.export_subtitles_file("lrc"))
+        exp_menu.addAction("匯出 .ASS（進階樣式特效字幕）", lambda: self.export_subtitles_file("ass"))
+        btn_exp_menu.setMenu(exp_menu)
+        lrc_tool_row.addWidget(btn_exp_menu)
+
+        l_lay.addLayout(lrc_tool_row)
 
         # 紅字未匹配動態檢核列（有紅字時自動顯示）
         self.unmatched_bar = QFrame()
@@ -970,8 +971,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.setSpacing(9)
 
         # 1. 一鍵風格預設集（2 欄排版確保每個按鈕充裕寬度、絕不超出邊框）
-        c_tpl, tpl_lay = make_card("✨ 一鍵視覺風格主題（去模板感）", "可勾選保留目前比例／聲浪／排版，換主題不洗掉已調設定")
-        self.sw_preset_keep_layout = ToggleSwitch("🔒 保留比例、聲浪與排版位置（僅套用配色與特效）", accent="#22D3EE")
+        c_tpl, tpl_lay = make_card("一鍵視覺風格主題", "可保留目前比例／聲浪／排版，換主題不洗掉已調設定")
+        self.sw_preset_keep_layout = ToggleSwitch("保留比例、聲浪與排版位置（僅套用配色與特效）", accent="#38BDF8")
         self.sw_preset_keep_layout.setChecked(True)
         self.sw_preset_keep_layout.setToolTip(
             "開啟時：點下方主題只會套用配色、字幕動畫、底框與背景氛圍，絕不覆蓋你已調好的畫面比例、聲浪樣式、元件開關與畫布位置。\n"
@@ -990,25 +991,29 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.addWidget(c_tpl)
 
         # 2. 畫布、主題色彩與聲浪
-        c_th, th_lay = make_card("🎨 畫布比例、雙色主題與聲浪樣式")
+        c_th, th_lay = make_card("畫布比例、雙色主題與聲浪樣式")
         g1 = QGridLayout()
         g1.setHorizontalSpacing(10)
         g1.setVerticalSpacing(6)
+        g1.setColumnStretch(0, 1)
+        g1.setColumnStretch(1, 1)
 
         l1 = QLabel("畫面比例")
         l1.setObjectName("FieldLabel")
         self.cb_aspect = QComboBox()
+        self.cb_aspect.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_aspect.setMinimumContentsLength(10)
         self.cb_aspect.addItems(list(ASPECT_PRESETS.keys()))
         self.cb_aspect.currentTextChanged.connect(self._on_aspect_changed)
         g1.addWidget(l1, 0, 0)
         g1.addWidget(self.cb_aspect, 1, 0)
 
         col_hdr = QHBoxLayout()
-        col_hdr.setSpacing(6)
-        l2 = QLabel("主題雙色漸層")
+        col_hdr.setSpacing(5)
+        l2 = QLabel("主題漸層")
         l2.setObjectName("FieldLabel")
         self.color_swatch = ColorSwatchWidget()
-        btn_auto_col = QPushButton("🎨 自動取色")
+        btn_auto_col = QPushButton("🎨 取色")
         btn_auto_col.setProperty("variant", "chip")
         btn_auto_col.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_auto_col.setToolTip("從目前主背景圖自動擷取主色調，推薦最搭的雙色漸層主題")
@@ -1018,6 +1023,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         col_hdr.addWidget(btn_auto_col)
         col_hdr.addWidget(self.color_swatch)
         self.cb_color = QComboBox()
+        self.cb_color.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_color.setMinimumContentsLength(8)
         self.cb_color.addItems(list(COLOR_THEMES.keys()))
         self.cb_color.currentTextChanged.connect(self._on_color_changed)
         g1.addLayout(col_hdr, 0, 1)
@@ -1044,7 +1051,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.addWidget(c_th)
 
         # 3. 字幕動畫與字體美術
-        c_sub, sub_lay = make_card("📝 字幕動畫、底框與字體")
+        c_sub, sub_lay = make_card("字幕動畫、底框與字體")
         g2 = QGridLayout()
         g2.setHorizontalSpacing(10)
         g2.setVerticalSpacing(6)
@@ -1074,16 +1081,22 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         g2.addWidget(ls3, 2, 0)
         g2.addWidget(self.cb_font_size, 3, 0)
 
-        self.sw_glow = ToggleSwitch("✨ 字幕高斯柔光發光", accent="#7C6BF5")
+        self.sw_glow = ToggleSwitch("字幕高斯柔光發光", accent="#38BDF8")
         self.sw_glow.setChecked(True)
         self.sw_glow.toggled.connect(lambda: self.update_live_preview())
         g2.addWidget(self.sw_glow, 3, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self.sw_kinetic_chorus = ToggleSwitch("🔥 副歌高潮動態強化（字級放大＋重拍微震）", accent="#F59E0B")
+        self.sw_kinetic_chorus = ToggleSwitch("副歌高潮動態強化（字級放大＋重拍微震）", accent="#38BDF8")
         self.sw_kinetic_chorus.setChecked(True)
         self.sw_kinetic_chorus.setToolTip("進入偵測到的副歌高能量段（或在歌詞句首手動加 [!]）時，自動觸發字體放大彈出、強化霓虹光暈與重拍微震")
         self.sw_kinetic_chorus.toggled.connect(lambda: self.update_live_preview())
         g2.addWidget(self.sw_kinetic_chorus, 4, 0, 1, 2)
+
+        self.sw_section_styles = ToggleSwitch("段落級動態排版（主歌柔和 → 副歌強化 → 口白電影感）", accent="#38BDF8")
+        self.sw_section_styles.setChecked(False)
+        self.sw_section_styles.setToolTip("自動偵測口白（「…」）切為暖金電影對白、副歌自動升級掃光／跳字，主歌維持柔和敘事")
+        self.sw_section_styles.toggled.connect(lambda: self.update_live_preview())
+        g2.addWidget(self.sw_section_styles, 5, 0, 1, 2)
         sub_lay.addLayout(g2)
 
         lf = QLabel("自訂字體檔 (.ttf / .otf / .ttc，留空預設微軟正黑體)")
@@ -1099,7 +1112,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.addWidget(c_sub)
 
         # 4. 電影感背景氛圍與靜態圖動態循環
-        c_atmo, a_lay = make_card("🎬 背景電影氛圍 & 靜態圖動態循環", "讓圖片像 MV 般呼吸律動，不死板")
+        c_atmo, a_lay = make_card("背景電影氛圍 & 動態循環")
 
         mot_row = QHBoxLayout()
         mot_row.setSpacing(8)
@@ -1174,10 +1187,10 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         tog_a = QHBoxLayout()
         tog_a.setSpacing(16)
-        self.sw_scrim = ToggleSwitch("底部漸層護眼暗幕", accent="#06B6D4")
+        self.sw_scrim = ToggleSwitch("底部漸層護眼暗幕", accent="#38BDF8")
         self.sw_scrim.setChecked(True)
         self.sw_scrim.toggled.connect(self._on_atmo_changed)
-        self.sw_vignette = ToggleSwitch("電影感四周暗角", accent="#7C6BF5")
+        self.sw_vignette = ToggleSwitch("電影感四周暗角", accent="#38BDF8")
         self.sw_vignette.setChecked(True)
         self.sw_vignette.toggled.connect(self._on_atmo_changed)
         tog_a.addWidget(self.sw_scrim)
@@ -1187,11 +1200,11 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         tog_b = QHBoxLayout()
         tog_b.setSpacing(10)
-        self.sw_letterbox = ToggleSwitch("🎬 2.35:1 寬銀幕", accent="#38BDF8")
+        self.sw_letterbox = ToggleSwitch("2.35:1 寬銀幕黑邊", accent="#38BDF8")
         self.sw_letterbox.setChecked(False)
         self.sw_letterbox.setToolTip("在 16:9 橫式畫面加入 2.35:1 電影上下黑邊，搭配隱藏 CD 立即呈現電影級 MV 質感")
         self.sw_letterbox.toggled.connect(lambda: self.update_live_preview())
-        self.sw_intro_card = ToggleSwitch("✨ 開場 4s 標題卡", accent="#10B981")
+        self.sw_intro_card = ToggleSwitch("開場 4s 標題卡", accent="#38BDF8")
         self.sw_intro_card.setChecked(True)
         self.sw_intro_card.setToolTip("影片前 4 秒自動優雅淡入歌名與分隔線標題卡，提升原創作品完整度")
         self.sw_intro_card.toggled.connect(lambda: self.update_live_preview())
@@ -1199,10 +1212,25 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         tog_b.addWidget(self.sw_intro_card)
         tog_b.addStretch()
         a_lay.addLayout(tog_b)
+
+        vloop_row = QHBoxLayout()
+        vloop_row.setSpacing(8)
+        lv_loop = QLabel("短片背景循環")
+        lv_loop.setObjectName("FieldLabel")
+        self.cb_video_loop = QComboBox()
+        self.cb_video_loop.addItems([
+            "無縫柔化循環 (Crossfade)",
+            "來回無縫循環 (Ping-Pong)",
+            "標準從頭重播 (Loop)",
+        ])
+        self.cb_video_loop.setToolTip("AI 5 秒短片當背景時，Crossfade 會柔化頭尾接縫，Ping-Pong 會正播→倒播完全不跳幀")
+        vloop_row.addWidget(lv_loop)
+        vloop_row.addWidget(self.cb_video_loop, 1)
+        a_lay.addLayout(vloop_row)
         lay.addWidget(c_atmo)
 
         # 5. 片尾收束特效（CRT 電視關機 / 中心漩渦坍縮）
-        c_end, end_lay = make_card("📺 片尾收束特效（主片 & 短片共用）", "CRT 關機 (0.45s) / 漩渦坍縮 (0.60s)＋音效同步")
+        c_end, end_lay = make_card("片尾收束特效（主片 & 短片共用）")
 
         end_row = QHBoxLayout()
         end_row.setSpacing(8)
@@ -1218,10 +1246,10 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         tog_e = QHBoxLayout()
         tog_e.setSpacing(10)
-        self.sw_ending_sfx = ToggleSwitch("🔊 片尾音效", accent="#06B6D4")
+        self.sw_ending_sfx = ToggleSwitch("片尾音效", accent="#38BDF8")
         self.sw_ending_sfx.setChecked(True)
         self.sw_ending_sfx.setToolTip("於收束特效起始點精準混入音效；下方留空時自動套用內建 CRT 放電／漩渦吸音合成音效")
-        self.sw_end_black_tail = ToggleSwitch("📺 16:9 留 2.5s 黑屏", accent="#7C6BF5")
+        self.sw_end_black_tail = ToggleSwitch("16:9 留 2.5s 黑屏", accent="#38BDF8")
         self.sw_end_black_tail.setChecked(False)
         self.sw_end_black_tail.setToolTip("僅套用於 16:9 橫式長片：收束黑屏後保留 2.5 秒純黑供 YouTube 掛載片尾資訊卡（9:16 短片自動略過）")
         tog_e.addWidget(self.sw_ending_sfx)
@@ -1242,7 +1270,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.addWidget(c_end)
 
         # 6. 頻道 Logo / 浮水印層（16:9 與 9:16 各自獨立可拖曳）
-        c_wm, wm_lay = make_card("🏷️ 頻道 Logo / 浮水印", "支援透明 PNG / WebP，預覽畫面可直接拖曳位置")
+        c_wm, wm_lay = make_card("頻道 Logo / 浮水印")
 
         wm_top = QHBoxLayout()
         wm_top.setSpacing(10)
@@ -1315,20 +1343,20 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.setContentsMargins(0, 0, 4, 0)
         lay.setSpacing(9)
 
-        c_mod, mod_lay = make_card("🧩 主片視覺模組開關", "自由組合黑膠唱片、聲浪、進度條與主片歌詞（關歌詞仍會匯出 .srt）")
+        c_mod, mod_lay = make_card("主片視覺模組開關", "關閉主片歌詞時仍會匯出 .srt 字幕檔")
         m_grid = QGridLayout()
         m_grid.setHorizontalSpacing(12)
         m_grid.setVerticalSpacing(6)
-        self.sw_cd = ToggleSwitch("💿 黑膠 CD", accent="#7C6BF5")
+        self.sw_cd = ToggleSwitch("黑膠 CD", accent="#38BDF8")
         self.sw_cd.setChecked(True)
         self.sw_cd.toggled.connect(lambda: self.update_live_preview())
-        self.sw_wave = ToggleSwitch("🌊 動態聲浪", accent="#06B6D4")
+        self.sw_wave = ToggleSwitch("動態聲浪", accent="#38BDF8")
         self.sw_wave.setChecked(True)
         self.sw_wave.toggled.connect(lambda: self.update_live_preview())
-        self.sw_pb = ToggleSwitch("⏱️ 進度條", accent="#10B981")
+        self.sw_pb = ToggleSwitch("進度條", accent="#38BDF8")
         self.sw_pb.setChecked(True)
         self.sw_pb.toggled.connect(lambda: self.update_live_preview())
-        self.sw_subtitles = ToggleSwitch("💬 顯示歌詞", accent="#F59E0B")
+        self.sw_subtitles = ToggleSwitch("顯示歌詞", accent="#38BDF8")
         self.sw_subtitles.setChecked(True)
         self.sw_subtitles.setToolTip("控制主片是否將歌詞燒錄在畫面上；關閉則輸出純淨畫面，搭配 .srt 上傳 YouTube CC（不影響 9:16 短片顯示歌詞）")
         self.sw_subtitles.toggled.connect(lambda: self.update_live_preview())
@@ -1339,7 +1367,47 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         mod_lay.addLayout(m_grid)
         lay.addWidget(c_mod)
 
-        c_pos, pos_lay = make_card("📐 元件精準座標微調", "也可直接在右側預覽畫面滑鼠拖曳")
+        # 主片頭尾裁切（濾除 Suno 前奏雜音或尾奏過長空拍；留空則輸出完整音檔）
+        c_trim, trm_lay = make_card("主片頭尾裁切（選填）", "可裁掉前奏雜音或過長尾奏，留空即輸出完整全曲")
+        trm_g = QGridLayout()
+        trm_g.setHorizontalSpacing(6)
+        trm_g.setVerticalSpacing(5)
+
+        l_ts = QLabel("主片起點")
+        l_ts.setObjectName("FieldLabel")
+        self.ent_main_trim_start = QLineEdit("00:00.0")
+        self.ent_main_trim_start.setPlaceholderText("00:00.0")
+        self.ent_main_trim_start.setStyleSheet("font-family: Consolas; font-weight: 700; color: #38BDF8;")
+        b_ts_now = QPushButton("設為目前")
+        b_ts_now.setProperty("variant", "chip")
+        b_ts_now.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_ts_now.clicked.connect(lambda: self._set_main_trim_from_playhead("start"))
+        trm_g.addWidget(l_ts, 0, 0)
+        trm_g.addWidget(self.ent_main_trim_start, 0, 1)
+        trm_g.addWidget(b_ts_now, 0, 2)
+
+        l_te = QLabel("主片終點")
+        l_te.setObjectName("FieldLabel")
+        self.ent_main_trim_end = QLineEdit("")
+        self.ent_main_trim_end.setPlaceholderText("留空＝完整結尾")
+        self.ent_main_trim_end.setStyleSheet("font-family: Consolas; font-weight: 700; color: #38BDF8;")
+        b_te_now = QPushButton("設為目前")
+        b_te_now.setProperty("variant", "chip")
+        b_te_now.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_te_now.clicked.connect(lambda: self._set_main_trim_from_playhead("end"))
+        b_te_rst = QPushButton("全曲")
+        b_te_rst.setProperty("variant", "chip")
+        b_te_rst.setToolTip("重置主片裁切為完整全曲")
+        b_te_rst.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b_te_rst.clicked.connect(self._reset_main_trim)
+        trm_g.addWidget(l_te, 1, 0)
+        trm_g.addWidget(self.ent_main_trim_end, 1, 1)
+        trm_g.addWidget(b_te_now, 1, 2)
+        trm_g.addWidget(b_te_rst, 1, 3)
+        trm_lay.addLayout(trm_g)
+        lay.addWidget(c_trim)
+
+        c_pos, pos_lay = make_card("元件精準座標微調", "也可直接在右側預覽畫面滑鼠拖曳")
         pg = QGridLayout()
         pg.setHorizontalSpacing(8)
         pg.setVerticalSpacing(6)
@@ -1368,7 +1436,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         t_row = QHBoxLayout()
         t_row.setSpacing(6)
-        self.sw_snap = ToggleSwitch("🧲 拖曳吸附中線", accent="#22D3EE")
+        self.sw_snap = ToggleSwitch("拖曳吸附中線", accent="#38BDF8")
         self.sw_snap.setToolTip("拖曳元件靠近畫布中線 (±14px) 時自動吸附對齊")
         self.sw_snap.setChecked(True)
         t_row.addWidget(self.sw_snap)
@@ -1381,7 +1449,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         pos_lay.addLayout(t_row)
         lay.addWidget(c_pos)
 
-        c_key, key_lay = make_card("⌨️ 工作室效率快捷鍵")
+        c_key, key_lay = make_card("工作室效率快捷鍵")
         guides = [
             ("Space", "播放 / 暫停全曲即時對軸預覽（非輸入狀態）"),
             ("← / →", "時間軸快退 / 快進 2 秒"),
@@ -1391,13 +1459,20 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         ]
         for k, d in guides:
             r = QHBoxLayout()
+            r.setSpacing(8)
+            k_wrap = QWidget()
+            k_wrap.setFixedWidth(124)
+            k_lay = QHBoxLayout(k_wrap)
+            k_lay.setContentsMargins(0, 0, 0, 0)
             kb = QLabel(k)
-            kb.setFixedWidth(122)
             kb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            kb.setStyleSheet("background-color: #1B2236; color: #93C5FD; border: 1px solid #2C3754; border-radius: 5px; padding: 3px 6px; font-family: Consolas; font-size: 11px; font-weight: 700;")
+            kb.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            kb.setStyleSheet("background-color: #1A2236; color: #93C5FD; border: 1px solid #2F3C5C; border-bottom: 2px solid #232E47; border-radius: 5px; padding: 2px 8px; font-family: Consolas; font-size: 11px; font-weight: 700;")
+            k_lay.addWidget(kb)
+            k_lay.addStretch()
             kd = QLabel(d)
             kd.setStyleSheet("color: #CBD5E1; font-size: 11px;")
-            r.addWidget(kb)
+            r.addWidget(k_wrap)
             r.addWidget(kd, 1)
             key_lay.addLayout(r)
         lay.addWidget(c_key)
@@ -1417,7 +1492,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         lay.setContentsMargins(0, 0, 4, 0)
         lay.setSpacing(9)
 
-        c_src, s_lay = make_card("📱 雙重輸出 & 直版視覺素材", "一次導出整首 MV + 9:16 短影音切片")
+        c_src, s_lay = make_card("雙重輸出 & 直版視覺素材")
         self.sw_dual_short = ToggleSwitch("啟用雙重輸出（合成時同步產出 9:16 短片）", accent="#10B981")
         self.sw_dual_short.setToolTip("開啟後，按「合成高畫質 MV」或「極速純字幕直壓」時，將自動同步產出 9:16 短片")
         self.sw_dual_short.toggled.connect(lambda: self._refresh_dual_short_ui())
@@ -1435,7 +1510,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         s_lay.addLayout(r_sv)
         lay.addWidget(c_src)
 
-        c_rng, r_lay = make_card("⏱️ 短影音切片區間 (START ~ END)", "也可直接拖曳底部時間軸綠框左右拉桿")
+        c_rng, r_lay = make_card("短影音切片區間 (START ~ END)", "也可直接拖曳底部時間軸綠框左右拉桿")
         st_row = QHBoxLayout()
         st_row.setSpacing(6)
         l_st = QLabel("切片起點")
@@ -1493,52 +1568,46 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         r_lay.addWidget(self.lbl_short_summary)
         lay.addWidget(c_rng)
 
-        c_st, st_lay = make_card("🎨 9:16 直式專屬排版與安全區", "已內建 Reels / Shorts / TikTok 避開按鈕區排版")
-        t1 = QHBoxLayout()
-        t1.setSpacing(14)
-        self.sw_short_cd = ToggleSwitch("💿 黑膠 CD", accent="#7C6BF5")
+        c_st, st_lay = make_card("9:16 直式專屬排版與安全區", "已內建 Reels / Shorts / TikTok 避開按鈕區排版")
+        st_grid = QGridLayout()
+        st_grid.setHorizontalSpacing(10)
+        st_grid.setVerticalSpacing(7)
+        st_grid.setColumnStretch(0, 1)
+        st_grid.setColumnStretch(1, 1)
+
+        self.sw_short_cd = ToggleSwitch("黑膠 CD", accent="#38BDF8")
         self.sw_short_cd.setChecked(True)
         self.sw_short_cd.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
-        self.sw_short_wave = ToggleSwitch("🌊 動態聲浪", accent="#06B6D4")
+        self.sw_short_wave = ToggleSwitch("動態聲浪", accent="#38BDF8")
         self.sw_short_wave.setChecked(True)
         self.sw_short_wave.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
-        self.sw_short_pb = ToggleSwitch("⏱️ 進度條", accent="#10B981")
+        self.sw_short_pb = ToggleSwitch("進度條", accent="#38BDF8")
         self.sw_short_pb.setChecked(True)
         self.sw_short_pb.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
-        t1.addWidget(self.sw_short_cd)
-        t1.addWidget(self.sw_short_wave)
-        t1.addWidget(self.sw_short_pb)
-        t1.addStretch()
-        st_lay.addLayout(t1)
-
-        t2 = QHBoxLayout()
-        t2.setSpacing(8)
-        self.sw_short_fade = ToggleSwitch("🌅 頭尾 0.8s 淡入淡出", accent="#10B981")
+        self.sw_short_fade = ToggleSwitch("頭尾 0.8s 淡入淡出", accent="#38BDF8")
         self.sw_short_fade.setToolTip("在 9:16 短片開頭與結尾套用 0.8 秒音畫淡入淡出")
         self.sw_short_fade.setChecked(True)
-        self.sw_short_loop = ToggleSwitch("🔁 區間循環試聽", accent="#22D3EE")
+        self.sw_short_loop = ToggleSwitch("區間循環試聽", accent="#38BDF8")
         self.sw_short_loop.setToolTip("於 9:16 預覽模式下自動循環播放切片區間")
         self.sw_short_loop.setChecked(True)
-        t2.addWidget(self.sw_short_fade)
-        t2.addWidget(self.sw_short_loop)
-        t2.addStretch()
-        st_lay.addLayout(t2)
-
         # 右側按讚＋左下訂閱動態引導設定（對應 YT Shorts 手機版按鈕位置，支援畫布各自拖曳微調）
-        cta_row_sw = QHBoxLayout()
-        cta_row_sw.setSpacing(8)
-        self.sw_short_cta = ToggleSwitch("👍 YT 手機版按讚＋訂閱引導", accent="#F43F5E")
+        self.sw_short_cta = ToggleSwitch("YT 手機版按讚＋訂閱引導", accent="#38BDF8")
         self.sw_short_cta.setToolTip("對應 YouTube Shorts 手機版按鈕位置：右側「👍 按讚 »」指原生讚鈕、左下「🔔 訂閱頻道 ⌄」指左下訂閱鈕，兩者皆可獨立拖曳")
         self.sw_short_cta.setChecked(True)
         self.sw_short_cta.toggled.connect(lambda: self.update_live_preview() if (self.preview_mode == "short" or normalize_aspect_key(self.cb_aspect.currentText()) == "9:16") else None)
-        self.sw_short_yt_guide = ToggleSwitch("📐 預覽按鈕參考框", accent="#38BDF8")
+        self.sw_short_yt_guide = ToggleSwitch("預覽按鈕參考框", accent="#38BDF8")
         self.sw_short_yt_guide.setToolTip("於 9:16 預覽畫布顯示半透明 YouTube Shorts 手機介面按鈕位置（僅預覽參考，絕不輸出到影片）")
         self.sw_short_yt_guide.setChecked(True)
         self.sw_short_yt_guide.toggled.connect(lambda checked: self.canvas.set_yt_shorts_guide(checked) if hasattr(self, "canvas") else None)
-        cta_row_sw.addWidget(self.sw_short_cta)
-        cta_row_sw.addWidget(self.sw_short_yt_guide)
-        cta_row_sw.addStretch()
-        st_lay.addLayout(cta_row_sw)
+
+        st_grid.addWidget(self.sw_short_cd, 0, 0)
+        st_grid.addWidget(self.sw_short_wave, 0, 1)
+        st_grid.addWidget(self.sw_short_pb, 1, 0)
+        st_grid.addWidget(self.sw_short_loop, 1, 1)
+        st_grid.addWidget(self.sw_short_fade, 2, 0)
+        st_grid.addWidget(self.sw_short_yt_guide, 2, 1)
+        st_grid.addWidget(self.sw_short_cta, 3, 0, 1, 2)
+        st_lay.addLayout(st_grid)
 
         cta_grid = QGridLayout()
         cta_grid.setHorizontalSpacing(10)
@@ -1672,12 +1741,12 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         seg_lay = QHBoxLayout(seg)
         seg_lay.setContentsMargins(2, 2, 2, 2)
         seg_lay.setSpacing(2)
-        self.btn_mon_main = QPushButton("🖥️ 主片預覽")
+        self.btn_mon_main = QPushButton("主片預覽")
         self.btn_mon_main.setProperty("segBtn", True)
         self.btn_mon_main.setProperty("active", "main")
         self.btn_mon_main.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_mon_main.clicked.connect(lambda: self.set_preview_mode("main"))
-        self.btn_mon_short = QPushButton("📱 9:16 短片預覽")
+        self.btn_mon_short = QPushButton("9:16 短片")
         self.btn_mon_short.setProperty("segBtn", True)
         self.btn_mon_short.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_mon_short.clicked.connect(lambda: self.set_preview_mode("short"))
@@ -1691,7 +1760,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         top_bar.addStretch()
 
-        lbl_stage_hint = QLabel("💡 可直接拖曳畫面元件排版")
+        lbl_stage_hint = QLabel("直接拖曳畫布元件即可調整排版")
         lbl_stage_hint.setObjectName("MutedHint")
         lbl_stage_hint.setToolTip("可直接在預覽畫面拖曳字幕、黑膠 CD、進度條、聲浪與 9:16 互動提示調整排版")
         top_bar.addWidget(lbl_stage_hint)
@@ -1758,17 +1827,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         tr_lay.addStretch()
 
-        b_ins = QPushButton("➕ 插入歌詞")
-        b_ins.setProperty("variant", "cyan")
-        b_ins.setStyleSheet("padding: 4px 6px; font-size: 11px;")
+        b_ins = QPushButton("＋ 插入歌詞")
+        b_ins.setStyleSheet("padding: 4px 9px; font-size: 11px;")
         b_ins.setToolTip("在目前預覽時間點插入新歌詞，或指定既有歌詞（含紅字）移到這個時間 [Ctrl+I]")
         b_ins.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         b_ins.clicked.connect(lambda: self.open_insert_lyric_dialog())
         tr_lay.addWidget(b_ins)
 
-        b_stamp = QPushButton("📍 打點")
-        b_stamp.setProperty("variant", "indigo")
-        b_stamp.setStyleSheet("padding: 4px 6px; font-size: 11px;")
+        b_stamp = QPushButton("打點 F2")
+        b_stamp.setStyleSheet("padding: 4px 9px; font-size: 11px;")
         b_stamp.setToolTip("將左側歌詞框游標所在行，直接設為目前預覽時間並跳下一行 [F2]")
         b_stamp.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         b_stamp.clicked.connect(self.stamp_cursor_line_time)
@@ -1827,44 +1894,36 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.cb_quality.setFixedWidth(158)
         cfg_row.addWidget(self.cb_quality)
 
-        self.sw_gpu = ToggleSwitch("⚡ GPU", accent="#10B981")
+        self.sw_gpu = ToggleSwitch("GPU 加速", accent="#10B981")
         self.sw_gpu.setChecked(True)
         self.sw_gpu.setToolTip("啟用 NVIDIA NVENC 硬體加速編碼（若無獨顯自動無縫退回 CPU）")
         cfg_row.addWidget(self.sw_gpu)
 
         ec_lay.addLayout(cfg_row)
 
-        # Row 2: 雙核心輸出按鈕 + 10秒試看 + 取消鍵
+        # Row 2: 單一主輸出 CTA + 沉穩次要工具按鈕（建立清晰視覺階層，不再三顆螢光色搶戲）
         act_row = QHBoxLayout()
         act_row.setSpacing(7)
 
-        self.btn_convert = QPushButton("🚀 合成高畫質 MV")
+        self.btn_convert = QPushButton("合成高畫質 MV")
         self.btn_convert.setProperty("variant", "primary")
-        self.btn_convert.setFixedHeight(34)
+        self.btn_convert.setFixedHeight(35)
+        self.btn_convert.setStyleSheet("font-size: 12.5px; letter-spacing: 0.3px;")
         self.btn_convert.setToolTip("完整合成高畫質 MV（黑膠 CD + 聲浪 + 氛圍 + 動態字幕；支援同步輸出 9:16 短片）")
         self.btn_convert.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_convert.clicked.connect(self.start_processing_thread)
         act_row.addWidget(self.btn_convert, 3)
 
-        self.btn_preview_10s = QPushButton("🎬 10秒試看")
-        self.btn_preview_10s.setProperty("variant", "cyan")
-        self.btn_preview_10s.setFixedHeight(34)
-        self.btn_preview_10s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_preview_10s.setToolTip("自動挑副歌 10 秒快速渲染試看並立即播放，滿意再輸出整首")
-        self.btn_preview_10s.clicked.connect(lambda: self.start_preview_10s_thread())
-        act_row.addWidget(self.btn_preview_10s, 1)
-
-        self.btn_fast_burn = QPushButton("⚡ 極速直壓字幕")
-        self.btn_fast_burn.setProperty("variant", "teal")
-        self.btn_fast_burn.setFixedHeight(34)
+        self.btn_fast_burn = QPushButton("極速直壓字幕")
+        self.btn_fast_burn.setFixedHeight(35)
         self.btn_fast_burn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_fast_burn.setToolTip("FFmpeg 硬壓字幕（約 10~20 秒完工，不含 CD/聲浪；支援同步輸出 9:16 短片）")
         self.btn_fast_burn.clicked.connect(self.start_fast_burn_thread)
         act_row.addWidget(self.btn_fast_burn, 2)
 
-        self.btn_cancel = QPushButton("⏹ 取消")
+        self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setProperty("variant", "danger")
-        self.btn_cancel.setFixedSize(72, 34)
+        self.btn_cancel.setFixedSize(64, 35)
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_cancel.clicked.connect(self.cancel_current_render)
@@ -1877,21 +1936,21 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(7)
+        self.progress_bar.setFixedHeight(6)
         ec_lay.addWidget(self.progress_bar)
 
         stat_row = QHBoxLayout()
-        stat_row.setSpacing(8)
-        self.lbl_status = QLabel("就緒 — 拖入音樂與背景，或直接調整視覺風格預覽")
-        self.lbl_status.setStyleSheet("color: #CBD5E1; font-size: 11px;")
+        stat_row.setSpacing(10)
+        self.lbl_status = QLabel("就緒")
+        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
         stat_row.addWidget(self.lbl_status, 1)
 
-        self.sw_loudnorm = ToggleSwitch("🔊 -14 LUFS", accent="#10B981")
+        self.sw_loudnorm = ToggleSwitch("-14 LUFS", accent="#38BDF8")
         self.sw_loudnorm.setChecked(True)
         self.sw_loudnorm.setToolTip("輸出時自動將音軌響度標準化至 YouTube / Spotify 標準 (-14 LUFS / -1.5 dBTP)")
         stat_row.addWidget(self.sw_loudnorm)
 
-        self.sw_export_extras = ToggleSwitch("🖼️ 附縮圖+SRT", accent="#38BDF8")
+        self.sw_export_extras = ToggleSwitch("縮圖 + SRT", accent="#38BDF8")
         self.sw_export_extras.setChecked(True)
         self.sw_export_extras.setToolTip("輸出 MV 時自動在同資料夾一併產生 1280×720 YouTube 縮圖與 .srt 字幕檔")
         stat_row.addWidget(self.sw_export_extras)
@@ -1962,6 +2021,42 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.seek_relative(delta)
 
     # ==================== Worker 信號連結 ====================
+    def open_youtube_publish_dialog(self):
+        """開啟 100% 本機免費 YouTube 上架文案與大字縮圖套件視窗。"""
+        from ui_widgets import YouTubePublishDialog
+        s_sec = self._parse_time_str(self.ent_short_start.text()) if hasattr(self, "ent_short_start") else 0.0
+        e_sec = self._parse_time_str(self.ent_short_end.text()) if hasattr(self, "ent_short_end") else 0.0
+        short_rng = (s_sec, e_sec) if e_sec > s_sec + 1.0 else None
+        dlg = YouTubePublishDialog(
+            song_title=self.ent_song_title.text().strip() or "原創音樂作品",
+            lyrics_text=self.txt_lyrics.toPlainText(),
+            visual_path=self.ent_visual.text().strip(),
+            output_dir=self._get_valid_output_dir(create_if_missing=True),
+            color_key=normalize_color_key(self.cb_color.currentText()),
+            custom_font_path=self.ent_font.text().strip(),
+            duration=float(self.audio_duration or 0.0),
+            short_range=short_rng,
+            ollama_url=getattr(self, "local_translate_url", "http://localhost:11434/v1"),
+            ollama_model=getattr(self, "local_translate_model", "qwen2.5:7b"),
+            parent=self,
+        )
+        dlg.exec()
+
+    def _set_main_trim_from_playhead(self, which: str):
+        cur_t = self.audio_player.current_time() if self.audio_player.is_playing else self.preview_time
+        t_str = format_mmss_short(max(0.0, float(cur_t)))
+        if which == "start":
+            self.ent_main_trim_start.setText(t_str)
+            self._set_status(f"✂️ 已設定主片起點為 {t_str}", "#38BDF8")
+        else:
+            self.ent_main_trim_end.setText(t_str)
+            self._set_status(f"✂️ 已設定主片終點為 {t_str}", "#38BDF8")
+
+    def _reset_main_trim(self):
+        self.ent_main_trim_start.setText("00:00.0")
+        self.ent_main_trim_end.setText("")
+        self._set_status("✂️ 已重置主片為完整全曲輸出", "#94A3B8")
+
     def _connect_worker_signals(self):
         self._signals.progress.connect(self._on_worker_progress)
         self._signals.alignDone.connect(self._on_align_done)
@@ -1969,6 +2064,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._signals.alignCancelled.connect(self._on_align_cancelled)
         self._signals.missingLyricsDone.connect(self._on_missing_lyrics_done)
         self._signals.missingLyricsError.connect(self._on_missing_lyrics_error)
+        self._signals.realignSingleDone.connect(self._on_realign_single_done)
+        self._signals.realignSingleError.connect(self._on_realign_single_error)
         self._signals.renderDone.connect(self._on_render_done)
         self._signals.renderError.connect(self._on_render_error)
         self._signals.renderCancelled.connect(self._on_render_cancelled)
@@ -1991,8 +2088,6 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.btn_ai_align.setEnabled(not busy)
         self.btn_ai_align.setText("⏳ AI 處理中..." if self.is_aligning else self._align_btn_idle_label())
         self.btn_convert.setEnabled(not busy)
-        if hasattr(self, "btn_preview_10s"):
-            self.btn_preview_10s.setEnabled(not busy)
         self.btn_fast_burn.setEnabled(not busy)
         self.btn_export_short_only.setEnabled(not busy)
         self.btn_cancel.setEnabled(self.is_rendering or self.is_aligning)
@@ -2734,35 +2829,65 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         lines[line_no - 1] = lyrics_aligner.set_line_range(old_line, new_s, new_e)
 
-        # 若使用者透過 Rolling Edit 把邊界拉進緊鄰的前一句／後一句，自動同步退讓鄰句邊界避免任何重疊！
-        for other_i, other_ln in enumerate(lines):
-            if other_i == line_no - 1:
-                continue
-            os_t, oe_t = lyrics_aligner.extract_line_range(other_ln)
-            if os_t is None:
-                continue
-            if mode == "left" and os_t < new_s and oe_t is not None and oe_t > new_s:
-                lines[other_i] = lyrics_aligner.set_line_range(other_ln, os_t, max(os_t + 0.25, new_s))
-            elif mode == "right" and os_t >= new_s and os_t < new_e:
-                # 鄰句開頭被右緣推過 -> 順勢把鄰句開頭往後退讓
-                eff_oe = oe_t if (oe_t is not None and oe_t > new_e + 0.25) else (new_e + 1.5)
-                lines[other_i] = lyrics_aligner.set_line_range(other_ln, new_e, max(new_e + 0.25, eff_oe))
+        # Shift+拖曳本體（body_ripple）：同步批次平移第 line_no 行之後所有歌詞與逐字快取！
+        ripple_shifted = 0
+        if mode == "body_ripple" and old_s is not None:
+            delta_r = new_s - old_s
+            max_dur = float(self.audio_duration) if self.audio_duration > 0.2 else 36000.0
+            for other_i in range(line_no, len(lines)):
+                os_t, oe_t = lyrics_aligner.extract_line_range(lines[other_i])
+                if os_t is None:
+                    continue
+                ns_o = round(max(0.0, min(max_dur - 0.2, os_t + delta_r)), 2)
+                if oe_t is not None:
+                    dur_o = max(0.25, oe_t - os_t)
+                    ne_o = round(min(max_dur, ns_o + dur_o), 2)
+                    lines[other_i] = lyrics_aligner.set_line_range(lines[other_i], ns_o, ne_o)
+                else:
+                    lines[other_i] = lyrics_aligner.set_line_timestamp(lines[other_i], ns_o)
+                ripple_shifted += 1
+            if self.aligned_lines_cache:
+                for item in self.aligned_lines_cache:
+                    it_s = float(item.get("start", 0.0))
+                    if it_s >= old_s - 0.08:
+                        it_e = float(item.get("end", it_s + 1.0))
+                        ns_i = round(max(0.0, it_s + delta_r), 2)
+                        ne_i = round(max(ns_i + 0.2, it_e + delta_r), 2)
+                        item["start"] = ns_i
+                        item["end"] = ne_i
+                        for w in item.get("words") or []:
+                            w["start"] = round(max(0.0, float(w["start"]) + delta_r), 3)
+                            w["end"] = round(max(w["start"] + 0.02, float(w["end"]) + delta_r), 3)
+        else:
+            # 若使用者透過 Rolling Edit 把邊界拉進緊鄰的前一句／後一句，自動同步退讓鄰句邊界避免任何重疊！
+            for other_i, other_ln in enumerate(lines):
+                if other_i == line_no - 1:
+                    continue
+                os_t, oe_t = lyrics_aligner.extract_line_range(other_ln)
+                if os_t is None:
+                    continue
+                if mode == "left" and os_t < new_s and oe_t is not None and oe_t > new_s:
+                    lines[other_i] = lyrics_aligner.set_line_range(other_ln, os_t, max(os_t + 0.25, new_s))
+                elif mode == "right" and os_t >= new_s and os_t < new_e:
+                    # 鄰句開頭被右緣推過 -> 順勢把鄰句開頭往後退讓
+                    eff_oe = oe_t if (oe_t is not None and oe_t > new_e + 0.25) else (new_e + 1.5)
+                    lines[other_i] = lyrics_aligner.set_line_range(other_ln, new_e, max(new_e + 0.25, eff_oe))
 
-        # 同步縮放 aligned_lines_cache 對應句的逐字時間，讓卡拉 OK 掃光完美貼合新長度！
-        if old_s is not None and self.aligned_lines_cache:
-            for item in self.aligned_lines_cache:
-                if abs(float(item.get("start", -99)) - old_s) <= 0.08 and str(item.get("text", "")).strip() == clean_txt:
-                    old_d = max(0.15, float(item.get("end", old_s + 1.0)) - float(item.get("start", old_s)))
-                    new_d = max(0.20, new_e - new_s)
-                    if item.get("words"):
-                        for w in item["words"]:
-                            rel_s = (float(w["start"]) - float(item["start"])) / old_d
-                            rel_e = (float(w["end"]) - float(item["start"])) / old_d
-                            w["start"] = round(new_s + max(0.0, min(1.0, rel_s)) * new_d, 3)
-                            w["end"] = round(max(w["start"] + 0.02, new_s + max(0.0, min(1.0, rel_e)) * new_d), 3)
-                    item["start"] = round(new_s, 2)
-                    item["end"] = round(new_e, 2)
-                    break
+            # 同步縮放 aligned_lines_cache 對應句的逐字時間，讓卡拉 OK 掃光完美貼合新長度！
+            if old_s is not None and self.aligned_lines_cache:
+                for item in self.aligned_lines_cache:
+                    if abs(float(item.get("start", -99)) - old_s) <= 0.08 and str(item.get("text", "")).strip() == clean_txt:
+                        old_d = max(0.15, float(item.get("end", old_s + 1.0)) - float(item.get("start", old_s)))
+                        new_d = max(0.20, new_e - new_s)
+                        if item.get("words"):
+                            for w in item["words"]:
+                                rel_s = (float(w["start"]) - float(item["start"])) / old_d
+                                rel_e = (float(w["end"]) - float(item["start"])) / old_d
+                                w["start"] = round(new_s + max(0.0, min(1.0, rel_s)) * new_d, 3)
+                                w["end"] = round(max(w["start"] + 0.02, new_s + max(0.0, min(1.0, rel_e)) * new_d), 3)
+                        item["start"] = round(new_s, 2)
+                        item["end"] = round(new_e, 2)
+                        break
 
         new_u = set(self.unmatched_lines)
         new_u.discard(line_no)
@@ -2771,10 +2896,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         )
         s_str = lyrics_aligner.format_timestamp_mmss(new_s, True)
         e_str = lyrics_aligner.format_timestamp_mmss(new_e, True)
-        act_lbl = {"left": "調整開頭", "right": "縮短／拉長結尾", "body": "移動位置"}.get(mode, "調整時間")
+        if mode == "body_ripple":
+            delta_txt = f"{(new_s - (old_s or new_s)):+.2f}s"
+            msg = f"🎯 已批次平移第 {new_ln} 行及後續 {ripple_shifted} 句（{delta_txt}）"
+        else:
+            act_lbl = {"left": "調整開頭", "right": "縮短／拉長結尾", "body": "移動位置"}.get(mode, "調整時間")
+            msg = f"🎯 第 {new_ln} 行已{act_lbl}：{s_str} → {e_str}（{new_e - new_s:.1f}s）"
         self._apply_lines_and_refresh(
             sorted_lines, sorted_u, focus_line_1=new_ln,
-            status_msg=f"🎯 第 {new_ln} 行已{act_lbl}：{s_str} → {e_str}（{new_e - new_s:.1f}s）",
+            status_msg=msg,
             status_col="#22D3EE",
             supplemented_set=sorted_s,
         )
@@ -3808,7 +3938,7 @@ def launch_studio_app():
     multiprocessing.freeze_support()
     setup_logging()
     app = QApplication.instance() or QApplication(sys.argv)
-    app.setStyle("Fusion")
+    app.setStyle(StudioProxyStyle("Fusion"))
     app.setStyleSheet(STUDIO_QSS)
     win = DreamerStudioWindow()
     win.show()

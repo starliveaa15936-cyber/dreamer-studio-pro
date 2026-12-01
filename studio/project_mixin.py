@@ -395,11 +395,13 @@ class ProjectMixin:
             "bg_motion": self.cb_bg_motion.currentText(),
             "particle_style": self.cb_particle_style.currentText(),
             "storyboard_transition": self.cb_storyboard_transition.currentText(),
+            "video_loop_mode": self.cb_video_loop.currentText() if hasattr(self, "cb_video_loop") else "無縫柔化循環 (Crossfade)",
             "enable_vignette": self.sw_vignette.isChecked(),
             "enable_scrim": self.sw_scrim.isChecked(),
             "enable_letterbox": self.sw_letterbox.isChecked(),
             "enable_intro_card": self.sw_intro_card.isChecked(),
             "enable_kinetic_chorus": self.sw_kinetic_chorus.isChecked(),
+            "enable_section_styles": self.sw_section_styles.isChecked() if hasattr(self, "sw_section_styles") else False,
             "ending_effect": self.cb_ending_effect.currentText(),
             "enable_ending_sfx": self.sw_ending_sfx.isChecked(),
             "ending_sfx_path": self.ent_ending_sfx.text().strip(),
@@ -434,6 +436,8 @@ class ProjectMixin:
             "short_visual_path": self.ent_short_visual.text().strip(),
             "short_start_str": self.ent_short_start.text().strip(),
             "short_end_str": self.ent_short_end.text().strip(),
+            "main_trim_start": self.ent_main_trim_start.text().strip() if hasattr(self, "ent_main_trim_start") else "00:00.0",
+            "main_trim_end": self.ent_main_trim_end.text().strip() if hasattr(self, "ent_main_trim_end") else "",
             "short_font_size": self.cb_short_fsize.currentText(),
             "short_sub_backdrop": self.cb_short_backdrop.currentText(),
             "short_wave_style": (
@@ -515,6 +519,8 @@ class ProjectMixin:
             _set_cb(self.cb_bg_motion, "bg_motion")
             _set_cb(self.cb_particle_style, "particle_style")
             _set_cb(self.cb_storyboard_transition, "storyboard_transition")
+            if hasattr(self, "cb_video_loop"):
+                _set_cb(self.cb_video_loop, "video_loop_mode")
             _set_cb(self.cb_ending_effect, "ending_effect")
             if hasattr(self, "cb_short_ending_effect"):
                 self.cb_short_ending_effect.setCurrentText(self.cb_ending_effect.currentText())
@@ -548,6 +554,10 @@ class ProjectMixin:
                 self.ent_short_start.setText(str(data["short_start_str"]))
             if "short_end_str" in data:
                 self.ent_short_end.setText(str(data["short_end_str"]))
+            if hasattr(self, "ent_main_trim_start") and "main_trim_start" in data:
+                self.ent_main_trim_start.setText(str(data["main_trim_start"]))
+            if hasattr(self, "ent_main_trim_end") and "main_trim_end" in data:
+                self.ent_main_trim_end.setText(str(data["main_trim_end"]))
             if data.get("local_translate_url"):
                 self.local_translate_url = str(data["local_translate_url"]).strip()
             if data.get("local_translate_model"):
@@ -569,6 +579,7 @@ class ProjectMixin:
                 (self.sw_letterbox, "enable_letterbox"),
                 (self.sw_intro_card, "enable_intro_card"),
                 (self.sw_kinetic_chorus, "enable_kinetic_chorus"),
+            (self.sw_section_styles, "enable_section_styles"),
                 (self.sw_ending_sfx, "enable_ending_sfx"),
                 (self.sw_end_black_tail, "enable_end_black_tail"),
                 (self.sw_snap, "enable_snap"),
@@ -767,6 +778,10 @@ class ProjectMixin:
             self.txt_lyrics.clear()
             self.ent_short_start.setText("00:00.0")
             self.ent_short_end.setText("00:30.0")
+            if hasattr(self, "ent_main_trim_start"):
+                self.ent_main_trim_start.setText("00:00.0")
+            if hasattr(self, "ent_main_trim_end"):
+                self.ent_main_trim_end.setText("")
         finally:
             self._suppress_ui_events = False
 

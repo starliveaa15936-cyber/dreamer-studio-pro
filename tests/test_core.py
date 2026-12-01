@@ -2220,6 +2220,213 @@ class TestV22NewFeatures(unittest.TestCase):
                 for c in clips:
                     render_engine._safe_close_clip(c)
 
+    def test_pinyin_fuzzy_asr_anchor_matching(self):
+        """驗證中文拼音模糊聲韻錨點：Whisper 聽成同音異字（如「這身霓裳→這是你傷」「看這盛世→看著紳士」）仍能精準命中。"""
+        rem_lines = [
+            "這身霓裳 披著 萬世的謀",
+            "比干的心 聽說是 七竅的剔透",
+            "看這盛世 碎得溫柔！",
+        ]
+        # 刻意全部使用 Whisper 常見同音異字（字元重疊極低，但拼音高度一致）
+        asr_words = [
+            ("這是你傷", 38.7, 40.1),
+            ("披著", 40.2, 40.9),
+            ("萬事的夢", 41.0, 42.3),
+            ("你乾的心", 46.9, 47.9),
+            ("聽說是", 48.0, 48.7),
+            ("計較的低頭", 48.8, 49.9),
+            ("看著紳士", 57.8, 59.1),
+            ("碎的溫柔", 59.2, 60.5),
+        ]
+        anchors = lyrics_aligner._match_lines_to_asr_anchors(rem_lines, asr_words)
+        self.assertEqual(len(anchors), 3)
+        for i, anc in enumerate(anchors):
+            self.assertIsNotNone(anc, f"第 {i + 1} 句同音異字應該要透過拼音模糊比對成功錨定")
+        self.assertAlmostEqual(anchors[0][0], 38.7, delta=0.5)
+        self.assertAlmostEqual(anchors[1][0], 46.9, delta=0.5)
+        self.assertAlmostEqual(anchors[2][0], 57.8, delta=0.5)
+
+    def test_p2_realign_single_line_ripple_drag_and_main_trim(self):
+        """驗證 P2：單句局部重對齊、時間軸 Shift 批次平移後續句 (body_ripple) 與主片頭尾裁切解析。"""
+        # 1. 單句局部重對齊 (realign_single_line)
+        dummy_audio = np.zeros(16000 * 30, dtype=np.float32)
+
+        class _FakeWord:
+            def __init__(self, w, s, e, p=0.9):
+                self.word, self.start, self.end, self.probability = w, s, e, p
+
+        class _FakeSeg:
+            def __init__(self):
+                self.start = 1.2
+                self.end = 3.4
+                self.words = [_FakeWord("起舞", 1.2, 3.4, 0.85)]
+
+        class _FakeRes:
+            segments = [_FakeSeg()]
+
+        class _FakeModel:
+            def align(self, audio, text, **kwargs):
+                return _FakeRes()
+
+        with mock.patch.object(lyrics_aligner, "load_audio_16k", return_value=dummy_audio), \
+             mock.patch.object(lyrics_aligner, "_load_alignment_model", return_value=_FakeModel()):
+            r = lyrics_aligner.realign_single_line(
+                media_path="fake.wav",
+                line_text="起舞——！",
+                win_start=10.0,
+                win_end=18.0,
+                language="zh",
+                model_size="small",
+            )
+        self.assertTrue(r["matched"])
+        self.assertAlmostEqual(r["start"], 11.2, delta=0.05)
+        self.assertAlmostEqual(r["end"], 13.4, delta=0.05)
+
+        # 2. 時間軸 Shift 批次平移 (body_ripple) + 主片頭尾裁切解析
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from studio_app import DreamerStudioWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            win.audio_duration = 120.0
+            win.txt_lyrics.setPlainText(
+                "00:05.00 - 00:08.00, 第一句\n"
+                "00:10.00 - 00:13.00, 第二句\n"
+                "00:15.00 - 00:18.00, 第三句"
+            )
+            # 將第 2 句往後批次平移 +2.0s -> 第 2 句變 12~15s、第 3 句同步變 17~20s，第 1 句維持 5~8s
+            win._on_timeline_clip_range_changed(2, 12.0, 15.0, "body_ripple")
+            out_lines = win.txt_lyrics.toPlainText().splitlines()
+            s1, _ = lyrics_aligner.extract_line_range(out_lines[0])
+            s2, _ = lyrics_aligner.extract_line_range(out_lines[1])
+            s3, _ = lyrics_aligner.extract_line_range(out_lines[2])
+            self.assertAlmostEqual(s1, 5.0, delta=0.05)
+            self.assertAlmostEqual(s2, 12.0, delta=0.05)
+            self.assertAlmostEqual(s3, 17.0, delta=0.05)
+
+            # 主片頭尾裁切解析與重置
+            win.ent_main_trim_start.setText("00:08.5")
+            win.ent_main_trim_end.setText("01:40.0")
+            self.assertEqual(win._get_main_trim_range(), (8.5, 100.0))
+            win._reset_main_trim()
+            self.assertEqual(win._get_main_trim_range(), (0.0, None))
+        finally:
+            win.close()
+
+    def test_p3_video_loop_modes_thumbnail_layouts_and_youtube_kit(self):
+        """驗證 P3：AI 短片 Ping-Pong/Crossfade 無縫循環、大字縮圖多版型與角標、以及離線 YouTube 上架文案。"""
+        # 1. 短片無縫循環取樣
+        t1, t2, alpha = render_engine.compute_video_loop_sample(7.5, 5.0, loop_mode="pingpong")
+        self.assertIsNone(t2)
+        self.assertEqual(alpha, 0.0)
+        self.assertAlmostEqual(t1, 2.44, delta=0.1)
+
+        c1, c2, c_alpha = render_engine.compute_video_loop_sample(4.1, 5.0, loop_mode="crossfade", fade_sec=0.6)
+        self.assertIsNotNone(c2)
+        self.assertGreater(c_alpha, 0.0)
+        self.assertLess(c_alpha, 1.0)
+
+        # 2. YouTube 大字縮圖新構圖＋右上角標
+        from core.thumbnail import generate_youtube_thumbnail
+        with tempfile.TemporaryDirectory() as tmp:
+            for st in ("bold_bottom", "left_cinema"):
+                out_jpg = os.path.join(tmp, f"thumb_{st}.jpg")
+                saved = generate_youtube_thumbnail(
+                    visual_path="",
+                    output_path=out_jpg,
+                    song_title="霓裳裁決",
+                    color_key="sunset_amber",
+                    corner_badge="4K 60FPS",
+                    layout_style=st,
+                )
+                self.assertTrue(os.path.exists(saved))
+                with Image.open(saved) as im:
+                    self.assertEqual(im.size, (1280, 720))
+
+        # 3. 純離線 YouTube 上架文案與自動時間軸章節
+        from core.youtube_kit import build_offline_youtube_kit
+        kit = build_offline_youtube_kit(
+            song_title="霓裳裁決",
+            lyrics_text=(
+                "00:32.00 - 00:35.00, 琥珀酒 盪開了 誰的愁\n"
+                "01:17.00 - 01:22.00, 我踏烈火翩躚，紅裙亂了烽火的煙！\n"
+            ),
+            duration=176.0,
+            short_range=(77.0, 108.0),
+        )
+        self.assertIn("霓裳裁決", kit["title"])
+        self.assertIn("00:00", kit["description"])
+        self.assertIn("00:32", kit["description"])
+        self.assertIn("01:17", kit["description"])
+        self.assertIn("琥珀酒 盪開了 誰的愁", kit["description"])
+        self.assertIn("Shorts", kit["shorts_caption"])
+
+    def test_p4_section_dynamic_subtitle_styles(self):
+        """驗證 P4：段落級動態排版（口白→暖金柔光、副歌→掃光/跳字、主歌→維持原風格）。"""
+        # 口白（「…」）-> soft_fade + 暖金光暈
+        eff_sp, kind_sp, glow_sp = mv_renderer.resolve_section_subtitle_style(
+            "「這天下，本就是一場... 漂亮的祭典。」", is_chorus=False, base_eff_key="apple_scroll", has_word_timings=True
+        )
+        self.assertEqual(kind_sp, "spoken")
+        self.assertEqual(eff_sp, "soft_fade")
+        self.assertEqual(glow_sp, (251, 191, 36))
+
+        # 副歌（有逐字時間軸）-> 自動從 apple_scroll 升級為 karaoke_sweep
+        eff_ch, kind_ch, glow_ch = mv_renderer.resolve_section_subtitle_style(
+            "我踏烈火翩躚，紅裙亂了烽火的煙！", is_chorus=True, base_eff_key="apple_scroll", has_word_timings=True
+        )
+        self.assertEqual(kind_ch, "chorus")
+        self.assertEqual(eff_ch, "karaoke_sweep")
+        self.assertIsNone(glow_ch)
+
+        # 副歌（無逐字時間軸）-> 升級為 bounce_pop
+        eff_ch2, _, _ = mv_renderer.resolve_section_subtitle_style(
+            "[!] 優雅裁決殘局，九尾驚動了諸天！", is_chorus=False, base_eff_key="soft_fade", has_word_timings=False
+        )
+        self.assertEqual(eff_ch2, "bounce_pop")
+
+        # 主歌 -> 維持使用者選擇的 apple_scroll
+        eff_v, kind_v, _ = mv_renderer.resolve_section_subtitle_style(
+            "琥珀酒 盪開了 誰的愁", is_chorus=False, base_eff_key="apple_scroll", has_word_timings=True
+        )
+        self.assertEqual(kind_v, "verse")
+        self.assertEqual(eff_v, "apple_scroll")
+
+    def test_smart_reframe_and_probe_verify_mp4(self):
+        """驗證 9:16 智慧主體裁切（偏右主角自動置中）與 FFmpeg 媒體探測／空檔驗片保護。"""
+        # 1. 建立 16:9 暗底橫圖，在右側 (x ~ 0.80) 放一個高對比彩色主角
+        arr = np.full((180, 320, 3), 12, dtype=np.uint8)
+        arr[40:140, 235:285] = [245, 190, 90]
+        arr[60:80, 250:270] = [20, 20, 40]
+        img = Image.fromarray(arr)
+
+        fx, _ = mv_renderer.detect_smart_focal_point(img)
+        self.assertGreater(fx, 0.68, f"偏右主角的智慧焦點應該落在右側 (>0.68)，實得 {fx:.3f}")
+
+        # 轉 9:16 直式裁切後，成品畫面應該包含右側亮色主角（平均亮度顯著高於純暗底 12）
+        cropped = mv_renderer.cover_resize(img, 108, 192, smart_reframe=True)
+        self.assertEqual(cropped.size, (108, 192))
+        self.assertGreater(float(np.asarray(cropped).mean()), 35.0)
+
+        # 2. verify_rendered_mp4 對不存在或空白檔案應明確拋出 RuntimeError
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_mp4 = os.path.join(tmp, "empty.mp4")
+            with open(bad_mp4, "wb") as f:
+                f.write(b"not a video")
+            with self.assertRaises(RuntimeError):
+                render_engine.verify_rendered_mp4(bad_mp4, expected_duration=5.0)
+
+        # 3. 系統關鍵目錄防誤寫保護
+        if os.name == "nt":
+            from core import config as core_config
+            win_sys = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32")
+            safe_out = core_config.resolve_valid_output_dir(win_sys, create_if_missing=False)
+            self.assertNotEqual(os.path.normcase(safe_out), os.path.normcase(win_sys))
+
 
 if __name__ == "__main__":
     unittest.main()

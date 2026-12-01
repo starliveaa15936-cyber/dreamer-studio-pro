@@ -530,3 +530,153 @@ class AlignMixin:
         )
         dlg.exec()
         self.save_last_config()
+
+    # ==================== 單句局部 AI 重對齊（<1s 秒修紅字） ====================
+    def start_realign_single_line(self, line_no: int):
+        """只對指定行號在前後鄰句之間執行極速局部強制對齊，免重跑整首歌。"""
+        if not HAS_ALIGNER or self.is_aligning or self.is_rendering:
+            return
+        a_path = self.ent_audio.text().strip()
+        if not a_path or not os.path.exists(a_path):
+            QMessageBox.warning(self, "尚未載入音訊", "請先載入音樂檔，再使用單句局部重對齊。")
+            return
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        if not (1 <= line_no <= len(lines)):
+            return
+        raw_ln = lines[line_no - 1]
+        clean_txt = self._strip_line_timestamp(raw_ln).strip()
+        if not clean_txt:
+            QMessageBox.information(self, "空白行", f"第 {line_no} 行為空，無法重對齊。")
+            return
+
+        dur = float(self.audio_duration) if self.audio_duration > 0.2 else 300.0
+        cur_s, cur_e = lyrics_aligner.extract_line_range(raw_ln)
+
+        # 自動推算包圍此句的上下鄰句時間邊界
+        prev_e = 0.0
+        for i in range(line_no - 2, -1, -1):
+            ps, pe = lyrics_aligner.extract_line_range(lines[i])
+            if pe is not None:
+                prev_e = float(pe)
+                break
+            if ps is not None:
+                prev_e = float(ps) + 1.5
+                break
+        next_s = dur
+        for i in range(line_no, len(lines)):
+            ns, _ = lyrics_aligner.extract_line_range(lines[i])
+            if ns is not None:
+                next_s = float(ns)
+                break
+
+        if next_s - prev_e >= 1.2:
+            ws = max(0.0, prev_e - 0.5)
+            we = min(dur, next_s + 0.5)
+            # 若間奏非常長（> 24s），以目前時間點為中心收斂在 24s 內保持精準
+            if we - ws > 24.0 and cur_s is not None:
+                ws = max(ws, float(cur_s) - 10.0)
+                we = min(we, float(cur_e or (cur_s + 3.0)) + 10.0)
+        elif cur_s is not None:
+            ws = max(0.0, float(cur_s) - 5.0)
+            we = min(dur, float(cur_e or (cur_s + 3.0)) + 5.0)
+        else:
+            ws = max(0.0, float(self.preview_time) - 4.0)
+            we = min(dur, float(self.preview_time) + 8.0)
+
+        model_size = self.cb_align_model.currentText().split()[0]
+        lang_sel = self.cb_align_lang.currentText()
+        language = "auto" if lang_sel.startswith("自動") else lang_sel.split()[0]
+        only_voice_freq = self.sw_voice_filter.isChecked()
+
+        self.stop_preview_playback()
+        self.cancel_align_event.clear()
+        self.is_aligning = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self._set_status(f"🎯 正在局部重對齊第 {line_no} 行（{lyrics_aligner.format_timestamp_mmss(ws, False)}~{lyrics_aligner.format_timestamp_mmss(we, False)}）...", "#38BDF8")
+
+        threading.Thread(
+            target=self._run_realign_single_line,
+            args=(line_no, a_path, clean_txt, ws, we, language, model_size, only_voice_freq),
+            daemon=True,
+        ).start()
+
+    def _run_realign_single_line(self, line_no, audio_path, clean_txt, ws, we, language, model_size, only_voice_freq):
+        def _on_prog(pct, msg):
+            self._signals.progress.emit(float(pct), msg, "#38BDF8" if pct < 100 else "#34D399")
+        try:
+            res = lyrics_aligner.realign_single_line(
+                media_path=audio_path,
+                line_text=clean_txt,
+                win_start=ws,
+                win_end=we,
+                language=language,
+                model_size=model_size,
+                only_voice_freq=only_voice_freq,
+                cancel_event=self.cancel_align_event,
+                progress_callback=_on_prog,
+            )
+            self._signals.realignSingleDone.emit(int(line_no), res)
+        except InterruptedError:
+            self._signals.alignCancelled.emit()
+        except Exception as e:
+            logger.exception("單句局部重對齊失敗")
+            self._signals.realignSingleError.emit(str(e))
+        finally:
+            self._signals.workerFinished.emit("align")
+
+    def _on_realign_single_done(self, line_no: int, res: dict):
+        lines = self.txt_lyrics.toPlainText().splitlines()
+        if not (1 <= line_no <= len(lines)):
+            return
+        self._push_undo_snapshot(f"局部重對齊第 {line_no} 行")
+        new_s = float(res["start"])
+        new_e = float(res["end"])
+        old_line = lines[line_no - 1]
+        old_s, _ = lyrics_aligner.extract_line_range(old_line)
+        clean_txt = self._strip_line_timestamp(old_line).strip()
+        lines[line_no - 1] = lyrics_aligner.set_line_range(old_line, new_s, new_e)
+
+        # 同步更新 aligned_lines_cache 逐字時間
+        updated_cache = False
+        if self.aligned_lines_cache and old_s is not None:
+            for item in self.aligned_lines_cache:
+                if abs(float(item.get("start", -99)) - old_s) <= 0.12 and str(item.get("text", "")).strip() == clean_txt:
+                    item["start"] = round(new_s, 2)
+                    item["end"] = round(new_e, 2)
+                    item["words"] = list(res.get("words") or [])
+                    item["unmatched"] = not bool(res.get("matched", True))
+                    updated_cache = True
+                    break
+        if not updated_cache:
+            self.aligned_lines_cache.append({
+                "start": round(new_s, 2),
+                "end": round(new_e, 2),
+                "text": clean_txt,
+                "words": list(res.get("words") or []),
+                "unmatched": not bool(res.get("matched", True)),
+                "supplemented": False,
+            })
+            self.aligned_lines_cache.sort(key=lambda x: float(x.get("start", 0.0)))
+
+        new_u = set(self.unmatched_lines)
+        if res.get("matched", True):
+            new_u.discard(line_no)
+        sorted_lines, sorted_u, sorted_s, new_ln = self._sort_lyrics_with_marks(
+            lines, new_u, set(self.supplemented_lines), focus_idx_0=line_no - 1
+        )
+        self.progress_bar.setValue(1000)
+        s_str = lyrics_aligner.format_timestamp_mmss(new_s, True)
+        e_str = lyrics_aligner.format_timestamp_mmss(new_e, True)
+        self._apply_lines_and_refresh(
+            sorted_lines, sorted_u, focus_line_1=new_ln,
+            status_msg=f"🎯 第 {new_ln} 行已局部重對齊：{s_str} → {e_str}",
+            status_col="#34D399",
+            supplemented_set=sorted_s,
+        )
+        self.seek_to(max(0.0, new_s - 0.2))
+
+    def _on_realign_single_error(self, err: str):
+        self.progress_bar.setValue(0)
+        self._set_status("單句局部重對齊失敗", "#F43F5E")
+        QMessageBox.warning(self, "單句局部重對齊失敗", err)

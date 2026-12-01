@@ -13,6 +13,7 @@ Dreamer Studio Pro — PyQt6 現代影音剪輯工作室元件庫 (CapCut Pro ×
 
 import math
 import os
+import tempfile
 import threading
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -50,14 +51,45 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QProgressBar,
+    QProxyStyle,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
+
+
+# ==================== 自訂高解析下拉箭頭 SVG 資產 ====================
+def _ensure_combo_chevron_svg() -> str:
+    """產出抗鋸齒向下 V 形箭頭 SVG 快取檔，供 QComboBox::down-arrow 穩定顯示於所有 DPI。"""
+    svg_path = os.path.join(tempfile.gettempdir(), "dreamer_studio_chevron_down.svg")
+    svg_data = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
+        '<path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="#94A3B8" '
+        'stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>'
+        '</svg>'
+    )
+    try:
+        if not os.path.exists(svg_path):
+            with open(svg_path, "w", encoding="utf-8") as f:
+                f.write(svg_data)
+    except Exception:
+        return ""
+    return svg_path.replace("\\", "/")
+
+
+_COMBO_CHEVRON_URL = _ensure_combo_chevron_svg()
+
+
+class StudioProxyStyle(QProxyStyle):
+    """預留給工作室主視窗的 Fusion 擴充樣式。"""
+
+    def __init__(self, base_style: str = "Fusion"):
+        super().__init__(base_style)
 
 
 # ==================== 主流深空剪輯檯 QSS 設計系統 ====================
@@ -136,6 +168,17 @@ QCheckBox::indicator:checked {
     padding: 3px 10px;
 }
 
+#VersionBadge {
+    background-color: #151B2B;
+    border: 1px solid #283450;
+    border-radius: 9px;
+    color: #7DD3FC;
+    font-family: "Consolas", "Segoe UI", sans-serif;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+}
+
 /* 面板與圓角卡片 */
 #InspectorPane {
     background-color: #0E1118;
@@ -147,14 +190,14 @@ QCheckBox::indicator:checked {
 }
 
 #StudioCard {
-    background-color: #131722;
-    border: 1px solid #1F2638;
+    background-color: #121620;
+    border: 1px solid #1C2232;
     border-radius: 10px;
 }
 
 #StudioCardAlt {
-    background-color: #161B28;
-    border: 1px solid #242D42;
+    background-color: #141925;
+    border: 1px solid #20283B;
     border-radius: 10px;
 }
 
@@ -162,11 +205,12 @@ QCheckBox::indicator:checked {
     color: #E2E8F0;
     font-size: 12px;
     font-weight: 700;
+    letter-spacing: 0.2px;
 }
 
 #CardSub {
     color: #64748B;
-    font-size: 11px;
+    font-size: 10.5px;
 }
 
 #FieldLabel {
@@ -204,9 +248,10 @@ QPushButton[tabBtn="true"]:hover {
 }
 
 QPushButton[tabBtn="true"][active="true"] {
-    background-color: #21283B;
+    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #26314F, stop:1 #1D253C);
     color: #FFFFFF;
-    border: 1px solid #323D59;
+    border: 1px solid #4F6399;
+    border-bottom: 2px solid #38BDF8;
 }
 
 /* 預覽模式切換膠囊 */
@@ -463,13 +508,10 @@ QComboBox::drop-down {
 }
 
 QComboBox::down-arrow {
-    width: 0px;
-    height: 0px;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid #8E9AB8;
-    border-bottom: none;
-    margin-right: 8px;
+    image: url(__CHEVRON_DOWN_URL__);
+    width: 12px;
+    height: 12px;
+    margin-right: 6px;
 }
 
 QComboBox QAbstractItemView {
@@ -615,7 +657,7 @@ QMessageBox QLabel {
     color: #E2E8F0;
     font-size: 12px;
 }
-"""
+""".replace("__CHEVRON_DOWN_URL__", _COMBO_CHEVRON_URL)
 
 
 # ==================== 1. 抗鋸齒 iOS/CapCut 滑動開關 ====================
@@ -742,12 +784,12 @@ def make_card(title: str = "", subtitle: str = "", alt: bool = False) -> Tuple[Q
     card = QFrame()
     card.setObjectName("StudioCardAlt" if alt else "StudioCard")
     lay = QVBoxLayout(card)
-    lay.setContentsMargins(12, 10, 12, 10)
-    lay.setSpacing(7)
+    lay.setContentsMargins(14, 11, 14, 11)
+    lay.setSpacing(8)
     if title:
         hdr = QVBoxLayout()
         hdr.setContentsMargins(0, 0, 0, 2)
-        hdr.setSpacing(1)
+        hdr.setSpacing(2)
         lbl_t = QLabel(title)
         lbl_t.setObjectName("CardTitle")
         hdr.addWidget(lbl_t)
@@ -1040,6 +1082,7 @@ class StudioTimelineWidget(QWidget):
     contextStampCursorRequested = pyqtSignal(float)
     contextDetectMissingRequested = pyqtSignal(float)
     contextEditClipRequested = pyqtSignal(int)
+    contextRealignClipRequested = pyqtSignal(int)
     contextDeleteClipRequested = pyqtSignal(int)
     shortRangeChanged = pyqtSignal(float, float)
 
@@ -1318,6 +1361,7 @@ class StudioTimelineWidget(QWidget):
 
         hit = self._hit_lyric_clip(x, y)
         act_zoom = None
+        act_realign = None
         act_edit = None
         act_del = None
         if hit is not None:
@@ -1325,6 +1369,7 @@ class StudioTimelineWidget(QWidget):
             self._selected_clip_ln = ln_no
             self.update()
             menu.addSeparator()
+            act_realign = menu.addAction(f"🎯 AI 局部重對齊第 {ln_no} 行")
             act_zoom = menu.addAction(f"🔍 放大檢視第 {ln_no} 行（方便微調長度）")
             act_edit = menu.addAction(f"✏️ 編輯第 {ln_no} 行歌詞文字...")
             act_del = menu.addAction(f"🗑 刪除第 {ln_no} 行歌詞")
@@ -1338,6 +1383,8 @@ class StudioTimelineWidget(QWidget):
             self.contextStampCursorRequested.emit(t_click)
         elif chosen == act_detect:
             self.contextDetectMissingRequested.emit(t_click)
+        elif act_realign is not None and chosen == act_realign:
+            self.contextRealignClipRequested.emit(hit[3])
         elif act_zoom is not None and chosen == act_zoom:
             self.set_zoom(max(4.0, self._zoom), anchor_sec=(hit[1] + hit[2]) * 0.5)
         elif act_edit is not None and chosen == act_edit:
@@ -1409,6 +1456,7 @@ class StudioTimelineWidget(QWidget):
             self._drag_clip_preview_s = s_sec
             self._drag_clip_preview_e = e_sec
             self._drag_clip_moved = False
+            self._drag_clip_ripple = (zone == "body") and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             self.update()
             return
 
@@ -1460,7 +1508,13 @@ class StudioTimelineWidget(QWidget):
                     dt = (dx / self._track_w()) * self._view_span()
                     desired_s = self._drag_clip_orig_s + dt
                     orig_dur = max(0.30, self._drag_clip_orig_e - self._drag_clip_orig_s)
-                    ns, ne = self._compute_non_overlapping_body_range(idx, desired_s, orig_dur)
+                    if getattr(self, "_drag_clip_ripple", False):
+                        min_s = (self._subtitles[idx - 1][1]) if idx > 0 else 0.0
+                        max_s = max(min_s, self._duration - orig_dur)
+                        ns = round(max(min_s, min(max_s, desired_s)), 2)
+                        ne = round(min(self._duration, ns + orig_dur), 2)
+                    else:
+                        ns, ne = self._compute_non_overlapping_body_range(idx, desired_s, orig_dur)
                     self._drag_clip_preview_s = ns
                     self._drag_clip_preview_e = ne
                     self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
@@ -1518,7 +1572,8 @@ class StudioTimelineWidget(QWidget):
 
     def mouseReleaseEvent(self, event):
         if self._drag_mode in ("clip_left", "clip_right", "clip_body"):
-            mode = self._drag_mode.replace("clip_", "")
+            is_ripple = bool(getattr(self, "_drag_clip_ripple", False)) and self._drag_mode == "clip_body"
+            mode = "body_ripple" if is_ripple else self._drag_mode.replace("clip_", "")
             ln_no = self._drag_clip_ln
             orig_s = self._drag_clip_orig_s
             new_s = round(self._drag_clip_preview_s, 2)
@@ -1527,6 +1582,7 @@ class StudioTimelineWidget(QWidget):
             self._drag_mode = None
             self._drag_clip_idx = -1
             self._drag_clip_moved = False
+            self._drag_clip_ripple = False
             self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
             self.update()
             if moved:
@@ -3719,3 +3775,215 @@ class LocalTranslateDialog(QDialog):
     def reject(self):
         self._emit_prefs()
         super().reject()
+
+
+# ==================== YouTube 上架文案與大字縮圖套件對話框（100% 免費離線） ====================
+class YouTubePublishDialog(QDialog):
+    """一鍵產出 YouTube 標題、時間軸章節簡介、SEO 標籤、Shorts 文案與大字縮圖（純離線或直連本機 Ollama）。"""
+
+    _doneSig = pyqtSignal(dict)
+
+    def __init__(
+        self,
+        song_title: str,
+        lyrics_text: str,
+        visual_path: str,
+        output_dir: str,
+        color_key: str,
+        custom_font_path: str = "",
+        duration: float = 0.0,
+        short_range: Optional[Tuple[float, float]] = None,
+        ollama_url: str = "http://localhost:11434/v1",
+        ollama_model: str = "qwen2.5:7b",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("YouTube 上架文案與大字縮圖套件（100% 本機免費）")
+        self.resize(760, 620)
+        self._song_title = (song_title or "原創音樂作品").strip()
+        self._lyrics_text = lyrics_text or ""
+        self._visual_path = visual_path or ""
+        self._output_dir = output_dir or os.getcwd()
+        self._color_key = color_key or "cyber_blue_pink"
+        self._custom_font_path = custom_font_path or ""
+        self._duration = float(duration or 0.0)
+        self._short_range = short_range
+        self._ollama_url = ollama_url
+        self._ollama_model = ollama_model
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QLabel("📺 YouTube 上架大禮包 — 零雲端費用、本機離線產出")
+        hdr.setStyleSheet("color: #F8FAFC; font-size: 14px; font-weight: 800;")
+        lay.addWidget(hdr)
+
+        # 大字縮圖排版設定列
+        th_card, th_lay = make_card("高點擊率 1280×720 大字縮圖產生器")
+        th_row = QHBoxLayout()
+        th_row.setSpacing(8)
+        self.cb_thumb_style = QComboBox()
+        self.cb_thumb_style.addItems([
+            "爆款超大撞色底字 (bold_bottom)",
+            "居中電影大字 (center)",
+            "左側雜誌排版 (left_cinema)",
+        ])
+        self.ent_thumb_badge = QLineEdit("4K 60FPS")
+        self.ent_thumb_badge.setPlaceholderText("右上角標（留空不顯示）")
+        self.ent_thumb_badge.setFixedWidth(130)
+        btn_gen_thumb = QPushButton("一鍵產生大字縮圖")
+        btn_gen_thumb.setProperty("variant", "primary")
+        btn_gen_thumb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_gen_thumb.clicked.connect(self._generate_thumb)
+        th_row.addWidget(QLabel("版型"))
+        th_row.addWidget(self.cb_thumb_style, 1)
+        th_row.addWidget(QLabel("角標"))
+        th_row.addWidget(self.ent_thumb_badge)
+        th_row.addWidget(btn_gen_thumb)
+        th_lay.addLayout(th_row)
+        lay.addWidget(th_card)
+
+        # 文案產出模式列
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        btn_offline = QPushButton("⚡ 離線模板秒生")
+        btn_offline.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_offline.clicked.connect(self._run_offline)
+        self.btn_ollama = QPushButton("✨ 用本機 AI 潤飾（自動偵測 LM Studio / Ollama）")
+        self.btn_ollama.setProperty("variant", "cyan")
+        self.btn_ollama.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_ollama.clicked.connect(self._run_ollama)
+        top_row.addWidget(btn_offline)
+        top_row.addWidget(self.btn_ollama)
+        top_row.addStretch()
+        lay.addLayout(top_row)
+
+        # 標題 / 簡介 / 標籤 / Shorts 分頁檢視
+        tabs = QTabWidget()
+        self.txt_title = QPlainTextEdit()
+        self.txt_title.setMaximumHeight(90)
+        self.txt_desc = QPlainTextEdit()
+        self.txt_tags = QPlainTextEdit()
+        self.txt_shorts = QPlainTextEdit()
+
+        w_meta = QWidget()
+        wm_lay = QVBoxLayout(w_meta)
+        wm_lay.setContentsMargins(8, 8, 8, 8)
+        wm_lay.setSpacing(6)
+        wm_lay.addWidget(QLabel("建議標題"))
+        wm_lay.addWidget(self.txt_title)
+        wm_lay.addWidget(QLabel("完整簡介（含自動時間軸章節＋歌詞）"))
+        wm_lay.addWidget(self.txt_desc, 1)
+        tabs.addTab(w_meta, "標題與簡介")
+
+        w_tags = QWidget()
+        wt_lay = QVBoxLayout(w_tags)
+        wt_lay.setContentsMargins(8, 8, 8, 8)
+        wt_lay.setSpacing(6)
+        wt_lay.addWidget(QLabel("SEO 標籤（可直接整串貼進 YouTube 標籤欄）"))
+        wt_lay.addWidget(self.txt_tags, 1)
+        wt_lay.addWidget(QLabel("9:16 Shorts 搭配文案"))
+        wt_lay.addWidget(self.txt_shorts, 1)
+        tabs.addTab(w_tags, "標籤與 Shorts 文案")
+        lay.addWidget(tabs, 1)
+
+        self.lbl_status = QLabel("已自動載入離線模板，點擊下方按鈕即可複製或產生大字縮圖。")
+        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lay.addWidget(self.lbl_status)
+
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        for lbl, getter in [
+            ("複製標題", lambda: self.txt_title.toPlainText()),
+            ("複製完整簡介", lambda: self.txt_desc.toPlainText()),
+            ("複製標籤", lambda: self.txt_tags.toPlainText()),
+            ("複製 Shorts 文案", lambda: self.txt_shorts.toPlainText()),
+        ]:
+            b = QPushButton(lbl)
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(lambda _=False, g=getter, name=lbl: self._copy_text(g(), name))
+            bot.addWidget(b)
+        bot.addStretch()
+        btn_close = QPushButton("關閉")
+        btn_close.clicked.connect(self.accept)
+        bot.addWidget(btn_close)
+        lay.addLayout(bot)
+
+        self._doneSig.connect(self._apply_kit)
+        self._run_offline()
+
+    def _copy_text(self, text: str, label: str):
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text or "")
+            self.lbl_status.setText(f"✅ 已{label}到剪貼簿！")
+            self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
+
+    def _run_offline(self):
+        from core.youtube_kit import build_offline_youtube_kit
+        kit = build_offline_youtube_kit(
+            self._song_title, self._lyrics_text, duration=self._duration, short_range=self._short_range
+        )
+        self._apply_kit(kit)
+
+    def _run_ollama(self):
+        from core.youtube_kit import generate_youtube_kit_with_ollama
+        self.btn_ollama.setEnabled(False)
+        self.lbl_status.setText(f"⏳ 正在呼叫本機 Ollama ({self._ollama_model}) 潤飾標題與簡介...")
+        self.lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px;")
+
+        def _work():
+            kit = generate_youtube_kit_with_ollama(
+                song_title=self._song_title,
+                lyrics_text=self._lyrics_text,
+                base_url=self._ollama_url,
+                model=self._ollama_model,
+                duration=self._duration,
+                short_range=self._short_range,
+            )
+            self._doneSig.emit(kit)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_kit(self, kit: dict):
+        self.btn_ollama.setEnabled(True)
+        self.txt_title.setPlainText(kit.get("title", ""))
+        self.txt_desc.setPlainText(kit.get("description", ""))
+        self.txt_tags.setPlainText(kit.get("tags", ""))
+        self.txt_shorts.setPlainText(kit.get("shorts_caption", ""))
+        mode = str(kit.get("mode", "offline"))
+        if mode.startswith("ollama:"):
+            self.lbl_status.setText(f"✅ 已由本機 {mode} 完成潤飾並合併精準時間軸章節！")
+            self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
+        elif "fallback" in mode:
+            if "Timeout" in mode or "timed out" in mode.lower():
+                self.lbl_status.setText("⚠️ 本機模型載入／推論逾時，已先顯示純離線模板文案（建議改選較輕量模型或稍後重試）。")
+            else:
+                self.lbl_status.setText(f"⚠️ 本機 AI 呼叫失敗（{mode.split(':', 1)[-1][:60]}），已自動顯示純離線模板文案。")
+            self.lbl_status.setStyleSheet("color: #F59E0B; font-size: 11px;")
+        else:
+            self.lbl_status.setText("✅ 已產生純離線 YouTube 上架文案（含自動時間軸章節與完整歌詞）。")
+            self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+
+    def _generate_thumb(self):
+        from core.lyrics_ops import clean_filename
+        from core.thumbnail import generate_youtube_thumbnail
+        raw_st = self.cb_thumb_style.currentText()
+        style_key = "bold_bottom" if "bold_bottom" in raw_st else ("left_cinema" if "left_cinema" in raw_st else "center")
+        out_path = os.path.join(self._output_dir, f"{clean_filename(self._song_title)}_yt_thumb.jpg")
+        try:
+            saved = generate_youtube_thumbnail(
+                visual_path=self._visual_path,
+                output_path=out_path,
+                song_title=self._song_title,
+                color_key=self._color_key,
+                custom_font_path=self._custom_font_path,
+                corner_badge=self.ent_thumb_badge.text().strip(),
+                layout_style=style_key,
+            )
+            self.lbl_status.setText(f"✅ 大字縮圖已儲存：{saved}")
+            self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
+        except Exception as exc:
+            self.lbl_status.setText(f"❌ 縮圖產生失敗：{exc}")
+            self.lbl_status.setStyleSheet("color: #FB7185; font-size: 11px;")

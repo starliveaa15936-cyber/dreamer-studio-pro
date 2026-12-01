@@ -337,8 +337,65 @@ def _lerp_rgb(c1: Tuple[int, int, int], c2: Tuple[int, int, int], t: float) -> T
     )
 
 
-def cover_resize(img: Image.Image, target_w: int, target_h: int, resample=Image.LANCZOS) -> Image.Image:
-    """等比例放大並置中裁切填滿目標解析度（不拉伸變形）。"""
+def detect_smart_focal_point(img: Image.Image) -> Tuple[float, float]:
+    """
+    9:16 智慧主體裁切焦點偵測（借鏡 AutoClip 概念，純 NumPy 毫秒級無額外依賴）：
+    結合邊緣細節能量（人臉／輪廓／衣飾）、局部色彩飽和度與上半身人像權重，
+    自動找出畫面視覺重心 (fx, fy) ∈ [0.0, 1.0]，避免橫圖轉直式時把偏左／偏右主角切掉一半。
+    """
+    try:
+        iw, ih = img.size
+        if iw < 16 or ih < 16:
+            return 0.5, 0.5
+        thumb_w = min(160, iw)
+        thumb_h = max(16, int(round(ih * (thumb_w / float(iw)))))
+        small = img.convert("RGB").resize((thumb_w, thumb_h), Image.BILINEAR)
+        arr = np.asarray(small, dtype=np.float32) / 255.0
+
+        # 1. 灰階邊緣梯度（人臉五官、衣飾與主體輪廓具高梯度）
+        lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        gx = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
+        gy = np.abs(np.diff(lum, axis=0, prepend=lum[:1, :]))
+        edge = gx + gy
+
+        # 2. 色彩飽和度（背景通常較灰暗，主體具較高彩度與亮度對比）
+        cmax = arr.max(axis=2)
+        cmin = arr.min(axis=2)
+        sat = cmax - cmin
+
+        # 3. 溫和上半身權重（人像焦點多位於畫面中上 18%~72%）
+        y_coords = np.linspace(0.0, 1.0, thumb_h, dtype=np.float32)[:, None]
+        x_coords = np.linspace(0.0, 1.0, thumb_w, dtype=np.float32)[None, :]
+        y_prior = 0.65 + 0.55 * np.exp(-((y_coords - 0.42) ** 2) / 0.14)
+
+        sal = (edge * 2.2 + sat * 0.75 + np.abs(lum - float(lum.mean())) * 0.45) * y_prior
+        # 只取顯著度高於平均的區域算重心，避免大面積均勻背景把重心拉回正中央
+        thresh = float(np.percentile(sal, 68))
+        weights = np.maximum(0.0, sal - thresh)
+        total_w = float(weights.sum())
+        if total_w <= 1e-6:
+            return 0.5, 0.5
+
+        fx = float((weights * x_coords).sum() / total_w)
+        fy = float((weights * y_coords).sum() / total_w)
+        return max(0.08, min(0.92, fx)), max(0.10, min(0.90, fy))
+    except Exception:
+        return 0.5, 0.5
+
+
+def cover_resize(
+    img: Image.Image,
+    target_w: int,
+    target_h: int,
+    resample=Image.LANCZOS,
+    focal_x: Optional[float] = None,
+    smart_reframe: bool = True,
+) -> Image.Image:
+    """
+    等比例放大並裁切填滿目標解析度（不拉伸變形）。
+    當橫向素材裁切為直式畫面（如 16:9 → 9:16）且 smart_reframe=True 時，
+    自動以智慧主體焦點置中裁切，避免偏左／偏右人物被腰斬。
+    """
     iw, ih = img.size
     if iw == target_w and ih == target_h:
         return img
@@ -346,7 +403,13 @@ def cover_resize(img: Image.Image, target_w: int, target_h: int, resample=Image.
     new_w = max(target_w, int(round(iw * scale)))
     new_h = max(target_h, int(round(ih * scale)))
     resized = img.resize((new_w, new_h), resample)
-    left = (new_w - target_w) // 2
+
+    if new_w > target_w + 8 and (focal_x is not None or (smart_reframe and target_h > target_w)):
+        fx = float(focal_x) if focal_x is not None else detect_smart_focal_point(img)[0]
+        cx = int(round(fx * new_w))
+        left = max(0, min(new_w - target_w, cx - target_w // 2))
+    else:
+        left = (new_w - target_w) // 2
     top = (new_h - target_h) // 2
     return resized.crop((left, top, left + target_w, top + target_h))
 
@@ -2482,6 +2545,46 @@ def _draw_apple_music_scroll_subtitles(
     return (all_x1 - 24, all_y1 - 16, all_x2 + 24, all_y2 + 16)
 
 
+def resolve_section_subtitle_style(
+    raw_text: str,
+    is_chorus: bool,
+    base_eff_key: str,
+    has_word_timings: bool = False,
+) -> Tuple[str, str, Optional[Tuple[int, int, int]]]:
+    """
+    段落級動態排版：依歌詞語意與音樂高潮自動切換字幕表現風格（零手動設定即可擺脫模板感）：
+    - 口白／獨白（成對「」『』"" 或 [口白]/[spoken]） -> soft_fade 電影對白感＋暖金柔光
+    - 副歌高潮（is_chorus 或句首 [!]/★） -> 若主風格為柔和敘事型，自動升級為 karaoke_sweep / bounce_pop
+    - 主歌 -> 維持使用者選擇的 base_eff_key
+    回傳：(effective_eff_key, section_kind, glow_override_or_None)
+    """
+    txt = (raw_text or "").strip()
+    primary = split_bilingual(txt)[0].strip() if txt else ""
+    clean_p, has_climax = _strip_climax_marker(primary)
+
+    # 1. 口白／獨白偵測
+    low_p = clean_p.lower()
+    is_spoken = (
+        (len(clean_p) >= 2 and (
+            (clean_p.startswith("「") and clean_p.endswith("」"))
+            or (clean_p.startswith("『") and clean_p.endswith("』"))
+            or (clean_p.startswith("“") and clean_p.endswith("”"))
+            or (clean_p.startswith('"') and clean_p.endswith('"'))
+        ))
+        or low_p.startswith(("[口白]", "[spoken]", "(口白)", "（口白）"))
+    )
+    if is_spoken:
+        return "soft_fade", "spoken", (251, 191, 36)
+
+    # 2. 副歌高潮自動升級動態風格
+    if is_chorus or has_climax:
+        if base_eff_key in ("soft_fade", "apple_scroll", "rolling_preview"):
+            return ("karaoke_sweep" if has_word_timings else "bounce_pop"), "chorus", None
+        return base_eff_key, "chorus", None
+
+    return base_eff_key, "verse", None
+
+
 def draw_subtitle_on_overlay(
     overlay: Image.Image,
     W: int,
@@ -2503,9 +2606,10 @@ def draw_subtitle_on_overlay(
     glow_rgb_override: Optional[Tuple[int, int, int]] = None,
     is_chorus: bool = False,
     beat_pulse: float = 0.0,
+    enable_section_styles: bool = False,
 ) -> Optional[Tuple[int, int, int, int]]:
     """
-    高質感 MV 字幕引擎（支援多行卡拉OK逐字掃光、雙語排版、底框風格與安全裁切）。
+    高質感 MV 字幕引擎（支援多行卡拉OK逐字掃光、雙語排版、底框風格、段落級動態切換與安全裁切）。
     """
     active_idx = -1
     for idx, (s_sec, e_sec, _) in enumerate(subtitles):
@@ -2515,6 +2619,18 @@ def draw_subtitle_on_overlay(
 
     eff_key = normalize_subtitle_effect_key(subtitle_effect)
     bd_key = normalize_sub_backdrop_key(sub_backdrop)
+
+    # 段落級動態排版：依主歌／副歌／口白自動切換字幕動畫與光暈色調
+    if enable_section_styles and active_idx >= 0:
+        act_s, _, act_txt = subtitles[active_idx]
+        has_wt = bool(word_timing_map) and any(
+            abs(float(k) - float(act_s)) <= 0.15 for k in word_timing_map.keys()
+        )
+        eff_key, _sec_kind, sec_glow = resolve_section_subtitle_style(
+            act_txt, is_chorus=is_chorus, base_eff_key=eff_key, has_word_timings=has_wt
+        )
+        if sec_glow is not None:
+            glow_rgb_override = sec_glow
 
     # Apple Music 多行平滑滾動模式（專屬多行排版與平滑上推引擎）
     if eff_key == "apple_scroll":

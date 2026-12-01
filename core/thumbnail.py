@@ -59,19 +59,31 @@ def generate_youtube_thumbnail(
     custom_font_path: str = "",
     width: int = 1280,
     height: int = 720,
+    corner_badge: str = "",
+    layout_style: str = "center",
 ) -> str:
-    """產生 1280×720 YouTube 高質感縮圖（深色漸層護眼底幕＋霓虹發光主題字＋高對比描邊）。"""
+    """
+    產生 1280×720 YouTube 高質感縮圖（深色漸層護眼底幕＋霓虹發光主題字＋高對比描邊）。
+    - layout_style: 'center' (居中電影大字) | 'bold_bottom' (爆款超大撞色底字) | 'left_cinema' (左側雜誌排版)
+    - corner_badge: 右上角高點擊率徽章文字（例如 '4K 60FPS'、'HD 歌詞版'、'NEW'，留空不顯示）
+    """
     W, H = int(width), int(height)
     base = _load_source_image(visual_path, W, H)
 
     c_primary, c_secondary, c_glow = get_theme_colors(normalize_color_key(color_key))
+    style = str(layout_style or "center").strip().lower()
 
-    # 電影級暗角 + 底部強化暗幕，讓縮圖在手機小圖示依然清楚醒目
+    # 電影級暗角 + 底部/左側強化暗幕，讓縮圖在手機小圖示依然清楚醒目
     y_norm = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
     x_norm = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
     vignette = np.clip((np.sqrt((x_norm - 0.5) ** 2 * 1.4 + (y_norm - 0.45) ** 2) - 0.35) * 1.35, 0.0, 0.65)
-    bottom_scrim = np.clip((y_norm - 0.38) / 0.62, 0.0, 1.0) ** 1.35 * 0.78
-    alpha = np.clip(0.18 + vignette * 0.55 + bottom_scrim, 0.0, 0.90)
+    if style == "left_cinema":
+        side_scrim = np.clip((0.68 - x_norm) / 0.68, 0.0, 1.0) ** 1.25 * 0.82
+        bottom_scrim = np.clip((y_norm - 0.55) / 0.45, 0.0, 1.0) ** 1.4 * 0.45
+        alpha = np.clip(0.14 + vignette * 0.45 + np.maximum(side_scrim, bottom_scrim), 0.0, 0.92)
+    else:
+        bottom_scrim = np.clip((y_norm - 0.36) / 0.64, 0.0, 1.0) ** 1.30 * (0.86 if style == "bold_bottom" else 0.78)
+        alpha = np.clip(0.18 + vignette * 0.55 + bottom_scrim, 0.0, 0.92)
 
     scrim_arr = np.zeros((H, W, 4), dtype=np.uint8)
     scrim_arr[:, :, 0] = 7
@@ -83,18 +95,18 @@ def generate_youtube_thumbnail(
     # 主題霓虹光條與微光暈
     glow_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow_layer)
-    # 頂部細主題光邊
     gdraw.rectangle([0, 0, W, 6], fill=(c_primary[0], c_primary[1], c_primary[2], 210))
     gdraw.rectangle([0, H - 6, W, H], fill=(c_secondary[0], c_secondary[1], c_secondary[2], 210))
 
     title = (song_title or "Dreamer Studio").strip()
-    max_text_w = int(W * 0.84)
+    max_text_w = int(W * (0.64 if style == "left_cinema" else (0.90 if style == "bold_bottom" else 0.84)))
     tmp_draw = ImageDraw.Draw(Image.new("RGBA", (16, 16), (0, 0, 0, 0)))
 
     # 自動依歌名長度挑選最大不爆框字級
-    chosen_size = 96
+    size_candidates = (128, 114, 100, 86, 74, 62) if style == "bold_bottom" else (104, 92, 80, 70, 60, 52)
+    chosen_size = size_candidates[1]
     lines = [title]
-    for sz in (104, 92, 80, 70, 60, 52):
+    for sz in size_candidates:
         f_try = load_font(custom_font_path, sz)
         wrapped = wrap_text_lines(tmp_draw, title, f_try, max_text_w)
         if len(wrapped) <= 2:
@@ -104,26 +116,53 @@ def generate_youtube_thumbnail(
     font_title = load_font(custom_font_path, chosen_size)
     font_tag = load_font(custom_font_path, 26)
 
-    # 計算主標題與標籤垂直位置（下三分之一視覺焦點）
-    line_h = int(chosen_size * 1.24)
+    # 計算主標題與標籤位置
+    line_h = int(chosen_size * 1.22)
     block_h = len(lines) * line_h
-    start_y = int(H * 0.66 - block_h * 0.5)
+    if style == "bold_bottom":
+        start_y = int(H * 0.72 - block_h * 0.5)
+    elif style == "left_cinema":
+        start_y = int(H * 0.56 - block_h * 0.5)
+    else:
+        start_y = int(H * 0.66 - block_h * 0.5)
+    left_margin = int(W * 0.065)
 
     # 眉標膠囊（OFFICIAL LYRIC VIDEO）
     tag_txt = (subtitle_tag or "").strip()
+    pill_box = None
     if tag_txt:
         tb = tmp_draw.textbbox((0, 0), tag_txt, font=font_tag)
         tw = tb[2] - tb[0]
         th = tb[3] - tb[1]
         pill_w = tw + 40
         pill_h = th + 18
-        px1 = (W - pill_w) // 2
+        px1 = left_margin if style == "left_cinema" else (W - pill_w) // 2
         py1 = max(48, start_y - pill_h - 24)
+        pill_box = (px1, py1, pill_w, pill_h, tw, th, tb[1])
         gdraw.rounded_rectangle(
             [px1, py1, px1 + pill_w, py1 + pill_h],
             radius=pill_h // 2,
-            fill=(12, 16, 30, 185),
-            outline=(c_primary[0], c_primary[1], c_primary[2], 210),
+            fill=(12, 16, 30, 195),
+            outline=(c_primary[0], c_primary[1], c_primary[2], 220),
+            width=2,
+        )
+
+    # 右上角高點擊率角標（選填）
+    badge_txt = (corner_badge or "").strip()
+    badge_box = None
+    font_badge = load_font(custom_font_path, 24)
+    if badge_txt:
+        bb = tmp_draw.textbbox((0, 0), badge_txt, font=font_badge)
+        bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+        bp_w, bp_h = bw + 34, bh + 18
+        bx1 = W - bp_w - 36
+        by1 = 34
+        badge_box = (bx1, by1, bp_w, bp_h, bw, bh, bb[1])
+        gdraw.rounded_rectangle(
+            [bx1, by1, bx1 + bp_w, by1 + bp_h],
+            radius=10,
+            fill=(c_primary[0], c_primary[1], c_primary[2], 235),
+            outline=(255, 255, 255, 220),
             width=2,
         )
 
@@ -133,40 +172,45 @@ def generate_youtube_thumbnail(
     for idx, ln in enumerate(lines):
         lb = tmp_draw.textbbox((0, 0), ln, font=font_title)
         lw = lb[2] - lb[0]
-        tx = (W - lw) // 2
+        tx = left_margin if style == "left_cinema" else (W - lw) // 2
         ty = start_y + idx * line_h
         tg_draw.text(
             (tx, ty), ln, font=font_title,
-            fill=(c_glow[0], c_glow[1], c_glow[2], 220),
-            stroke_width=8, stroke_fill=(c_glow[0], c_glow[1], c_glow[2], 190),
+            fill=(c_glow[0], c_glow[1], c_glow[2], 230),
+            stroke_width=10 if style == "bold_bottom" else 8,
+            stroke_fill=(c_glow[0], c_glow[1], c_glow[2], 200),
         )
-    text_glow = text_glow.filter(ImageFilter.GaussianBlur(radius=14))
+    text_glow = text_glow.filter(ImageFilter.GaussianBlur(radius=16 if style == "bold_bottom" else 14))
 
     img = Image.alpha_composite(img, glow_layer)
     img = Image.alpha_composite(img, text_glow)
 
     draw = ImageDraw.Draw(img)
-    if tag_txt:
-        tb = tmp_draw.textbbox((0, 0), tag_txt, font=font_tag)
-        tw = tb[2] - tb[0]
-        th = tb[3] - tb[1]
-        pill_h = th + 18
-        py1 = max(48, start_y - pill_h - 24)
+    if pill_box is not None:
+        px1, py1, pill_w, pill_h, tw, th, tb1 = pill_box
         draw.text(
-            ((W - tw) // 2, py1 + (pill_h - th) // 2 - tb[1]),
+            (px1 + (pill_w - tw) // 2, py1 + (pill_h - th) // 2 - tb1),
             tag_txt, font=font_tag, fill=(238, 244, 255, 245),
+        )
+    if badge_box is not None:
+        bx1, by1, bp_w, bp_h, bw, bh, bb1 = badge_box
+        draw.text(
+            (bx1 + (bp_w - bw) // 2, by1 + (bp_h - bh) // 2 - bb1),
+            badge_txt, font=font_badge, fill=(10, 14, 24, 255),
         )
 
     for idx, ln in enumerate(lines):
         lb = tmp_draw.textbbox((0, 0), ln, font=font_title)
         lw = lb[2] - lb[0]
-        tx = (W - lw) // 2
+        tx = left_margin if style == "left_cinema" else (W - lw) // 2
         ty = start_y + idx * line_h
-        draw.text((tx, ty + 5), ln, font=font_title, fill=(0, 0, 0, 175))
+        draw.text((tx, ty + 6), ln, font=font_title, fill=(0, 0, 0, 190))
+        fill_col = (255, 248, 220, 255) if style == "bold_bottom" else (255, 255, 255, 255)
         draw.text(
             (tx, ty), ln, font=font_title,
-            fill=(255, 255, 255, 255),
-            stroke_width=4, stroke_fill=(12, 16, 28, 240),
+            fill=fill_col,
+            stroke_width=6 if style == "bold_bottom" else 4,
+            stroke_fill=(10, 14, 24, 245),
         )
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)

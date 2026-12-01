@@ -1,4 +1,4 @@
-# Dreamer Studio Pro (v3.2.0)
+# Dreamer Studio Pro (v3.4.0)
 
 100% 純本機免費離線：AI 歌詞對齊、自動掃漏詞與 OpenGL 3.3 全 GPU 統一預覽／FFmpeg 直寫渲染 MV 雙重輸出剪輯工作室（Windows / PyQt6 / ModernGL / FFmpeg / Whisper `stable-ts`）。
 

@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+.vscode/
 
 # User runtime configs, sessions, and logs
 dreamer_config.json

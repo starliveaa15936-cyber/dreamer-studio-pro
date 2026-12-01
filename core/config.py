@@ -553,9 +553,32 @@ def get_default_desktop_dir() -> str:
     return home
 
 
+def _is_protected_system_dir(path: str) -> bool:
+    """防止輸出目錄意外指向系統關鍵目錄（如 C:\\Windows、Program Files 等）。"""
+    try:
+        norm = os.path.normcase(os.path.abspath(os.path.normpath(path)))
+    except Exception:
+        return False
+    if os.name == "nt":
+        sys_roots = []
+        for env_k in ("WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            val = os.environ.get(env_k, "").strip()
+            if val:
+                sys_roots.append(os.path.normcase(os.path.abspath(os.path.normpath(val))))
+        for root in sys_roots:
+            if norm == root or norm.startswith(root + os.sep):
+                return True
+    else:
+        for root in ("/etc", "/usr", "/bin", "/sbin", "/boot", "/sys", "/proc", "/System"):
+            if norm == root or norm.startswith(root + "/"):
+                return True
+    return False
+
+
 def resolve_valid_output_dir(path: str, create_if_missing: bool = False) -> str:
     """
     確保輸出資料夾有效：
+    - 若 path 指向作業系統關鍵目錄，自動攔截並退回系統真實桌面（安全防呆）；
     - 若 path 已存在，直接沿用；
     - 若 path 是不存在的舊版預設 ~/Desktop（例如 Windows 開啟 OneDrive 桌面備份），
       自動修正為真實系統桌面，避免把影片存進不存在或使用者找不到的資料夾；
@@ -563,6 +586,9 @@ def resolve_valid_output_dir(path: str, create_if_missing: bool = False) -> str:
     """
     raw = (path or "").strip()
     if not raw:
+        return get_default_desktop_dir()
+    if _is_protected_system_dir(raw):
+        logger.warning("輸出目錄指向系統關鍵路徑（%s），基於安全保護自動改用系統桌面", raw)
         return get_default_desktop_dir()
     if os.path.isdir(raw):
         return raw

@@ -156,32 +156,62 @@ def separate_vocals_demucs(
         else:
             os.environ["HF_HUB_OFFLINE"] = prev_offline
 
-    # 背景計時器讓 CPU 運算期間每秒刷新經過時間，絕不讓畫面看起來像卡住
+    use_cuda = False
+    try:
+        use_cuda = bool(torch.cuda.is_available())
+    except Exception:
+        use_cuda = False
+    demucs_dev = "cuda" if use_cuda else "cpu"
+
+    # 背景計時器讓運算期間每秒刷新經過時間，絕不讓畫面看起來像卡住
     done_evt = threading.Event()
     t_start = time.perf_counter()
 
     def _ticker():
         while not done_evt.wait(0.8):
             elapsed = int(time.perf_counter() - t_start)
-            pct = min(17.5, 10.0 + elapsed * 0.15)
+            pct = min(17.5, 10.0 + elapsed * (1.2 if use_cuda else 0.15))
             if progress_callback:
-                progress_callback(pct, f"🎤 Demucs 人聲分離運算中（已執行 {elapsed}s）...")
+                progress_callback(pct, f"🎤 Demucs 人聲分離運算中（{demucs_dev.upper()} · 已執行 {elapsed}s）...")
 
     if progress_callback:
-        progress_callback(10.0, "🎤 Demucs 人聲分離運算中（純 CPU 模式）...")
+        mode_lbl = "GPU CUDA 加速" if use_cuda else "純 CPU 模式"
+        progress_callback(10.0, f"🎤 Demucs 人聲分離運算中（{mode_lbl}）...")
         threading.Thread(target=_ticker, daemon=True).start()
 
     try:
-        vocals_tensor = demucs_audio(
-            torch.from_numpy(stereo_44k),
-            input_sr=44100,
-            output_sr=16000,
-            model=demucs_model,
-            device="cpu",
-            verbose=None,
-        )
+        try:
+            vocals_tensor = demucs_audio(
+                torch.from_numpy(stereo_44k),
+                input_sr=44100,
+                output_sr=16000,
+                model=demucs_model,
+                device=demucs_dev,
+                verbose=None,
+            )
+        except Exception as exc:
+            if use_cuda:
+                logger.warning("Demucs GPU CUDA 運算失敗（%s），自動退回 CPU 重試", exc)
+                if progress_callback:
+                    progress_callback(11.0, "⚠️ Demucs GPU 不可用，改用 CPU 重試...")
+                vocals_tensor = demucs_audio(
+                    torch.from_numpy(stereo_44k),
+                    input_sr=44100,
+                    output_sr=16000,
+                    model=demucs_model,
+                    device="cpu",
+                    verbose=None,
+                )
+            else:
+                raise
     finally:
         done_evt.set()
+        if use_cuda:
+            try:
+                demucs_model.to("cpu")
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("使用者已取消對齊。")
@@ -1185,6 +1215,56 @@ def to_traditional_zh(text: str) -> str:
     return text.translate(_S2T_TABLE)
 
 
+_PHONE_CACHE: Dict[str, str] = {}
+_PYPINYIN_FN = None
+_PYPINYIN_INIT = False
+
+
+def _char_to_phonetic_key(ch: str) -> str:
+    """
+    將單一字元轉為歌唱模糊拼音鍵（僅轉換漢字，英數／假名／韓文原樣保留）：
+    合併歌唱中極易混淆的平翹舌與前後鼻音（zh/z, ch/c, sh/s, ang/an, eng/en, ing/in），
+    讓 Whisper 同音異字（如「這身霓裳→這是你傷」「看這盛世→看著紳士」）能精準命中錨點。
+    """
+    global _PYPINYIN_FN, _PYPINYIN_INIT
+    if ch in _PHONE_CACHE:
+        return _PHONE_CACHE[ch]
+    if not ("\u4e00" <= ch <= "\u9fff"):
+        _PHONE_CACHE[ch] = ch
+        return ch
+    if not _PYPINYIN_INIT:
+        _PYPINYIN_INIT = True
+        try:
+            import warnings as _w
+            with _w.catch_warnings():
+                _w.filterwarnings("ignore", category=DeprecationWarning, module=r"pypinyin")
+                from pypinyin import Style, lazy_pinyin
+            _PYPINYIN_FN = lambda c: lazy_pinyin(c, style=Style.NORMAL, errors="default")
+        except Exception:
+            _PYPINYIN_FN = None
+    if _PYPINYIN_FN is None:
+        _PHONE_CACHE[ch] = ch
+        return ch
+    try:
+        py_list = _PYPINYIN_FN(ch)
+        py = (py_list[0] if py_list else ch).lower().strip()
+        if not py:
+            py = ch
+        else:
+            if py.startswith(("zh", "ch", "sh")):
+                py = py[0] + py[2:]
+            if py.endswith(("ang", "eng", "ing")):
+                py = py[:-1]
+    except Exception:
+        py = ch
+    _PHONE_CACHE[ch] = py
+    return py
+
+
+def _text_to_phonetic_seq(norm_text: str) -> List[str]:
+    return [_char_to_phonetic_key(ch) for ch in norm_text]
+
+
 def _normalize_for_match(text: str) -> str:
     """正規化文字供繁簡容錯與無標點模糊比對（優先 OpenCC tw2s，並輔以內建表）。"""
     if not text:
@@ -1235,47 +1315,78 @@ def _extract_aligned_segments(segs, full_lines: List[str], primary_lines: List[s
     return out
 
 
+def _is_unhealthy_aligned_line(it: Dict) -> bool:
+    """判斷單句強制對齊結果是否明顯坍塌或極低信心（壓成零時長／無有效字長／機率近零）。"""
+    dur = float(it.get("end", 0.0)) - float(it.get("start", 0.0))
+    act_d = float(it.get("_active_dur", dur))
+    prob = float(it.get("_prob", 0.5))
+    return dur <= 0.14 or act_d <= 0.05 or prob < 0.035
+
+
 def _detect_alignment_collapse(aligned_lines: List[Dict], full_lines: List[str], duration: float) -> Optional[int]:
     """
-    嚴謹偵測強制對齊是否發生「真正的結構性斷鏈／尾端坍塌」：
+    嚴謹偵測強制對齊是否發生「真正的結構性斷鏈／尾端坍塌／長前奏誤對齊」：
     注意：歌唱人聲在 Whisper 中的 token 機率原本就偏低（0.05~0.20 仍可精準對軸），
     因此絕不可單純因為 _prob 偏低就誤判坍塌而丟棄原本精準的 model.align() 結果！
+    但一旦偵測到真正坍塌，會往回檢查安全前綴是否也已受長前奏污染，避免把錯在前奏的句子當成 safe_prefix！
     """
     n_expected = len(full_lines)
     n_got = len(aligned_lines)
     if n_got == 0:
         return 0
+
+    raw_break: Optional[int] = None
     if n_got < n_expected:
-        return max(0, n_got - 2)
+        raw_break = max(0, n_got - 2)
 
     # 1. 尾端坍塌：>= 3 句擠在音訊最後 1.5 秒內
-    near_eof_indices = [i for i, it in enumerate(aligned_lines) if it["start"] >= max(0.0, duration - 1.5)]
-    if len(near_eof_indices) >= 3:
-        return max(0, near_eof_indices[0] - 1)
+    if raw_break is None:
+        near_eof_indices = [i for i, it in enumerate(aligned_lines) if it["start"] >= max(0.0, duration - 1.5)]
+        if len(near_eof_indices) >= 3:
+            raw_break = max(0, near_eof_indices[0] - 1)
 
     # 2. 連續 >= 3 句時間點擠成同一秒或有效時長幾乎歸零（真正的卡點坍塌）
-    dup_streak = 0
-    for i in range(n_got - 1):
-        s_cur = aligned_lines[i]["start"]
-        e_cur = aligned_lines[i]["end"]
-        s_nxt = aligned_lines[i + 1]["start"]
-        act_d = float(aligned_lines[i].get("_active_dur", 1.0))
-        if (s_nxt - s_cur) <= 0.05 or (e_cur - s_cur) <= 0.06 or act_d <= 0.03:
-            dup_streak += 1
-            if dup_streak >= 3:
-                return max(0, i - 3)
-        else:
-            dup_streak = 0
+    if raw_break is None:
+        dup_streak = 0
+        for i in range(n_got - 1):
+            s_cur = aligned_lines[i]["start"]
+            e_cur = aligned_lines[i]["end"]
+            s_nxt = aligned_lines[i + 1]["start"]
+            act_d = float(aligned_lines[i].get("_active_dur", 1.0))
+            if (s_nxt - s_cur) <= 0.05 or (e_cur - s_cur) <= 0.06 or act_d <= 0.03:
+                dup_streak += 1
+                if dup_streak >= 3:
+                    raw_break = max(0, i - 3)
+                    break
+            else:
+                dup_streak = 0
 
     # 3. 超大異常拉長（>24s）後緊接極短壓扁句或片尾擠壓
-    for i, it in enumerate(aligned_lines[:-1]):
-        dur_i = it["end"] - it["start"]
-        if dur_i > 24.0:
-            nxt_dur = aligned_lines[i + 1]["end"] - aligned_lines[i + 1]["start"]
-            if nxt_dur < 0.20 or aligned_lines[i + 1]["start"] >= duration - 2.0:
-                return max(0, i - 1)
+    if raw_break is None:
+        for i, it in enumerate(aligned_lines[:-1]):
+            dur_i = it["end"] - it["start"]
+            if dur_i > 24.0:
+                nxt_dur = aligned_lines[i + 1]["end"] - aligned_lines[i + 1]["start"]
+                if nxt_dur < 0.20 or aligned_lines[i + 1]["start"] >= duration - 2.0:
+                    raw_break = max(0, i - 1)
+                    break
 
-    return None
+    # 4. 整體崩潰比例過高（例如長前奏造成 >= 30% 以上句子壓扁或極低信心）
+    if raw_break is None and n_got >= 6:
+        bad_indices = [i for i, it in enumerate(aligned_lines) if _is_unhealthy_aligned_line(it)]
+        if len(bad_indices) >= max(3, int(n_got * 0.30)):
+            raw_break = max(0, bad_indices[0] - 1)
+
+    if raw_break is None:
+        return None
+
+    # 往回檢查安全前綴：只要前綴內出現坍塌／極低信心句，代表長前奏已污染前半段，退回最早壞句之前（或直接從 0 開始全曲修復）
+    first_bad_in_prefix = next((i for i in range(raw_break) if _is_unhealthy_aligned_line(aligned_lines[i])), None)
+    if first_bad_in_prefix is not None:
+        raw_break = max(0, first_bad_in_prefix - 1)
+    if raw_break < 2:
+        return 0
+    return raw_break
 
 
 def _match_lines_to_asr_anchors(
@@ -1302,18 +1413,23 @@ def _match_lines_to_asr_anchors(
             asr_ends.append(min(we, ws + (ci + 1) * step))
 
     asr_str = "".join(asr_chars)
+    asr_phones = _text_to_phonetic_seq(asr_str)
     N = len(asr_str)
     M = len(rem_primary_lines)
     if N == 0 or M == 0:
         return [None] * M
 
-    # 建立字元反查索引加速候選搜尋
+    # 建立字元＋拼音雙反查索引（同時支援精準同字與中文同音異字錨定）
     char_pos: Dict[str, List[int]] = {}
+    phone_pos: Dict[str, List[int]] = {}
     for idx, ch in enumerate(asr_str):
         char_pos.setdefault(ch, []).append(idx)
+        ph = asr_phones[idx]
+        phone_pos.setdefault(ph, []).append(idx)
 
     # 2. 為每一行歌詞尋找高相似度候選區間 [(char_s, char_e, score), ...]
     norm_lines = [_normalize_for_match(ln) for ln in rem_primary_lines]
+    phone_lines = [_text_to_phonetic_seq(q) for q in norm_lines]
     candidates_per_line: List[List[Tuple[int, int, float]]] = []
 
     for i, q in enumerate(norm_lines):
@@ -1321,50 +1437,79 @@ def _match_lines_to_asr_anchors(
         if L == 0:
             candidates_per_line.append([])
             continue
+        q_phones = phone_lines[i]
+        has_han = any("\u4e00" <= ch <= "\u9fff" for ch in q)
 
-        # 投票找出 ASR 中可能出現此句的起始偏移
+        # 投票找出 ASR 中可能出現此句的起始偏移（精準字元權重 2、同音拼音權重 1）
         vote_buckets: Dict[int, int] = {}
         for qi, ch in enumerate(q):
             for p in char_pos.get(ch, ()):
                 est_start = max(0, p - qi)
                 bucket = est_start // 3
-                vote_buckets[bucket] = vote_buckets.get(bucket, 0) + 1
+                vote_buckets[bucket] = vote_buckets.get(bucket, 0) + 2
+            if has_han and ("\u4e00" <= ch <= "\u9fff"):
+                for p in phone_pos.get(q_phones[qi], ()):
+                    est_start = max(0, p - qi)
+                    bucket = est_start // 3
+                    vote_buckets[bucket] = vote_buckets.get(bucket, 0) + 1
 
         if not vote_buckets:
             candidates_per_line.append([])
             continue
 
         # 取得票最高的候選起點（涵蓋重複副歌的多個出現位置）
-        top_buckets = sorted(vote_buckets.items(), key=lambda x: x[1], reverse=True)[:18]
+        top_buckets = sorted(vote_buckets.items(), key=lambda x: x[1], reverse=True)[:20]
         raw_cands: List[Tuple[int, int, float]] = []
         win_len = max(L + 4, int(L * 1.45) + 3)
 
         for bucket, votes in top_buckets:
-            if votes < max(1, int(L * 0.22)):
+            if votes < max(2, int(L * 0.35)):
                 continue
             s0 = max(0, bucket * 3 - 2)
             e0 = min(N, s0 + win_len)
             sub = asr_str[s0:e0]
             if not sub:
                 continue
+
+            best_cand_for_win: Optional[Tuple[int, int, float]] = None
+
+            # (A) 精準字元比對
             sm = difflib.SequenceMatcher(None, q, sub, autojunk=False)
             blocks = [b for b in sm.get_matching_blocks() if b.size > 0]
-            if not blocks:
-                continue
-            matched_chars = sum(b.size for b in blocks)
-            recall = matched_chars / L
-            if recall < 0.38:
-                continue
-            span_s = s0 + blocks[0].b
-            span_e = s0 + blocks[-1].b + blocks[-1].size
-            span_len = max(1, span_e - span_s)
-            # 防止過散的偶然單字拼湊（matched span 不應超過原文 2.2 倍）
-            if span_len > max(L * 2.2, L + 10):
-                continue
-            f1 = (2.0 * matched_chars) / (L + span_len)
-            score = 0.55 * recall + 0.45 * f1
-            if score >= 0.44:
-                raw_cands.append((span_s, span_e, score))
+            if blocks:
+                matched_chars = sum(b.size for b in blocks)
+                recall = matched_chars / L
+                if recall >= 0.38:
+                    span_s = s0 + blocks[0].b
+                    span_e = s0 + blocks[-1].b + blocks[-1].size
+                    span_len = max(1, span_e - span_s)
+                    if span_len <= max(L * 2.2, L + 10):
+                        f1 = (2.0 * matched_chars) / (L + span_len)
+                        score = 0.55 * recall + 0.45 * f1
+                        if score >= 0.44:
+                            best_cand_for_win = (span_s, span_e, score)
+
+            # (B) 中文拼音模糊聲韻比對（救回古風／說唱同音異字，例如「這身霓裳→這是你傷」）
+            if has_han and L >= 2:
+                sub_phones = asr_phones[s0:e0]
+                sm_p = difflib.SequenceMatcher(None, q_phones, sub_phones, autojunk=False)
+                p_blocks = [b for b in sm_p.get_matching_blocks() if b.size > 0]
+                if p_blocks:
+                    matched_p = sum(b.size for b in p_blocks)
+                    recall_p = matched_p / L
+                    min_rec_p = 0.70 if L <= 3 else 0.50
+                    if recall_p >= min_rec_p:
+                        ps = s0 + p_blocks[0].b
+                        pe = s0 + p_blocks[-1].b + p_blocks[-1].size
+                        p_span_len = max(1, pe - ps)
+                        if p_span_len <= max(L * 2.0, L + 8):
+                            f1_p = (2.0 * matched_p) / (L + p_span_len)
+                            score_p = (0.55 * recall_p + 0.45 * f1_p) * 0.94
+                            if score_p >= 0.50 and (best_cand_for_win is None or score_p > best_cand_for_win[2]):
+                                best_cand_for_win = (ps, pe, score_p)
+
+            if best_cand_for_win is not None:
+                raw_cands.append(best_cand_for_win)
 
         # 去重相近候選（保留分數最高者，最多取 10 個）
         raw_cands.sort(key=lambda x: x[2], reverse=True)
@@ -1543,6 +1688,8 @@ def _recover_tail_with_asr_anchors(
 
     report_fn(91.5, "正在計算單調動態規劃錨點並續接後續歌詞...")
     anchors = _match_lines_to_asr_anchors(rem_primary_lines, asr_words)
+    first_asr_vocal_t = min((ws for _, ws, _ in asr_words), default=prefix_end) if asr_words else prefix_end
+    last_asr_vocal_t = max((we for _, _, we in asr_words), default=duration) if asr_words else duration
 
     M = len(rem_full_lines)
     recovered: List[Optional[Dict]] = [None] * M
@@ -1559,6 +1706,90 @@ def _recover_tail_with_asr_anchors(
                 "_active_dur": max(0.2, t_e - t_s),
                 "_unmatched": False,
             }
+
+    # 關鍵修復：對前後有錨點（或避開長前奏的開頭人聲區段）的未匹配孤島，直接用 model.align() 在精準邊界視窗內局部強制對齊救回！
+    idx_isl = 0
+    while idx_isl < M:
+        if recovered[idx_isl] is not None:
+            idx_isl += 1
+            continue
+        end_isl = idx_isl
+        while end_isl + 1 < M and recovered[end_isl + 1] is None:
+            end_isl += 1
+        cnt_isl = end_isl - idx_isl + 1
+
+        if idx_isl > 0 and recovered[idx_isl - 1] is not None:
+            w_s = max(0.0, float(recovered[idx_isl - 1]["end"]) - 0.5)
+        elif not good_prefix:
+            # 避開長前奏：從 ASR 實際偵測到的最早人聲前 1.5 秒起算
+            w_s = max(0.0, float(first_asr_vocal_t) - 1.5)
+        else:
+            w_s = max(0.0, float(prefix_end) - 0.5)
+
+        if end_isl + 1 < M and recovered[end_isl + 1] is not None:
+            w_e = min(duration, float(recovered[end_isl + 1]["start"]) + 0.5)
+        else:
+            w_e = min(duration, max(w_s + 2.0, float(last_asr_vocal_t) + 2.0))
+
+        # 只要視窗合理且至少有一端錨定（或確實偵測到人聲區間），用局部 model.align() 精準救回同音異字句！
+        has_valid_bound = (
+            (idx_isl > 0 and recovered[idx_isl - 1] is not None)
+            or (end_isl + 1 < M and recovered[end_isl + 1] is not None)
+            or bool(asr_words)
+        )
+        if has_valid_bound and (w_e - w_s) >= max(0.8, 0.35 * cnt_isl) and cnt_isl <= 16 and hasattr(model, "align"):
+            isl_primary = rem_primary_lines[idx_isl : end_isl + 1]
+            isl_full = rem_full_lines[idx_isl : end_isl + 1]
+
+            def _try_align_island(win_s: float, win_e: float) -> Optional[List[Dict]]:
+                if win_e - win_s < max(0.8, 0.35 * cnt_isl):
+                    return None
+                try:
+                    isl_res = model.align(
+                        audio_16k[int(win_s * 16000) : int(win_e * 16000)],
+                        "\n".join(isl_primary),
+                        language=lang,
+                        token_step=250,
+                        original_split=True,
+                        only_voice_freq=only_voice_freq and not vocal_separation,
+                        suppress_silence=True,
+                        suppress_word_ts=True,
+                        nonspeech_skip=4.0,
+                        verbose=None,
+                    )
+                    isl_segs = list(isl_res.segments) if (isl_res and getattr(isl_res, "segments", None)) else []
+                    if len(isl_segs) == len(isl_full):
+                        return _extract_aligned_segments(isl_segs, isl_full, isl_primary, time_offset=win_s)
+                except Exception:
+                    logger.warning("未匹配孤島局部 model.align() 救回失敗（%d..%d），將改用平滑插值", idx_isl, end_isl, exc_info=True)
+                return None
+
+            isl_aligned = _try_align_island(w_s, w_e)
+
+            # 前奏自癒重試：若開頭孤島被前奏雜訊吸走（多句壓扁在視窗前段、且距離右邊錨點還留著大段空白），
+            # 自動跳過已壓扁的前奏區段往後推進視窗重跑一次，徹底避免前 8 句被鎖死在純音樂前奏裡！
+            if isl_aligned is not None and cnt_isl >= 2 and (end_isl + 1 < M and recovered[end_isl + 1] is not None):
+                bad_cnt = sum(1 for it_a in isl_aligned if _is_unhealthy_aligned_line(it_a))
+                max_end_a = max(float(it_a["end"]) for it_a in isl_aligned)
+                trailing_gap = w_e - max_end_a
+                if bad_cnt >= max(2, int(cnt_isl * 0.25)) and trailing_gap >= max(8.0, cnt_isl * 1.5):
+                    retry_s = min(w_e - max(2.0, cnt_isl * 1.2), max(max_end_a + 0.5, w_e - max(cnt_isl * 4.6, 18.0)))
+                    if retry_s > w_s + 2.0:
+                        retry_aligned = _try_align_island(retry_s, w_e)
+                        if retry_aligned is not None:
+                            retry_bad = sum(1 for it_a in retry_aligned if _is_unhealthy_aligned_line(it_a))
+                            if retry_bad < bad_cnt:
+                                isl_aligned = retry_aligned
+
+            if isl_aligned is not None:
+                for off_k, it_a in enumerate(isl_aligned):
+                    dur_a = float(it_a["end"]) - float(it_a["start"])
+                    act_a = float(it_a.get("_active_dur", dur_a))
+                    if dur_a > 0.14 and act_a > 0.05:
+                        it_a["_unmatched"] = False
+                        it_a["_rescued_local"] = True
+                        recovered[idx_isl + off_k] = it_a
+        idx_isl = end_isl + 1
 
     # 估算平均單句長度供未匹配行平滑插值
     matched_durs = [it["end"] - it["start"] for it in (good_prefix + [r for r in recovered if r is not None]) if 0.5 <= (it["end"] - it["start"]) <= 9.0]
@@ -1823,18 +2054,25 @@ def align_lyrics(
             unmatched_indices = []
             recovered = False
         else:
-            # 對成功錨定的連續段落用 model.align() 做局部視窗精修，拿回真正的逐字強制對齊精度！
+            # 對成功錨定的連續段落用 model.align() 做短視窗精修（遇間奏 >=4s 或超過 6 句即切段，且嚴格防劣化不覆蓋原本精準錨點！）
             aligned_lines = rec_lines
             unmatched_indices = rec_unmatched
             recovered = True
             matched_spans = []
             st_i = break_idx
             while st_i < len(aligned_lines):
-                if aligned_lines[st_i].get("_unmatched"):
+                if aligned_lines[st_i].get("_unmatched") or aligned_lines[st_i].get("_rescued_local"):
                     st_i += 1
                     continue
                 ed_i = st_i
-                while ed_i + 1 < len(aligned_lines) and not aligned_lines[ed_i + 1].get("_unmatched"):
+                while ed_i + 1 < len(aligned_lines):
+                    nxt_item = aligned_lines[ed_i + 1]
+                    if nxt_item.get("_unmatched") or nxt_item.get("_rescued_local"):
+                        break
+                    gap_between = float(nxt_item["start"]) - float(aligned_lines[ed_i]["end"])
+                    span_dur = float(nxt_item["end"]) - float(aligned_lines[st_i]["start"])
+                    if gap_between >= 4.0 or (ed_i + 1 - st_i + 1) > 6 or span_dur > 28.0:
+                        break
                     ed_i += 1
                 matched_spans.append((st_i, ed_i))
                 st_i = ed_i + 1
@@ -1863,8 +2101,15 @@ def align_lyrics(
                     sub_segs = list(sub_res.segments) if (sub_res and getattr(sub_res, "segments", None)) else []
                     if len(sub_segs) == len(span_full):
                         refined_span = _extract_aligned_segments(sub_segs, span_full, span_primary, time_offset=w_start)
-                        for off_k, r_item in enumerate(refined_span):
-                            aligned_lines[sp_s + off_k] = r_item
+                        # 防劣化保護：若精修後出現任何壓扁／極低信心句，或與原 ASR 錨點偏差超過 4 秒，保留原錨點！
+                        bad_ref = any(_is_unhealthy_aligned_line(r_item) for r_item in refined_span)
+                        drift_ref = any(
+                            abs(float(r_item["start"]) - float(aligned_lines[sp_s + off_k]["start"])) > 4.0
+                            for off_k, r_item in enumerate(refined_span)
+                        )
+                        if not bad_ref and not drift_ref:
+                            for off_k, r_item in enumerate(refined_span):
+                                aligned_lines[sp_s + off_k] = r_item
                 except Exception:
                     logger.warning("局部視窗 model.align() 精修失敗（span %d..%d），沿用錨點時間", sp_s, sp_e, exc_info=True)
 
@@ -1963,7 +2208,8 @@ def align_lyrics(
     supplemented_indices: List[int] = []
 
     # 共用同一份模型與音訊自動掃描空白時段漏唱人聲（零重複載入成本！）
-    if detect_missing:
+    # 安全閥：若使用者原本提供的歌詞仍有 >= 2 句未匹配，代表空檔極可能是原詞所在區段，禁止補詞以免同音誤聽與原詞打架！
+    if detect_missing and len(unmatched_indices) < 2:
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("使用者已取消對齊。")
         existing_tuples = [(c["start"], c["end"], c["text"]) for c in cleaned_lines]
@@ -1992,6 +2238,36 @@ def align_lyrics(
             except Exception:
                 logger.warning("同步掃描漏詞階段發生異常，保留主對齊結果", exc_info=True)
                 cands = []
+
+            if cands:
+                # 全曲原詞重複防護：不論時間距離遠近，只要候選句與任何既有原詞高度近似（同音異字誤聽），絕不重複塞入！
+                all_existing_norms = [
+                    _normalize_for_match(split_bilingual(c["text"])[0] or c["text"])
+                    for c in cleaned_lines
+                ]
+                filtered_cands = []
+                for cand in cands:
+                    c_norm = _normalize_for_match(str(cand.get("text") or ""))
+                    c_han = "".join(_HAN_CHAR_RE.findall(c_norm))
+                    is_dup_existing = False
+                    for u_norm in all_existing_norms:
+                        if not u_norm or not c_norm:
+                            continue
+                        if difflib.SequenceMatcher(None, c_norm, u_norm).ratio() >= 0.45:
+                            is_dup_existing = True
+                            break
+                        if len(c_han) >= 4 and difflib.SequenceMatcher(None, _text_to_phonetic_seq(c_norm), _text_to_phonetic_seq(u_norm)).ratio() >= 0.58:
+                            is_dup_existing = True
+                            break
+                        u_han = "".join(_HAN_CHAR_RE.findall(u_norm))
+                        if len(c_han) >= 4 and len(u_han) >= 4:
+                            common_h = sum(min(c_han.count(ch), u_han.count(ch)) for ch in set(c_han))
+                            if common_h >= 3 and (common_h / float(min(len(c_han), len(u_han)))) >= 0.42:
+                                is_dup_existing = True
+                                break
+                    if not is_dup_existing:
+                        filtered_cands.append(cand)
+                cands = filtered_cands
 
             if cands:
                 merged_entries = [(float(c["start"]), 0, idx_o, c) for idx_o, c in enumerate(cleaned_lines)]
@@ -2625,6 +2901,82 @@ def detect_missing_lyrics(
         "language": detected_lang,
         "model": model_size,
         "device": _LAST_ALIGN_DEVICE,
+    }
+
+
+def realign_single_line(
+    media_path: str,
+    line_text: str,
+    win_start: float,
+    win_end: float,
+    language: str = "auto",
+    model_size: str = "small",
+    backend: str = "faster-whisper",
+    only_voice_freq: bool = True,
+    cancel_event=None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict:
+    """
+    對單句歌詞在指定視窗 [win_start, win_end] 執行極速局部強制對齊（共用已快取模型，通常 < 1 秒完成）。
+    回傳：{'start': float, 'end': float, 'text': str, 'words': list, 'matched': bool}
+    """
+    def _report(pct: float, msg: str):
+        if progress_callback:
+            try:
+                progress_callback(pct, msg)
+            except Exception:
+                pass
+
+    raw_line = str(line_text or "").strip()
+    primary_txt = strip_climax_marker(split_bilingual(raw_line)[0] or raw_line)[0].strip()
+    if not primary_txt:
+        raise ValueError("目標歌詞內容為空，無法局部重對齊。")
+
+    lang = detect_lyrics_language([primary_txt]) if language in ("auto", "自動偵測", "", None) else str(language).split()[0].strip()
+
+    _report(10.0, "正在載入局部音訊區段...")
+    audio_16k = load_audio_16k(media_path, sr=16000)
+    duration = float(len(audio_16k)) / 16000.0
+    ws = max(0.0, min(duration - 0.4, float(win_start)))
+    we = min(duration, max(ws + 0.6, float(win_end)))
+    sub_audio = audio_16k[int(ws * 16000) : int(we * 16000)]
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消局部重對齊。")
+
+    model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消局部重對齊。")
+
+    _report(55.0, f"🎯 AI 正在 {format_timestamp_mmss(ws, False)}~{format_timestamp_mmss(we, False)} 內局部對齊單句...")
+    re_res = model.align(
+        sub_audio,
+        primary_txt,
+        language=lang,
+        token_step=250,
+        original_split=True,
+        only_voice_freq=only_voice_freq,
+        suppress_silence=True,
+        suppress_word_ts=True,
+        nonspeech_skip=3.0,
+        verbose=None,
+    )
+    segs = list(re_res.segments) if (re_res and getattr(re_res, "segments", None)) else []
+    if not segs:
+        raise RuntimeError("在指定視窗內未能對齊此句人聲，請手動調整前後句位置或使用 F2 打點。")
+
+    extracted = _extract_aligned_segments([segs[0]], [raw_line], [primary_txt], time_offset=ws)
+    item = extracted[0]
+    new_s = round(max(0.0, float(item["start"])), 2)
+    new_e = round(max(new_s + 0.2, min(duration, float(item["end"]))), 2)
+    matched = not _is_unhealthy_aligned_line(item)
+    _report(100.0, f"🎯 單句局部重對齊完成：{format_timestamp_mmss(new_s, True)} → {format_timestamp_mmss(new_e, True)}")
+    return {
+        "start": new_s,
+        "end": new_e,
+        "text": raw_line,
+        "words": item.get("words", []),
+        "matched": matched,
     }
 
 

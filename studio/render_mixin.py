@@ -357,6 +357,7 @@ class RenderMixin:
             "subtitle_effect": normalize_subtitle_effect_key(self.cb_sub_effect.currentText()),
             "sub_backdrop": normalize_sub_backdrop_key(self.cb_sub_backdrop.currentText()),
             "enable_glow": self.sw_glow.isChecked(),
+            "enable_section_styles": self.sw_section_styles.isChecked() if hasattr(self, "sw_section_styles") else False,
             "enable_gpu": self.sw_gpu.isChecked(),
             "enable_loudnorm": self.sw_loudnorm.isChecked(),
             "enable_watermark": self.sw_watermark.isChecked(),
@@ -380,6 +381,10 @@ class RenderMixin:
             "bg_dim": self.sl_dim.value(),
             "bg_blur": self.sl_blur.value(),
             "bg_motion": normalize_bg_motion_key(self.cb_bg_motion.currentText()),
+            "video_loop_mode": (
+                "pingpong" if (hasattr(self, "cb_video_loop") and "Ping-Pong" in self.cb_video_loop.currentText())
+                else ("loop" if (hasattr(self, "cb_video_loop") and "Loop" in self.cb_video_loop.currentText()) else "crossfade")
+            ),
             "particle_style": normalize_particle_style_key(self.cb_particle_style.currentText()),
             "storyboard_transition": normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
             "enable_vignette": self.sw_vignette.isChecked(),
@@ -572,6 +577,23 @@ class RenderMixin:
             daemon=True,
         ).start()
 
+    def _get_main_trim_range(self) -> Tuple[float, Optional[float]]:
+        """解析主片頭尾裁切區間；若未設定或等於全曲則回傳 (0.0, None)。"""
+        s_txt = self.ent_main_trim_start.text().strip() if hasattr(self, "ent_main_trim_start") else ""
+        e_txt = self.ent_main_trim_end.text().strip() if hasattr(self, "ent_main_trim_end") else ""
+        s_sec = max(0.0, float(self._parse_time_str(s_txt))) if s_txt else 0.0
+        e_sec: Optional[float] = None
+        if e_txt:
+            val = float(self._parse_time_str(e_txt))
+            if val > s_sec + 0.5:
+                e_sec = val
+        if self.audio_duration > 0.5:
+            if s_sec >= self.audio_duration - 0.5:
+                s_sec = 0.0
+            if e_sec is not None and e_sec >= self.audio_duration - 0.15:
+                e_sec = None
+        return round(s_sec, 2), (round(e_sec, 2) if e_sec is not None else None)
+
     def start_fast_burn_thread(self):
         if not HAS_ALIGNER or self.is_aligning or self.is_rendering:
             return
@@ -593,7 +615,16 @@ class RenderMixin:
         output_path = os.path.join(out_dir, f"{clean_title}_fastsub.mp4")
 
         _, _, c_glow = get_theme_colors(self.cb_color.currentText())
+        trim_s, trim_e = self._get_main_trim_range()
         main_burn_lines = export_lines if (not hasattr(self, "sw_subtitles") or self.sw_subtitles.isChecked()) else []
+        if main_burn_lines and (trim_s > 0.0 or trim_e is not None):
+            eff_end = trim_e if trim_e is not None else (self.audio_duration if self.audio_duration > 0.5 else 36000.0)
+            main_burn_lines = self._slice_export_lines_for_range(main_burn_lines, trim_s, eff_end)
+        main_clip_dur = (
+            max(1.0, (trim_e if trim_e is not None else self.audio_duration) - trim_s)
+            if (trim_s > 0.0 or trim_e is not None) and (trim_e is not None or self.audio_duration > 0.5)
+            else None
+        )
         ass_content = lyrics_aligner.format_ass(
             main_burn_lines,
             width=W,
@@ -654,11 +685,13 @@ class RenderMixin:
                 normalize_bg_motion_key(self.cb_bg_motion.currentText()),
                 short_fast_job,
                 self.sw_loudnorm.isChecked(),
+                trim_s,
+                main_clip_dur,
             ),
             daemon=True,
         ).start()
 
-    def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None, enable_loudnorm=False):
+    def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None, enable_loudnorm=False, main_start_sec=0.0, main_clip_dur=None):
         has_short = short_fast_job is not None
 
         def _on_main(pct, msg):
@@ -682,6 +715,8 @@ class RenderMixin:
                 use_gpu=use_gpu,
                 bg_dim_pct=bg_dim,
                 bg_motion=bg_motion,
+                start_sec=float(main_start_sec or 0.0),
+                clip_dur=main_clip_dur,
                 enable_loudnorm=enable_loudnorm,
                 cancel_event=self.cancel_render_event,
                 progress_callback=_on_main,
@@ -782,6 +817,7 @@ class RenderMixin:
 
         clean_title = self._clean_filename(s_title if s_title else "MV_Rendered")
         style_cfg = self._collect_render_style_cfg()
+        trim_s, trim_e = self._get_main_trim_range()
 
         jobs = [
             {
@@ -789,8 +825,8 @@ class RenderMixin:
                 "visual_path": v_path,
                 "output_path": os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
                 "style_cfg": style_cfg,
-                "start_sec": 0.0,
-                "end_sec": None,
+                "start_sec": trim_s,
+                "end_sec": trim_e,
                 "prog_range": (0.0, 72.0) if dual_on else (0.0, 100.0),
             }
         ]

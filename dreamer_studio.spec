@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-Dreamer Studio Pro v3.1 — PyInstaller 正式打包設定檔 (onedir 模式)。
+Dreamer Studio Pro v3.4.0 — PyInstaller 正式打包設定檔 (onedir 模式)。
 自動收集 core/*、PyQt6、moderngl/glcontext、opencc、imageio_ffmpeg、sounddevice、
 faster_whisper、stable_whisper、demucs 與（若有安裝）CUDA 12 執行庫。
 """
@@ -21,7 +21,7 @@ hiddenimports = [
     "PIL.ImageFont",
 ]
 
-for pkg in ("opencc", "glcontext", "moderngl", "imageio_ffmpeg", "nvidia.cublas", "nvidia.cudnn"):
+for pkg in ("opencc", "pypinyin", "glcontext", "moderngl", "imageio_ffmpeg", "nvidia.cublas", "nvidia.cudnn"):
     try:
         d, b, h = collect_all(pkg)
         datas += d

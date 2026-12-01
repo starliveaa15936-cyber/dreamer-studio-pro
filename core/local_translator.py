@@ -139,14 +139,16 @@ def _call_chat_completion(
     system_prompt: str,
     user_prompt: str,
     api_key: str = "",
-    timeout: float = 90.0,
+    timeout: float = 150.0,
 ) -> str:
-    """呼叫標準 OpenAI /v1/chat/completions 端點（純 stdlib，免裝 openai 套件）。"""
+    """呼叫標準 OpenAI /v1/chat/completions 端點（純 stdlib，免裝 openai 套件；預設關閉思考模式避免 Gemma4/Qwen3 逾時）。"""
     u = _normalize_base_url(base_url)
     url = f"{u}/chat/completions"
     payload = {
         "model": model,
         "temperature": 0.2,
+        "reasoning_effort": "none",
+        "chat_template_kwargs": {"enable_thinking": False},
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
