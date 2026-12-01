@@ -2526,6 +2526,33 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertLessEqual(bad_idx, 4)
 
 
+class TestStartupStaysLight(unittest.TestCase):
+    """啟動不可為了查模型快取而載入 faster_whisper / torch（會讓視窗卡住 8 秒以上）。"""
+
+    def test_model_cache_check_does_not_import_torch(self):
+        import subprocess
+        import sys as _sys
+
+        code = (
+            "import sys, lyrics_aligner\n"
+            "for m in ('tiny','base','small','medium','large-v3-turbo','large-v3'):\n"
+            "    lyrics_aligner.is_whisper_model_cached(m)\n"
+            "print(int('faster_whisper' in sys.modules), int('torch' in sys.modules), int('ctranslate2' in sys.modules))\n"
+        )
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = subprocess.run([_sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-800:])
+        self.assertEqual(out.stdout.strip().splitlines()[-1], "0 0 0")
+
+    def test_repo_id_table_matches_faster_whisper(self):
+        try:
+            from faster_whisper import utils as fw_utils
+        except Exception:
+            self.skipTest("faster_whisper not installed")
+        for name, repo in lyrics_aligner._WHISPER_REPO_IDS.items():
+            self.assertEqual(fw_utils._MODELS.get(name), repo, name)
+
+
 class TestStoryboardTimingAndPreview(unittest.TestCase):
     """分鏡故事板：9:16 短片以整首歌時間切換、即時預覽以分鏡優先並實際播放影片鏡位。"""
 
