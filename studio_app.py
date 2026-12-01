@@ -116,6 +116,8 @@ from mv_renderer import (
 )
 from ui_widgets import (
     STUDIO_QSS,
+    WheelGuard,
+    install_wheel_guard,
     BatchQueueDialog,
     CinemaPreviewCanvas,
     ColorSwatchWidget,
@@ -384,7 +386,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._debounce_timer.timeout.connect(self._on_debounced_lyrics_change)
 
         self._gpu_info_ready = False  # 建 UI 時「推論引擎」先顯示偵測中，不在主執行緒載入 ctranslate2/torch
+        install_wheel_guard()  # 捲動面板時，滑過下拉選單／滑桿不會誤改數值（需先點選才吃滾輪）
         self._build_ui()
+        WheelGuard.guard_existing(self)
         self._start_background_gpu_detection()
         self._setup_shortcuts()
         self.load_last_config()
