@@ -44,15 +44,9 @@
 
 ---
 
-## 日常同步最新版（多台電腦切換用）
+## 更新到最新版
 
-- **在另一台電腦更新程式**：直接雙擊 `更新_DreamerStudio.bat`，會自動 `git pull` 拉取最新版（若 `requirements.txt` 有更新也會提示同步套件）。
-- **在這台電腦把新改動推上 GitHub**：
-  ```powershell
-  git add -A
-  git commit -m "你的更新說明"
-  git push
-  ```
+直接雙擊 `更新_DreamerStudio.bat`，會自動 `git pull` 拉取最新版（若 `requirements.txt` 有更新也會提示同步套件）。
 
 ---
 
