@@ -3883,6 +3883,8 @@ class YouTubePublishDialog(QDialog):
         ollama_url: str = "http://localhost:11434/v1",
         ollama_model: str = "qwen2.5:7b",
         parent: Optional[QWidget] = None,
+        short_visual_path: str = "",
+        make_short_cover: bool = False,
     ):
         super().__init__(parent)
         self.setWindowTitle("YouTube 上架文案與大字縮圖套件（100% 本機免費）")
@@ -3890,6 +3892,8 @@ class YouTubePublishDialog(QDialog):
         self._song_title = (song_title or "原創音樂作品").strip()
         self._lyrics_text = lyrics_text or ""
         self._visual_path = visual_path or ""
+        self._short_visual_path = short_visual_path or self._visual_path
+        self._make_short_cover = bool(make_short_cover)
         self._output_dir = output_dir or os.getcwd()
         self._color_key = color_key or "cyber_blue_pink"
         self._custom_font_path = custom_font_path or ""
@@ -3907,7 +3911,9 @@ class YouTubePublishDialog(QDialog):
         lay.addWidget(hdr)
 
         # 大字縮圖排版設定列
-        th_card, th_lay = make_card("高點擊率 1280×720 大字縮圖產生器")
+        th_card, th_lay = make_card(
+            "高點擊率大字縮圖產生器（16:9 ＋ 9:16 Shorts 封面）" if self._make_short_cover else "高點擊率 1280×720 大字縮圖產生器"
+        )
         th_row = QHBoxLayout()
         th_row.setSpacing(8)
         self.cb_thumb_style = QComboBox()
@@ -4058,18 +4064,27 @@ class YouTubePublishDialog(QDialog):
         from core.thumbnail import generate_youtube_thumbnail
         raw_st = self.cb_thumb_style.currentText()
         style_key = "bold_bottom" if "bold_bottom" in raw_st else ("left_cinema" if "left_cinema" in raw_st else "center")
-        out_path = os.path.join(self._output_dir, f"{clean_filename(self._song_title)}_yt_thumb.jpg")
+        base = os.path.join(self._output_dir, clean_filename(self._song_title))
+        jobs = [(f"{base}_yt_thumb.jpg", self._visual_path, 1280, 720)]
+        if self._make_short_cover:
+            # 有啟用 9:16 雙重輸出：同版型、同角標一併產出直式封面
+            jobs.append((f"{base}_yt_short_cover.jpg", self._short_visual_path, 720, 1280))
         try:
-            saved = generate_youtube_thumbnail(
-                visual_path=self._visual_path,
-                output_path=out_path,
-                song_title=self._song_title,
-                color_key=self._color_key,
-                custom_font_path=self._custom_font_path,
-                corner_badge=self.ent_thumb_badge.text().strip(),
-                layout_style=style_key,
-            )
-            self.lbl_status.setText(f"✅ 大字縮圖已儲存：{saved}")
+            saved = [
+                generate_youtube_thumbnail(
+                    visual_path=src,
+                    output_path=out_path,
+                    song_title=self._song_title,
+                    color_key=self._color_key,
+                    custom_font_path=self._custom_font_path,
+                    corner_badge=self.ent_thumb_badge.text().strip(),
+                    layout_style=style_key,
+                    width=w,
+                    height=h,
+                )
+                for out_path, src, w, h in jobs
+            ]
+            self.lbl_status.setText("✅ 大字縮圖已儲存：" + "、".join(saved))
             self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
         except Exception as exc:
             self.lbl_status.setText(f"❌ 縮圖產生失敗：{exc}")

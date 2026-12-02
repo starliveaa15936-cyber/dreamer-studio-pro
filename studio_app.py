@@ -227,7 +227,6 @@ class _WorkerSignals(QObject):
     renderError = pyqtSignal(str, str)  # title, err
     renderCancelled = pyqtSignal(str)
     workerFinished = pyqtSignal(str)  # "align" or "render"
-    gpuInfoReady = pyqtSignal()  # 背景 GPU / CUDA 偵測完成
 
 
 from studio import AlignMixin, PreviewMixin, ProjectMixin, RenderMixin
@@ -2046,6 +2045,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             ollama_url=getattr(self, "local_translate_url", "http://localhost:11434/v1"),
             ollama_model=getattr(self, "local_translate_model", "qwen2.5:7b"),
             parent=self,
+            short_visual_path=(self.ent_short_visual.text().strip() if self._has_dedicated_short_visual() else ""),
+            make_short_cover=self.sw_dual_short.isChecked(),
         )
         dlg.exec()
 
@@ -2077,7 +2078,6 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._signals.renderError.connect(self._on_render_error)
         self._signals.renderCancelled.connect(self._on_render_cancelled)
         self._signals.workerFinished.connect(self._on_worker_finished)
-        self._signals.gpuInfoReady.connect(self._on_gpu_info_ready)
 
     def _set_status(self, text: str, color: str = "#CBD5E1"):
         self.lbl_status.setText(text)
@@ -2129,23 +2129,32 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
     def _start_background_gpu_detection(self):
         """
-        GPU / CUDA 偵測需要 import ctranslate2（連帶載入 torch + transformers，暖機約 8 秒、冷開機可達數十秒），
-        改在背景執行緒進行，讓視窗先出現；完成後再更新「推論引擎」標籤。
+        GPU 偵測會呼叫 nvidia-smi（驅動異常時最久等 4 秒），改在背景執行緒進行，
+        讓視窗先出現；完成後再更新「推論引擎」標籤。偵測本身不載入 ctranslate2 / torch。
         """
         self._gpu_info_ready = False
+        done = threading.Event()
 
         def _worker():
+            # 背景執行緒不碰任何 Qt 物件：視窗若在偵測完成前關閉，對已刪除物件 emit 會讓 Python 直接崩潰
             try:
                 from core.hardware import detect_gpu_info
                 detect_gpu_info()
             except Exception:
                 logger.warning("背景 GPU 偵測失敗，對齊將依預設改用 CPU", exc_info=True)
             finally:
-                try:
-                    self._signals.gpuInfoReady.emit()
-                except RuntimeError:
-                    pass  # 視窗已關閉
+                done.set()
 
+        def _poll():
+            if done.is_set():
+                self._gpu_poll_timer.stop()
+                self._on_gpu_info_ready()
+
+        # 計時器掛在視窗底下，隨視窗一起銷毀；由主執行緒輪詢完成旗標
+        self._gpu_poll_timer = QTimer(self)
+        self._gpu_poll_timer.setInterval(200)
+        self._gpu_poll_timer.timeout.connect(_poll)
+        self._gpu_poll_timer.start()
         threading.Thread(target=_worker, name="gpu-detect", daemon=True).start()
 
     def _on_gpu_info_ready(self):
