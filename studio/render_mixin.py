@@ -1,22 +1,13 @@
 # -*- coding: utf-8 -*-
 from datetime import datetime
-import json
-import multiprocessing
 import os
 import subprocess
 import sys
 import threading
-from typing import Dict, List, Optional, Set, Tuple
+from typing import List, Optional, Tuple
 
-import numpy as np
-from PIL import Image, ImageFont
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
-
-try:
-    from moviepy import AudioFileClip, VideoClip, VideoFileClip
-except ImportError:
-    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+from PIL import ImageFont
+from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
 try:
     import lyrics_aligner
@@ -25,77 +16,14 @@ except Exception:
     lyrics_aligner = None
     HAS_ALIGNER = False
 
-from mv_renderer import (
-    ASPECT_PRESETS,
-    BG_MOTION_STYLES,
-    BUILT_IN_PRESETS,
-    CD_SIZE_MAP,
-    COLOR_THEMES,
-    ENDING_EFFECTS,
-    PARTICLE_STYLES,
-    SHORT_CTA_STYLES,
-    SHORT_CTA_TIMINGS,
-    STORYBOARD_TRANSITIONS,
-    SUBTITLE_BACKDROPS,
-    SUBTITLE_EFFECTS,
-    WAVE_STYLES,
-    apply_background_treatment,
-    apply_ending_effect_to_frame,
-    blend_storyboard_frames,
-    build_atmosphere_overlay,
-    build_vinyl_cd_assets,
-    compute_log_spectrum,
-    cover_resize,
-    create_default_studio_backdrop,
-    draw_beat_particles_on_overlay,
-    draw_cd_on_overlay,
-    draw_cinema_letterbox_on_overlay,
-    draw_intro_title_card_on_overlay,
-    draw_progress_bar_on_overlay,
-    draw_short_cta_on_overlay,
-    draw_subtitle_on_overlay,
-    draw_watermark_on_overlay,
-    draw_waveform_on_overlay,
-    get_canvas_size,
-    get_default_layout_positions,
-    get_ending_effect_duration,
-    get_theme_colors,
-    load_font,
-    prepare_animated_bg_base,
-    prepare_watermark_asset,
-    render_animated_bg_frame,
-)
-from ui_widgets import (
-    BatchQueueDialog,
-    MissingLyricsDialog,
-    PreflightDialog,
-    ProjectManagerDialog,
-    SessionChoiceDialog,
-    WordTimingEditorDialog,
-)
-from core.beat_analyzer import (
-    analyze_audio_rhythm,
-    plan_storyboard_schedule,
-    sample_rhythm_at,
-    sample_storyboard_blend,
-    sample_storyboard_blend_ex,
-    suggest_preview_10s_range,
-    suggest_short_chorus_range,
-)
+from mv_renderer import CD_SIZE_MAP, get_canvas_size, get_theme_colors
+from ui_widgets import BatchQueueDialog, PreflightDialog
+from core.beat_analyzer import suggest_preview_10s_range
 from core.config import (
-    clamp_element_offset,
-    format_offset_px,
-    get_config_paths,
-    get_default_desktop_dir,
-    is_bg_motion_static,
     label_to_key,
-    load_json_safe,
-    match_font_size_label,
-    migrate_config_for_ui,
     normalize_aspect_key,
     normalize_bg_motion_key,
     normalize_color_key,
-    normalize_config_for_save,
     normalize_ending_effect_key,
     normalize_particle_style_key,
     normalize_short_cta_style_key,
@@ -106,31 +34,17 @@ from core.config import (
     normalize_wave_style_key,
     parse_font_size_int,
     parse_fps_value,
-    parse_offset_px,
-    resolve_valid_output_dir,
-    save_json_atomic,
 )
-from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
-from core.hardware import choose_align_device_and_compute
 from core.logging_utils import get_logger
 from core.lyrics_ops import (
-    build_word_timing_map,
     clean_filename,
-    format_mmss_short,
     parse_lyrics_with_cache,
-    parse_time_str,
     slice_export_lines_for_range,
     slice_subtitles_and_words,
-    sort_lyrics_chronologically,
-    strip_line_timestamp,
 )
 from core.preflight import run_export_preflight
 from core.render_engine import render_mv_video
 from core.thumbnail import generate_youtube_thumbnail
-from core.updater import APP_VERSION, check_github_update
-
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_FILE, SESSION_FILE = get_config_paths(_PROJECT_ROOT)
 
 logger = get_logger('studio.render')
 
@@ -195,6 +109,8 @@ class RenderMixin:
             sv = str(proj_cfg.get("short_visual_path") or "").strip()
             eff_sv = sv if (sv and os.path.exists(sv)) else v_path
             spec = self._build_short_job_spec(eff_sv, out_dir, clean_title, suffix="short")
+            if sv and os.path.exists(sv):
+                spec["has_dedicated_visual"] = True
             s_str = str(proj_cfg.get("short_start_str") or "").strip()
             e_str = str(proj_cfg.get("short_end_str") or "").strip()
             ps = self._parse_time_str(s_str)
@@ -320,6 +236,8 @@ class RenderMixin:
         tag = f"{int(s_t // 60):02d}m{int(s_t % 60):02d}s-{int(e_t // 60):02d}m{int(e_t % 60):02d}s"
         return {
             "visual_path": short_v,
+            # 有指定 9:16 專屬背景時，短片改用該背景，不套用主片分鏡（與即時預覽規則一致）
+            "has_dedicated_visual": bool(sv and os.path.exists(sv)),
             "start_sec": s_t,
             "end_sec": e_t,
             "output_path": os.path.join(out_dir, f"{clean_title}_{suffix}_{tag}.mp4"),
@@ -438,6 +356,9 @@ class RenderMixin:
         sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
         sc["watermark_offset_x"] = self.short_watermark_offset_x_val
         sc["watermark_offset_y"] = self.short_watermark_offset_y_val
+        if spec.get("has_dedicated_visual"):
+            sc["storyboard_items"] = []
+            sc["storyboard_paths"] = []
         return sc
 
     def _execute_preflight_jump(self, action: str, payload):

@@ -2426,6 +2426,615 @@ class TestV22NewFeatures(unittest.TestCase):
             win_sys = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32")
             safe_out = core_config.resolve_valid_output_dir(win_sys, create_if_missing=False)
             self.assertNotEqual(os.path.normcase(safe_out), os.path.normcase(win_sys))
+    def test_loudnorm_two_pass_and_48khz_sample_rate(self):
+        """驗證響度標準化採 Two-Pass linear=true 且輸出音訊取樣率為 48000 Hz（非 96000 Hz）。"""
+        import subprocess
+        import re as _re
+        from lyrics_aligner import get_ffmpeg_exe
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_tone = os.path.join(td, "tone.wav")
+            wav_silent = os.path.join(td, "silent.wav")
+            vid_in = os.path.join(td, "v.mp4")
+            mp4_out = os.path.join(td, "out_ln.mp4")
+
+            sr = 44100
+            t_arr = np.linspace(0.0, 2.0, sr * 2, endpoint=False)
+            pcm_tone = (np.sin(2.0 * np.pi * 440.0 * t_arr) * 8000.0).astype(np.int16)
+            with wave.open(wav_tone, "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(np.repeat(pcm_tone[:, None], 2, axis=1).tobytes())
+
+            pcm_zero = np.zeros(sr * 2, dtype=np.int16)
+            with wave.open(wav_silent, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm_zero.tobytes())
+
+            # 1. 有聲訊號應走 Two-Pass linear=true + aresample=48000
+            flt_tone = render_engine._build_loudnorm_filter(wav_tone, 0.0, 2.0, target_sr=48000)
+            self.assertIn("linear=true", flt_tone)
+            self.assertIn("measured_I=", flt_tone)
+            self.assertTrue(flt_tone.endswith("aresample=48000"))
+
+            # 2. 純靜音應安全退回單次模式，且仍強制重取樣回 48000 Hz
+            flt_silent = render_engine._build_loudnorm_filter(wav_silent, 0.0, 2.0, target_sr=48000)
+            self.assertNotIn("linear=true", flt_silent)
+            self.assertTrue(flt_silent.endswith("aresample=48000"))
+
+            # 3. 實際走 _mux_video_with_audio_and_sfx 封裝並驗證輸出音軌為 48000 Hz
+            ffmpeg = get_ffmpeg_exe()
+            creationflags = 0x08000000 if os.name == "nt" else 0
+            subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "color=c=black:s=160x90:r=15:d=2.0",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", vid_in],
+                check=True,
+                creationflags=creationflags,
+            )
+            render_engine._mux_video_with_audio_and_sfx(
+                video_input_args=["-i", vid_in],
+                audio_path=wav_tone,
+                output_path=mp4_out,
+                start_sec=0.0,
+                music_dur=2.0,
+                total_video_dur=2.0,
+                fade_sec=0.0,
+                enable_loudnorm=True,
+            )
+            self.assertTrue(os.path.isfile(mp4_out))
+            probe = subprocess.run(
+                [ffmpeg, "-hide_banner", "-i", mp4_out],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=creationflags,
+            )
+            m_sr = _re.search(r"Audio:\s*aac[^,\n]*,\s*(\d+)\s*Hz", probe.stderr)
+            self.assertIsNotNone(m_sr, f"Unable to find AAC audio stream in ffmpeg output:\n{probe.stderr}")
+            self.assertEqual(int(m_sr.group(1)), 48000)
+
+    def test_cpu_and_gpu_render_parity_and_circular_cd_rule(self):
+        """強制驗證 CPU 與 GPU 兩條渲染路徑的一致性（含無 CD 不畫環形聲浪與視覺像素差異容許度）。"""
+        import cli as dreamer_cli
+        from core.gpu_compositor import create_gpu_compositor
+
+        with tempfile.TemporaryDirectory() as td:
+            bg_black = os.path.join(td, "black.png")
+            bg_grad = os.path.join(td, "grad.png")
+            Image.new("RGB", (640, 360), (0, 0, 0)).save(bg_black)
+            # 產生漸層背景圖用於比對 CPU / GPU 合成結果
+            gx = np.linspace(20, 120, 640, dtype=np.uint8)[None, :]
+            gy = np.linspace(30, 90, 360, dtype=np.uint8)[:, None]
+            grad_arr = np.stack([
+                np.broadcast_to(gx, (360, 640)),
+                np.broadcast_to(gy, (360, 640)),
+                np.full((360, 640), 75, dtype=np.uint8),
+            ], axis=-1)
+            Image.fromarray(grad_arr).save(bg_grad)
+
+            t_arr = np.linspace(0.0, 1.0, 22050, endpoint=False)
+            y_tone = (np.sin(2.0 * np.pi * 220.0 * t_arr) * 0.8).astype(np.float32)
+
+            # 1. 無論 CPU 或 GPU：circular_cd 且 enable_cd=False 都不得畫出環形聲浪
+            for flag_gpu in (False, True):
+                cfg = dreamer_cli.build_default_style_cfg(
+                    aspect_ratio="16:9", fps=15, quality_mode="fast", enable_gpu=flag_gpu,
+                    wave_style="circular_cd", enable_subtitles=False,
+                )
+                cfg.update({
+                    "enable_cd": False, "enable_wave": True, "enable_pb": False,
+                    "enable_vignette": False, "enable_scrim": False, "bg_dim": 0, "bg_motion": "static",
+                })
+                make_f, clips = render_engine._build_frame_renderer(
+                    y_vis=y_tone, sr_vis=22050, duration=1.0, visual_path=bg_black, cd_cover_path="",
+                    display_title="NoCD", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                    fd=0.0, cancel_check=lambda: False, fps=15,
+                )
+                try:
+                    frame = make_f(0.5)
+                    self.assertEqual(int(frame.max()), 0, f"circular_cd without CD must be blank (enable_gpu={flag_gpu})")
+                finally:
+                    for c in clips:
+                        render_engine._safe_close_clip(c)
+
+            # 2. 若環境支援 ModernGL，強制對比同一設定在 CPU 與 GPU 渲染出的單幀差異
+            probe_gpu = create_gpu_compositor(320, 180)
+            if probe_gpu is not None:
+                render_engine._safe_close_clip(probe_gpu)
+                frames = {}
+                for flag_gpu in (False, True):
+                    cfg = dreamer_cli.build_default_style_cfg(
+                        aspect_ratio="16:9", fps=15, quality_mode="fast", enable_gpu=flag_gpu,
+                        wave_style="symmetric_neon", enable_subtitles=True,
+                    )
+                    cfg.update({
+                        "enable_cd": True, "enable_wave": True, "enable_pb": True,
+                        "enable_vignette": True, "enable_scrim": True, "bg_dim": 20,
+                        "bg_motion": "static", "enable_letterbox": True,
+                    })
+                    make_f, clips = render_engine._build_frame_renderer(
+                        y_vis=y_tone, sr_vis=22050, duration=1.0, visual_path=bg_grad, cd_cover_path="",
+                        display_title="Parity", subtitles=[(0.0, 1.0, "測試 CPU GPU 一致性")],
+                        word_timing_map={}, style_cfg=cfg, fd=0.0, cancel_check=lambda: False, fps=15,
+                    )
+                    try:
+                        frames[flag_gpu] = make_f(0.4)
+                    finally:
+                        for c in clips:
+                            render_engine._safe_close_clip(c)
+                self.assertEqual(frames[False].shape, frames[True].shape)
+                mae = float(np.mean(np.abs(frames[False].astype(np.float32) - frames[True].astype(np.float32))))
+                self.assertLess(mae, 18.0, f"CPU vs GPU parity MAE too high: {mae:.2f}")
+
+    def test_ffmpeg_pipe_windows_oserror_and_fallback_peak_reset(self):
+        """驗證 Windows OSError(22) 能帶出 FFmpeg stderr，以及 CPU fallback 重試前波形狀態會重置。"""
+        import io
+        import cli as dreamer_cli
+
+        # 1. 模擬 Windows 下 proc.stdin.write 拋出 OSError(22, 'Invalid argument')
+        class _FakePipeStdin:
+            def write(self, _data):
+                raise OSError(22, "Invalid argument")
+            def flush(self):
+                pass
+            def close(self):
+                pass
+
+        class _FakeProc:
+            def __init__(self):
+                self.stdin = _FakePipeStdin()
+                self.stderr = io.BytesIO(b"nvenc init failed: unsupported device\n")
+            def wait(self, timeout=None):
+                return 1
+            def poll(self):
+                return 1
+            def kill(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            out_p = os.path.join(td, "fail.mp4")
+            with mock.patch("core.render_engine.subprocess.Popen", return_value=_FakeProc()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    render_engine._encode_frames_via_ffmpeg_pipe(
+                        make_frame=lambda _t: np.zeros((64, 64, 3), dtype=np.uint8),
+                        duration=0.2, fps=15, output_path=out_p,
+                        codec="h264_nvenc", preset="p4", ffmpeg_params=[],
+                    )
+            self.assertIn("nvenc init failed: unsupported device", str(ctx.exception))
+
+            # 2. 驗證 reset_state() 能徹底重置波形峰值紀錄，避免重試開頭延續前次狀態
+            bg_p = os.path.join(td, "bg.png")
+            Image.new("RGB", (320, 180), (10, 12, 20)).save(bg_p)
+            t_arr = np.linspace(0.0, 1.0, 22050, endpoint=False)
+            y_tone = (np.sin(2.0 * np.pi * 300.0 * t_arr) * 0.9).astype(np.float32)
+            y_tone[:4000] = 0.0  # 開頭靜音，後段大音量
+
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="16:9", fps=15, quality_mode="fast", enable_gpu=False,
+                wave_style="bottom_spectrum", enable_subtitles=False,
+            )
+            cfg.update({"enable_cd": False, "enable_wave": True, "enable_pb": False, "bg_motion": "static"})
+            make_f, clips = render_engine._build_frame_renderer(
+                y_vis=y_tone, sr_vis=22050, duration=1.0, visual_path=bg_p, cd_cover_path="",
+                display_title="ResetTest", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                fd=0.0, cancel_check=lambda: False, fps=15,
+            )
+            try:
+                f0_fresh = make_f(0.0).copy()
+                # 渲染多幀高能量片段，把 peak_tracker 推高
+                for ts in (0.3, 0.4, 0.5, 0.6):
+                    _ = make_f(ts)
+                # 若不重置，回到 t=0.0 會殘留高能量波形；呼叫 reset_state() 後應與全新第 0 幀完全一致
+                make_f.reset_state()
+                f0_after_reset = make_f(0.0)
+                self.assertTrue(np.array_equal(f0_fresh, f0_after_reset))
+            finally:
+                for c in clips:
+                    render_engine._safe_close_clip(c)
+
+    def test_preflight_gpu_disabled_hint(self):
+        """驗證輸出前健檢在未開啟 GPU 時顯示建議開啟 GPU 的提示。"""
+        from core import preflight
+
+        with tempfile.TemporaryDirectory() as td:
+            aud_p = os.path.join(td, "a.wav")
+            bg_p = os.path.join(td, "b.png")
+            with open(aud_p, "wb") as f:
+                f.write(b"RIFF")
+            Image.new("RGB", (320, 180), (15, 20, 30)).save(bg_p)
+
+            rep_cpu = preflight.run_export_preflight(
+                audio_path=aud_p, visual_path=bg_p, audio_duration=180.0,
+                subtitles_with_ln=[(1.0, 4.0, "第一句", 1)], unmatched_lines=set(),
+                style_cfg={"enable_gpu": False, "aspect_ratio": "16:9", "fps": 30},
+            )
+            codes_cpu = [i.code for i in rep_cpu.issues]
+            self.assertIn("gpu_disabled_hint", codes_cpu)
+
+            rep_gpu = preflight.run_export_preflight(
+                audio_path=aud_p, visual_path=bg_p, audio_duration=180.0,
+                subtitles_with_ln=[(1.0, 4.0, "第一句", 1)], unmatched_lines=set(),
+                style_cfg={"enable_gpu": True, "aspect_ratio": "16:9", "fps": 30},
+            )
+            codes_gpu = [i.code for i in rep_gpu.issues]
+            self.assertNotIn("gpu_disabled_hint", codes_gpu)
+
+    def test_alignment_accuracy_benchmark_suite(self):
+        """對齊準確度量化基準測試集：檢驗時間單調性、起始時間 MAE、錨點匹配命中率與崩潰偵測。"""
+        # 1. 合成 10 句中英混合 ground-truth 歌詞與帶輕微時間抖動／同音雜訊的 ASR 詞級錨點
+        gt_lines = [
+            (2.00, 5.20, "繁星點亮這片寂靜夜空"),
+            (5.60, 8.90, "微風輕輕吹過你的側臉"),
+            (9.40, 12.80, "We run through the neon rain tonight"),
+            (13.20, 16.50, "Hold my hand until the morning light"),
+            (20.00, 23.40, "在夢境邊緣聽見心跳回響"),
+            (23.80, 27.10, "不管距離多遠都要奔向你"),
+            (27.60, 31.00, "Stars illuminate the endless sky"),
+            (31.50, 34.80, "Never let this golden dream fade away"),
+            (36.00, 39.20, "繁星點亮這片寂靜夜空"),
+            (39.60, 43.00, "直到天明依然守在你身旁"),
+        ]
+
+        # 模擬帶 ±0.08s 抖動的 ASR 詞級序列（含中英文切詞與少量間奏雜詞）
+        asr_words = []
+        jitter = [0.04, -0.05, 0.06, -0.03, 0.05, -0.04, 0.07, -0.06, 0.03, -0.05]
+        for idx, (s_t, e_t, txt) in enumerate(gt_lines):
+            j = jitter[idx]
+            if any("\u4e00" <= ch <= "\u9fff" for ch in txt):
+                toks = [txt[k : k + 2] for k in range(0, len(txt), 2)]
+            else:
+                toks = txt.split(" ")
+            step = (e_t - s_t) / max(1, len(toks))
+            for k, tok in enumerate(toks):
+                ws = max(0.0, s_t + k * step + j)
+                we = max(ws + 0.05, s_t + (k + 1) * step + j)
+                asr_words.append((tok, round(ws, 3), round(we, 3)))
+            if idx == 3:
+                # 模擬間奏期間的 ASR 雜訊詞
+                asr_words.append(("oh", 17.8, 18.2))
+
+        primary_lines = [t for _, _, t in gt_lines]
+        matched = lyrics_aligner._match_lines_to_asr_anchors(primary_lines, asr_words)
+        self.assertEqual(len(matched), len(gt_lines))
+
+        hits = 0
+        start_errors = []
+        prev_start = -1.0
+        for (gt_s, gt_e, _), m in zip(gt_lines, matched):
+            if m is not None:
+                hits += 1
+                ms, me = float(m[0]), float(m[1])
+                self.assertGreaterEqual(ms, prev_start, "Aligned anchor timestamps must be monotonic")
+                self.assertGreater(me, ms)
+                prev_start = ms
+                start_errors.append(abs(ms - gt_s))
+
+        hit_rate = hits / float(len(gt_lines))
+        mae_start = float(np.mean(start_errors)) if start_errors else 999.0
+        self.assertGreaterEqual(hit_rate, 0.90, f"Alignment anchor hit rate regressed: {hit_rate:.2%}")
+        self.assertLessEqual(mae_start, 0.25, f"Alignment start MAE regressed: {mae_start:.3f}s")
+
+        # 2. 驗證崩潰偵測：正常對齊不誤報，尾端擠壓壞結果能準確偵測並回傳崩潰起點
+        good_aligned = [{"text": t, "start": s, "end": e, "words": []} for s, e, t in gt_lines]
+        self.assertIsNone(lyrics_aligner._detect_alignment_collapse(good_aligned, primary_lines, duration=48.0))
+
+        collapsed = [
+            {"text": t, "start": s, "end": e, "words": []}
+            for s, e, t in gt_lines[:3]
+        ] + [
+            {"text": t, "start": 47.2 + 0.05 * k, "end": 47.24 + 0.05 * k, "words": []}
+            for k, (_, _, t) in enumerate(gt_lines[3:])
+        ]
+        bad_idx = lyrics_aligner._detect_alignment_collapse(collapsed, primary_lines, duration=48.0)
+        self.assertIsNotNone(bad_idx)
+        self.assertLessEqual(bad_idx, 4)
+
+
+class TestWheelGuard(unittest.TestCase):
+    """捲動設定面板時，滑過下拉選單／滑桿不能誤改數值；點選後才可用滾輪調整。"""
+
+    def test_unfocused_combo_and_slider_ignore_wheel_and_panel_scrolls(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtCore import QPoint, QPointF, Qt
+        from PyQt6.QtGui import QWheelEvent
+        from PyQt6.QtWidgets import QAbstractScrollArea, QApplication, QComboBox, QScrollArea, QSlider, QStackedWidget
+        import studio_app
+
+        app = QApplication.instance() or QApplication([])
+        win = studio_app.DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            win.show()
+            app.processEvents()
+            # 切到下拉選單最多、且內容超出高度的設定分頁（如視覺特效分頁）
+            areas = [a for a in win.findChildren(QScrollArea) if a.verticalScrollBar().maximum() > 0]
+            self.assertTrue(areas, "找不到需要捲動的設定面板")
+            best = max(areas, key=lambda a: len(a.findChildren(QComboBox)))
+            page = best
+            while page.parentWidget() is not None and not isinstance(page.parentWidget(), QStackedWidget):
+                page = page.parentWidget()
+            if isinstance(page.parentWidget(), QStackedWidget):
+                page.parentWidget().setCurrentWidget(page)
+            app.processEvents()
+
+            def _in_scroll_area(w):
+                p = w.parentWidget()
+                while p is not None:
+                    if isinstance(p, QAbstractScrollArea) and p.verticalScrollBar().maximum() > 0:
+                        return p
+                    p = p.parentWidget()
+                return None
+
+            def _wheel(w, dy=-120):
+                ev = QWheelEvent(
+                    QPointF(5, 5), QPointF(w.mapToGlobal(QPoint(5, 5))), QPoint(0, 0), QPoint(0, dy),
+                    Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+                )
+                QApplication.sendEvent(w, ev)
+                app.processEvents()
+
+            combos = [c for c in win.findChildren(QComboBox) if c.isVisible() and c.count() > 1 and _in_scroll_area(c)]
+            self.assertTrue(combos, "找不到位於可捲動面板內的下拉選單")
+            combo = combos[0]
+            area = _in_scroll_area(combo)
+            combo.setCurrentIndex(0)
+            area.verticalScrollBar().setValue(0)
+            win.setFocus()
+            app.processEvents()
+            self.assertFalse(combo.hasFocus())
+            self.assertNotEqual(combo.focusPolicy(), Qt.FocusPolicy.WheelFocus)
+
+            _wheel(combo)
+            self.assertEqual(combo.currentIndex(), 0, "未點選的下拉選單被滾輪改到了")
+            self.assertGreater(area.verticalScrollBar().value(), 0, "滾輪沒有改為捲動外層面板")
+
+            sliders = [s for s in win.findChildren(QSlider) if s.isVisible() and s.maximum() > s.minimum()]
+            if sliders:
+                sl = sliders[0]
+                sl.setValue(sl.minimum() + (sl.maximum() - sl.minimum()) // 2)
+                before = sl.value()
+                win.setFocus()
+                app.processEvents()
+                _wheel(sl)
+                self.assertEqual(sl.value(), before, "未點選的滑桿被滾輪改到了")
+
+            # 點選（取得焦點）後，滾輪照常可調整
+            win.activateWindow()
+            combo.setFocus()
+            app.processEvents()
+            if combo.hasFocus():
+                _wheel(combo)
+                self.assertNotEqual(combo.currentIndex(), 0, "已點選的下拉選單應可用滾輪調整")
+        finally:
+            win.close()
+
+
+class TestStartupStaysLight(unittest.TestCase):
+    """啟動不可為了查模型快取而載入 faster_whisper / torch（會讓視窗卡住 8 秒以上）。"""
+
+    def test_model_cache_check_does_not_import_torch(self):
+        import subprocess
+        import sys as _sys
+
+        code = (
+            "import sys, lyrics_aligner\n"
+            "for m in ('tiny','base','small','medium','large-v3-turbo','large-v3'):\n"
+            "    lyrics_aligner.is_whisper_model_cached(m)\n"
+            "print(int('faster_whisper' in sys.modules), int('torch' in sys.modules), int('ctranslate2' in sys.modules))\n"
+        )
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = subprocess.run([_sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-800:])
+        self.assertEqual(out.stdout.strip().splitlines()[-1], "0 0 0")
+
+    def test_repo_id_table_matches_faster_whisper(self):
+        try:
+            from faster_whisper import utils as fw_utils
+        except Exception:
+            self.skipTest("faster_whisper not installed")
+        for name, repo in lyrics_aligner._WHISPER_REPO_IDS.items():
+            self.assertEqual(fw_utils._MODELS.get(name), repo, name)
+
+
+class TestStoryboardTimingAndPreview(unittest.TestCase):
+    """分鏡故事板：9:16 短片以整首歌時間切換、即時預覽以分鏡優先並實際播放影片鏡位。"""
+
+    @staticmethod
+    def _dominant(arr_rgb) -> str:
+        a = np.asarray(arr_rgb)[..., :3].astype(np.float32)
+        h, w = a.shape[:2]
+        c = a[h // 4 : h * 3 // 4, w // 4 : w * 3 // 4].reshape(-1, 3).mean(axis=0)
+        return ("red", "green", "blue")[int(np.argmax(c))]
+
+    def _make_media(self, td):
+        from lyrics_aligner import get_ffmpeg_exe
+        import subprocess
+        img = os.path.join(td, "red.png")
+        Image.new("RGB", (320, 180), (230, 20, 20)).save(img)
+        vid = os.path.join(td, "blue_then_green.mp4")
+        subprocess.run(
+            [
+                get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=0x1428E6:s=320x180:r=10:d=4",
+                "-f", "lavfi", "-i", "color=c=0x14C814:s=320x180:r=10:d=4",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1[v]", "-map", "[v]",
+                "-pix_fmt", "yuv420p", vid,
+            ],
+            check=True,
+        )
+        return img, vid
+
+    def test_export_short_clip_uses_song_time_for_storyboard(self):
+        from core.beat_analyzer import plan_storyboard_schedule
+        import cli as dreamer_cli
+
+        td = tempfile.mkdtemp()
+        try:
+            img, vid = self._make_media(td)
+            sched = plan_storyboard_schedule(2, 60.0, None, manual_starts=[0.0, 21.0])
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="9:16", fps=10, quality_mode="fast", enable_gpu=False, enable_subtitles=False,
+            )
+            cfg.update({
+                "storyboard_items": [{"path": img, "start_sec": 0.0}, {"path": vid, "start_sec": 21.0}],
+                "enable_wave": False, "enable_cd": False, "enable_pb": False,
+                "enable_vignette": False, "enable_scrim": False, "bg_dim": 0, "bg_motion": "static",
+            })
+            y = np.zeros(22050 * 30, dtype=np.float32)
+
+            def _frame_at(offset, t_local):
+                mf, clips = render_engine._build_frame_renderer(
+                    y_vis=y, sr_vis=22050, duration=30.0, visual_path=img, cd_cover_path="",
+                    display_title="x", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                    fd=0.0, cancel_check=lambda: False, fps=10,
+                    storyboard_schedule=sched, storyboard_time_offset=offset,
+                )
+                try:
+                    return mf(t_local)
+                finally:
+                    for c in clips:
+                        render_engine._safe_close_clip(c)
+
+            # 短片從 10s 起剪：短片第 5 秒 = 歌曲 15s（圖片），短片第 15 秒 = 歌曲 25s（影片，已播放約 4.95s → 綠）
+            self.assertEqual(self._dominant(_frame_at(10.0, 5.0)), "red")
+            self.assertEqual(self._dominant(_frame_at(10.0, 15.0)), "green")
+            # 短片從副歌 56.8s 起剪：整段都已過 21s 切點，第 0 秒就必須是影片鏡位，而不是圖片
+            self.assertNotEqual(self._dominant(_frame_at(56.8, 0.0)), "red")
+
+            # 端到端：render_mv_video 裁切 12~16s，手動切點 14s → 開頭為圖片、結尾為影片
+            sr = 22050
+            wav_p = os.path.join(td, "silence.wav")
+            with wave.open(wav_p, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(np.zeros(sr * 20, dtype=np.int16).tobytes())
+            cfg2 = dict(cfg)
+            cfg2["fps"] = 5
+            cfg2["storyboard_items"] = [{"path": img, "start_sec": 0.0}, {"path": vid, "start_sec": 14.0}]
+            out_p = os.path.join(td, "short.mp4")
+            render_engine.render_mv_video(
+                audio_path=wav_p, visual_path=img, cd_cover_path="", song_title="SB",
+                output_path=out_p, full_subtitles=[], style_cfg=cfg2,
+                start_sec=12.0, end_sec=16.0, enable_parallel=False,
+            )
+            from lyrics_aligner import get_ffmpeg_exe
+            import subprocess
+
+            def _grab(sec):
+                png = os.path.join(td, f"g_{sec}.png")
+                subprocess.run([get_ffmpeg_exe(), "-y", "-loglevel", "error", "-ss", str(sec), "-i", out_p,
+                                "-frames:v", "1", png], check=True)
+                return np.array(Image.open(png).convert("RGB"))
+
+            self.assertEqual(self._dominant(_grab(0.2)), "red")
+            self.assertEqual(self._dominant(_grab(3.6)), "blue")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_cd_cover_from_video_main_background_with_image_first_shot(self):
+        """主背景為影片＋CD 開啟＋無封面＋分鏡第一鏡為圖片：舊版把 .mp4 當圖片開而整支合成失敗。"""
+        import cli as dreamer_cli
+
+        td = tempfile.mkdtemp()
+        try:
+            img, vid = self._make_media(td)
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="16:9", fps=10, quality_mode="fast", enable_gpu=False, enable_subtitles=False,
+            )
+            cfg.update({
+                "storyboard_items": [{"path": img, "start_sec": 0.0}, {"path": vid, "start_sec": 21.0}],
+                "enable_cd": True, "enable_wave": False, "enable_pb": False,
+            })
+            y = np.zeros(22050 * 30, dtype=np.float32)
+            for cover in ("", os.path.join(td, "missing_cover.png")):
+                mf, clips = render_engine._build_frame_renderer(
+                    y_vis=y, sr_vis=22050, duration=30.0, visual_path=vid, cd_cover_path=cover,
+                    display_title="x", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                    fd=0.0, cancel_check=lambda: False, fps=10,
+                )
+                try:
+                    self.assertEqual(mf(1.0).shape, (1080, 1920, 3))
+                finally:
+                    for c in clips:
+                        render_engine._safe_close_clip(c)
+            # 影片取第 0 秒（藍）作為封面；壞掉的封面檔則退回預設唱片而不拋錯
+            self.assertEqual(self._dominant(render_engine._load_cover_image(vid)), "blue")
+            broken = os.path.join(td, "broken.png")
+            with open(broken, "wb") as fh:
+                fh.write(b"not an image")
+            mf, clips = render_engine._build_frame_renderer(
+                y_vis=y, sr_vis=22050, duration=30.0, visual_path=vid, cd_cover_path=broken,
+                display_title="x", subtitles=[], word_timing_map={}, style_cfg=cfg,
+                fd=0.0, cancel_check=lambda: False, fps=10,
+            )
+            for c in clips:
+                render_engine._safe_close_clip(c)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_preview_storyboard_priority_video_playback_and_short_visual(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        import studio_app
+
+        app = QApplication.instance() or QApplication([])  # noqa: F841
+        td = tempfile.mkdtemp()
+        win = studio_app.DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            img, vid = self._make_media(td)
+            # 主背景欄位放的是影片：舊版預覽會整首都播這段影片而忽略分鏡
+            win.ent_visual.setText(vid)
+            win.audio_duration = 60.0
+            win.storyboard_items = [{"path": img, "start_sec": 0.0}, {"path": vid, "start_sec": 21.0}]
+            win._reload_storyboard_cache()
+            win._refresh_storyboard_schedule()
+            win.cached_atmo_overlay = None
+
+            def _bg(is_short, t):
+                return win._render_preview_background(is_short, t, 320, 180, 0.25, 0, 0.0, (255, 255, 255))
+
+            self.assertEqual(self._dominant(_bg(False, 5.0)), "red")
+            # 歌曲 25s：影片鏡位已實際播放約 4.95s（藍 4 秒後轉綠），不能是凍結在 0.5s 的靜止畫面
+            self.assertEqual(self._dominant(_bg(False, 25.0)), "green")
+            # 9:16 預覽沒有專屬背景時同樣跟隨分鏡
+            self.assertEqual(self._dominant(_bg(True, 5.0)), "red")
+
+            # GPU 預覽上傳：影片鏡位走 set_background_array 且不套運鏡；圖片鏡位走 set_background_image
+            calls = []
+
+            class _FakeGpu:
+                def set_background_array(self, arr, key=None, slot="a"):
+                    calls.append(("array", slot))
+
+                def set_background_image(self, im, key=None, slot="a"):
+                    calls.append(("image", slot))
+
+            self.assertFalse(win._upload_preview_storyboard_slot(_FakeGpu(), 1, 20.05, 25.0, 320, 180, 0, "b"))
+            self.assertTrue(win._upload_preview_storyboard_slot(_FakeGpu(), 0, 0.0, 5.0, 320, 180, 0, "a"))
+            self.assertEqual(calls, [("array", "b"), ("image", "a")])
+
+            # 有 9:16 專屬背景時：預覽不套分鏡，匯出設定也清空分鏡
+            yellow = os.path.join(td, "short_bg.png")
+            Image.new("RGB", (180, 320), (20, 20, 230)).save(yellow)
+            win.ent_short_visual.setText(yellow)
+            self.assertFalse(win._is_storyboard_preview_active(True))
+            self.assertTrue(win._is_storyboard_preview_active(False))
+            base = {"storyboard_items": list(win.storyboard_items), "storyboard_paths": [img, vid]}
+            spec = {"font_size": 48, "sub_backdrop": "none", "enable_cd": False, "enable_wave": False,
+                    "enable_pb": False, "has_dedicated_visual": True}
+            self.assertEqual(win._build_short_style_cfg(base, spec)["storyboard_items"], [])
+            spec["has_dedicated_visual"] = False
+            self.assertEqual(len(win._build_short_style_cfg(base, spec)["storyboard_items"]), 2)
+        finally:
+            win._close_preview_video()
+            win.close()
+            shutil.rmtree(td, ignore_errors=True)
 
 
 if __name__ == "__main__":

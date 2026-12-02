@@ -660,6 +660,93 @@ QMessageBox QLabel {
 """.replace("__CHEVRON_DOWN_URL__", _COMBO_CHEVRON_URL)
 
 
+# ==================== 0. 滾輪防誤觸：下拉選單／滑桿／數字框需先點選才吃滾輪 ====================
+from PyQt6.QtCore import QEvent, QObject  # noqa: E402
+from PyQt6.QtWidgets import (  # noqa: E402
+    QAbstractScrollArea,
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
+    QSlider,
+)
+
+
+class WheelGuard(QObject):
+    """
+    全域事件過濾器：捲動設定面板時，滑鼠經過下拉選單、滑桿或數字框不會意外改到數值。
+    - 控制項尚未取得焦點（沒被點選）時，滾輪事件改交給外層捲動區，面板照常捲動。
+    - 點選控制項後（取得焦點）才可用滾輪微調，與一般專業軟體行為一致。
+    - 自訂時間軸（StudioTimelineWidget）等非上述類型元件不受影響。
+    """
+
+    # 注意：只防 QSlider，不可用 QAbstractSlider —— 捲軸 QScrollBar 也是 QAbstractSlider，
+    # 捲動區會把滾輪轉送給捲軸，若一併攔截會無限互相轉送而堆疊溢位。
+    _GUARDED = (QComboBox, QAbstractSpinBox, QSlider)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._forwarding = False
+
+    @classmethod
+    def _guarded_owner(cls, w):
+        # 數字框的滾輪事件可能落在內部 QLineEdit，往上找兩層
+        for _ in range(3):
+            if w is None:
+                return None
+            if isinstance(w, cls._GUARDED):
+                return w
+            w = w.parentWidget()
+        return None
+
+    @staticmethod
+    def _make_strong_focus(w) -> None:
+        # WheelFocus 會讓 Qt 在派送滾輪前就把焦點給控制項，必須改成 StrongFocus（點擊／Tab 才取得焦點）
+        if w.focusPolicy() == Qt.FocusPolicy.WheelFocus:
+            w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    @classmethod
+    def guard_existing(cls, root) -> None:
+        if root is None:
+            return
+        if isinstance(root, cls._GUARDED):
+            cls._make_strong_focus(root)
+        for klass in cls._GUARDED:
+            for w in root.findChildren(klass):
+                cls._make_strong_focus(w)
+
+    def eventFilter(self, obj, event):
+        et = event.type()
+        if et == QEvent.Type.Polish and isinstance(obj, self._GUARDED):
+            self._make_strong_focus(obj)
+        elif et == QEvent.Type.Wheel and not self._forwarding and isinstance(obj, QWidget):
+            target = self._guarded_owner(obj)
+            if target is not None and not target.hasFocus():
+                area = target.parentWidget()
+                while area is not None and not isinstance(area, QAbstractScrollArea):
+                    area = area.parentWidget()
+                if area is not None:
+                    self._forwarding = True
+                    try:
+                        QApplication.sendEvent(area.viewport(), event)
+                    finally:
+                        self._forwarding = False
+                return True
+        return False
+
+
+def install_wheel_guard(app=None) -> Optional["WheelGuard"]:
+    """在 QApplication 安裝一次 WheelGuard（重複呼叫安全）。"""
+    app = app or QApplication.instance()
+    if app is None:
+        return None
+    guard = getattr(app, "_dreamer_wheel_guard", None)
+    if guard is None:
+        guard = WheelGuard(app)
+        app.installEventFilter(guard)
+        app._dreamer_wheel_guard = guard
+    return guard
+
+
 # ==================== 1. 抗鋸齒 iOS/CapCut 滑動開關 ====================
 class ToggleSwitch(QCheckBox):
     def __init__(self, text: str = "", accent: str = "#06B6D4", parent: Optional[QWidget] = None):

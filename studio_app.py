@@ -116,6 +116,8 @@ from mv_renderer import (
 )
 from ui_widgets import (
     STUDIO_QSS,
+    WheelGuard,
+    install_wheel_guard,
     BatchQueueDialog,
     CinemaPreviewCanvas,
     ColorSwatchWidget,
@@ -225,6 +227,7 @@ class _WorkerSignals(QObject):
     renderError = pyqtSignal(str, str)  # title, err
     renderCancelled = pyqtSignal(str)
     workerFinished = pyqtSignal(str)  # "align" or "render"
+    gpuInfoReady = pyqtSignal()  # 背景 GPU / CUDA 偵測完成
 
 
 from studio import AlignMixin, PreviewMixin, ProjectMixin, RenderMixin
@@ -385,7 +388,11 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._debounce_timer.setInterval(120)
         self._debounce_timer.timeout.connect(self._on_debounced_lyrics_change)
 
+        self._gpu_info_ready = False  # 建 UI 時「推論引擎」先顯示偵測中，不在主執行緒載入 ctranslate2/torch
+        install_wheel_guard()  # 捲動面板時，滑過下拉選單／滑桿不會誤改數值（需先點選才吃滾輪）
         self._build_ui()
+        WheelGuard.guard_existing(self)
+        self._start_background_gpu_detection()
         self._setup_shortcuts()
         self.load_last_config()
         self._prepare_startup_session()
@@ -2070,6 +2077,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._signals.renderError.connect(self._on_render_error)
         self._signals.renderCancelled.connect(self._on_render_cancelled)
         self._signals.workerFinished.connect(self._on_worker_finished)
+        self._signals.gpuInfoReady.connect(self._on_gpu_info_ready)
 
     def _set_status(self, text: str, color: str = "#CBD5E1"):
         self.lbl_status.setText(text)
@@ -2119,8 +2127,37 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             out.append(f"{sz} ({tag}・{status})")
         return out
 
+    def _start_background_gpu_detection(self):
+        """
+        GPU / CUDA 偵測需要 import ctranslate2（連帶載入 torch + transformers，暖機約 8 秒、冷開機可達數十秒），
+        改在背景執行緒進行，讓視窗先出現；完成後再更新「推論引擎」標籤。
+        """
+        self._gpu_info_ready = False
+
+        def _worker():
+            try:
+                from core.hardware import detect_gpu_info
+                detect_gpu_info()
+            except Exception:
+                logger.warning("背景 GPU 偵測失敗，對齊將依預設改用 CPU", exc_info=True)
+            finally:
+                try:
+                    self._signals.gpuInfoReady.emit()
+                except RuntimeError:
+                    pass  # 視窗已關閉
+
+        threading.Thread(target=_worker, name="gpu-detect", daemon=True).start()
+
+    def _on_gpu_info_ready(self):
+        self._gpu_info_ready = True
+        self._refresh_align_device_badge()
+
     def _refresh_align_device_badge(self):
         if not hasattr(self, "lbl_align_device") or not hasattr(self, "cb_align_model"):
+            return
+        if not getattr(self, "_gpu_info_ready", True):
+            self.lbl_align_device.setText("推論引擎：偵測中…")
+            self.lbl_align_device.setStyleSheet("color: #94A3B8; font-size: 10.5px; font-weight: 600;")
             return
         model_sz = self.cb_align_model.currentText().split()[0].strip() if self.cb_align_model.currentText() else "small"
         dev, _, badge = choose_align_device_and_compute(model_sz)
@@ -2196,6 +2233,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             self._set_status(f"🎞️ 分鏡時間軸已更新（共 {len(self.storyboard_items)} 個鏡位）", "#34D399")
 
     def clear_storyboard_images(self):
+        self._close_storyboard_preview_videos()
         self.storyboard_items = []
         self.storyboard_paths = []
         self.cached_storyboard_raws = []
@@ -2207,6 +2245,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._set_status("🎞️ 已切回單鏡背景模式", "#CBD5E1")
 
     def _reload_storyboard_cache(self):
+        self._close_storyboard_preview_videos()
         self.cached_storyboard_raws = []
         self.cached_storyboard_treated = []
         self.cached_storyboard_key = None
@@ -3283,6 +3322,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._preview_vid_path = None
         self._preview_vid_last_bucket = -1
         self._preview_vid_frame_rgba = None
+        if hasattr(self, "_close_storyboard_preview_videos"):
+            self._close_storyboard_preview_videos()
 
     # ==================== 視覺風格與排版回調 ====================
     def _refresh_color_swatch(self):
