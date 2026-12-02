@@ -11,6 +11,7 @@ Dreamer Studio Pro — 高畫質 MV 渲染引擎（單處理序 + 多核心分�
 """
 
 import ctypes
+import hashlib
 import json
 import math
 import multiprocessing
@@ -186,7 +187,7 @@ def probe_media_info(media_path: str) -> Dict:
     return info
 
 
-def convert_hdr_video_to_sdr(src_path: str, dst_path: str) -> str:
+def convert_hdr_video_to_sdr(src_path: str, dst_path: str, timeout_sec: float = 180.0) -> str:
     """
     將 10-bit HDR 背景影片轉為標準 BT.709 SDR（防止直接合成發灰褪色，借鏡 ffmpeg-skill）。
     優先使用 zscale + Hable 色調映射，若編譯版不支援 zscale 則自動退回安全色彩轉換。
@@ -205,15 +206,87 @@ def convert_hdr_video_to_sdr(src_path: str, dst_path: str) -> str:
             "-vf", vf,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
             "-pix_fmt", "yuv420p",
+            # 明確標記為 BT.709 SDR，避免退回濾鏡沿用來源的 bt2020 標籤而被再次誤判為 HDR
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
             dst_path,
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags, timeout=180)
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags, timeout=timeout_sec)
             if proc.returncode == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 1024:
                 return dst_path
         except Exception:
-            continue
+            logger.warning("HDR→SDR 轉換失敗（%s），嘗試下一種濾鏡", vf.split(",")[0], exc_info=True)
+        if os.path.exists(dst_path):
+            try:
+                os.remove(dst_path)
+            except OSError:
+                pass
     return src_path
+
+
+_SDR_CACHE_PREFIX = "dreamer_sdr_"
+_SDR_CACHE_MAX_AGE_SEC = 24 * 3600.0
+
+
+def _sdr_cache_path(src_path: str) -> Optional[str]:
+    """同一支來源影片（路徑＋大小＋修改時間）對應固定的 SDR 暫存檔名，主程序與所有平行工作程序共用。"""
+    try:
+        st = os.stat(src_path)
+    except OSError:
+        return None
+    key = f"{os.path.normcase(os.path.abspath(src_path))}|{st.st_size}|{st.st_mtime_ns}"
+    digest = hashlib.sha1(key.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"{_SDR_CACHE_PREFIX}{digest}.mp4")
+
+
+def prepare_sdr_video(src_path: str, allow_convert: bool = True) -> Tuple[str, bool]:
+    """
+    取得可直接合成的影片路徑：非 HDR 回傳原檔；HDR 則回傳共用的 SDR 暫存檔（已存在就直接重用）。
+    allow_convert=False 時只查快取、不轉檔（平行工作程序用，避免每個程序各轉一次）。
+    回傳 (path, created_now)：created_now 表示這次呼叫新產生了暫存檔，呼叫端負責在渲染結束後刪除。
+    """
+    cache_p = _sdr_cache_path(src_path)
+    if cache_p and os.path.exists(cache_p) and os.path.getsize(cache_p) > 1024:
+        return cache_p, False
+    if not allow_convert or not cache_p:
+        return src_path, False
+    info = probe_media_info(src_path)
+    if not info.get("is_hdr"):
+        return src_path, False
+    logger.info("偵測到 HDR 影片背景，自動執行 HDR→SDR 色調映射：%s", os.path.basename(src_path))
+    part_p = f"{cache_p[:-4]}.{os.getpid()}.part.mp4"
+    timeout_sec = max(180.0, float(info.get("duration") or 0.0) * 4.0)
+    out = convert_hdr_video_to_sdr(src_path, part_p, timeout_sec=timeout_sec)
+    if out != part_p:
+        logger.warning("HDR→SDR 轉換未成功，改用原影片合成（畫面可能偏灰）：%s", os.path.basename(src_path))
+        return src_path, False
+    try:
+        os.replace(part_p, cache_p)
+    except OSError:
+        return part_p, True
+    return cache_p, True
+
+
+def cleanup_stale_sdr_cache(max_age_sec: float = _SDR_CACHE_MAX_AGE_SEC) -> int:
+    """刪除暫存資料夾中過期的 HDR→SDR 暫存影片（含舊版每程序各留一份的檔案與中斷殘留），回傳刪除數量。"""
+    tmp_dir = tempfile.gettempdir()
+    removed = 0
+    now = time.time()
+    try:
+        names = os.listdir(tmp_dir)
+    except OSError:
+        return 0
+    for name in names:
+        if not (name.startswith(_SDR_CACHE_PREFIX) and name.endswith(".mp4")):
+            continue
+        p = os.path.join(tmp_dir, name)
+        try:
+            if now - os.path.getmtime(p) >= max_age_sec:
+                os.remove(p)
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def verify_rendered_mp4(
@@ -492,18 +565,11 @@ def _build_frame_renderer(
     def _ensure_video_open(ent: dict):
         if ent["asset"] is None:
             src_p = ent["path"]
-            # HDR -> SDR 自動防褪色（偵測 10-bit PQ/HLG HDR 影片時先轉 BT.709 SDR）
+            # HDR -> SDR 自動防褪色：render_mv_video 已在主程序預先轉好共用暫存檔，這裡只查快取、不重複轉檔
             try:
-                p_info = probe_media_info(src_p)
-                if p_info.get("is_hdr"):
-                    sdr_tmp = os.path.join(
-                        tempfile.gettempdir(),
-                        f"dreamer_sdr_{abs(hash(src_p)) & 0xFFFFFF:06x}_{os.getpid()}.mp4",
-                    )
-                    logger.info("偵測到 HDR 影片背景，自動執行 HDR→SDR 色調映射：%s", os.path.basename(src_p))
-                    src_p = convert_hdr_video_to_sdr(src_p, sdr_tmp)
+                src_p, _ = prepare_sdr_video(src_p, allow_convert=False)
             except Exception:
-                logger.warning("HDR 偵測／轉換略過，改用原影片開啟", exc_info=True)
+                logger.warning("HDR 快取查詢略過，改用原影片開啟", exc_info=True)
 
             vc = VideoFileClip(src_p).without_audio()
             ent["asset"] = vc
@@ -1336,6 +1402,7 @@ def render_mv_video(
     temp_audio_path = os.path.join(tempfile.gettempdir(), f"dreamer_mpy_{uuid.uuid4().hex}.m4a")
     temp_video_path = os.path.join(tempfile.gettempdir(), f"dreamer_vid_{uuid.uuid4().hex}.mp4")
     temp_sfx_path: Optional[str] = None
+    sdr_temp_paths: List[str] = []
     work_dir = None
 
     try:
@@ -1419,6 +1486,24 @@ def render_mv_video(
             ]
             total_sb = 1 + len(sb_extra)
             storyboard_schedule = plan_storyboard_schedule(total_sb, sb_plan_dur, sb_rhythm) if total_sb >= 2 else None
+
+        # HDR 背景影片在主程序只轉一次 SDR（平行工作程序直接共用同一個暫存檔），渲染結束後刪除
+        cleanup_stale_sdr_cache()
+        video_srcs = [visual_path] + [it["path"] for it in sb_items_cfg] + list(style_cfg.get("storyboard_paths") or [])
+        seen_srcs = set()
+        for vp in video_srcs:
+            if not vp or not str(vp).lower().endswith(_VIDEO_EXTS) or not os.path.exists(vp):
+                continue
+            key = os.path.normcase(os.path.abspath(vp))
+            if key in seen_srcs:
+                continue
+            seen_srcs.add(key)
+            try:
+                sdr_p, created = prepare_sdr_video(vp, allow_convert=True)
+                if created:
+                    sdr_temp_paths.append(sdr_p)
+            except Exception:
+                logger.warning("HDR 偵測／轉換略過，改用原影片：%s", vp, exc_info=True)
 
         fps = int(style_cfg.get("fps", 30))
         use_gpu = bool(style_cfg.get("enable_gpu", True)) and _check_nvenc_available()
@@ -1657,7 +1742,7 @@ def render_mv_video(
     finally:
         for res in [audio_clip, raw_audio_clip, parent_video_clip] + list(open_video_clips):
             _safe_close_clip(res)
-        for tmp_p in (temp_audio_path, temp_video_path, temp_sfx_path):
+        for tmp_p in [temp_audio_path, temp_video_path, temp_sfx_path] + sdr_temp_paths:
             if tmp_p and os.path.exists(tmp_p):
                 try:
                     os.remove(tmp_p)
