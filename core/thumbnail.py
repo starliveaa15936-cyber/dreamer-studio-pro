@@ -50,6 +50,44 @@ def _load_source_image(visual_path: str, W: int, H: int) -> Image.Image:
     return create_default_studio_backdrop(W, H)
 
 
+_TITLE_SIZES = (104, 92, 80, 70, 60, 52, 44, 38)
+_TITLE_SIZES_BOLD = (128, 114, 100, 86, 74, 62, 52, 44, 38)  # bold_bottom 大字樣式
+_MIN_ONE_LINE_SIZE = 70  # 一行能放下且字級不小於此值時，優先一行（避免短歌名被拆成「《渭水 / 六韜》」）
+
+
+def _fit_title_lines(draw, title: str, font_path: str, max_w: int, sizes=_TITLE_SIZES):
+    """
+    挑選歌名字級與換行，回傳 (字級, 行列表)：
+    1. 能用不小於 70px 的字級放成一行 → 一行（短標題不硬拆兩行）
+    2. 否則取能放進兩行的最大字級
+    3. 仍放不下 → 最小字級最多三行，最後一行以「…」截斷（不再整行溢出畫面）
+    """
+    def _measure(txt, font):
+        bb = draw.textbbox((0, 0), txt, font=font)
+        return bb[2] - bb[0]
+
+    wrapped_by_size = []
+    for sz in sizes:
+        font = load_font(font_path, sz)
+        wrapped_by_size.append((sz, font, wrap_text_lines(draw, title, font, max_w)))
+
+    for sz, font, wrapped in wrapped_by_size:
+        if sz >= _MIN_ONE_LINE_SIZE and len(wrapped) == 1 and _measure(wrapped[0], font) <= max_w:
+            return sz, wrapped
+    for sz, font, wrapped in wrapped_by_size:
+        if len(wrapped) <= 2 and all(_measure(ln, font) <= max_w for ln in wrapped):
+            return sz, wrapped
+
+    sz, font, wrapped = wrapped_by_size[-1]
+    lines = list(wrapped[:3]) or [title]
+    if len(wrapped) > 3 or _measure(lines[-1], font) > max_w:
+        last = lines[-1]
+        while last and _measure(last + "…", font) > max_w:
+            last = last[:-1]
+        lines[-1] = last.rstrip() + "…"
+    return sz, lines
+
+
 def generate_youtube_thumbnail(
     visual_path: str,
     output_path: str,
@@ -103,16 +141,8 @@ def generate_youtube_thumbnail(
     tmp_draw = ImageDraw.Draw(Image.new("RGBA", (16, 16), (0, 0, 0, 0)))
 
     # 自動依歌名長度挑選最大不爆框字級
-    size_candidates = (128, 114, 100, 86, 74, 62) if style == "bold_bottom" else (104, 92, 80, 70, 60, 52)
-    chosen_size = size_candidates[1]
-    lines = [title]
-    for sz in size_candidates:
-        f_try = load_font(custom_font_path, sz)
-        wrapped = wrap_text_lines(tmp_draw, title, f_try, max_text_w)
-        if len(wrapped) <= 2:
-            chosen_size = sz
-            lines = wrapped
-            break
+    title_sizes = _TITLE_SIZES_BOLD if style == "bold_bottom" else _TITLE_SIZES
+    chosen_size, lines = _fit_title_lines(tmp_draw, title, custom_font_path, max_text_w, title_sizes)
     font_title = load_font(custom_font_path, chosen_size)
     font_tag = load_font(custom_font_path, 26)
 

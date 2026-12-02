@@ -12,6 +12,7 @@ import ctypes
 import importlib.util
 import os
 import subprocess
+import sys
 from typing import Dict, Optional, Tuple
 
 from core.logging_utils import get_logger
@@ -77,12 +78,7 @@ def detect_gpu_info(force_refresh: bool = False) -> Dict:
         "cuda_runtime_ok": False,
     }
 
-    try:
-        import ctranslate2
-        info["ct2_cuda_count"] = int(ctranslate2.get_cuda_device_count() or 0)
-    except Exception:
-        info["ct2_cuda_count"] = 0
-
+    nvsmi_gpu_count = 0
     try:
         creationflags = 0x08000000 if os.name == "nt" else 0
         proc = subprocess.run(
@@ -93,13 +89,27 @@ def detect_gpu_info(force_refresh: bool = False) -> Dict:
             creationflags=creationflags,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            first = proc.stdout.strip().splitlines()[0]
-            parts = [p.strip() for p in first.split(",")]
+            gpu_lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+            nvsmi_gpu_count = len(gpu_lines)
+            parts = [p.strip() for p in gpu_lines[0].split(",")]
             if len(parts) >= 2:
                 info["gpu_name"] = parts[0]
                 info["vram_gb"] = round(float(parts[1]) / 1024.0, 2)
     except Exception:
         pass
+
+    # 不主動 import ctranslate2：它會連帶載入 torch + transformers（約 2 萬個檔案、8 秒以上），
+    # 在背景執行緒載入時若使用者馬上關閉程式，Python 結束時會直接崩潰。
+    # 已載入（例如對齊過）才向 ctranslate2 查詢；否則以驅動回報的 GPU 數代替。
+    # 實際能否用 CUDA 由對齊載入模型時的推論探針把關，失敗自動退回 CPU。
+    ct2 = sys.modules.get("ctranslate2")
+    if ct2 is not None:
+        try:
+            info["ct2_cuda_count"] = int(ct2.get_cuda_device_count() or 0)
+        except Exception:
+            info["ct2_cuda_count"] = 0
+    else:
+        info["ct2_cuda_count"] = nvsmi_gpu_count
 
     if info["ct2_cuda_count"] > 0 and info["vram_gb"] > 0.0:
         info["cuda_runtime_ok"] = _probe_cuda_runtime_dlls()

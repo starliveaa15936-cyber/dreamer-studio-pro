@@ -2732,6 +2732,139 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertLessEqual(bad_idx, 4)
 
 
+class TestShortsCover(unittest.TestCase):
+    """9:16 短片輸出時連動產出直式封面；歌名在直式封面上不硬拆、不溢出。"""
+
+    def test_title_fitting_keeps_short_titles_on_one_line_and_never_overflows(self):
+        from PIL import ImageDraw
+        from core import thumbnail
+
+        draw = ImageDraw.Draw(Image.new("RGBA", (16, 16)))
+        max_w = int(720 * 0.84)
+        _, lines = thumbnail._fit_title_lines(draw, "《渭水六韜》", "", max_w)
+        self.assertEqual(lines, ["《渭水六韜》"])
+
+        for title in ("A Very Long Song Title That Needs Wrapping Here", "超級長的中文歌名" * 12, "X" * 300):
+            sz, lines = thumbnail._fit_title_lines(draw, title, "", max_w)
+            font = mv_renderer.load_font("", sz)
+            self.assertLessEqual(len(lines), 3, title)
+            for ln in lines:
+                bb = draw.textbbox((0, 0), ln, font=font)
+                self.assertLessEqual(bb[2] - bb[0], max_w, f"{title!r} 溢出：{ln!r}")
+        _, lines = thumbnail._fit_title_lines(draw, "X" * 300, "", max_w)
+        self.assertTrue(lines[-1].endswith("…"))
+
+    def test_dual_output_also_writes_short_cover(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication, QMessageBox
+        import studio_app
+
+        # QApplication 必須比視窗活得久：存在類別屬性上，避免測試結束時先銷毀 QApplication 再銷毀視窗而崩潰
+        TestShortsCover._qapp = QApplication.instance() or QApplication([])
+        td = tempfile.mkdtemp()
+        win = studio_app.DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            main_bg = os.path.join(td, "main.png")
+            Image.new("RGB", (1600, 900), (220, 30, 30)).save(main_bg)
+            short_bg = os.path.join(td, "short.png")
+            Image.new("RGB", (900, 1600), (30, 30, 220)).save(short_bg)
+            win.ent_visual.setText(main_bg)
+            win.ent_cd_cover.setText("")
+            win.ent_short_visual.setText(short_bg)
+            win.ent_output_dir.setText(td)
+            win.ent_song_title.setText("CoverSong")
+            win.sw_export_extras.setChecked(True)
+            outs = [os.path.join(td, "CoverSong_rendered.mp4"), os.path.join(td, "CoverSong_short_00m50s-01m30s.mp4")]
+            with mock.patch.object(QMessageBox, "information", return_value=None):
+                win._on_render_done("雙重輸出合成完成", outs)
+
+            thumb = os.path.join(td, "CoverSong_thumb.jpg")
+            cover = os.path.join(td, "CoverSong_short_cover.jpg")
+            self.assertTrue(os.path.exists(thumb), "主片 16:9 縮圖沒有產出")
+            self.assertTrue(os.path.exists(cover), "雙重輸出時沒有連動產出 9:16 封面")
+            self.assertEqual(Image.open(thumb).size, (1280, 720))
+            self.assertEqual(Image.open(cover).size, (720, 1280))
+            # 9:16 封面使用 9:16 專屬背景（藍），主片縮圖使用主背景（紅）
+            def _top_color(p):
+                c = np.asarray(Image.open(p).convert("RGB"))[40:200, 100:-100].reshape(-1, 3).mean(axis=0)
+                return "red" if c[0] > c[2] else "blue"
+            self.assertEqual(_top_color(thumb), "red")
+            self.assertEqual(_top_color(cover), "blue")
+
+            # 只輸出主片（非雙重）時不應多出 9:16 封面
+            os.remove(cover)
+            with mock.patch.object(QMessageBox, "information", return_value=None):
+                win._on_render_done("影片合成完成", outs[:1])
+            self.assertFalse(os.path.exists(cover))
+        finally:
+            win.close()
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_youtube_kit_writes_both_covers_only_when_dual_short_enabled(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from ui_widgets import YouTubePublishDialog
+
+        TestShortsCover._qapp = QApplication.instance() or QApplication([])
+        td = tempfile.mkdtemp()
+        try:
+            red = os.path.join(td, "red.png")
+            blue = os.path.join(td, "blue.png")
+            Image.new("RGB", (1600, 900), (230, 20, 20)).save(red)
+            Image.new("RGB", (900, 1600), (20, 20, 230)).save(blue)
+            for dual in (False, True):
+                dlg = YouTubePublishDialog(
+                    song_title="KitSong", lyrics_text="", visual_path=red, output_dir=td,
+                    color_key="cyber_blue_pink", short_visual_path=blue, make_short_cover=dual,
+                )
+                dlg._generate_thumb()
+                dlg.close()
+                cover = os.path.join(td, "KitSong_yt_short_cover.jpg")
+                self.assertEqual(os.path.exists(cover), dual, dlg.lbl_status.text())
+                self.assertEqual(Image.open(os.path.join(td, "KitSong_yt_thumb.jpg")).size, (1280, 720))
+            im = Image.open(cover)
+            self.assertEqual(im.size, (720, 1280))
+            px = np.asarray(im.convert("RGB"))[200:500, 100:600].reshape(-1, 3).mean(axis=0)
+            self.assertGreater(px[2], px[0], "9:16 封面應使用 9:16 專屬背景")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_cli_short_and_thumb_writes_short_cover(self):
+        import cli as dreamer_cli
+
+        td = tempfile.mkdtemp()
+        try:
+            wav_p = os.path.join(td, "song.wav")
+            with wave.open(wav_p, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(22050)
+                wf.writeframes(np.zeros(22050 * 40, dtype=np.int16).tobytes())
+            bg = os.path.join(td, "bg.png")
+            Image.new("RGB", (640, 360), (40, 80, 160)).save(bg)
+            lrc = os.path.join(td, "song.lrc")
+            with open(lrc, "w", encoding="utf-8") as fh:
+                fh.write("[00:01.00] hello\n[00:05.00] world\n")
+
+            def _fake_render(**kw):
+                open(kw["output_path"], "wb").close()
+                return kw["output_path"]
+
+            with mock.patch.object(dreamer_cli, "render_mv_video", side_effect=_fake_render):
+                res = dreamer_cli.render_single_song_pipeline(
+                    audio_path=wav_p, visual_path=bg, lyrics_path=lrc,
+                    output_mp4=os.path.join(td, "out.mp4"), make_short=True, make_thumb=True, quiet=True,
+                )
+            self.assertTrue(res.get("short_mp4"))
+            self.assertTrue(res.get("short_thumbnail") and os.path.exists(res["short_thumbnail"]))
+            self.assertEqual(Image.open(res["short_thumbnail"]).size, (720, 1280))
+            self.assertEqual(Image.open(res["thumbnail"]).size, (1280, 720))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 class TestWheelGuard(unittest.TestCase):
     """捲動設定面板時，滑過下拉選單／滑桿不能誤改數值；點選後才可用滾輪調整。"""
 

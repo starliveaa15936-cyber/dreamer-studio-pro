@@ -832,33 +832,41 @@ class RenderMixin:
             s_title = self.ent_song_title.text().strip() or "MV_Rendered"
             clean_title = self._clean_filename(s_title)
             is_short_only = (title == "9:16 短片合成完成")
+            # 主片＋9:16 雙重輸出（高畫質或極速直壓）時，9:16 短片也要連動產出直式封面
+            is_dual_short = title in ("雙重輸出合成完成", "雙重極速直壓完成") and len(outputs) > 1
             main_aspect = normalize_aspect_key(self.cb_aspect.currentText())
             use_portrait_thumb = is_short_only or (main_aspect == "9:16")
 
             if out_dir and os.path.isdir(out_dir):
                 # 1. 依實際輸出比例自動產出封面縮圖（9:16 直式 -> 720×1280 Reels/Shorts 封面；橫式 -> 1280×720 YouTube 縮圖）
-                try:
-                    if use_portrait_thumb:
-                        thumb_path = os.path.join(out_dir, f"{clean_title}_short_cover.jpg")
-                        sv = self.ent_short_visual.text().strip()
-                        v_src = (sv if (is_short_only and sv and os.path.exists(sv)) else (self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()))
-                        tw, th = 720, 1280
-                    else:
-                        thumb_path = os.path.join(out_dir, f"{clean_title}_thumb.jpg")
-                        v_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
-                        tw, th = 1280, 720
-                    generate_youtube_thumbnail(
-                        visual_path=v_src,
-                        output_path=thumb_path,
-                        song_title=s_title,
-                        color_key=normalize_color_key(self.cb_color.currentText()),
-                        custom_font_path=self.ent_font.text().strip(),
-                        width=tw,
-                        height=th,
-                    )
-                    extra_outputs.append(thumb_path)
-                except Exception:
-                    logger.warning("自動產生封面縮圖失敗", exc_info=True)
+                cover_jobs = []  # (path, visual_src, w, h)
+                if use_portrait_thumb:
+                    cover_jobs.append((
+                        os.path.join(out_dir, f"{clean_title}_short_cover.jpg"),
+                        self._short_cover_source() if is_short_only else self._main_cover_source(),
+                        720, 1280,
+                    ))
+                else:
+                    cover_jobs.append((os.path.join(out_dir, f"{clean_title}_thumb.jpg"), self._main_cover_source(), 1280, 720))
+                    if is_dual_short:
+                        cover_jobs.append((
+                            os.path.join(out_dir, f"{clean_title}_short_cover.jpg"),
+                            self._short_cover_source(), 720, 1280,
+                        ))
+                for thumb_path, v_src, tw, th in cover_jobs:
+                    try:
+                        generate_youtube_thumbnail(
+                            visual_path=v_src,
+                            output_path=thumb_path,
+                            song_title=s_title,
+                            color_key=normalize_color_key(self.cb_color.currentText()),
+                            custom_font_path=self.ent_font.text().strip(),
+                            width=tw,
+                            height=th,
+                        )
+                        extra_outputs.append(thumb_path)
+                    except Exception:
+                        logger.warning("自動產生封面縮圖失敗：%s", thumb_path, exc_info=True)
 
                 # 2. 自動存出對應長度的 .srt 字幕檔（單獨輸出 9:16 短片時自動裁切並歸零時間軸！）
                 if HAS_ALIGNER:
@@ -883,6 +891,17 @@ class RenderMixin:
         self._set_status(f"✨ {title}（共輸出 {len(all_out)} 個檔案）！", "#34D399")
         summary = "\n".join(all_out)
         QMessageBox.information(self, title, f"✨ {title}！\n已儲存至：\n{summary}")
+
+    def _main_cover_source(self) -> str:
+        """主片封面來源：CD 封面圖優先，否則主背景。"""
+        return self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
+
+    def _short_cover_source(self) -> str:
+        """9:16 封面來源：有 9:16 專屬背景就用它，否則與主片封面相同。"""
+        sv = self.ent_short_visual.text().strip()
+        if sv and os.path.exists(sv):
+            return sv
+        return self._main_cover_source()
 
     def _on_render_cancelled(self, msg: str):
         self.progress_bar.setValue(0)
