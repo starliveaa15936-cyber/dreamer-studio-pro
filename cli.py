@@ -212,6 +212,7 @@ def render_single_song_pipeline(
         "short_mp4": None,
         "srt": None,
         "thumbnail": None,
+        "short_thumbnail": None,
     }
 
     def _prog(pct: float, msg: str, _color: str = ""):
@@ -238,7 +239,7 @@ def render_single_song_pipeline(
     if make_short:
         y_mono, dur_sec = load_audio_mono_ffmpeg(str(audio_p), sr=22050)
         rhythm = analyze_audio_rhythm(y_mono, sr=22050, duration=dur_sec)
-        s0, s1 = suggest_short_chorus_range(rhythm, total_duration=dur_sec)
+        s0, s1 = suggest_short_chorus_range(rhythm, duration=dur_sec)
         short_cfg = dict(cfg)
         short_cfg["aspect_ratio"] = "9:16"
         short_cfg["enable_subtitles"] = True
@@ -268,13 +269,25 @@ def render_single_song_pipeline(
         outputs["srt"] = write_srt_file(subtitles, str(srt_out))
 
     if make_thumb:
+        thumb_src = str(Path(visual_path).resolve()) if visual_path and os.path.exists(visual_path) else ""
         thumb_out = out_mp4_p.with_name(f"{out_mp4_p.stem}_thumb.jpg")
         outputs["thumbnail"] = generate_youtube_thumbnail(
-            visual_path=str(Path(visual_path).resolve()) if visual_path and os.path.exists(visual_path) else "",
+            visual_path=thumb_src,
             output_path=str(thumb_out),
             song_title=title,
             color_key=cfg.get("wave_color", "cyber_blue_pink"),
         )
+        # 有輸出 9:16 副歌短片時，同步產出 720×1280 直式 Shorts 封面
+        if outputs.get("short_mp4"):
+            short_thumb_out = out_mp4_p.with_name(f"{out_mp4_p.stem}_shorts_cover.jpg")
+            outputs["short_thumbnail"] = generate_youtube_thumbnail(
+                visual_path=thumb_src,
+                output_path=str(short_thumb_out),
+                song_title=title,
+                color_key=cfg.get("wave_color", "cyber_blue_pink"),
+                width=720,
+                height=1280,
+            )
 
     _release_gpu_vram()
     return outputs
@@ -460,7 +473,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--monolingual", action="store_true", help="僅輸出譯文（預設雙語對照）")
         sp.add_argument("--short", action="store_true", help="同時輸出 9:16 自動副歌短片")
         sp.add_argument("--srt", action="store_true", help="同時輸出 .srt 字幕檔")
-        sp.add_argument("--thumb", action="store_true", help="同時輸出 1280x720 YouTube 封面縮圖")
+        sp.add_argument("--thumb", action="store_true", help="同時輸出 1280x720 YouTube 封面縮圖（搭配 --short 時另產 720x1280 Shorts 直式封面）")
         sp.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果（便於外部腳本或 Agent 串接）")
 
     p_r = sub.add_parser("render", help="單曲無頭 MV 渲染")
