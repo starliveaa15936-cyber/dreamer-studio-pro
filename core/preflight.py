@@ -427,6 +427,18 @@ def run_export_preflight(
             short_font_size=int(sc.get("font_size", 56)),
         ))
 
+    # 5.5 渲染效能建議：未開啟 GPU 加速時提示使用者
+    if not fast_burn and not bool(style_cfg.get("enable_gpu", True)):
+        issues.append(PreflightIssue(
+            severity="info",
+            code="gpu_disabled_hint",
+            title="目前未開啟 GPU 加速（建議開啟以縮短渲染時間）",
+            detail="目前將使用純 CPU 渲染，一首 3.5 分鐘 1080p 歌曲約需 6~10 分鐘；若電腦配備獨立顯卡，建議在設定中開啟 GPU 加速以大幅提速。",
+            jump_label="⚡ 前往開啟 GPU",
+            jump_action="tab",
+            jump_payload="render",
+        ))
+
     # 6. 預估渲染時間與檔案大小
     jobs_meta: List[Dict] = []
     summaries: List[str] = []

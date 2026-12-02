@@ -11,8 +11,11 @@ Dreamer Studio Pro — 高畫質 MV 渲染引擎（單處理序 + 多核心分�
 """
 
 import ctypes
+import json
+import math
 import multiprocessing
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -410,6 +413,22 @@ def _open_audio_clip(audio_path: str):
         return parent_v.audio, parent_v
 
 
+_VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+
+
+def _load_cover_image(path: str) -> Optional[Image.Image]:
+    """讀取 CD 封面來源：圖片直接開啟；影片取第 0 秒畫面（與即時預覽 load_visual_cache 相同）。"""
+    if not path or not os.path.exists(path):
+        return None
+    if path.lower().endswith(_VIDEO_EXTS):
+        vc = VideoFileClip(path)
+        try:
+            return Image.fromarray(vc.get_frame(0)).convert("RGBA")
+        finally:
+            _safe_close_clip(vc)
+    return Image.open(path).convert("RGBA")
+
+
 def _build_frame_renderer(
     y_vis: np.ndarray,
     sr_vis: int,
@@ -426,8 +445,14 @@ def _build_frame_renderer(
     fps: int = 30,
     rhythm_data: Optional[Dict] = None,
     storyboard_schedule: Optional[List[Tuple[float, float, int]]] = None,
+    storyboard_time_offset: float = 0.0,
 ):
-    """建立高畫質單幀繪製函式 make_frame(t_global)（含多圖故事板平滑轉場與副歌／重拍視覺聯動）。"""
+    """
+    建立高畫質單幀繪製函式 make_frame(t_global)（含多圖故事板平滑轉場與副歌／重拍視覺聯動）。
+
+    storyboard_time_offset：分鏡時間表以「整首歌時間」表示時（例如 9:16 短片從副歌 56.8s 起剪），
+    傳入片段起點秒數，讓分鏡切換點與整首歌對齊，而不是從短片第 0 秒重新起算。
+    """
     W, H = get_canvas_size(style_cfg["aspect_ratio"])
     atmo_overlay = build_atmosphere_overlay(
         W, H,
@@ -436,7 +461,6 @@ def _build_frame_renderer(
         enable_scrim=style_cfg["enable_scrim"],
     )
 
-    is_bg_video = visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
     bg_motion = style_cfg.get("bg_motion", "breathe")
     is_static = is_bg_motion_static(bg_motion)
     bg_video_clip = None
@@ -513,6 +537,13 @@ def _build_frame_renderer(
                     media_entries.append(ent)
 
     active_schedule = storyboard_schedule if (storyboard_schedule and len(media_entries) > 1) else None
+    sb_time_offset = max(0.0, float(storyboard_time_offset or 0.0))
+
+    def _sample_storyboard(t_local: float):
+        """以整首歌時間查詢分鏡，再把各鏡位起點換回本片段的區域時間（影片鏡位的播放位置因此與主片一致）。"""
+        ia, sa, ib, sb, alpha = sample_storyboard_blend_ex(active_schedule, t_local + sb_time_offset, crossfade_sec=0.95)
+        return ia, sa - sb_time_offset, ib, sb - sb_time_offset, alpha
+
     enable_letterbox = bool(style_cfg.get("enable_letterbox", False))
     enable_intro_card = bool(style_cfg.get("enable_intro_card", False))
     enable_kinetic_chorus = bool(style_cfg.get("enable_kinetic_chorus", True))
@@ -565,13 +596,17 @@ def _build_frame_renderer(
 
     cd_assets = None
     if enable_cd:
-        if cd_cover_path and os.path.exists(cd_cover_path):
-            cover_img = Image.open(cd_cover_path).convert("RGBA")
-        elif is_bg_video and media_entries and media_entries[0]["type"] == "video":
-            vc0 = _ensure_video_open(media_entries[0])
-            cover_img = Image.fromarray(vc0.get_frame(0)).convert("RGBA")
-        else:
-            cover_img = Image.open(visual_path).convert("RGBA")
+        # CD 封面與即時預覽同一規則：優先 CD 封面圖，否則取主背景（影片取第 0 秒畫面）。
+        # 讀不到時退回預設唱片，不讓整支 MV 合成失敗（舊版主背景為影片、分鏡第一鏡為圖片時會把 .mp4 當圖片開）。
+        cover_img = None
+        for cover_src in (cd_cover_path, visual_path):
+            try:
+                cover_img = _load_cover_image(cover_src)
+            except Exception:
+                logger.warning("讀取 CD 封面來源失敗，改用下一個來源：%s", cover_src, exc_info=True)
+                cover_img = None
+            if cover_img is not None:
+                break
         cd_assets = build_vinyl_cd_assets(cover_img, disc_diameter=cd_diam, accent_rgb=c_primary)
 
     num_bars = 84 if W >= H else 60
@@ -587,14 +622,29 @@ def _build_frame_renderer(
     render_sub_cache = SubtitleLayerCache(max_items=48)
     peak_tracker = PeakHoldTracker(num_bars)
 
-    if warmup_start_t > 0.0 and fps > 0:
-        dt = 1.0 / float(fps)
-        for k in range(10, 0, -1):
-            wt = max(0.0, warmup_start_t - k * dt)
-            w_idx = int(wt * sr_vis)
-            w_chunk = y_vis[w_idx : w_idx + 2048]
-            w_heights = compute_log_spectrum(w_chunk, sr_vis, num_bars, scale=1.0)
-            peak_tracker.update(w_heights, gravity=0.95)
+    def _run_peak_warmup() -> None:
+        if warmup_start_t > 0.0 and fps > 0:
+            dt = 1.0 / float(fps)
+            for k in range(10, 0, -1):
+                wt = max(0.0, warmup_start_t - k * dt)
+                w_idx = int(wt * sr_vis)
+                w_chunk = y_vis[w_idx : w_idx + 2048]
+                w_heights = compute_log_spectrum(w_chunk, sr_vis, num_bars, scale=1.0)
+                peak_tracker.update(w_heights, gravity=0.95)
+
+    _run_peak_warmup()
+
+    def _reset_state() -> None:
+        """重置波形峰值狀態與字幕快取（供編碼器 fallback 重試時從頭起算）。"""
+        peak_tracker.reset()
+        render_sub_cache.clear()
+        _run_peak_warmup()
+
+    # 預先渲染不隨時間改變的靜態底層疊加層（2.35:1 電影黑邊），避免每幀重複繪製
+    static_overlay: Optional[Image.Image] = None
+    if enable_letterbox:
+        static_overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw_cinema_letterbox_on_overlay(static_overlay, W, H, accent_rgb=c_primary)
 
     flash_solid_rgb = Image.new("RGB", (W, H), c_primary)
 
@@ -677,7 +727,7 @@ def _build_frame_renderer(
         if gpu_comp is not None:
             img = None
         elif active_schedule is not None:
-            idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t_audio, crossfade_sec=0.95)
+            idx_a, start_a, idx_b, start_b, blend_a = _sample_storyboard(t_audio)
             img = _render_bg_index(idx_a, t_audio, start_a, bass_e, beat_pulse, is_chorus)
             if idx_b is not None and blend_a > 0.01:
                 img_b = _render_bg_index(idx_b, t_audio, start_b, bass_e, beat_pulse, is_chorus)
@@ -691,14 +741,12 @@ def _build_frame_renderer(
             if flash_alpha > 0.008:
                 img = Image.blend(img, flash_solid_rgb, min(0.35, flash_alpha))
 
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        overlay = static_overlay.copy() if static_overlay is not None else Image.new("RGBA", (W, H), (0, 0, 0, 0))
         if gpu_comp is None and particle_style_key != "none":
             draw_beat_particles_on_overlay(
                 overlay=overlay, W=W, H=H, t=t_audio, particle_style=particle_style_key,
                 accent_rgb=c_primary, glow_rgb=c_glow, beat_pulse=beat_pulse, is_chorus=is_chorus,
             )
-        if enable_letterbox:
-            draw_cinema_letterbox_on_overlay(overlay, W, H, accent_rgb=c_primary)
         if gpu_comp is None and enable_wave:
             draw_waveform_on_overlay(
                 overlay=overlay, W=W, H=H, heights=current_heights,
@@ -758,7 +806,7 @@ def _build_frame_renderer(
 
         if gpu_comp is not None:
             if active_schedule is not None:
-                idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(active_schedule, t_audio, crossfade_sec=0.95)
+                idx_a, start_a, idx_b, start_b, blend_a = _sample_storyboard(t_audio)
             else:
                 idx_a, start_a, idx_b, start_b, blend_a = 0, 0.0, None, 0.0, 0.0
             mot_a, atmo_a = _upload_bg_entry_to_gpu(idx_a, t_audio, start_a, "a")
@@ -825,6 +873,7 @@ def _build_frame_renderer(
 
         return frame_rgb
 
+    make_frame.reset_state = _reset_state
     return make_frame, open_video_clips
 
 
@@ -947,14 +996,16 @@ def _encode_frames_via_ffmpeg_pipe(
         except Exception:
             pass
         raise
-    except BrokenPipeError:
+    except (BrokenPipeError, OSError) as pipe_err:
+        # Windows 上 FFmpeg 異常退出時寫入 stdin 常拋出 OSError [Errno 22]，一併攔截以帶出真實 stderr
         try:
             proc.wait(timeout=5.0)
         except Exception:
             pass
         err_thread.join(timeout=3.0)
         err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"FFmpeg 編碼管線中斷 ({codec})：{err_msg}")
+        detail = err_msg if err_msg else str(pipe_err)
+        raise RuntimeError(f"FFmpeg 編碼管線中斷 ({codec})：{detail}") from pipe_err
     finally:
         for pipe in (proc.stdin, proc.stderr):
             if pipe is not None:
@@ -996,6 +1047,7 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
             fps=fps,
             rhythm_data=job.get("rhythm_data"),
             storyboard_schedule=job.get("storyboard_schedule"),
+            storyboard_time_offset=float(job.get("storyboard_time_offset", 0.0) or 0.0),
         )
 
         def make_local_frame(t_local: float):
@@ -1035,6 +1087,100 @@ def _render_chunk_worker(job: dict, prog_q, result_q, mp_cancel_event):
             _safe_close_clip(vc)
 
 
+def _measure_loudnorm_stats(
+    audio_path: str,
+    start_sec: float,
+    music_dur: float,
+    target_i: float = -14.0,
+    target_tp: float = -1.5,
+    target_lra: float = 11.0,
+) -> Optional[Dict[str, float]]:
+    """
+    EBU R128 Two-Pass 響度標準化 Pass 1：量測整段音訊實際響度參數，
+    供 Pass 2 以 linear=true 固定線性增益處理（避免單次動態模式讓大動態歌曲音量忽大忽小）。
+    """
+    ffmpeg = get_ffmpeg_exe()
+    cmd = [ffmpeg, "-hide_banner", "-nostats"]
+    if start_sec > 0.0:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    cmd.extend([
+        "-t", f"{music_dur:.3f}",
+        "-i", audio_path,
+        "-vn",
+        "-af", f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json",
+        "-f", "null",
+        "-",
+    ])
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            creationflags=creationflags,
+        )
+    except Exception:
+        logger.warning("loudnorm Pass 1 量測逾時或失敗，將退回單次動態模式", exc_info=True)
+        return None
+    if proc.returncode != 0:
+        logger.warning("loudnorm Pass 1 返回非零代碼 (%s)，將退回單次動態模式", proc.returncode)
+        return None
+
+    # 解析 FFmpeg stderr 最後一段 JSON 物件
+    matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", proc.stderr or "", flags=re.DOTALL)
+    if not matches:
+        return None
+    try:
+        raw = json.loads(matches[-1])
+        stats = {
+            "measured_I": float(raw["input_i"]),
+            "measured_TP": float(raw["input_tp"]),
+            "measured_LRA": float(raw["input_lra"]),
+            "measured_thresh": float(raw["input_thresh"]),
+            "offset": float(raw["target_offset"]),
+        }
+    except (ValueError, KeyError, TypeError):
+        return None
+
+    # 排除純靜音（-inf / nan）或異常量測值
+    if not all(math.isfinite(v) for v in stats.values()):
+        return None
+    if stats["measured_I"] <= -70.0:
+        return None
+    return stats
+
+
+def _build_loudnorm_filter(
+    audio_path: str,
+    start_sec: float,
+    music_dur: float,
+    target_sr: int = 48000,
+) -> str:
+    """
+    組裝 EBU R128 響度標準化濾鏡字串：
+      - 優先使用 Two-Pass linear=true（母帶級線性增益）
+      - 若量測失敗或靜音軌則自動退回單次動態模式
+      - 末端強制串接 aresample=48000，修正 FFmpeg loudnorm 內部升頻至 192kHz 導致 AAC 停在 96kHz 的問題
+    """
+    stats = _measure_loudnorm_stats(audio_path, start_sec, music_dur)
+    if stats is not None:
+        ln = (
+            f"loudnorm=I=-14:TP=-1.5:LRA=11"
+            f":measured_I={stats['measured_I']:.2f}"
+            f":measured_TP={stats['measured_TP']:.2f}"
+            f":measured_LRA={stats['measured_LRA']:.2f}"
+            f":measured_thresh={stats['measured_thresh']:.2f}"
+            f":offset={stats['offset']:.2f}"
+            f":linear=true"
+        )
+    else:
+        ln = "loudnorm=I=-14:TP=-1.5:LRA=11"
+    return f"{ln},aresample={int(target_sr)}"
+
+
 def _mux_video_with_audio_and_sfx(
     video_input_args: List[str],
     audio_path: str,
@@ -1071,7 +1217,7 @@ def _mux_video_with_audio_and_sfx(
     # 組裝主音軌濾鏡鏈（loudnorm 優先於 fade 與 apad，確保淡入淡出曲線與尾段靜音不被拉升）
     a_filters: List[str] = []
     if enable_loudnorm:
-        a_filters.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+        a_filters.append(_build_loudnorm_filter(audio_path, start_sec, music_dur, target_sr=48000))
     if fade_sec > 0.05 and music_dur > fade_sec * 2.0 + 0.4:
         fd_in = min(fade_sec, music_dur * 0.25)
         a_filters.append(f"afade=t=in:st=0:d={fd_in:.3f}")
@@ -1257,16 +1403,22 @@ def render_mv_video(
             it for it in (style_cfg.get("storyboard_items") or [])
             if isinstance(it, dict) and it.get("path") and os.path.exists(it["path"])
         ]
+        # 分鏡時間表一律以「整首歌」規劃：裁切片段（如 9:16 副歌短片）時，再用 storyboard_time_offset
+        # 對齊到片段起點，確保短片裡的換景點與主片同一個歌曲時間（手動切入時間也以整首歌為準）。
+        is_clip = end_sec is not None and s_t > 0.0
+        sb_plan_dur = full_dur if is_clip else duration
+        sb_rhythm = analyze_audio_rhythm(y_full, sr=sr_vis, duration=full_dur) if is_clip else rhythm_data
+        storyboard_time_offset = s_t if is_clip else 0.0
         if len(sb_items_cfg) >= 2:
             manual_starts = [it.get("start_sec") for it in sb_items_cfg]
-            storyboard_schedule = plan_storyboard_schedule(len(sb_items_cfg), duration, rhythm_data, manual_starts=manual_starts)
+            storyboard_schedule = plan_storyboard_schedule(len(sb_items_cfg), sb_plan_dur, sb_rhythm, manual_starts=manual_starts)
         else:
             sb_extra = [
                 p for p in (style_cfg.get("storyboard_paths") or [])
                 if p and os.path.exists(p) and os.path.abspath(p) != os.path.abspath(visual_path)
             ]
             total_sb = 1 + len(sb_extra)
-            storyboard_schedule = plan_storyboard_schedule(total_sb, duration, rhythm_data) if total_sb >= 2 else None
+            storyboard_schedule = plan_storyboard_schedule(total_sb, sb_plan_dur, sb_rhythm) if total_sb >= 2 else None
 
         fps = int(style_cfg.get("fps", 30))
         use_gpu = bool(style_cfg.get("enable_gpu", True)) and _check_nvenc_available()
@@ -1342,6 +1494,7 @@ def render_mv_video(
                     "threads_per_worker": threads_per_worker,
                     "rhythm_data": rhythm_data,
                     "storyboard_schedule": storyboard_schedule,
+                    "storyboard_time_offset": storyboard_time_offset,
                 }
                 p = ctx.Process(target=_render_chunk_worker, args=(job, prog_q, result_q, mp_cancel), daemon=True)
                 p.start()
@@ -1437,6 +1590,7 @@ def render_mv_video(
             fps=fps,
             rhythm_data=rhythm_data,
             storyboard_schedule=storyboard_schedule,
+            storyboard_time_offset=storyboard_time_offset,
         )
 
         cpu_threads = max(2, (multiprocessing.cpu_count() or 4) - 1)
@@ -1465,6 +1619,9 @@ def render_mv_video(
                 raise InterruptedError("使用者已取消合成。")
             if selected_codec != "libx264":
                 logger.warning("GPU 編碼器 (%s) 寫入失敗，自動改用 CPU libx264 重試", selected_codec, exc_info=True)
+                reset_fn = getattr(make_frame, "reset_state", None)
+                if callable(reset_fn):
+                    reset_fn()
                 _encode_frames_via_ffmpeg_pipe(
                     make_frame=make_frame,
                     duration=total_video_dur,

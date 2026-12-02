@@ -43,17 +43,23 @@ def _hf_hub_cache_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
 
 
+# faster-whisper 模型名稱 → HuggingFace repo（與 faster_whisper.utils._MODELS 相同）。
+# 刻意不在此 import faster_whisper：它會連帶載入 ctranslate2 → torch + transformers（約 2 萬個檔案），
+# 啟動時只為了查快取資料夾名稱就讓視窗卡住 8 秒以上（冷開機更久）。
+_WHISPER_REPO_IDS = {
+    "tiny": "Systran/faster-whisper-tiny",
+    "base": "Systran/faster-whisper-base",
+    "small": "Systran/faster-whisper-small",
+    "medium": "Systran/faster-whisper-medium",
+    "large-v3": "Systran/faster-whisper-large-v3",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+}
+
+
 def is_whisper_model_cached(model_size: str) -> bool:
     """檢查 faster-whisper 模型是否已存在本機 HuggingFace 快取（支援 small/medium/large-v3-turbo/large-v3）。"""
-    repo_id = f"Systran/faster-whisper-{model_size}"
-    try:
-        from faster_whisper import utils as _fw_utils
-        mapped = _fw_utils._MODELS.get(model_size)
-        if mapped:
-            repo_id = mapped
-    except Exception:
-        if model_size in ("large-v3-turbo", "turbo"):
-            repo_id = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+    repo_id = _WHISPER_REPO_IDS.get(model_size, f"Systran/faster-whisper-{model_size}")
     cache_folder = "models--" + repo_id.replace("/", "--")
     repo_dir = os.path.join(_hf_hub_cache_dir(), cache_folder, "snapshots")
     if not os.path.isdir(repo_dir):
@@ -831,7 +837,10 @@ def fast_burn_subtitles_ffmpeg(
 
     af_chain: List[str] = []
     if enable_loudnorm:
-        af_chain.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+        from core.render_engine import _build_loudnorm_filter
+        ln_start = max(0.0, start_sec) if (clip_dur is not None and clip_dur > 0) else 0.0
+        ln_dur = float(clip_dur) if (clip_dur is not None and clip_dur > 0) else max(0.5, float(duration))
+        af_chain.append(_build_loudnorm_filter(audio_path, ln_start, ln_dur, target_sr=48000))
     if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
         fd = min(fade_sec, duration * 0.25)
         out_st = max(fd, duration - fd)

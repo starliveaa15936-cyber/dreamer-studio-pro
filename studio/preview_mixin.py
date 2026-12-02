@@ -1,22 +1,14 @@
 # -*- coding: utf-8 -*-
-from datetime import datetime
-import json
-import multiprocessing
 import os
-import subprocess
-import sys
-import threading
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageFont
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+from PIL import Image
 
 try:
-    from moviepy import AudioFileClip, VideoClip, VideoFileClip
+    from moviepy import VideoFileClip
 except ImportError:
-    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+    from moviepy.editor import VideoFileClip
 
 try:
     import lyrics_aligner
@@ -26,19 +18,7 @@ except Exception:
     HAS_ALIGNER = False
 
 from mv_renderer import (
-    ASPECT_PRESETS,
-    BG_MOTION_STYLES,
-    BUILT_IN_PRESETS,
     CD_SIZE_MAP,
-    COLOR_THEMES,
-    ENDING_EFFECTS,
-    PARTICLE_STYLES,
-    SHORT_CTA_STYLES,
-    SHORT_CTA_TIMINGS,
-    STORYBOARD_TRANSITIONS,
-    SUBTITLE_BACKDROPS,
-    SUBTITLE_EFFECTS,
-    WAVE_STYLES,
     apply_background_treatment,
     apply_ending_effect_to_frame,
     blend_storyboard_frames,
@@ -65,37 +45,12 @@ from mv_renderer import (
     prepare_watermark_asset,
     render_animated_bg_frame,
 )
-from ui_widgets import (
-    BatchQueueDialog,
-    MissingLyricsDialog,
-    PreflightDialog,
-    ProjectManagerDialog,
-    SessionChoiceDialog,
-    WordTimingEditorDialog,
-)
-from core.beat_analyzer import (
-    analyze_audio_rhythm,
-    plan_storyboard_schedule,
-    sample_rhythm_at,
-    sample_storyboard_blend,
-    sample_storyboard_blend_ex,
-    suggest_preview_10s_range,
-    suggest_short_chorus_range,
-)
+from core.beat_analyzer import sample_rhythm_at, sample_storyboard_blend, sample_storyboard_blend_ex
 from core.config import (
-    clamp_element_offset,
-    format_offset_px,
-    get_config_paths,
-    get_default_desktop_dir,
     is_bg_motion_static,
-    label_to_key,
-    load_json_safe,
-    match_font_size_label,
-    migrate_config_for_ui,
     normalize_aspect_key,
     normalize_bg_motion_key,
     normalize_color_key,
-    normalize_config_for_save,
     normalize_ending_effect_key,
     normalize_particle_style_key,
     normalize_short_cta_style_key,
@@ -103,34 +58,11 @@ from core.config import (
     normalize_storyboard_transition_key,
     normalize_sub_backdrop_key,
     normalize_subtitle_effect_key,
-    normalize_wave_style_key,
     parse_font_size_int,
-    parse_fps_value,
-    parse_offset_px,
-    resolve_valid_output_dir,
-    save_json_atomic,
 )
 from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
-from core.hardware import choose_align_device_and_compute
 from core.logging_utils import get_logger
-from core.lyrics_ops import (
-    build_word_timing_map,
-    clean_filename,
-    format_mmss_short,
-    parse_lyrics_with_cache,
-    parse_time_str,
-    slice_export_lines_for_range,
-    slice_subtitles_and_words,
-    sort_lyrics_chronologically,
-    strip_line_timestamp,
-)
-from core.preflight import run_export_preflight
-from core.render_engine import render_mv_video
-from core.thumbnail import generate_youtube_thumbnail
-from core.updater import APP_VERSION, check_github_update
-
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_FILE, SESSION_FILE = get_config_paths(_PROJECT_ROOT)
+from core.lyrics_ops import build_word_timing_map
 
 logger = get_logger('studio.preview')
 
@@ -212,6 +144,135 @@ class PreviewMixin:
         except Exception:
             return None
 
+    # ==================== 分鏡故事板即時預覽（與匯出共用同一套優先順序與時間規則） ====================
+    _SB_VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+
+    def _has_dedicated_short_visual(self) -> bool:
+        sv = self.ent_short_visual.text().strip() if hasattr(self, "ent_short_visual") else ""
+        return bool(sv and os.path.exists(sv))
+
+    def _is_storyboard_preview_active(self, is_short_prev: bool) -> bool:
+        """
+        分鏡（>= 2 鏡）一律優先於主背景欄位；9:16 預覽若有指定專屬背景，則改用專屬背景（與匯出規則一致）。
+        """
+        if len(getattr(self, "cached_storyboard_raws", []) or []) < 2 or not getattr(self, "storyboard_schedule", None):
+            return False
+        if is_short_prev and self._has_dedicated_short_visual():
+            return False
+        return True
+
+    def _storyboard_item_video_path(self, idx: int) -> Optional[str]:
+        items = getattr(self, "storyboard_items", None) or []
+        if not items:
+            return None
+        it = items[idx % len(items)]
+        p = it.get("path", "") if isinstance(it, dict) else str(it)
+        if p and p.lower().endswith(self._SB_VIDEO_EXTS) and os.path.exists(p):
+            return p
+        return None
+
+    def _get_storyboard_video_frame(self, path: str, t_local: float, PW: int, PH: int) -> Optional[Image.Image]:
+        """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面（多支影片各自快取，轉場期間不會互相沖刷重開）。"""
+        cache = getattr(self, "_sb_preview_vids", None)
+        if cache is None:
+            cache = {}
+            self._sb_preview_vids = cache
+        ent = cache.get(path)
+        try:
+            if ent is None:
+                if len(cache) >= 4:
+                    self._close_storyboard_preview_videos()
+                    cache = self._sb_preview_vids
+                clip = VideoFileClip(path).without_audio()
+                ent = {"clip": clip, "dur": max(0.1, float(clip.duration or 1.0)), "bucket": -1, "frame": None}
+                cache[path] = ent
+            t_bg = max(0.0, float(t_local)) % ent["dur"]
+            bucket = int(t_bg * 10.0)
+            frame = ent["frame"]
+            if bucket != ent["bucket"] or frame is None or frame.size != (PW, PH):
+                arr = ent["clip"].get_frame(t_bg)
+                ent["frame"] = cover_resize(Image.fromarray(arr).convert("RGBA"), PW, PH, resample=Image.BILINEAR)
+                ent["bucket"] = bucket
+            return ent["frame"]
+        except Exception:
+            logger.warning("分鏡影片預覽讀取失敗：%s", path, exc_info=True)
+            return None
+
+    def _close_storyboard_preview_videos(self) -> None:
+        cache = getattr(self, "_sb_preview_vids", None) or {}
+        for ent in cache.values():
+            try:
+                ent["clip"].close()
+            except Exception:
+                pass
+        self._sb_preview_vids = {}
+
+    def _render_preview_storyboard_cpu(
+        self,
+        t: float,
+        PW: int,
+        PH: int,
+        blur_val: int,
+        blur_scaled: int,
+        bg_motion_key: str,
+        is_static_only: bool,
+        bass_energy: float,
+        c_primary: Tuple[int, int, int],
+        beat_pulse: float,
+        is_chorus: bool,
+    ) -> Image.Image:
+        """CPU 即時預覽分鏡：圖片鏡位套用背景運鏡，影片鏡位依該鏡位起播時間實際播放。"""
+        all_raws = self.cached_storyboard_raws
+        sb_key = (PW, PH, tuple(id(im) for im in all_raws), blur_val, is_static_only)
+        if self.cached_storyboard_key != sb_key or len(self.cached_storyboard_treated) != len(all_raws):
+            treated_list = []
+            for src in all_raws:
+                if is_static_only:
+                    bf = cover_resize(src, PW, PH, resample=Image.BILINEAR)
+                    treated_list.append(apply_background_treatment(bf, blur_radius=blur_scaled, atmosphere_overlay=None))
+                else:
+                    treated_list.append(prepare_animated_bg_base(src, PW, PH, blur_radius=blur_scaled, overscan=1.14))
+            self.cached_storyboard_treated = treated_list
+            self.cached_storyboard_key = sb_key
+
+        def _one(idx: int, seg_start: float) -> Image.Image:
+            vp = self._storyboard_item_video_path(idx)
+            if vp:
+                fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH)
+                if fr is not None:
+                    return apply_background_treatment(fr, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
+            return render_animated_bg_frame(
+                overscan_bg=self.cached_storyboard_treated[idx % len(self.cached_storyboard_treated)],
+                W=PW, H=PH, t=t, motion_style=bg_motion_key,
+                atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
+                accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
+            )
+
+        idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95)
+        img = _one(idx_a, start_a)
+        if idx_b is not None and blend_a > 0.01:
+            img_b = _one(idx_b, start_b)
+            img = blend_storyboard_frames(
+                img, img_b, blend_a,
+                transition=normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
+            )
+        return img
+
+    def _upload_preview_storyboard_slot(self, gpu_comp, idx: int, seg_start: float, t: float, PW: int, PH: int, blur_scaled: int, slot: str) -> bool:
+        """GPU 即時預覽：上傳分鏡鏡位至紋理槽，回傳是否需要套用背景運鏡（圖片 True／影片 False）。"""
+        vp = self._storyboard_item_video_path(idx)
+        if vp:
+            fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH)
+            if fr is not None:
+                vid_img = self._prepare_gpu_preview_bg_image(fr, PW, PH, blur_scaled, use_cache=False)
+                gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=None, slot=slot)
+                return False
+        all_raws = self.cached_storyboard_raws
+        raw = all_raws[idx % len(all_raws)]
+        img = self._prepare_gpu_preview_bg_image(raw, PW, PH, blur_scaled)
+        gpu_comp.set_background_image(img, key=(id(raw), PW, PH, blur_scaled), slot=slot)
+        return True
+
     def _get_preview_cd_assets(self, disc_diameter: int, accent_rgb):
         cd_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
         key = (cd_src, disc_diameter, accent_rgb)
@@ -264,6 +325,16 @@ class PreviewMixin:
         is_chorus: bool = False,
     ) -> Image.Image:
         """取得即時預覽背景幀（影片自動略過圖片動態，靜態圖片支援多圖故事板跨段落平滑轉場與副歌律動）。"""
+        # 分鏡故事板優先：不論主背景欄位是圖片或影片，都依分鏡時間軸切換（與正式匯出一致）
+        if self._is_storyboard_preview_active(is_short_prev):
+            bg_motion_key_sb = normalize_bg_motion_key(self.cb_bg_motion.currentText())
+            return self._render_preview_storyboard_cpu(
+                t, PW, PH, blur_val,
+                max(0, int(round(blur_val * r_scale))),
+                bg_motion_key_sb, is_bg_motion_static(bg_motion_key_sb),
+                bass_energy, c_primary, beat_pulse, is_chorus,
+            )
+
         active_vid_path = None
         if is_short_prev:
             sv = self.ent_short_visual.text().strip()
@@ -283,41 +354,6 @@ class PreviewMixin:
         bg_motion_key = normalize_bg_motion_key(self.cb_bg_motion.currentText())
         is_static_only = is_bg_motion_static(bg_motion_key)
         blur_scaled = max(0, int(round(blur_val * r_scale)))
-
-        # 若主畫面已啟用多鏡位分鏡故事板（圖片與短片混剪 >= 2 鏡），即時預覽同步展示平滑 Crossfade 切換！
-        if (not is_short_prev) and len(self.cached_storyboard_raws) >= 2 and self.storyboard_schedule:
-            all_raws = self.cached_storyboard_raws
-            sb_key = (PW, PH, tuple(id(im) for im in all_raws), blur_val, is_static_only)
-            if self.cached_storyboard_key != sb_key or len(self.cached_storyboard_treated) != len(all_raws):
-                treated_list = []
-                for src in all_raws:
-                    if is_static_only:
-                        bf = cover_resize(src, PW, PH, resample=Image.BILINEAR)
-                        treated_list.append(apply_background_treatment(bf, blur_radius=blur_scaled, atmosphere_overlay=None))
-                    else:
-                        treated_list.append(prepare_animated_bg_base(src, PW, PH, blur_radius=blur_scaled, overscan=1.14))
-                self.cached_storyboard_treated = treated_list
-                self.cached_storyboard_key = sb_key
-
-            idx_a, idx_b, blend_a = sample_storyboard_blend(self.storyboard_schedule, t, crossfade_sec=0.95)
-            img = render_animated_bg_frame(
-                overscan_bg=self.cached_storyboard_treated[idx_a % len(self.cached_storyboard_treated)],
-                W=PW, H=PH, t=t, motion_style=bg_motion_key,
-                atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
-                accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
-            )
-            if idx_b is not None and blend_a > 0.01:
-                img_b = render_animated_bg_frame(
-                    overscan_bg=self.cached_storyboard_treated[idx_b % len(self.cached_storyboard_treated)],
-                    W=PW, H=PH, t=t, motion_style=bg_motion_key,
-                    atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
-                    accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
-                )
-                img = blend_storyboard_frames(
-                    img, img_b, blend_a,
-                    transition=normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
-                )
-            return img
 
         bg_source = None
         bg_id = "default"
@@ -716,26 +752,27 @@ class PreviewMixin:
                         if not (is_short_prev and self.cached_short_bg_raw is not None):
                             active_vid_path = mv
 
-                vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if active_vid_path else None
+                sb_active = self._is_storyboard_preview_active(is_short_prev)
+                vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if (active_vid_path and not sb_active) else None
                 blend_ratio = 0.0
+                z_b = px_b = py_b = None
                 trans_key = normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()) if hasattr(self, "cb_storyboard_transition") else "crossfade"
-                if vid_rgba is not None:
+                if sb_active:
+                    # 分鏡故事板優先（與匯出一致）：圖片鏡位套用運鏡，影片鏡位依鏡位起播時間實際播放
+                    idx_a, start_a, idx_b, start_b, blend_ratio = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95)
+                    mot_a = self._upload_preview_storyboard_slot(gpu_comp, idx_a, start_a, t, PW, PH, blur_scaled, "a")
+                    mot_b = mot_a
+                    if idx_b is not None and blend_ratio > 0.005:
+                        mot_b = self._upload_preview_storyboard_slot(gpu_comp, idx_b, start_b, t, PW, PH, blur_scaled, "b")
+                    else:
+                        blend_ratio = 0.0
+                    z_m, px_m, py_m = compute_motion_uv_params(t, bg_motion_key, bass_energy, beat_pulse, is_chorus)
+                    z_a, px_a, py_a = (z_m, px_m, py_m) if mot_a else (1.0, 0.0, 0.0)
+                    z_b, px_b, py_b = (z_m, px_m, py_m) if mot_b else (1.0, 0.0, 0.0)
+                elif vid_rgba is not None:
                     vid_img = self._prepare_gpu_preview_bg_image(vid_rgba, PW, PH, blur_scaled, use_cache=False)
                     gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=None, slot="a")
                     z_a, px_a, py_a = 1.0, 0.0, 0.0
-                elif (not is_short_prev) and len(self.cached_storyboard_raws) >= 2 and self.storyboard_schedule:
-                    all_raws = self.cached_storyboard_raws
-                    idx_a, idx_b, blend_ratio = sample_storyboard_blend(self.storyboard_schedule, t, crossfade_sec=0.95)
-                    raw_a = all_raws[idx_a % len(all_raws)]
-                    img_a = self._prepare_gpu_preview_bg_image(raw_a, PW, PH, blur_scaled)
-                    gpu_comp.set_background_image(img_a, key=(id(raw_a), PW, PH, blur_scaled), slot="a")
-                    if idx_b is not None and blend_ratio > 0.005:
-                        raw_b = all_raws[idx_b % len(all_raws)]
-                        img_b = self._prepare_gpu_preview_bg_image(raw_b, PW, PH, blur_scaled)
-                        gpu_comp.set_background_image(img_b, key=(id(raw_b), PW, PH, blur_scaled), slot="b")
-                    else:
-                        blend_ratio = 0.0
-                    z_a, px_a, py_a = compute_motion_uv_params(t, bg_motion_key, bass_energy, beat_pulse, is_chorus)
                 else:
                     if is_short_prev and self.cached_short_bg_raw is not None:
                         raw_src = self.cached_short_bg_raw
@@ -764,6 +801,9 @@ class PreviewMixin:
                     zoom=z_a,
                     pan_x_norm=px_a,
                     pan_y_norm=py_a,
+                    zoom_b=z_b,
+                    pan_x_b=px_b,
+                    pan_y_b=py_b,
                     blend_ratio=blend_ratio,
                     transition=trans_key,
                     bg_dim_pct=dim_val,
