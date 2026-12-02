@@ -3037,5 +3037,112 @@ class TestStoryboardTimingAndPreview(unittest.TestCase):
             shutil.rmtree(td, ignore_errors=True)
 
 
+class TestHdrSdrCache(unittest.TestCase):
+    """HDR 背景影片：主程序只轉一次 SDR、工作程序共用同一個暫存檔、過期暫存會被清掉。"""
+
+    def _make_hdr_clip(self, path: str) -> bool:
+        import subprocess
+        from lyrics_aligner import get_ffmpeg_exe
+        # 以編碼器參數寫入完整 HDR10 標記（bt2020 / PQ），模擬手機錄製的 10-bit HDR 影片
+        for enc in (
+            ["libx264", "-profile:v", "high10", "-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"],
+            ["libx265", "-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error"],
+        ):
+            cmd = [
+                get_ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10", "-t", "1.5",
+                "-pix_fmt", "yuv420p10le",
+                "-c:v", *enc, path,
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if proc.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 0:
+                return True
+        return False
+
+    def test_sdr_cache_converted_once_shared_and_cleaned(self):
+        td = tempfile.mkdtemp(prefix="dreamer_hdr_test_")
+        try:
+            src = os.path.join(td, "hdr_src.mp4")
+            if not self._make_hdr_clip(src):
+                self.skipTest("內建 FFmpeg 無法產生 10-bit HDR 測試影片")
+            with mock.patch.object(tempfile, "tempdir", td):
+                self.assertTrue(render_engine.probe_media_info(src)["is_hdr"])
+                # 工作程序模式：快取還不存在時不轉檔，直接用原片
+                self.assertEqual(render_engine.prepare_sdr_video(src, allow_convert=False), (src, False))
+
+                with mock.patch.object(render_engine, "convert_hdr_video_to_sdr", wraps=render_engine.convert_hdr_video_to_sdr) as conv:
+                    p1, created1 = render_engine.prepare_sdr_video(src, allow_convert=True)
+                    p2, created2 = render_engine.prepare_sdr_video(src, allow_convert=True)
+                    p3, created3 = render_engine.prepare_sdr_video(src, allow_convert=False)
+                self.assertEqual(conv.call_count, 1)  # 只轉一次
+                self.assertTrue(created1)
+                self.assertFalse(created2 or created3)
+                self.assertEqual(p1, p2)
+                self.assertEqual(p1, p3)
+                self.assertNotEqual(p1, src)
+                self.assertEqual(os.path.dirname(p1), td)
+                self.assertFalse(render_engine.probe_media_info(p1)["is_hdr"])
+                # 不留下 .part 中間檔
+                self.assertEqual([n for n in os.listdir(td) if ".part." in n], [])
+
+                # 過期清理：只刪 dreamer_sdr_* 暫存，不動其他檔案
+                self.assertEqual(render_engine.cleanup_stale_sdr_cache(max_age_sec=3600.0), 0)
+                self.assertEqual(render_engine.cleanup_stale_sdr_cache(max_age_sec=0.0), 1)
+                self.assertFalse(os.path.exists(p1))
+                self.assertTrue(os.path.exists(src))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_parallel_render_with_hdr_background_converts_once_and_leaves_no_temp(self):
+        td = tempfile.mkdtemp(prefix="dreamer_hdr_render_")
+        try:
+            src = os.path.join(td, "hdr_bg.mp4")
+            if not self._make_hdr_clip(src):
+                self.skipTest("內建 FFmpeg 無法產生 10-bit HDR 測試影片")
+            tmp_root = os.path.join(td, "tmp")
+            os.makedirs(tmp_root)
+            wav_path, _ = TestRenderEngineEndToEnd._make_test_assets(td, dur_sec=1.5)
+            cfg = TestRenderEngineEndToEnd._make_style_cfg()
+            out_p = os.path.join(td, "out_hdr.mp4")
+            # 平行工作程序（spawn）會繼承 TEMP/TMP，因此主程序與子程序都使用同一個隔離暫存資料夾
+            with mock.patch.dict(os.environ, {"TEMP": tmp_root, "TMP": tmp_root}), \
+                    mock.patch.object(tempfile, "tempdir", tmp_root), \
+                    mock.patch.object(render_engine, "choose_parallel_worker_count", return_value=2), \
+                    mock.patch.object(render_engine, "convert_hdr_video_to_sdr", wraps=render_engine.convert_hdr_video_to_sdr) as conv:
+                render_engine.render_mv_video(
+                    audio_path=wav_path,
+                    visual_path=src,
+                    cd_cover_path="",
+                    song_title="HdrSmoke",
+                    output_path=out_p,
+                    full_subtitles=[(0.1, 1.3, "HDR 測試")],
+                    style_cfg=cfg,
+                    enable_parallel=True,
+                )
+            self.assertEqual(conv.call_count, 1)
+            self.assertTrue(os.path.isfile(out_p))
+            self.assertEqual([n for n in os.listdir(tmp_root) if n.startswith("dreamer_sdr_")], [])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_non_hdr_video_is_not_converted(self):
+        import subprocess
+        from lyrics_aligner import get_ffmpeg_exe
+        td = tempfile.mkdtemp(prefix="dreamer_sdr_test_")
+        try:
+            src = os.path.join(td, "sdr_src.mp4")
+            subprocess.run(
+                [get_ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                 "-i", "testsrc=size=160x90:rate=10", "-t", "1", "-pix_fmt", "yuv420p", src],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            with mock.patch.object(tempfile, "tempdir", td), \
+                    mock.patch.object(render_engine, "convert_hdr_video_to_sdr") as conv:
+                self.assertEqual(render_engine.prepare_sdr_video(src, allow_convert=True), (src, False))
+                conv.assert_not_called()
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
