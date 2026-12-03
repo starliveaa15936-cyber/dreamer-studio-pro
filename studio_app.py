@@ -263,6 +263,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         # ==================== 狀態與快取 ====================
         self.preview_mode = "main"  # "main" 或 "short"
         self.audio_duration: float = 0.0
+        self.extra_short_clips: List[Tuple[float, float, str]] = []
         self.local_translate_url: str = "http://localhost:11434/v1"
         self.local_translate_model: str = "qwen2.5:7b"
         self.local_translate_lang: str = "繁體中文（台灣慣用語）"
@@ -1273,6 +1274,24 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             clear_cb=self._clear_ending_sfx,
         )
         end_lay.addLayout(r_sfx)
+
+        l_io = QLabel("固定頻道片頭／片尾影片拼接（僅主片，選填）")
+        l_io.setObjectName("FieldLabel")
+        end_lay.addWidget(l_io)
+        r_intro_v, self.ent_intro_video = self._make_file_row(
+            "固定片頭影片 (.mp4/.mov，留空不拼接)",
+            "影片檔 (*.mp4 *.mov *.mkv *.webm *.avi)",
+            lambda p: (self.ent_intro_video.setText(p), self._set_status(f"🎞️ 已指定固定片頭：{os.path.basename(p)}", "#34D399")),
+            clear_cb=lambda: (self.ent_intro_video.clear(), self._set_status("🎞️ 已清除固定片頭影片", "#CBD5E1")),
+        )
+        end_lay.addLayout(r_intro_v)
+        r_outro_v, self.ent_outro_video = self._make_file_row(
+            "固定片尾影片 (.mp4/.mov，留空不拼接)",
+            "影片檔 (*.mp4 *.mov *.mkv *.webm *.avi)",
+            lambda p: (self.ent_outro_video.setText(p), self._set_status(f"🎞️ 已指定固定片尾：{os.path.basename(p)}", "#34D399")),
+            clear_cb=lambda: (self.ent_outro_video.clear(), self._set_status("🎞️ 已清除固定片尾影片", "#CBD5E1")),
+        )
+        end_lay.addLayout(r_outro_v)
         lay.addWidget(c_end)
 
         # 6. 頻道 Logo / 浮水印層（16:9 與 9:16 各自獨立可拖曳）
@@ -1572,6 +1591,35 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.lbl_short_summary = QLabel("切片長度：30.0 秒")
         self.lbl_short_summary.setStyleSheet("color: #34D399; font-weight: 700; font-size: 11px;")
         r_lay.addWidget(self.lbl_short_summary)
+
+        # 單曲多段 Shorts 精華批次剪輯列
+        multi_row = QHBoxLayout()
+        multi_row.setSpacing(5)
+        btn_multi_auto = QPushButton("✨ 自動抓多段 (2~3支)")
+        btn_multi_auto.setProperty("variant", "indigo")
+        btn_multi_auto.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_multi_auto.setToolTip("一次從整首歌自動挑選 2~3 段不重疊高潮，按輸出 9:16 時自動連出多支短片")
+        btn_multi_auto.clicked.connect(self._auto_detect_multi_shorts)
+        multi_row.addWidget(btn_multi_auto)
+
+        btn_multi_add = QPushButton("＋ 加入目前區間")
+        btn_multi_add.setProperty("variant", "chip")
+        btn_multi_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_multi_add.clicked.connect(self._add_current_range_to_multi_shorts)
+        multi_row.addWidget(btn_multi_add)
+
+        btn_multi_clr = QPushButton("🗑 清空多段")
+        btn_multi_clr.setProperty("variant", "ghost")
+        btn_multi_clr.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_multi_clr.clicked.connect(self._clear_multi_shorts)
+        multi_row.addWidget(btn_multi_clr)
+        multi_row.addStretch()
+        r_lay.addLayout(multi_row)
+
+        self.lbl_multi_shorts = QLabel("多段精華：未額外排程（僅輸出上方主切片）")
+        self.lbl_multi_shorts.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+        self.lbl_multi_shorts.setWordWrap(True)
+        r_lay.addWidget(self.lbl_multi_shorts)
         lay.addWidget(c_rng)
 
         c_st, st_lay = make_card("9:16 直式專屬排版與安全區", "已內建 Reels / Shorts / TikTok 避開按鈕區排版")
@@ -2322,6 +2370,13 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._get_cached_subtitles()
         s_t, e_t = self._get_short_time_range(self.audio_duration)
         show_short = self.preview_mode == "short" or self.sw_dual_short.isChecked()
+        sb_cuts = [
+            (float(seg_s), int(seg_idx))
+            for seg_s, _seg_e, seg_idx in (self.storyboard_schedule or ())
+            if float(seg_s) > 0.05
+        ]
+        beats = list((self.rhythm_data or {}).get("beats") or ())
+        extra_shorts = list(getattr(self, "extra_short_clips", None) or ())
         self.timeline.set_data(
             duration=self.audio_duration,
             cur_time=self.preview_time,
@@ -2334,6 +2389,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             show_short_band=show_short,
             short_start=s_t,
             short_end=e_t,
+            beats=beats,
+            storyboard_cuts=sb_cuts,
+            extra_short_ranges=extra_shorts,
         )
 
     def seek_relative(self, delta: float):
@@ -3268,7 +3326,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             self.cached_audio_data = mono
             self.audio_player.set_audio_data(path, mono, self.cached_sr, self.audio_duration)
 
-            n_bins = 240
+            n_bins = 640
             if len(mono) >= n_bins:
                 chunk_sz = len(mono) // n_bins
                 trimmed = np.abs(mono[: chunk_sz * n_bins]).reshape(n_bins, chunk_sz)
@@ -3544,6 +3602,57 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             e_t = min(self.audio_duration, e_t)
         self.ent_short_end.setText(self._format_mmss_short(e_t))
         self._refresh_dual_short_ui()
+
+    def _refresh_multi_shorts_label(self):
+        if not hasattr(self, "lbl_multi_shorts"):
+            return
+        clips = list(getattr(self, "extra_short_clips", None) or ())
+        if not clips:
+            self.lbl_multi_shorts.setText("多段精華：未額外排程（僅輸出上方主切片）")
+            self.lbl_multi_shorts.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+        else:
+            desc = "、".join(
+                f"S{i} {self._format_mmss_short(s)}~{self._format_mmss_short(e)}({lbl})"
+                for i, (s, e, lbl) in enumerate(clips, start=2)
+            )
+            self.lbl_multi_shorts.setText(f"📱 額外排程 {len(clips)} 支（共 {len(clips) + 1} 支 9:16）：{desc}")
+            self.lbl_multi_shorts.setStyleSheet("color: #38BDF8; font-weight: 700; font-size: 10.5px;")
+        self._sync_timeline()
+
+    def _auto_detect_multi_shorts(self):
+        from core.beat_analyzer import suggest_multi_short_ranges
+        if self.audio_duration <= 1.0:
+            QMessageBox.information(self, "請先載入音訊", "請先載入歌曲後再自動偵測多段精華 Shorts。")
+            return
+        ranges = suggest_multi_short_ranges(self.rhythm_data, self.audio_duration, count=3)
+        if not ranges:
+            return
+        s1, e1, _ = ranges[0]
+        self._suppress_ui_events = True
+        try:
+            self.ent_short_start.setText(self._format_mmss_short(s1))
+            self.ent_short_end.setText(self._format_mmss_short(e1))
+        finally:
+            self._suppress_ui_events = False
+        self.extra_short_clips = list(ranges[1:])
+        self._refresh_dual_short_ui(sync_tl=False)
+        self._refresh_multi_shorts_label()
+        self._set_status(f"✨ 已自動排程 {len(ranges)} 支 9:16 精華短片（可直接按「輸出 9:16」批次產出）", "#38BDF8")
+
+    def _add_current_range_to_multi_shorts(self):
+        s_t, e_t = self._get_short_time_range(self.audio_duration)
+        if e_t <= s_t + 2.0:
+            return
+        if len(self.extra_short_clips) >= 4:
+            QMessageBox.information(self, "已達上限", "單曲最多額外排程 4 支精華短片（含主切片共 5 支）。")
+            return
+        idx = len(self.extra_short_clips) + 2
+        self.extra_short_clips.append((s_t, e_t, f"精華{idx}"))
+        self._refresh_multi_shorts_label()
+
+    def _clear_multi_shorts(self):
+        self.extra_short_clips = []
+        self._refresh_multi_shorts_label()
 
     def _refresh_dual_short_ui(self, *_args, sync_tl: bool = True):
         if self._suppress_ui_events:

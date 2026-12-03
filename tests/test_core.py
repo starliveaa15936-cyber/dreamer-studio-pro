@@ -3651,5 +3651,114 @@ class TestBatch6FinalCleanup(unittest.TestCase):
         self.assertGreater(len(cache._cache), 0)
 
 
+class TestMVEditingFeatures(unittest.TestCase):
+    """驗證 4 大 MV 輕量剪輯新功能：波形時間軸標記、分鏡 In/Out 與變速、單曲多段 Shorts、固定片頭片尾拼接。"""
+
+    def test_timeline_beats_storyboard_cuts_and_extra_shorts_paint(self):
+        from PyQt6.QtWidgets import QApplication
+        from ui_widgets import StudioTimelineWidget
+
+        app = QApplication.instance() or QApplication([])
+        tl = StudioTimelineWidget()
+        tl.resize(720, 140)
+        tl.set_data(
+            duration=120.0,
+            cur_time=35.0,
+            envelope=np.linspace(0.1, 1.0, 640, dtype=np.float32),
+            subtitles=[(10.0, 14.0, "第一句", 1), (32.0, 38.0, "副歌句", 2)],
+            unmatched_lines=set(),
+            c1=(34, 211, 238),
+            c2=(124, 107, 245),
+            show_short_band=True,
+            short_start=30.0,
+            short_end=60.0,
+            beats=[10.0, 10.5, 11.0, 30.0, 30.5],
+            storyboard_cuts=[(28.0, 1), (64.0, 2)],
+            extra_short_ranges=[(70.0, 102.0, "高潮2")],
+        )
+        tl.set_zoom(3.0, anchor_sec=35.0)
+        pm = tl.grab()
+        self.assertGreater(pm.width(), 0)
+        self.assertEqual(len(tl._beats), 5)
+        self.assertEqual(len(tl._storyboard_cuts), 2)
+        self.assertEqual(len(tl._extra_short_ranges), 1)
+        tl.close()
+        app.processEvents()
+
+    def test_storyboard_clip_in_out_and_speed(self):
+        # 10s 影片僅取 2.0s~6.0s 區間、以 2.0x 播速循環
+        t1, _, _ = render_engine.compute_video_loop_sample(
+            t_local=1.0, dur=10.0, loop_mode="loop", clip_in=2.0, clip_out=6.0, speed=2.0,
+        )
+        self.assertAlmostEqual(t1, 4.0, places=2)
+        t2, _, _ = render_engine.compute_video_loop_sample(
+            t_local=3.0, dur=10.0, loop_mode="loop", clip_in=2.0, clip_out=6.0, speed=2.0,
+        )
+        self.assertGreaterEqual(t2, 2.0)
+        self.assertLessEqual(t2, 6.0)
+        # 0.5x 慢動作：t_local=2.0 -> 前進 1.0s -> 3.0s
+        t3, _, _ = render_engine.compute_video_loop_sample(
+            t_local=2.0, dur=10.0, loop_mode="loop", clip_in=2.0, clip_out=6.0, speed=0.5,
+        )
+        self.assertAlmostEqual(t3, 3.0, places=2)
+
+    def test_suggest_multi_short_ranges_non_overlapping(self):
+        from core.beat_analyzer import suggest_multi_short_ranges
+
+        rhythm = {
+            "beats": [float(i) * 0.5 for i in range(360)],
+            "chorus_ranges": [(32.0, 62.0), (110.0, 142.0)],
+        }
+        ranges = suggest_multi_short_ranges(rhythm, duration=180.0, count=3)
+        self.assertEqual(len(ranges), 3)
+        for i in range(len(ranges)):
+            s, e, lbl = ranges[i]
+            self.assertGreaterEqual(e - s, 25.0)
+            self.assertTrue(lbl)
+            if i > 0:
+                self.assertGreaterEqual(s, ranges[i - 1][1] - 4.1)
+
+    def test_concat_intro_outro_videos_e2e(self):
+        import subprocess
+        from lyrics_aligner import get_ffmpeg_exe
+
+        td = tempfile.mkdtemp(prefix="dreamer_concat_test_")
+        try:
+            ff = get_ffmpeg_exe()
+            intro_p = os.path.join(td, "intro.mp4")
+            main_p = os.path.join(td, "main.mp4")
+            outro_p = os.path.join(td, "outro.mp4")
+            # 1s 無音軌片頭 + 1.5s 含音軌主片 + 1s 無音軌片尾
+            subprocess.run(
+                [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=15:d=1.0",
+                 "-pix_fmt", "yuv420p", intro_p],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            subprocess.run(
+                [ff, "-y", "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "color=c=red:s=320x180:r=15:d=1.5",
+                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", main_p],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            subprocess.run(
+                [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=green:s=160x90:r=15:d=1.0",
+                 "-pix_fmt", "yuv420p", outro_p],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            render_engine.concat_intro_outro_videos(
+                main_mp4=main_p, output_path=main_p,
+                width=320, height=180, fps=15,
+                intro_path=intro_p, outro_path=outro_p, use_gpu=False,
+            )
+            info = render_engine.probe_media_info(main_p)
+            self.assertTrue(info["has_video"])
+            self.assertTrue(info["has_audio"])
+            self.assertGreaterEqual(info["duration"], 3.1)
+            self.assertLessEqual(info["duration"], 4.0)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -395,6 +395,8 @@ class ProjectMixin:
             "local_translate_model": getattr(self, "local_translate_model", "qwen2.5:7b"),
             "local_translate_lang": getattr(self, "local_translate_lang", "繁體中文（台灣慣用語）"),
             "local_translate_bilingual": bool(getattr(self, "local_translate_bilingual", True)),
+            "intro_video_path": self.ent_intro_video.text().strip() if hasattr(self, "ent_intro_video") else "",
+            "outro_video_path": self.ent_outro_video.text().strip() if hasattr(self, "ent_outro_video") else "",
         }
 
     def _apply_settings_dict(self, data: dict):
@@ -446,7 +448,14 @@ class ProjectMixin:
             _set_cb(self.cb_storyboard_transition, "storyboard_transition")
             if hasattr(self, "cb_video_loop"):
                 _set_cb(self.cb_video_loop, "video_loop_mode")
-            _set_cb(self.cb_ending_effect, "ending_effect")
+            if "ending_effect" in data:
+                _set_cb(self.cb_ending_effect, "ending_effect")
+            if hasattr(self, "ent_intro_video") and "intro_video_path" in data:
+                p_iv = str(data.get("intro_video_path") or "").strip()
+                self.ent_intro_video.setText(p_iv if (p_iv and os.path.exists(p_iv)) else "")
+            if hasattr(self, "ent_outro_video") and "outro_video_path" in data:
+                p_ov = str(data.get("outro_video_path") or "").strip()
+                self.ent_outro_video.setText(p_ov if (p_ov and os.path.exists(p_ov)) else "")
             if hasattr(self, "cb_short_ending_effect"):
                 self.cb_short_ending_effect.setCurrentText(self.cb_ending_effect.currentText())
 

@@ -107,16 +107,26 @@ def compute_video_loop_sample(
     dur: float,
     loop_mode: str = "crossfade",
     fade_sec: float = 0.6,
+    clip_in: float = 0.0,
+    clip_out: Optional[float] = None,
+    speed: float = 1.0,
 ) -> Tuple[float, Optional[float], float]:
     """
-    計算短片背景的無縫循環取樣時間：
-    - 'loop'      : 標準從頭重播（t % dur）
-    - 'pingpong'  : 來回無縫循環（0 -> dur -> 0，完全消除跳幀且零額外取幀開銷）
+    計算短片背景的無縫循環取樣時間（支援片段 In/Out 精剪與 0.25x~4.0x 播速）：
+    - 'loop'      : 標準從頭重播（t % sub_dur）
+    - 'pingpong'  : 來回無縫循環（0 -> sub_dur -> 0，完全消除跳幀且零額外取幀開銷）
     - 'crossfade' : 頭尾柔化接縫循環（結尾 fade_sec 與開頭平滑淡入淡出融合）
     回傳：(t_primary, t_secondary_or_None, blend_alpha_0_to_1)
     """
-    d = max(0.05, float(dur))
-    t_pos = max(0.0, float(t_local))
+    full_d = max(0.05, float(dur))
+    c_in = max(0.0, min(float(clip_in or 0.0), max(0.0, full_d - 0.1)))
+    if clip_out is not None and float(clip_out) > c_in + 0.1:
+        c_out = min(full_d, float(clip_out))
+    else:
+        c_out = full_d
+    d = max(0.05, c_out - c_in)
+    spd = max(0.25, min(4.0, float(speed or 1.0)))
+    t_pos = max(0.0, float(t_local)) * spd
     safe_max = max(0.0, d - 0.03)
     mode = str(loop_mode or "crossfade").strip().lower()
 
@@ -124,7 +134,7 @@ def compute_video_loop_sample(
         span = max(0.05, safe_max)
         cyc = t_pos % (2.0 * span)
         t_pp = cyc if cyc <= span else (2.0 * span - cyc)
-        return min(safe_max, max(0.0, t_pp)), None, 0.0
+        return c_in + min(safe_max, max(0.0, t_pp)), None, 0.0
 
     if mode == "crossfade":
         f = min(float(fade_sec), d * 0.25)
@@ -136,10 +146,10 @@ def compute_video_loop_sample(
                 raw_a = max(0.0, min(1.0, raw_a))
                 alpha = raw_a * raw_a * (3.0 - 2.0 * raw_a)
                 t2 = min(safe_max, max(0.0, pos - (eff - f)))
-                return min(safe_max, pos), t2, float(alpha)
-            return min(safe_max, pos), None, 0.0
+                return c_in + min(safe_max, pos), c_in + t2, float(alpha)
+            return c_in + min(safe_max, pos), None, 0.0
 
-    return min(safe_max, t_pos % d), None, 0.0
+    return c_in + min(safe_max, t_pos % d), None, 0.0
 
 
 def probe_media_info(media_path: str) -> Dict:
@@ -324,9 +334,19 @@ def verify_rendered_mp4(
     return info
 
 
-def _sample_video_loop_frame(vc, t_local: float, dur: float, loop_mode: str = "crossfade") -> np.ndarray:
-    """依指定無縫循環模式從 VideoFileClip 取得當前影格 (uint8 RGB)。"""
-    t1, t2, alpha = compute_video_loop_sample(t_local, dur, loop_mode=loop_mode)
+def _sample_video_loop_frame(
+    vc,
+    t_local: float,
+    dur: float,
+    loop_mode: str = "crossfade",
+    clip_in: float = 0.0,
+    clip_out: Optional[float] = None,
+    speed: float = 1.0,
+) -> np.ndarray:
+    """依指定無縫循環模式與 In/Out/播速從 VideoFileClip 取得當前影格 (uint8 RGB)。"""
+    t1, t2, alpha = compute_video_loop_sample(
+        t_local, dur, loop_mode=loop_mode, clip_in=clip_in, clip_out=clip_out, speed=speed,
+    )
     f1 = vc.get_frame(t1)
     if t2 is None or alpha <= 0.001:
         return f1
@@ -606,6 +626,10 @@ def _build_frame_renderer(
             p = it.get("path") if isinstance(it, dict) else str(it)
             ent = _register_media_entry(p)
             if ent is not None:
+                if isinstance(it, dict):
+                    ent["clip_in"] = float(it.get("clip_in") or 0.0)
+                    ent["clip_out"] = (float(it["clip_out"]) if it.get("clip_out") is not None else None)
+                    ent["speed"] = float(it.get("speed") or 1.0)
                 media_entries.append(ent)
     if not media_entries:
         first_ent = _register_media_entry(visual_path) if visual_path else None
@@ -760,7 +784,12 @@ def _build_frame_renderer(
         ent = media_entries[idx % len(media_entries)]
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
-            frame = _sample_video_loop_frame(vc, max(0.0, t - seg_start), ent["dur"], loop_mode=video_loop_mode)
+            frame = _sample_video_loop_frame(
+                vc, max(0.0, t - seg_start), ent["dur"], loop_mode=video_loop_mode,
+                clip_in=float(ent.get("clip_in") or 0.0),
+                clip_out=ent.get("clip_out"),
+                speed=float(ent.get("speed") or 1.0),
+            )
             fx = ent.get("focal_x")
             if H > W and fx is not None and frame.shape[1] > frame.shape[0]:
                 cropped = cover_resize(Image.fromarray(frame), W, H, resample=Image.BILINEAR, focal_x=fx)
@@ -781,8 +810,13 @@ def _build_frame_renderer(
             return apply_background_treatment(ent["asset"], blur_radius=0, atmosphere_overlay=atmo_overlay)
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
-            # 分鏡影片從該鏡位切入點 (0.0s) 起播，並依無縫循環模式（Crossfade / Ping-Pong）平滑銜接！
-            frame = _sample_video_loop_frame(vc, max(0.0, t - seg_start), ent["dur"], loop_mode=video_loop_mode)
+            # 分鏡影片從該鏡位切入點 (0.0s) 起播，套用片段 In/Out、播速與無縫循環模式！
+            frame = _sample_video_loop_frame(
+                vc, max(0.0, t - seg_start), ent["dur"], loop_mode=video_loop_mode,
+                clip_in=float(ent.get("clip_in") or 0.0),
+                clip_out=ent.get("clip_out"),
+                speed=float(ent.get("speed") or 1.0),
+            )
             raw_bg = Image.fromarray(frame)
             if raw_bg.mode != "RGB":
                 raw_bg = raw_bg.convert("RGB")
@@ -1362,6 +1396,91 @@ def _mux_video_with_audio_and_sfx(
         raise RuntimeError(f"FFmpeg 影音與片尾音效合併失敗：{proc.stderr.strip()}")
 
 
+def concat_intro_outro_videos(
+    main_mp4: str,
+    output_path: str,
+    width: int,
+    height: int,
+    fps: int,
+    intro_path: str = "",
+    outro_path: str = "",
+    use_gpu: bool = False,
+) -> str:
+    """
+    將固定頻道片頭 (intro_path) 與／或片尾 (outro_path) 影片與主 MV 無縫拼接：
+    - 自動統一解析度（等比縮放＋黑邊置中）、影格率與 48kHz 立體聲音軌（無音軌片源自動補靜音）
+    - 輸出至暫存檔後原子覆寫 output_path，失敗不破壞原檔
+    """
+    segs: List[str] = []
+    if intro_path and os.path.isfile(intro_path):
+        segs.append(intro_path)
+    segs.append(main_mp4)
+    if outro_path and os.path.isfile(outro_path):
+        segs.append(outro_path)
+    if len(segs) <= 1:
+        return output_path
+
+    ffmpeg = get_ffmpeg_exe()
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    for sp in segs:
+        cmd.extend(["-i", sp])
+
+    fc_parts: List[str] = []
+    concat_inputs: List[str] = []
+    w_i, h_i, fps_i = int(width), int(height), max(1, int(fps))
+    for i, sp in enumerate(segs):
+        pinfo = probe_media_info(sp)
+        seg_dur = max(0.2, float(pinfo.get("duration") or 1.0))
+        fc_parts.append(
+            f"[{i}:v:0]scale={w_i}:{h_i}:force_original_aspect_ratio=decrease,"
+            f"pad={w_i}:{h_i}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"
+            f"fps={fps_i},format=yuv420p,setpts=PTS-STARTPTS[v{i}]"
+        )
+        if pinfo.get("has_audio"):
+            fc_parts.append(
+                f"[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}]"
+            )
+        else:
+            fc_parts.append(
+                f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={seg_dur:.4f},asetpts=PTS-STARTPTS[a{i}]"
+            )
+        concat_inputs.append(f"[v{i}][a{i}]")
+
+    fc_parts.append(f"{''.join(concat_inputs)}concat=n={len(segs)}:v=1:a=1[vout][aout]")
+    fc = ";".join(fc_parts)
+
+    tmp_out = f"{output_path}.concat_{uuid.uuid4().hex[:6]}.mp4"
+    v_codec = "h264_nvenc" if use_gpu else "libx264"
+    v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"] if use_gpu else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+    cmd.extend([
+        "-filter_complex", fc,
+        "-map", "[vout]", "-map", "[aout]",
+        *v_args,
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        tmp_out,
+    ])
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=creationflags)
+        if proc.returncode != 0 and use_gpu:
+            # NVENC 拼接失敗時自動退回 libx264
+            idx_c = cmd.index("-c:v")
+            cmd[idx_c : idx_c + 6] = ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=creationflags)
+        if proc.returncode != 0 or not os.path.isfile(tmp_out):
+            raise RuntimeError(f"片頭／片尾影片拼接失敗 ({v_codec})：{proc.stderr.strip()}")
+        os.replace(tmp_out, output_path)
+        return output_path
+    finally:
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
+
+
 def _mux_chunks_with_audio(
     chunk_paths: List[str],
     audio_path: str,
@@ -1687,6 +1806,16 @@ def render_mv_video(
                     enable_loudnorm=bool(style_cfg.get("enable_loudnorm", False)),
                 )
                 verify_rendered_mp4(output_path, expected_duration=total_video_dur, require_audio=True)
+                intro_vp = str(style_cfg.get("intro_video_path") or "").strip()
+                outro_vp = str(style_cfg.get("outro_video_path") or "").strip()
+                if (intro_vp and os.path.isfile(intro_vp)) or (outro_vp and os.path.isfile(outro_vp)):
+                    _emit_prog(98.5, f"🎞️ {stage_label} 正在拼接固定片頭／片尾影片...", "#38BDF8")
+                    W_c, H_c = get_canvas_size(style_cfg["aspect_ratio"])
+                    concat_intro_outro_videos(
+                        main_mp4=output_path, output_path=output_path,
+                        width=W_c, height=H_c, fps=fps,
+                        intro_path=intro_vp, outro_path=outro_vp, use_gpu=use_gpu,
+                    )
                 _emit_prog(100.0, f"✅ {stage_label} 平行合成完成！")
                 return output_path
 
@@ -1772,6 +1901,16 @@ def render_mv_video(
             enable_loudnorm=enable_loudnorm,
         )
         verify_rendered_mp4(output_path, expected_duration=total_video_dur, require_audio=True)
+        intro_vp = str(style_cfg.get("intro_video_path") or "").strip()
+        outro_vp = str(style_cfg.get("outro_video_path") or "").strip()
+        if (intro_vp and os.path.isfile(intro_vp)) or (outro_vp and os.path.isfile(outro_vp)):
+            _emit_prog(98.5, f"🎞️ {stage_label} 正在拼接固定片頭／片尾影片...", "#38BDF8")
+            W_c, H_c = get_canvas_size(style_cfg["aspect_ratio"])
+            concat_intro_outro_videos(
+                main_mp4=output_path, output_path=output_path,
+                width=W_c, height=H_c, fps=fps,
+                intro_path=intro_vp, outro_path=outro_vp, use_gpu=use_gpu,
+            )
         _emit_prog(100.0, f"✅ {stage_label} 合成完成！")
         return output_path
     finally:

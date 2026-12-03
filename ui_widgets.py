@@ -1192,6 +1192,9 @@ class StudioTimelineWidget(QWidget):
         self._show_short_band: bool = False
         self._short_start: float = 30.0
         self._short_end: float = 60.0
+        self._beats: List[float] = []
+        self._storyboard_cuts: List[Tuple[float, int]] = []
+        self._extra_short_ranges: List[Tuple[float, float, str]] = []
 
         # 時間軸縮放與水平捲動（滾輪縮放 1x~8x，方便精準拉長／縮短每一句歌詞！）
         self._zoom: float = 1.0
@@ -1231,6 +1234,9 @@ class StudioTimelineWidget(QWidget):
         short_start: float,
         short_end: float,
         supplemented_lines: Optional[Set[int]] = None,
+        beats: Optional[List[float]] = None,
+        storyboard_cuts: Optional[List[Tuple[float, int]]] = None,
+        extra_short_ranges: Optional[List[Tuple[float, float, str]]] = None,
     ):
         self._duration = max(0.0, float(duration))
         self._cur_time = max(0.0, float(cur_time))
@@ -1243,6 +1249,9 @@ class StudioTimelineWidget(QWidget):
         self._show_short_band = show_short_band
         self._short_start = short_start
         self._short_end = short_end
+        self._beats = list(beats or ())
+        self._storyboard_cuts = list(storyboard_cuts or ())
+        self._extra_short_ranges = list(extra_short_ranges or ())
         self.update()
 
     def set_current_time(self, cur_time: float):
@@ -1658,6 +1667,8 @@ class StudioTimelineWidget(QWidget):
             self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
 
     def mouseReleaseEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
         if self._drag_mode in ("clip_left", "clip_right", "clip_body"):
             is_ripple = bool(getattr(self, "_drag_clip_ripple", False)) and self._drag_mode == "clip_body"
             mode = "body_ripple" if is_ripple else self._drag_mode.replace("clip_", "")
@@ -1792,6 +1803,23 @@ class StudioTimelineWidget(QWidget):
             p.drawRoundedRect(QRectF(xs - 4, w_top + 2, 8, 16), 3, 3)
             p.drawRoundedRect(QRectF(xe - 4, w_top + 2, 8, 16), 3, 3)
 
+        # 2.5 多段 Shorts 精華區間（第 2 段以上以青藍半透明框呈現）
+        if self._duration > 0 and self._extra_short_ranges:
+            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+            for idx_ex, (es, ee, elbl) in enumerate(self._extra_short_ranges, start=2):
+                exs = self._sec_to_x(float(es))
+                exe = self._sec_to_x(float(ee))
+                if exe < x0 or exs > x0 + tw:
+                    continue
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(56, 189, 248, 24)))
+                p.drawRoundedRect(QRectF(exs, w_top, max(6.0, exe - exs), (l_top + l_h - 4) - w_top), 4, 4)
+                p.setPen(QPen(QColor("#38BDF8"), 1.2, Qt.PenStyle.DashLine))
+                p.drawLine(int(exs), int(w_top), int(exs), int(l_top + l_h - 4))
+                p.drawLine(int(exe), int(w_top), int(exe), int(l_top + l_h - 4))
+                p.setPen(QColor("#38BDF8"))
+                p.drawText(QRectF(exs + 4, w_top + 1, 64, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"S{idx_ex} {elbl[:6]}")
+
         # 3. 音訊波形渲染（支援放大縮放，僅繪製可視區間）
         play_x = self._sec_to_x(self._cur_time)
         cy = w_top + w_h / 2.0
@@ -1799,7 +1827,7 @@ class StudioTimelineWidget(QWidget):
             n = len(self._envelope)
             full_w = tw * (self._duration / max(0.01, self._view_span()))
             bar_step = full_w / n
-            bar_w = max(1.6, min(5.5, bar_step * 0.62))
+            bar_w = max(1.2, min(5.5, bar_step * 0.68))
             grad_played = QLinearGradient(x0, w_top, x0 + tw, w_top)
             grad_played.setColorAt(0.0, QColor(*self._theme_c1))
             grad_played.setColorAt(1.0, QColor(*self._theme_c2))
@@ -1814,6 +1842,35 @@ class StudioTimelineWidget(QWidget):
                 bh = max(3.0, float(amp) * (w_h * 0.43))
                 p.setBrush(played_brush if (bx <= play_x) else unplayed_brush)
                 p.drawRoundedRect(QRectF(bx, cy - bh, bar_w, bh * 2.0), bar_w / 2.0, bar_w / 2.0)
+
+        # 3.5 重拍刻度點與分鏡切點標記（琥珀色虛線＋鏡位編號）
+        if self._duration > 0 and self._beats:
+            p.setPen(QPen(QColor(251, 191, 36, 72), 1))
+            last_bx = -999.0
+            for bt in self._beats:
+                bx = self._sec_to_x(float(bt))
+                if bx < x0 or bx > x0 + tw or (bx - last_bx) < 8.0:
+                    continue
+                last_bx = bx
+                p.drawLine(int(bx), int(w_top + 1), int(bx), int(w_top + 6))
+                p.drawLine(int(bx), int(w_top + w_h - 6), int(bx), int(w_top + w_h - 1))
+
+        if self._duration > 0 and self._storyboard_cuts:
+            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+            for cut_t, sb_idx in self._storyboard_cuts:
+                if cut_t <= 0.05:
+                    continue
+                cx_cut = self._sec_to_x(float(cut_t))
+                if cx_cut < x0 or cx_cut > x0 + tw:
+                    continue
+                p.setPen(QPen(QColor("#F59E0B"), 1.3, Qt.PenStyle.DashLine))
+                p.drawLine(int(cx_cut), int(w_top), int(cx_cut), int(w_top + w_h))
+                tag_rect = QRectF(cx_cut + 2, w_top + w_h - 14, 22, 12)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(245, 158, 11, 210)))
+                p.drawRoundedRect(tag_rect, 3, 3)
+                p.setPen(QColor("#0F172A"))
+                p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, f"#{int(sb_idx) + 1}")
 
         # 4. 逐句圓角字幕色塊（支援左右拉長／縮短握把＋防重疊移動＋即時區間長度浮標！）
         if self._duration > 0 and self._subtitles:
@@ -2708,6 +2765,12 @@ class StoryboardEditorDialog(QDialog):
         btn_time.clicked.connect(self._edit_selected_time)
         bar.addWidget(btn_time)
 
+        btn_trim = QPushButton("✂️ 剪輯短片 (In/Out・播速)")
+        btn_trim.setProperty("variant", "indigo")
+        btn_trim.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_trim.clicked.connect(self._edit_selected_clip_trim)
+        bar.addWidget(btn_trim)
+
         btn_up = QPushButton("▲ 上移")
         btn_up.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_up.clicked.connect(lambda: self._move_selected(-1))
@@ -2760,7 +2823,20 @@ class StoryboardEditorDialog(QDialog):
             st = it.get("start_sec")
             t_tag = f"{int(st // 60):02d}:{st % 60:04.1f}" if st is not None else "自動切分"
             name = os.path.basename(p) if p else "(空)"
-            self.list_items.addItem(QListWidgetItem(f"鏡位 {idx + 1:02d}  ｜  [{t_tag}]  ｜  {kind}  {name}"))
+            extra = ""
+            if is_vid:
+                c_in = float(it.get("clip_in") or 0.0)
+                c_out = it.get("clip_out")
+                spd = float(it.get("speed") or 1.0)
+                parts = []
+                if c_in > 0.0 or c_out is not None:
+                    out_s = f"{float(c_out):.1f}s" if c_out is not None else "尾"
+                    parts.append(f"✂️{c_in:.1f}s~{out_s}")
+                if abs(spd - 1.0) > 0.01:
+                    parts.append(f"{spd:g}x")
+                if parts:
+                    extra = "  [" + " · ".join(parts) + "]"
+            self.list_items.addItem(QListWidgetItem(f"鏡位 {idx + 1:02d}  ｜  [{t_tag}]  ｜  {kind}  {name}{extra}"))
         if self.result_items:
             self.list_items.setCurrentRow(max(0, min(keep_row, len(self.result_items) - 1)))
 
@@ -2822,6 +2898,74 @@ class StoryboardEditorDialog(QDialog):
                 val = min(val, max(0.0, self._duration - 0.5))
             self.result_items[row]["start_sec"] = round(val, 2)
         self._refresh_list(row)
+
+    def _edit_selected_clip_trim(self):
+        from core.lyrics_ops import parse_time_str
+        row = self.list_items.currentRow()
+        if not (0 <= row < len(self.result_items)):
+            return
+        it = self.result_items[row]
+        p = str(it.get("path") or "")
+        if not p.lower().endswith(self.VIDEO_EXTS):
+            QMessageBox.information(self, "僅適用短片", "此鏡位是靜態圖片；片段 In/Out 與播速僅適用影片分鏡。")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"✂️ 剪輯短片鏡位 {row + 1}")
+        dlg.setModal(True)
+        dlg.resize(360, 210)
+        dlg.setStyleSheet("QDialog { background-color: #0E121B; border: 1px solid #26314A; } QLabel { color: #CBD5E1; }")
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("片段起點 In (秒)："))
+        ent_in = QLineEdit(f"{float(it.get('clip_in') or 0.0):.2f}")
+        r1.addWidget(ent_in, 1)
+        lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("片段終點 Out (留空=結尾)："))
+        ent_out = QLineEdit(f"{float(it['clip_out']):.2f}" if it.get("clip_out") is not None else "")
+        r2.addWidget(ent_out, 1)
+        lay.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        r3.addWidget(QLabel("播放速度："))
+        cb_spd = QComboBox()
+        speeds = [("0.5x (慢動作)", 0.5), ("0.75x (微慢)", 0.75), ("1.0x (原速)", 1.0), ("1.25x (微快)", 1.25), ("1.5x (快動作)", 1.5), ("2.0x (雙倍速)", 2.0)]
+        cur_spd = float(it.get("speed") or 1.0)
+        best_i = 2
+        for si, (lbl, val) in enumerate(speeds):
+            cb_spd.addItem(lbl, val)
+            if abs(val - cur_spd) < 0.05:
+                best_i = si
+        cb_spd.setCurrentIndex(best_i)
+        r3.addWidget(cb_spd, 1)
+        lay.addLayout(r3)
+
+        btns = QHBoxLayout()
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(dlg.reject)
+        b_ok = QPushButton("✔ 套用剪輯")
+        b_ok.setProperty("variant", "cyan")
+        b_ok.clicked.connect(dlg.accept)
+        btns.addWidget(b_cancel)
+        btns.addStretch()
+        btns.addWidget(b_ok)
+        lay.addLayout(btns)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            c_in = max(0.0, parse_time_str(ent_in.text().strip()))
+            out_txt = ent_out.text().strip()
+            c_out = parse_time_str(out_txt) if out_txt else None
+            if c_out is not None and c_out <= c_in + 0.1:
+                c_out = None
+            it["clip_in"] = round(c_in, 2)
+            it["clip_out"] = round(c_out, 2) if c_out is not None else None
+            it["speed"] = float(cb_spd.currentData() or 1.0)
+            self._refresh_list(row)
 
 
 class PreflightDialog(QDialog):
