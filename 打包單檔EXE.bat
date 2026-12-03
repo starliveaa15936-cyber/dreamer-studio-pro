@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 echo ============================================================
-echo   Dreamer Studio Pro v3.4.0 — 一鍵打包獨立執行檔 (PyInstaller onedir)
+echo   Dreamer Studio Pro v3.4.2 — 一鍵打包獨立執行檔 (PyInstaller onedir)
 echo ============================================================
 cd /d "%~dp0"
 
