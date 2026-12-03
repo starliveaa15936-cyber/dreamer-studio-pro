@@ -544,6 +544,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             "QMenu::separator { height: 1px; background: #25304A; margin: 4px 8px; }"
         )
         proj_menu.addAction("📁 多歌曲專案庫 (.dsp.json)", self.open_project_manager_dialog)
+        proj_menu.addAction("📦 打包專案與素材搬家 (.zip)...", self.export_project_bundle_action)
+        proj_menu.addAction("📥 匯入專案搬家包 (.zip)...", self.import_project_bundle_action)
         proj_menu.addAction("📺 YouTube 上架文案與大字縮圖套件...", self.open_youtube_publish_dialog)
         proj_menu.addAction("✨ 開啟全新工作區（保留風格）", lambda: self.start_new_workspace(confirm=True, keep_style=True, persist=True))
         proj_menu.addSeparator()
@@ -1104,6 +1106,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.sw_section_styles.setToolTip("自動偵測口白（「…」）切為暖金電影對白、副歌自動升級掃光／跳字，主歌維持柔和敘事")
         self.sw_section_styles.toggled.connect(lambda: self.update_live_preview())
         g2.addWidget(self.sw_section_styles, 5, 0, 1, 2)
+
+        ls_bi = QLabel("雙語譯文配色（原文 || 譯文）")
+        ls_bi.setObjectName("FieldLabel")
+        self.cb_bilingual_color = QComboBox()
+        from core.config import BILINGUAL_COLOR_KEY_TO_LABEL, COLOR_GRADE_KEY_TO_LABEL
+        self.cb_bilingual_color.addItems(list(BILINGUAL_COLOR_KEY_TO_LABEL.values()))
+        self.cb_bilingual_color.currentTextChanged.connect(lambda: self.update_live_preview())
+        g2.addWidget(ls_bi, 6, 0)
+        g2.addWidget(self.cb_bilingual_color, 6, 1)
         sub_lay.addLayout(g2)
 
         lf = QLabel("自訂字體檔 (.ttf / .otf / .ttc，留空預設微軟正黑體)")
@@ -1120,6 +1131,23 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         # 4. 電影感背景氛圍與靜態圖動態循環
         c_atmo, a_lay = make_card("背景電影氛圍 & 動態循環")
+
+        grade_row = QHBoxLayout()
+        grade_row.setSpacing(8)
+        lg_lbl = QLabel("電影調色濾鏡")
+        lg_lbl.setObjectName("FieldLabel")
+        lg_lbl.setFixedWidth(74)
+        self.cb_color_grade = QComboBox()
+        self.cb_color_grade.addItems(list(COLOR_GRADE_KEY_TO_LABEL.values()))
+        self.cb_color_grade.currentTextChanged.connect(lambda: self.update_live_preview())
+        grade_row.addWidget(lg_lbl)
+        grade_row.addWidget(self.cb_color_grade, 1)
+        self.sw_beat_chroma = ToggleSwitch("副歌重拍色差", accent="#F472B6")
+        self.sw_beat_chroma.setChecked(False)
+        self.sw_beat_chroma.setToolTip("副歌重拍瞬間於 GPU Shader 加入電影感微色差衝擊")
+        self.sw_beat_chroma.toggled.connect(lambda: self.update_live_preview())
+        grade_row.addWidget(self.sw_beat_chroma)
+        a_lay.addLayout(grade_row)
 
         mot_row = QHBoxLayout()
         mot_row.setSpacing(8)
@@ -1620,6 +1648,24 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.lbl_multi_shorts.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
         self.lbl_multi_shorts.setWordWrap(True)
         r_lay.addWidget(self.lbl_multi_shorts)
+
+        # 多平台安全區參考框切換 ＋ Spotify Canvas 匯出
+        plat_row = QHBoxLayout()
+        plat_row.setSpacing(6)
+        lp_lbl = QLabel("平台安全區")
+        lp_lbl.setObjectName("FieldLabel")
+        self.cb_short_platform = QComboBox()
+        self.cb_short_platform.addItems(["YouTube Shorts", "TikTok", "IG Reels"])
+        self.cb_short_platform.currentTextChanged.connect(lambda t: self.canvas.set_short_platform(t))
+        plat_row.addWidget(lp_lbl)
+        plat_row.addWidget(self.cb_short_platform, 1)
+        btn_canvas = QPushButton("🎵 匯出 Spotify Canvas (8s)")
+        btn_canvas.setProperty("variant", "cyan")
+        btn_canvas.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_canvas.setToolTip("一鍵匯出符合 Spotify for Artists 規範的 8 秒 9:16 無聲無縫循環短片")
+        btn_canvas.clicked.connect(self._export_spotify_canvas_action)
+        plat_row.addWidget(btn_canvas)
+        r_lay.addLayout(plat_row)
         lay.addWidget(c_rng)
 
         c_st, st_lay = make_card("9:16 直式專屬排版與安全區", "已內建 Reels / Shorts / TikTok 避開按鈕區排版")
@@ -1952,6 +1998,11 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.sw_gpu.setChecked(True)
         self.sw_gpu.setToolTip("啟用 NVIDIA NVENC 硬體加速編碼（若無獨顯自動無縫退回 CPU）")
         cfg_row.addWidget(self.sw_gpu)
+
+        self.sw_ktv_instrumental = ToggleSwitch("🎤 純伴奏KTV版", accent="#F59E0B")
+        self.sw_ktv_instrumental.setChecked(False)
+        self.sw_ktv_instrumental.setToolTip("開啟後，合成高畫質 MV 時自動以 Demucs 分離伴奏，額外輸出一支卡拉 OK 純伴唱版 (_KTV.mp4)")
+        cfg_row.addWidget(self.sw_ktv_instrumental)
 
         ec_lay.addLayout(cfg_row)
 
@@ -3335,13 +3386,41 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
                 self.cached_wave_envelope = np.power(env / peak, 0.72)
             else:
                 self.cached_wave_envelope = None
-            try:
-                self.rhythm_data = analyze_audio_rhythm(mono, sr=self.cached_sr, duration=self.audio_duration)
-            except Exception:
-                logger.warning("節拍與副歌分析失敗，改用基本能量律動", exc_info=True)
-                self.rhythm_data = None
             self._refresh_storyboard_schedule()
             self._sync_timeline()
+            # 背景非同步執行節拍／副歌分析（避免載入長歌曲時短暫凍結 UI；分析完自動更新時間軸重拍與副歌）
+            if not getattr(self, "_sync_rhythm_in_tests", False) and self.isVisible():
+                r_done = threading.Event()
+                r_holder: dict = {}
+                sr_snap = self.cached_sr
+                dur_snap = self.audio_duration
+                def _r_work():
+                    try:
+                        r_holder["data"] = analyze_audio_rhythm(mono, sr=sr_snap, duration=dur_snap)
+                    except Exception:
+                        logger.warning("背景節拍與副歌分析失敗", exc_info=True)
+                    finally:
+                        r_done.set()
+                def _r_poll():
+                    if r_done.is_set():
+                        self._rhythm_poll_timer.stop()
+                        if self.cached_audio_data is mono:
+                            self.rhythm_data = r_holder.get("data")
+                            self._refresh_storyboard_schedule()
+                            self._sync_timeline()
+                self._rhythm_poll_timer = QTimer(self)
+                self._rhythm_poll_timer.setInterval(80)
+                self._rhythm_poll_timer.timeout.connect(_r_poll)
+                self._rhythm_poll_timer.start()
+                threading.Thread(target=_r_work, name="rhythm-analyze", daemon=True).start()
+            else:
+                try:
+                    self.rhythm_data = analyze_audio_rhythm(mono, sr=self.cached_sr, duration=self.audio_duration)
+                except Exception:
+                    logger.warning("節拍與副歌分析失敗，改用基本能量律動", exc_info=True)
+                    self.rhythm_data = None
+                self._refresh_storyboard_schedule()
+                self._sync_timeline()
         except Exception:
             self.audio_duration = 0.0
             self.cached_audio_data = None
@@ -3653,6 +3732,42 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
     def _clear_multi_shorts(self):
         self.extra_short_clips = []
         self._refresh_multi_shorts_label()
+
+    def _export_spotify_canvas_action(self):
+        from core.render_engine import export_spotify_canvas
+        sv = self.ent_short_visual.text().strip()
+        v_path = sv if (sv and os.path.exists(sv)) else self.ent_visual.text().strip()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        clean_title = self._clean_filename(self.ent_song_title.text().strip() or "Track")
+        out_p = os.path.join(out_dir, f"{clean_title}_spotify_canvas.mp4")
+        self._set_status("🎵 正在匯出 8 秒 9:16 Spotify Canvas 無縫循環影片...", "#38BDF8")
+
+        done = threading.Event()
+        holder: dict = {}
+
+        def _worker():
+            try:
+                holder["path"] = export_spotify_canvas(visual_path=v_path, output_path=out_p, duration=8.0, fps=30)
+            except Exception as exc:
+                holder["err"] = str(exc)
+            finally:
+                done.set()
+
+        def _poll():
+            if done.is_set():
+                self._canvas_poll_timer.stop()
+                if holder.get("err"):
+                    self._set_status(f"❌ Spotify Canvas 匯出失敗：{holder['err']}", "#FB7185")
+                    QMessageBox.critical(self, "匯出失敗", holder["err"])
+                else:
+                    self._set_status(f"✅ Spotify Canvas 已匯出：{os.path.basename(out_p)}", "#34D399")
+                    QMessageBox.information(self, "Spotify Canvas 匯出完成", f"已儲存 8 秒 9:16 無聲循環短片：\n{out_p}")
+
+        self._canvas_poll_timer = QTimer(self)
+        self._canvas_poll_timer.setInterval(150)
+        self._canvas_poll_timer.timeout.connect(_poll)
+        self._canvas_poll_timer.start()
+        threading.Thread(target=_worker, name="spotify-canvas", daemon=True).start()
 
     def _refresh_dual_short_ui(self, *_args, sync_tl: bool = True):
         if self._suppress_ui_events:

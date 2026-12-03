@@ -86,6 +86,22 @@ SUB_EFFECT_KEY_TO_LABEL: Dict[str, str] = {
     "word_pop": "逐字打擊跳出",
     "apple_scroll": "Apple Music 多行滾動",
     "bounce_pop": "💥 彈性跳字 (短影音爆款)",
+    "word_highlight": "🔥 逐字高亮跳動 (TikTok爆款)",
+}
+
+BILINGUAL_COLOR_KEY_TO_LABEL: Dict[str, str] = {
+    "soft_white": "柔白 (預設)",
+    "accent": "跟隨主題色",
+    "warm_gold": "暖金電影",
+    "mint_cyan": "薄荷青光",
+}
+
+COLOR_GRADE_KEY_TO_LABEL: Dict[str, str] = {
+    "none": "原色 (無調色)",
+    "cyber_cool": "🌃 賽博冷藍",
+    "warm_film": "🎞️ 暖金膠片",
+    "jp_clean": "🌸 日系清透",
+    "dark_cinema": "🎬 暗黑電影",
 }
 
 SUB_BACKDROP_KEY_TO_LABEL: Dict[str, str] = {
@@ -177,6 +193,8 @@ _REGISTRIES: Dict[str, Dict[str, str]] = {
     "short_cta_timing": SHORT_CTA_TIMING_KEY_TO_LABEL,
     "particle_style": PARTICLE_STYLE_KEY_TO_LABEL,
     "storyboard_transition": STORYBOARD_TRANSITION_KEY_TO_LABEL,
+    "bilingual_sub_color": BILINGUAL_COLOR_KEY_TO_LABEL,
+    "color_grade": COLOR_GRADE_KEY_TO_LABEL,
 }
 
 _REVERSE_REGISTRIES: Dict[str, Dict[str, str]] = {
@@ -323,6 +341,14 @@ def normalize_particle_style_key(value: Any) -> str:
 
 def normalize_storyboard_transition_key(value: Any) -> str:
     return label_to_key("storyboard_transition", value, "crossfade")
+
+
+def normalize_bilingual_color_key(value: Any) -> str:
+    return label_to_key("bilingual_sub_color", value, "soft_white")
+
+
+def normalize_color_grade_key(value: Any) -> str:
+    return label_to_key("color_grade", value, "none")
 
 
 def is_high_quality_mode(value: Any) -> bool:

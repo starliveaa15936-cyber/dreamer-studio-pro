@@ -906,6 +906,7 @@ class CinemaPreviewCanvas(QWidget):
         self._img_rect = QRect()
         self._is_short_mode = False
         self._show_yt_guide = True
+        self._short_platform = "youtube"  # "youtube" | "tiktok" | "reels"
         self._hover_rect_canvas: Optional[Tuple[int, int, int, int]] = None
         self._hover_label: str = ""
         self._hover_color: str = "#22D3EE"
@@ -913,6 +914,16 @@ class CinemaPreviewCanvas(QWidget):
         self._snap_h = False
         self._is_dragging = False
         self._canvas_wh = (1920, 1080)
+
+    def set_short_platform(self, platform: str):
+        p = str(platform or "youtube").strip().lower()
+        if "tiktok" in p:
+            self._short_platform = "tiktok"
+        elif "reel" in p or "ig" in p:
+            self._short_platform = "reels"
+        else:
+            self._short_platform = "youtube"
+        self.update()
 
     def set_frame_pil(self, pil_rgb: Image.Image, canvas_wh: Tuple[int, int], is_short_mode: bool = False):
         if pil_rgb.mode != "RGB":
@@ -1057,9 +1068,9 @@ class CinemaPreviewCanvas(QWidget):
             p.setPen(QColor("#F9A8D4"))
             p.drawText(badge_h, Qt.AlignmentFlag.AlignCenter, "垂直置中")
 
-        # YouTube Shorts 手機版原生按鈕參考框（僅於 9:16 預覽顯示，絕不輸出至影片）
+        # 多平台 9:16 手機版原生按鈕參考框（YouTube Shorts / TikTok / IG Reels，僅於預覽顯示、絕不輸出）
         if ch > cw and self._show_yt_guide:
-            # 右側按鈕列（讚 / 倒讚 / 留言 / 分享）
+            plat = getattr(self, "_short_platform", "youtube")
             yt_pen = QPen(QColor(255, 255, 255, 90), 1.0, Qt.PenStyle.DashLine)
             yt_fill = QBrush(QColor(15, 23, 42, 72))
             p.setPen(yt_pen)
@@ -1068,12 +1079,19 @@ class CinemaPreviewCanvas(QWidget):
             p.setFont(guide_font)
             btn_d = 96 * scale
             btn_cx = dx + (cw - 88) * scale
-            for lbl_txt, y_frac, is_like in [
-                ("👍讚", 0.52, True),
-                ("👎", 0.60, False),
-                ("💬", 0.68, False),
-                ("↗", 0.76, False),
-            ]:
+            if plat == "tiktok":
+                plat_btns = [("👤", 0.44, False), ("❤️", 0.53, True), ("💬", 0.61, False), ("🔖", 0.69, False), ("↗", 0.77, False)]
+                plat_tag = "TikTok 安全區"
+            elif plat == "reels":
+                plat_btns = [("❤️", 0.56, True), ("💬", 0.64, False), ("✈", 0.72, False), ("⋯", 0.79, False)]
+                plat_tag = "IG Reels 安全區"
+            else:
+                plat_btns = [("👍讚", 0.52, True), ("👎", 0.60, False), ("💬", 0.68, False), ("↗", 0.76, False)]
+                plat_tag = "YT Shorts 安全區"
+            # 頂部平台安全區小徽章
+            p.setPen(QColor(148, 163, 184, 185))
+            p.drawText(QRectF(dx + 10, dy + 8, dw - 20, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, plat_tag)
+            for lbl_txt, y_frac, is_like in plat_btns:
                 by = dy + (ch * y_frac) * scale
                 r_btn = QRectF(btn_cx - btn_d / 2, by - btn_d / 2, btn_d, btn_d)
                 p.setPen(QPen(QColor(251, 113, 133, 170) if is_like else QColor(255, 255, 255, 78), 1.2, Qt.PenStyle.DashLine))

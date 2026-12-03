@@ -55,3 +55,52 @@ def load_audio_mono_ffmpeg(
     mono = np.frombuffer(raw[:usable], dtype=np.float32).astype(np.float32, copy=True)
     dur_sec = len(mono) / float(sr)
     return mono, dur_sec
+
+
+def separate_instrumental_demucs(
+    audio_path: str,
+    cache_root: Optional[str] = None,
+    model_name: str = "htdemucs",
+    timeout_sec: float = 600.0,
+) -> str:
+    """
+    使用本機 Demucs 分離人聲並取得純伴奏音軌 (no_vocals.wav)，供一鍵輸出 KTV 純伴唱版 MV。
+    依 (檔案路徑, 修改時間) 快取於 tempdir，同一首歌重複渲染免重複分離。
+    """
+    import hashlib
+    import sys
+    import tempfile
+
+    if not audio_path or not os.path.isfile(audio_path):
+        raise FileNotFoundError(f"找不到音訊檔案：{audio_path}")
+
+    abs_p = os.path.abspath(audio_path)
+    mtime = int(os.path.getmtime(abs_p))
+    sig = hashlib.md5(f"{abs_p}|{mtime}|{model_name}".encode("utf-8", errors="ignore")).hexdigest()[:12]
+    root = cache_root or os.path.join(tempfile.gettempdir(), "dreamer_demucs_cache")
+    job_dir = os.path.join(root, sig)
+    stem = os.path.splitext(os.path.basename(abs_p))[0]
+    expected = os.path.join(job_dir, model_name, stem, "no_vocals.wav")
+    if os.path.isfile(expected) and os.path.getsize(expected) > 1024:
+        return expected
+
+    os.makedirs(job_dir, exist_ok=True)
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    cmd = [
+        sys.executable, "-m", "demucs",
+        "--two-stems=vocals",
+        "-n", model_name,
+        "-o", job_dir,
+        abs_p,
+    ]
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout_sec,
+        creationflags=creationflags,
+    )
+    if proc.returncode != 0 or not os.path.isfile(expected):
+        err = proc.stderr.decode("utf-8", errors="replace").strip()[-350:]
+        raise RuntimeError(f"Demucs 人聲分離失敗（請確認已安裝 demucs 套件）：{err}")
+    return expected

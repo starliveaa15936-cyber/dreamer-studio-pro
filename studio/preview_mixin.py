@@ -632,6 +632,7 @@ class PreviewMixin:
                 is_chorus=(is_chorus and kinetic_on),
                 beat_pulse=(beat_pulse if kinetic_on else 0.0),
                 enable_section_styles=(self.sw_section_styles.isChecked() if hasattr(self, "sw_section_styles") else False),
+                bilingual_sub_color=(self.cb_bilingual_color.currentText() if hasattr(self, "cb_bilingual_color") else "soft_white"),
             )
             self.last_sub_bbox = tuple(int(round(v / r_scale)) for v in sub_bbox_s) if sub_bbox_s else None
         else:
@@ -848,6 +849,12 @@ class PreviewMixin:
                     wave_bot_y=float(wave_bot_y_f * r_scale),
                     cd_center=(float(cd_x_f * r_scale + cd_diam_s * 0.5), float(cd_y_f * r_scale + cd_diam_s * 0.5)),
                     cd_rad=float(cd_diam_s * 0.5),
+                    color_grade=(self.cb_color_grade.currentText() if hasattr(self, "cb_color_grade") else "none"),
+                    chroma_ab=(
+                        0.0045 * float(beat_pulse)
+                        if (hasattr(self, "sw_beat_chroma") and self.sw_beat_chroma.isChecked() and is_chorus and beat_pulse > 0.55)
+                        else 0.0
+                    ),
                 )
                 composed = Image.fromarray(frame_rgb)
             else:

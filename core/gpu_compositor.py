@@ -18,6 +18,7 @@ from PIL import Image
 
 from core.config import (
     normalize_bg_motion_key,
+    normalize_color_grade_key,
     normalize_particle_style_key,
     normalize_storyboard_transition_key,
     normalize_wave_style_key,
@@ -82,6 +83,8 @@ uniform float u_scrim;
 uniform vec3 u_flash_rgb;
 uniform float u_flash_alpha;
 uniform float u_fade_mul;
+uniform int u_color_grade;
+uniform float u_chroma_ab;
 
 // GPU 粒子與雙色主題
 uniform int u_particle_mode;
@@ -328,7 +331,12 @@ void main() {
     vec3 col;
     float r = clamp(u_blend, 0.0, 1.0);
     if (r <= 0.002) {
-        col = sample_a(v_uv);
+        if (u_chroma_ab > 0.0005) {
+            vec2 ab = vec2(u_chroma_ab, 0.0);
+            col = vec3(sample_a(v_uv + ab).r, sample_a(v_uv).g, sample_a(v_uv - ab).b);
+        } else {
+            col = sample_a(v_uv);
+        }
     } else if (r >= 0.998) {
         col = sample_b(v_uv);
     } else if (u_trans_mode == 1) {
@@ -355,6 +363,21 @@ void main() {
 
     col *= u_dim_factor;
 
+    // 零耗時單 Pass 電影調色濾鏡 (1=cyber_cool, 2=warm_film, 3=jp_clean, 4=dark_cinema)
+    if (u_color_grade == 1) {
+        col = clamp((col - 0.5) * 1.12 + 0.5, 0.0, 1.0);
+        col *= vec3(0.88, 1.02, 1.14);
+    } else if (u_color_grade == 2) {
+        col = mix(vec3(0.06, 0.04, 0.02), col, 0.94);
+        col *= vec3(1.10, 1.02, 0.88);
+    } else if (u_color_grade == 3) {
+        col = clamp(col * 1.08 + vec3(0.03, 0.04, 0.05), 0.0, 1.0);
+        col = mix(vec3(dot(col, vec3(0.299, 0.587, 0.114))), col, 0.88);
+    } else if (u_color_grade == 4) {
+        col = clamp((col - 0.48) * 1.24 + 0.44, 0.0, 1.0);
+        col *= vec3(0.95, 0.98, 1.04);
+    }
+
     if (u_vignette > 0.5) {
         vec2 d = (v_uv - vec2(0.5)) * 2.0;
         float dist = length(d);
@@ -380,6 +403,15 @@ void main() {
     f_color = vec4(clamp(out_rgb, 0.0, 1.0), 1.0);
 }
 """
+
+
+_COLOR_GRADE_MAP = {
+    "none": 0,
+    "cyber_cool": 1,
+    "warm_film": 2,
+    "jp_clean": 3,
+    "dark_cinema": 4,
+}
 
 
 def is_gpu_shader_available() -> bool:
@@ -535,6 +567,8 @@ class GpuFrameCompositor:
         color_primary: Tuple[int, int, int] = (56, 189, 248),
         color_secondary: Tuple[int, int, int] = (244, 114, 182),
         color_glow: Tuple[int, int, int] = (56, 189, 248),
+        color_grade: str = "none",
+        chroma_ab: float = 0.0,
     ) -> np.ndarray:
         if self._bg_tex is None:
             raise RuntimeError("GPU compositor background texture not initialized.")
@@ -579,6 +613,8 @@ class GpuFrameCompositor:
         self.prog["u_flash_rgb"].value = (flash_rgb[0] / 255.0, flash_rgb[1] / 255.0, flash_rgb[2] / 255.0)
         self.prog["u_flash_alpha"].value = max(0.0, min(0.85, float(flash_alpha)))
         self.prog["u_fade_mul"].value = max(0.0, min(1.0, float(fade_mul)))
+        self.prog["u_color_grade"].value = _COLOR_GRADE_MAP.get(normalize_color_grade_key(color_grade or "none"), 0)
+        self.prog["u_chroma_ab"].value = max(0.0, min(0.012, float(chroma_ab)))
 
         self.prog["u_particle_mode"].value = _PARTICLE_MODE_MAP.get(
             normalize_particle_style_key(particle_style or "none"), 0
