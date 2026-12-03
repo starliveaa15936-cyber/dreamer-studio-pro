@@ -2547,11 +2547,20 @@ class LrclibSearchDialog(QDialog):
         def _worker():
             try:
                 items = search_lrclib(q, timeout=6.0, limit=15)
-                self._searchFinished.emit(seq, items, "")
+                if not getattr(self, "_closed", False):
+                    self._searchFinished.emit(seq, items, "")
             except Exception as e:
-                self._searchFinished.emit(seq, [], str(e))
+                if not getattr(self, "_closed", False):
+                    try:
+                        self._searchFinished.emit(seq, [], str(e))
+                    except RuntimeError:
+                        pass
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def done(self, r):
+        self._closed = True
+        super().done(r)
 
     def _on_search_finished(self, seq: int, items: list, err_msg: str):
         if seq != self._search_seq:
@@ -3822,7 +3831,11 @@ class LocalTranslateDialog(QDialog):
 
         def _worker():
             ok, msg, models = test_local_connection(url)
-            self._modelsSig.emit(ok, msg, models)
+            if not getattr(self, "_closed", False):
+                try:
+                    self._modelsSig.emit(ok, msg, models)
+                except RuntimeError:
+                    pass
 
         self._threading.Thread(target=_worker, daemon=True).start()
 
@@ -3861,6 +3874,13 @@ class LocalTranslateDialog(QDialog):
 
         def _worker():
             try:
+                def _prog(m):
+                    if not getattr(self, "_closed", False):
+                        try:
+                            self._statusSig.emit(m, "#38BDF8")
+                        except RuntimeError:
+                            pass
+
                 out_txt, cnt = translate_lyrics_text(
                     self._raw_lyrics,
                     target_lang_label=lang,
@@ -3868,13 +3888,25 @@ class LocalTranslateDialog(QDialog):
                     base_url=url,
                     model=mdl,
                     song_title=self._song_title,
-                    progress_callback=lambda m: self._statusSig.emit(m, "#38BDF8"),
+                    progress_callback=_prog,
                 )
-                self._doneSig.emit(out_txt, cnt)
+                if not getattr(self, "_closed", False):
+                    try:
+                        self._doneSig.emit(out_txt, cnt)
+                    except RuntimeError:
+                        pass
             except Exception as exc:
-                self._errSig.emit(str(exc))
+                if not getattr(self, "_closed", False):
+                    try:
+                        self._errSig.emit(str(exc))
+                    except RuntimeError:
+                        pass
 
         self._threading.Thread(target=_worker, daemon=True).start()
+
+    def done(self, r):
+        self._closed = True
+        super().done(r)
 
     def _on_translate_done(self, out_txt: str, cnt: int):
         self._set_busy(False)
@@ -4070,9 +4102,17 @@ class YouTubePublishDialog(QDialog):
                 duration=self._duration,
                 short_range=self._short_range,
             )
-            self._doneSig.emit(kit)
+            if not getattr(self, "_closed", False):
+                try:
+                    self._doneSig.emit(kit)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def done(self, r):
+        self._closed = True
+        super().done(r)
 
     def _apply_kit(self, kit: dict):
         self.btn_ollama.setEnabled(True)

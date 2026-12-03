@@ -225,9 +225,18 @@ vec3 apply_gpu_waveform(vec3 col, vec2 px) {
         float bar_half_u = (u_wave_mode == 2) ? 0.34 : 0.30;
         float dx_bar = max(0.0, abs(cell_u - 0.5) - bar_half_u) * (span_w / float(u_wave_n));
 
-        float h_val = clamp(u_wave_h[idx], 0.0, 100.0) / 100.0;
-        float p_val = clamp(u_wave_p[idx], 0.0, 105.0) / 100.0;
-        vec3 bar_col = mix(u_c1, u_c2, float(idx) / float(max(1, u_wave_n - 1)));
+        // symmetric_neon 與 CPU 一致：低頻置中向兩側對稱展開並加上邊緣柔化包絡
+        int sample_idx = idx;
+        float sym_taper = 1.0;
+        if (u_wave_mode == 1) {
+            float dist_c = abs(rel_x - 0.5) * 2.0;
+            sample_idx = int(clamp(floor(dist_c * float(u_wave_n - 1)), 0.0, float(u_wave_n - 1)));
+            sym_taper = 0.25 + 0.75 * sin(3.14159265 * clamp(rel_x, 0.0, 1.0));
+        }
+
+        float h_val = (clamp(u_wave_h[sample_idx], 0.0, 100.0) / 100.0) * sym_taper;
+        float p_val = (clamp(u_wave_p[sample_idx], 0.0, 105.0) / 100.0) * sym_taper;
+        vec3 bar_col = mix(u_c1, u_c2, (u_wave_mode == 1) ? abs(rel_x - 0.5) * 2.0 : float(idx) / float(max(1, u_wave_n - 1)));
 
         float min_dim = min(u_res.x, u_res.y);
 
@@ -271,9 +280,11 @@ vec3 apply_gpu_waveform(vec3 col, vec2 px) {
         float max_ext = max(36.0 * sc, u_cd_rad * 0.68);
         if (r_px < u_cd_rad - 6.0 * sc || r_px > u_cd_rad + max_ext + 18.0 * sc) return col;
         float ang = atan(dp.y, dp.x); // -pi..pi
-        float norm_a = fract((ang + 3.14159265) / 6.28318530);
+        // 與 CPU 一致：從 12 點鐘方向 (-pi/2) 起算並左右鏡像對稱低頻
+        float norm_a = fract((ang + 1.57079633) / 6.28318530);
+        float mir_a = 1.0 - abs(norm_a * 2.0 - 1.0);
         float fidx = norm_a * float(u_wave_n);
-        int idx = int(clamp(floor(fidx), 0.0, float(u_wave_n - 1)));
+        int idx = int(clamp(floor(mir_a * float(u_wave_n - 1)), 0.0, float(u_wave_n - 1)));
         float cell_u = fract(fidx);
         float arc_step = (6.28318530 * max(u_cd_rad, 20.0)) / float(u_wave_n);
         float dx_arc = max(0.0, abs(cell_u - 0.5) - 0.28) * arc_step;
@@ -283,21 +294,25 @@ vec3 apply_gpu_waveform(vec3 col, vec2 px) {
         float r1 = r0 + bar_len;
         float dr = max(0.0, max(r0 - r_px, r_px - r1));
         float dist = length(vec2(dx_arc, dr));
-        vec3 bar_col = mix(u_c1, u_c2, norm_a);
+        vec3 bar_col = mix(u_c1, u_c2, mir_a);
         float body = smoothstep(2.0 * sc, 0.2 * sc, dist);
         float glow = exp(-dist / (9.0 * sc)) * 0.45;
         col += u_cglow * glow;
         col = mix(col, mix(bar_col, vec3(1.0), 0.20), body * 0.92);
     } else if (u_wave_mode == 5) {
-        // silk_dual: 絲綢霓虹雙波
+        // silk_dual: 絲綢霓虹雙波（左右對稱能量＋柔和緞帶填色，對齊 CPU 觀感）
         if (px.x < margin_x || px.x > u_res.x - margin_x) return col;
         float rel_x = (px.x - margin_x) / span_w;
+        float mir_x = abs(rel_x - 0.5) * 2.0;
         float env = sin(3.14159265 * rel_x);
-        float amp = (sample_wave_smooth(rel_x) / 100.0) * (min(u_res.x, u_res.y) * 0.115) * env;
-        float y1 = u_wave_cy - amp * sin(rel_x * 16.0 + u_time * 3.8);
-        float y2 = u_wave_cy + amp * cos(rel_x * 13.0 - u_time * 3.1) * 0.82;
+        float amp = (sample_wave_smooth(mir_x) / 100.0) * (min(u_res.x, u_res.y) * 0.115) * env;
+        float y1 = u_wave_cy - amp * (0.62 + 0.38 * sin(rel_x * 12.0 + u_time * 3.2));
+        float y2 = u_wave_cy + amp * (0.58 + 0.32 * cos(rel_x * 10.0 - u_time * 2.7));
         float d1 = abs(px.y - y1);
         float d2 = abs(px.y - y2);
+        // 緞帶半透明內部填色
+        float in_band = smoothstep(2.0 * sc, -2.0 * sc, max(y1 - px.y, px.y - y2));
+        col = mix(col, mix(u_c1, u_c2, mir_x), in_band * 0.24);
         float line1 = smoothstep(3.2 * sc, 0.6 * sc, d1);
         float line2 = smoothstep(2.8 * sc, 0.5 * sc, d2);
         float g1 = exp(-d1 / (12.0 * sc)) * 0.46;

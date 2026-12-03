@@ -435,13 +435,13 @@ class PreviewMixin:
                 self._gpu_blur_bg_cache = cache
             ckey = (id(src), PW, PH, blur_scaled)
             hit = cache.get(ckey)
-            if hit is not None:
-                return hit
+            if hit is not None and hit[0] is src:
+                return hit[1]
             base_fit = cover_resize(src, PW, PH, resample=Image.BILINEAR)
             blurred = apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None).convert("RGB")
             if len(cache) >= 8:
                 cache.clear()
-            cache[ckey] = blurred
+            cache[ckey] = (src, blurred)
             return blurred
         return src.convert("RGB") if src.mode != "RGB" else src
 
@@ -691,9 +691,10 @@ class PreviewMixin:
             is_short_prev = self.preview_mode == "short"
             W, H = get_canvas_size(normalize_aspect_key(aspect_str))
 
-            box_w = max(460, self.canvas.width() - 20)
-            box_h = max(270, self.canvas.height() - 20)
-            r_scale = min(0.55, max(min(box_w / W, box_h / H), 0.36))
+            dpr = max(1.0, min(2.0, float(self.canvas.devicePixelRatioF())))
+            box_w = max(460, int(round((self.canvas.width() - 20) * dpr)))
+            box_h = max(270, int(round((self.canvas.height() - 20) * dpr)))
+            r_scale = min(0.68, max(min(box_w / W, box_h / H), 0.36))
             PW = max(160, int(round(W * r_scale)))
             PH = max(160, int(round(H * r_scale)))
 
