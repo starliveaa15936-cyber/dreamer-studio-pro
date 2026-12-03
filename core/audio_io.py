@@ -34,13 +34,14 @@ def load_audio_mono_ffmpeg(
     cmd += ["-i", audio_path]
     if duration is not None and float(duration) > 0.0:
         cmd += ["-t", f"{float(duration):.4f}"]
-    cmd += ["-vn", "-ac", "2", "-ar", str(int(sr)), "-f", "f32le", "pipe:1"]
+    cmd += ["-vn", "-af", "aformat=channel_layouts=stereo,pan=mono|c0=0.5*c0+0.5*c1", "-ac", "1", "-ar", str(int(sr)), "-f", "f32le", "pipe:1"]
 
     creationflags = 0x08000000 if os.name == "nt" else 0
     proc = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=300,
         creationflags=creationflags,
     )
     if proc.returncode != 0:
@@ -48,10 +49,9 @@ def load_audio_mono_ffmpeg(
         raise RuntimeError(f"FFmpeg 音訊解碼失敗：{err}")
 
     raw = proc.stdout
-    usable = (len(raw) // 8) * 8
+    usable = (len(raw) // 4) * 4
     if usable <= 0:
         return np.zeros(0, dtype=np.float32), 0.0
-    stereo = np.frombuffer(raw[:usable], dtype=np.float32).reshape(-1, 2)
-    mono = stereo.mean(axis=1).astype(np.float32, copy=True)
+    mono = np.frombuffer(raw[:usable], dtype=np.float32).astype(np.float32, copy=True)
     dur_sec = len(mono) / float(sr)
     return mono, dur_sec

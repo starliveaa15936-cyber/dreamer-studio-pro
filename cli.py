@@ -83,8 +83,8 @@ def build_default_style_cfg(
         "enable_subtitles": bool(enable_subtitles),
         "enable_glow": True,
         "enable_kinetic_chorus": True,
-        "subtitle_effect": "karaoke",
-        "sub_backdrop": "pill",
+        "subtitle_effect": "karaoke_sweep",
+        "sub_backdrop": "frosted_pill",
         "font_size": 56 if aspect_ratio == "16:9" else 48,
         "sub_offset_x": 0,
         "sub_offset_y": 0,
@@ -118,7 +118,11 @@ def write_srt_file(subtitles: List[Tuple[float, float, str]], out_path: str) -> 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     blocks: List[str] = []
     for idx, (s_t, e_t, txt) in enumerate(subtitles, start=1):
-        body = txt.replace(" || ", "\n").replace("||", "\n").strip()
+        clean_txt = txt.strip()
+        for mk in ("[!] ", "【!】 ", "[!]", "【!】", "★ ", "★", "🔥 ", "🔥"):
+            if clean_txt.startswith(mk):
+                clean_txt = clean_txt[len(mk):].lstrip()
+        body = clean_txt.replace(" || ", "\n").replace("||", "\n").strip()
         blocks.append(f"{idx}\n{format_timestamp_srt(s_t)} --> {format_timestamp_srt(e_t)}\n{body}\n")
     out_p.write_text("\n".join(blocks), encoding="utf-8")
     return str(out_p)
@@ -168,20 +172,18 @@ def render_single_song_pipeline(
     if align:
         if not quiet:
             print(f"[align] 正在對齊歌詞：{title} (model={whisper_model})", flush=True)
-        from core.hardware import choose_align_device_and_compute
         import lyrics_aligner
 
-        dev, ctype = choose_align_device_and_compute(whisper_model)
         res = lyrics_aligner.align_lyrics(
-            audio_path=str(audio_p),
+            media_path=str(audio_p),
             raw_lyrics=raw_lyrics,
             model_size=whisper_model,
-            device=dev,
-            compute_type=ctype,
             language="auto",
         )
-        raw_lyrics = res.get("formatted_text") or raw_lyrics
-        aligned_cache = res.get("aligned_lines") or []
+        aligned_lines = list(res.get("lines") or [])
+        if aligned_lines:
+            raw_lyrics = lyrics_aligner.format_for_app(aligned_lines)
+        aligned_cache = aligned_lines
         _release_gpu_vram()
 
     # 階段 2：選配本機免費 LLM 防跑版翻譯

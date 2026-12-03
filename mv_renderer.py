@@ -811,6 +811,30 @@ def draw_cd_on_overlay(
     return (cd_x, cd_y, cd_x + disc_diameter, cd_y + disc_diameter)
 
 
+_FFT_SPEC_CACHE: Dict[Tuple[int, int, int], Tuple[np.ndarray, float, np.ndarray, np.ndarray, np.ndarray]] = {}
+_SPEC_SMOOTH_KERNEL = np.array([0.15, 0.70, 0.15], dtype=np.float32)
+
+
+def _get_fft_spec_tables(n: int, sr: int, num_bars: int):
+    key = (int(n), int(sr), int(num_bars))
+    cached = _FFT_SPEC_CACHE.get(key)
+    if cached is not None:
+        return cached
+    win = np.hanning(n).astype(np.float32)
+    win_sum = float(np.sum(win)) * 0.5 + 1e-6
+    freqs = np.fft.rfftfreq(n, d=1.0 / max(1, sr))
+    f_min = 42.0
+    f_max = min(12000.0, sr * 0.48)
+    edges = np.geomspace(f_min, f_max, num_bars + 1)
+    idx_edges = np.searchsorted(freqs, edges)
+    tilt = np.linspace(0.65, 2.8, num_bars, dtype=np.float32)
+    if len(_FFT_SPEC_CACHE) >= 32:
+        _FFT_SPEC_CACHE.clear()
+    val = (win, win_sum, idx_edges, tilt, _SPEC_SMOOTH_KERNEL)
+    _FFT_SPEC_CACHE[key] = val
+    return val
+
+
 def compute_log_spectrum(
     chunk: np.ndarray,
     sr: int,
@@ -822,20 +846,13 @@ def compute_log_spectrum(
     - 正確依 FFT 窗長正規化，避免大音量歌曲（如 Suno / 流行混音）全部頂到天花板變平磚牆
     - 對數 dB 動態映射 (-50dB ~ -6dB) + 節奏反差伽瑪曲線，讓鼓點爆發與人聲起伏層次分明
     """
-    if chunk is None or len(chunk) < 256 or np.all(chunk == 0):
+    if chunk is None or len(chunk) < 256 or not np.any(chunk):
         return np.zeros(num_bars, dtype=np.float32)
 
     n = len(chunk)
-    win = np.hanning(n).astype(np.float32)
-    win_sum = float(np.sum(win)) * 0.5 + 1e-6
-    windowed = chunk.astype(np.float32) * win
+    win, win_sum, idx_edges, tilt, sm_kernel = _get_fft_spec_tables(n, sr, num_bars)
+    windowed = np.asarray(chunk, dtype=np.float32) * win
     mag = np.abs(np.fft.rfft(windowed)) / win_sum
-    freqs = np.fft.rfftfreq(n, d=1.0 / max(1, sr))
-
-    f_min = 42.0
-    f_max = min(12000.0, sr * 0.48)
-    edges = np.geomspace(f_min, f_max, num_bars + 1)
-    idx_edges = np.searchsorted(freqs, edges)
 
     bands = np.zeros(num_bars, dtype=np.float32)
     max_idx = len(mag) - 1
@@ -846,7 +863,6 @@ def compute_log_spectrum(
         bands[i] = float(np.max(seg) * 0.72 + np.mean(seg) * 0.28) if len(seg) > 0 else 0.0
 
     # 聽覺頻率斜率補償（低頻飽滿不過載、中高頻細節清脆）
-    tilt = np.linspace(0.65, 2.8, num_bars, dtype=np.float32)
     comp = bands * tilt
 
     # 對數 dB 轉換：把 -56dB ~ -6dB 映射到 [0, 1]，搭配 1.38 反差曲線兼顧飽滿度與重拍衝擊！
@@ -855,7 +871,7 @@ def compute_log_spectrum(
     shaped = np.power(norm, 1.38) * (98.0 * scale)
 
     # 輕量空間平滑保留尖銳峰谷
-    heights = np.convolve(shaped, np.array([0.15, 0.70, 0.15], dtype=np.float32), mode="same")
+    heights = np.convolve(shaped, sm_kernel, mode="same")
     return np.clip(heights, 0.0, 105.0 * scale).astype(np.float32)
 
 
@@ -1534,9 +1550,10 @@ def _apply_alpha_scale(img_rgba: Image.Image, alpha_scale: float) -> Image.Image
         return img_rgba
     if alpha_scale <= 0.005:
         return Image.new("RGBA", img_rgba.size, (0, 0, 0, 0))
-    arr = np.array(img_rgba, dtype=np.uint8)
-    arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * alpha_scale).astype(np.uint8)
-    return Image.fromarray(arr)
+    out = img_rgba.copy()
+    lut = [min(255, max(0, int(i * alpha_scale))) for i in range(256)]
+    out.putalpha(out.getchannel("A").point(lut))
+    return out
 
 
 def _safe_alpha_paste(canvas: Image.Image, patch: Image.Image, x: int, y: int) -> None:
@@ -2065,6 +2082,34 @@ def prepare_watermark_asset(
         return None
 
 
+_CTA_GLOW_CACHE: Dict[Tuple, Image.Image] = {}
+
+
+def _get_cached_cta_glow(
+    shape: str,
+    size: Tuple[int, int],
+    box: Tuple[int, int, int, int],
+    radius: int,
+    rgba: Tuple[int, int, int, int],
+    blur_radius: float,
+) -> Image.Image:
+    key = (shape, size, box, int(radius), rgba, round(float(blur_radius), 1))
+    hit = _CTA_GLOW_CACHE.get(key)
+    if hit is not None:
+        return hit
+    gl = Image.new("RGBA", size, (0, 0, 0, 0))
+    gd = ImageDraw.Draw(gl)
+    if shape == "ellipse":
+        gd.ellipse(list(box), fill=rgba)
+    else:
+        gd.rounded_rectangle(list(box), radius=int(radius), fill=rgba)
+    gl = gl.filter(ImageFilter.GaussianBlur(radius=float(blur_radius)))
+    if len(_CTA_GLOW_CACHE) >= 64:
+        _CTA_GLOW_CACHE.clear()
+    _CTA_GLOW_CACHE[key] = gl
+    return gl
+
+
 def draw_watermark_on_overlay(
     overlay: Image.Image,
     W: int,
@@ -2173,9 +2218,7 @@ def draw_short_cta_on_overlay(
     mid_y = pad + like_h // 2
 
     if style_key == "youtube_red":
-        gl = Image.new("RGBA", (lpw, lph), (0, 0, 0, 0))
-        ImageDraw.Draw(gl).rounded_rectangle([bx0 - 2, by0 - 2, bx1 + 2, by1 + 2], radius=rad, fill=(255, 72, 104, 88))
-        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.0 * s)))
+        gl = _get_cached_cta_glow("round", (lpw, lph), (bx0 - 2, by0 - 2, bx1 + 2, by1 + 2), rad, (255, 72, 104, 88), max(3.0, 9.0 * s))
         l_patch = Image.alpha_composite(l_patch, gl)
         l_draw = ImageDraw.Draw(l_patch)
         l_draw.rounded_rectangle(
@@ -2201,9 +2244,7 @@ def draw_short_cta_on_overlay(
         _draw_bouncing_chevrons(l_draw, bx1 - int(round(28 * s)), mid_y, s, t, (255, 130, 152), 1.0)
 
     elif style_key == "neon_glass":
-        gl = Image.new("RGBA", (lpw, lph), (0, 0, 0, 0))
-        ImageDraw.Draw(gl).rounded_rectangle([bx0 - 2, by0 - 2, bx1 + 2, by1 + 2], radius=rad, fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 95))
-        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.0 * s)))
+        gl = _get_cached_cta_glow("round", (lpw, lph), (bx0 - 2, by0 - 2, bx1 + 2, by1 + 2), rad, (glow_rgb[0], glow_rgb[1], glow_rgb[2], 95), max(3.0, 9.0 * s))
         l_patch = Image.alpha_composite(l_patch, gl)
         l_draw = ImageDraw.Draw(l_patch)
         l_draw.rounded_rectangle(
@@ -2222,10 +2263,8 @@ def draw_short_cta_on_overlay(
 
     else:
         ic_cx = bx0 + int(round(36 * s))
-        gl = Image.new("RGBA", (lpw, lph), (0, 0, 0, 0))
         r_g = max(10, int(round(26 * s)))
-        ImageDraw.Draw(gl).ellipse([ic_cx - r_g, mid_y - r_g, ic_cx + r_g, mid_y + r_g], fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 130))
-        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.5, 9.5 * s)))
+        gl = _get_cached_cta_glow("ellipse", (lpw, lph), (ic_cx - r_g, mid_y - r_g, ic_cx + r_g, mid_y + r_g), 0, (glow_rgb[0], glow_rgb[1], glow_rgb[2], 130), max(3.5, 9.5 * s))
         l_patch = Image.alpha_composite(l_patch, gl)
         th_icon = _get_cached_cta_icon("thumbs_up", max(16, int(round(icon_base * like_pulse))), (255, 255, 255))
         _safe_alpha_paste(l_patch, th_icon, ic_cx - th_icon.width // 2, mid_y - th_icon.height // 2)
@@ -2264,9 +2303,7 @@ def draw_short_cta_on_overlay(
     bell_draw_img = bell_icon.rotate(bell_deg, resample=Image.Resampling.BICUBIC, expand=True) if abs(bell_deg) > 0.3 else bell_icon
 
     if style_key == "youtube_red":
-        gl = Image.new("RGBA", (spw, sph), (0, 0, 0, 0))
-        ImageDraw.Draw(gl).rounded_rectangle([px0 - 3, py0 - 3, px1 + 3, py1 + 3], radius=rad, fill=(255, 16, 48, 138))
-        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.5 * s)))
+        gl = _get_cached_cta_glow("round", (spw, sph), (px0 - 3, py0 - 3, px1 + 3, py1 + 3), rad, (255, 16, 48, 138), max(3.0, 9.5 * s))
         s_patch = Image.alpha_composite(s_patch, gl)
         s_draw = ImageDraw.Draw(s_patch)
         s_draw.rounded_rectangle(
@@ -2298,9 +2335,7 @@ def draw_short_cta_on_overlay(
         _draw_bouncing_down_chevrons(s_draw, arrow_cx, arrow_cy, s, t + 0.5, (255, 108, 128), 1.0)
 
     elif style_key == "neon_glass":
-        gl = Image.new("RGBA", (spw, sph), (0, 0, 0, 0))
-        ImageDraw.Draw(gl).rounded_rectangle([px0 - 2, py0 - 2, px1 + 2, py1 + 2], radius=rad, fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 100))
-        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.0 * s)))
+        gl = _get_cached_cta_glow("round", (spw, sph), (px0 - 2, py0 - 2, px1 + 2, py1 + 2), rad, (glow_rgb[0], glow_rgb[1], glow_rgb[2], 100), max(3.0, 9.0 * s))
         s_patch = Image.alpha_composite(s_patch, gl)
         s_draw = ImageDraw.Draw(s_patch)
         s_draw.rounded_rectangle(
@@ -2318,10 +2353,8 @@ def draw_short_cta_on_overlay(
 
     else:
         bic_cx = px0 + int(round(40 * s))
-        gl = Image.new("RGBA", (spw, sph), (0, 0, 0, 0))
         r_g = max(10, int(round(26 * s)))
-        ImageDraw.Draw(gl).ellipse([bic_cx - r_g, p_mid_y - r_g, bic_cx + r_g, p_mid_y + r_g], fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 130))
-        gl = gl.filter(ImageFilter.GaussianBlur(radius=max(3.5, 9.5 * s)))
+        gl = _get_cached_cta_glow("ellipse", (spw, sph), (bic_cx - r_g, p_mid_y - r_g, bic_cx + r_g, p_mid_y + r_g), 0, (accent_rgb[0], accent_rgb[1], accent_rgb[2], 130), max(3.5, 9.5 * s))
         s_patch = Image.alpha_composite(s_patch, gl)
         _safe_alpha_paste(s_patch, bell_draw_img, bic_cx - bell_draw_img.width // 2, p_mid_y - bell_draw_img.height // 2)
         s_draw = ImageDraw.Draw(s_patch)
@@ -2758,7 +2791,8 @@ def draw_subtitle_on_overlay(
         for line_idx, (ln_text, rect) in enumerate(zip(wrapped_main, lit_rects)):
             ln_len = max(1, len(ln_text))
             local_prog = prog_chars - char_cursor
-            char_cursor += len(ln_text) + (1 if line_idx + 1 < len(wrapped_main) and main_text[min(len(main_text) - 1, char_cursor):min(len(main_text), char_cursor + 1)] == " " else 0)
+            end_cursor = char_cursor + len(ln_text)
+            char_cursor = end_cursor + (1 if line_idx + 1 < len(wrapped_main) and main_text[end_cursor:end_cursor + 1] == " " else 0)
 
             band_y1 = 0 if line_idx == 0 else max(0, rect[1] - 10)
             band_y2 = lit_patch.height if line_idx == len(wrapped_main) - 1 else min(lit_patch.height, rect[3] + 10)

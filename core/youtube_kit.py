@@ -17,40 +17,46 @@ logger = get_logger("youtube_kit")
 
 def _fmt_yt_chapter_time(sec: float) -> str:
     s = max(0, int(round(float(sec))))
-    mm, ss = divmod(s, 60)
+    hh, rem = divmod(s, 3600)
+    mm, ss = divmod(rem, 60)
+    if hh > 0:
+        return f"{hh}:{mm:02d}:{ss:02d}"
     return f"{mm:02d}:{ss:02d}"
 
 
 def build_youtube_chapters(lyrics_text: str, duration: float = 0.0) -> List[Tuple[str, str]]:
-    """從已對齊歌詞自動推算 YouTube 時間軸章節（永遠以 00:00 開頭）。"""
+    """從已對齊歌詞自動推算 YouTube 時間軸章節（永遠以 00:00 開頭，且每章節 >= 10 秒符合 YouTube 規範）。"""
     subs = parse_lyrics_with_cache(lyrics_text, [])
     chapters: List[Tuple[str, str]] = [("00:00", "前奏 Intro")]
     if not subs:
         return chapters
 
+    last_ch_sec = 0.0
     first_s = float(subs[0][0])
-    if first_s >= 3.0:
+    if first_s >= 10.0:
         chapters.append((_fmt_yt_chapter_time(first_s), "主歌 Verse"))
+        last_ch_sec = first_s
     else:
         chapters[0] = ("00:00", "主歌 Verse")
 
-    # 偵測長間奏（>= 8 秒空白）作為段落分界
+    # 偵測長間奏（>= 8 秒空白）作為段落分界，並維持與上一章節間隔 >= 10 秒
     sec_num = 1
     for i in range(1, len(subs)):
         prev_e = float(subs[i - 1][1])
         cur_s = float(subs[i][0])
-        if cur_s - prev_e >= 8.0 and cur_s >= 25.0:
+        if cur_s - prev_e >= 8.0 and cur_s >= 25.0 and (cur_s - last_ch_sec) >= 10.0:
             sec_num += 1
             lbl = "副歌 / 高潮 Chorus" if sec_num == 2 else f"段落 Part {sec_num}"
             ts = _fmt_yt_chapter_time(cur_s)
             if chapters[-1][0] != ts:
                 chapters.append((ts, lbl))
+                last_ch_sec = cur_s
             if len(chapters) >= 6:
                 break
 
     if duration > 0.0 and subs:
         last_e = float(subs[-1][1])
-        if duration - last_e >= 8.0:
+        if duration - last_e >= 10.0 and (last_e - last_ch_sec) >= 10.0:
             ts_out = _fmt_yt_chapter_time(last_e)
             if chapters[-1][0] != ts_out:
                 chapters.append((ts_out, "尾奏 Outro"))

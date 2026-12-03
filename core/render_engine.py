@@ -53,11 +53,13 @@ from core.beat_analyzer import (
 from core.config import (
     is_bg_motion_static,
     is_high_quality_mode,
+    normalize_bg_motion_key,
     normalize_ending_effect_key,
     normalize_particle_style_key,
     normalize_short_cta_style_key,
     normalize_short_cta_timing_key,
     normalize_storyboard_transition_key,
+    normalize_wave_style_key,
 )
 from core.ending_sfx import synthesize_ending_sfx_wav
 from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
@@ -74,6 +76,7 @@ from mv_renderer import (
     build_vinyl_cd_assets,
     compute_log_spectrum,
     cover_resize,
+    create_default_studio_backdrop,
     detect_smart_focal_point,
     draw_beat_particles_on_overlay,
     draw_cd_on_overlay,
@@ -182,7 +185,8 @@ def probe_media_info(media_path: str) -> Dict:
     info["has_audio"] = bool(_re.search(r"Stream\s+#\d+:\d+.*Audio:", stderr_txt))
 
     low_err = stderr_txt.lower()
-    hdr_markers = ("smpte2084", "arib-std-b67", "bt2020nc", "bt2020ncl", "yuv420p10le", "p010le", "hdr10")
+    # 僅以明確 HDR 傳輸曲線／色域標記判定（避免 10-bit SDR yuv420p10le 被誤判做色調映射發暗）
+    hdr_markers = ("smpte2084", "arib-std-b67", "bt2020nc", "bt2020ncl", "hdr10")
     info["is_hdr"] = info["has_video"] and any(mk in low_err for mk in hdr_markers)
     return info
 
@@ -486,7 +490,7 @@ def _open_audio_clip(audio_path: str):
         return parent_v.audio, parent_v
 
 
-_VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+_VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".wmv", ".ts", ".flv")
 
 
 def _load_cover_image(path: str) -> Optional[Image.Image]:
@@ -499,7 +503,8 @@ def _load_cover_image(path: str) -> Optional[Image.Image]:
             return Image.fromarray(vc.get_frame(0)).convert("RGBA")
         finally:
             _safe_close_clip(vc)
-    return Image.open(path).convert("RGBA")
+    with Image.open(path) as im:
+        return im.convert("RGBA")
 
 
 def _build_frame_renderer(
@@ -534,23 +539,27 @@ def _build_frame_renderer(
         enable_scrim=style_cfg["enable_scrim"],
     )
 
-    bg_motion = style_cfg.get("bg_motion", "breathe")
+    bg_motion = normalize_bg_motion_key(style_cfg.get("bg_motion", "breathe"))
     is_static = is_bg_motion_static(bg_motion)
     bg_video_clip = None
     open_video_clips: List = []
 
     # 支援「圖片＋短片混剪」分鏡清單（影片採按需延遲開啟，避免平行多核一次開 32 支 ffmpeg 讀取器！）
-    VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
     raw_sb_items = style_cfg.get("storyboard_items") or []
     media_entries: List[dict] = []  # [{"type": "video"|"static"|"overscan", "asset": ..., "dur": float, "path": str}]
 
     def _register_media_entry(path: str) -> Optional[dict]:
         if not path or not os.path.exists(path):
             return None
-        if path.lower().endswith(VIDEO_EXTS):
+        if path.lower().endswith(_VIDEO_EXTS):
             # 影片分鏡不預先開啟 VideoFileClip，等到本分段真正播到該鏡位時才按需開啟！
             return {"type": "video", "asset": None, "dur": 1.0, "path": path}
-        img_raw = Image.open(path).convert("RGB")
+        try:
+            with Image.open(path) as im:
+                img_raw = im.convert("RGB")
+        except Exception:
+            logger.warning("略過無法辨識的圖片素材：%s", path, exc_info=True)
+            return None
         if is_static:
             bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
             treated = apply_background_treatment(
@@ -593,14 +602,28 @@ def _build_frame_renderer(
             if ent is not None:
                 media_entries.append(ent)
     if not media_entries:
-        first_ent = _register_media_entry(visual_path)
+        first_ent = _register_media_entry(visual_path) if visual_path else None
         if first_ent is not None:
             media_entries.append(first_ent)
+        vis_norm = os.path.normcase(os.path.abspath(visual_path)) if visual_path else ""
         for sp in (style_cfg.get("storyboard_paths") or [])[:6]:
-            if sp and os.path.exists(sp) and os.path.abspath(sp) != os.path.abspath(visual_path):
+            if sp and os.path.exists(sp) and os.path.normcase(os.path.abspath(sp)) != vis_norm:
                 ent = _register_media_entry(sp)
                 if ent is not None:
                     media_entries.append(ent)
+    if not media_entries:
+        # 兜底：若未指定背景或素材皆失效，改用工作室預設深色漸層底圖，避免 ZeroDivisionError
+        fallback_raw = create_default_studio_backdrop(W, H).convert("RGB")
+        if is_static:
+            treated = apply_background_treatment(
+                fallback_raw, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay
+            ).convert("RGB")
+            media_entries.append({"type": "static", "asset": treated, "dur": 1.0, "path": ""})
+        else:
+            over = prepare_animated_bg_base(
+                fallback_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14
+            ).convert("RGB")
+            media_entries.append({"type": "overscan", "asset": over, "dur": 1.0, "path": ""})
 
     active_schedule = storyboard_schedule if (storyboard_schedule and len(media_entries) > 1) else None
     sb_time_offset = max(0.0, float(storyboard_time_offset or 0.0))
@@ -681,7 +704,7 @@ def _build_frame_renderer(
     font_main = load_font(custom_font, f_size)
     font_sub = load_font(custom_font, max(22, int(f_size * 0.62)))
     font_prev = load_font(custom_font, max(22, int(f_size * 0.72)))
-    font_title = load_font(style_cfg["custom_font"], 26)
+    font_title = load_font(custom_font, 26)
     font_cta = load_font(custom_font, 28)
     font_time = load_font("arialbd.ttf", 30)
 
@@ -892,7 +915,7 @@ def _build_frame_renderer(
             fl_a = 0.0
             if is_chorus and beat_pulse > 0.65 and not is_static:
                 fl_a = min(0.35, (beat_pulse - 0.65) * (42.0 / 255.0))
-            eff_gpu_wave = style_cfg["wave_style"] if enable_wave else "none"
+            eff_gpu_wave = normalize_wave_style_key(style_cfg.get("wave_style", "none")) if enable_wave else "none"
             if eff_gpu_wave == "circular_cd" and not enable_cd:
                 eff_gpu_wave = "none"
             frame_rgb = gpu_comp.compose_frame(
@@ -1306,7 +1329,7 @@ def _mux_video_with_audio_and_sfx(
         delay_ms = max(0, int(round(ending_fx_start * 1000.0)))
         fc = (
             f"[1:a:0]{main_chain},aformat=channel_layouts=stereo[amain];"
-            f"[2:a:0]adelay={delay_ms}:all=1,aformat=channel_layouts=stereo,volume=0.68[asfx];"
+            f"[2:a:0]adelay={delay_ms}:all=1,aresample=48000,aformat=channel_layouts=stereo,volume=0.68[asfx];"
             f"[amain][asfx]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,"
             f"alimiter=limit=0.95:attack=5:release=50:level=disabled[aout]"
         )
@@ -1480,9 +1503,10 @@ def render_mv_video(
             manual_starts = [it.get("start_sec") for it in sb_items_cfg]
             storyboard_schedule = plan_storyboard_schedule(len(sb_items_cfg), sb_plan_dur, sb_rhythm, manual_starts=manual_starts)
         else:
+            vis_norm = os.path.normcase(os.path.abspath(visual_path)) if visual_path else ""
             sb_extra = [
                 p for p in (style_cfg.get("storyboard_paths") or [])
-                if p and os.path.exists(p) and os.path.abspath(p) != os.path.abspath(visual_path)
+                if p and os.path.exists(p) and os.path.normcase(os.path.abspath(p)) != vis_norm
             ]
             total_sb = 1 + len(sb_extra)
             storyboard_schedule = plan_storyboard_schedule(total_sb, sb_plan_dur, sb_rhythm) if total_sb >= 2 else None
@@ -1652,6 +1676,7 @@ def render_mv_video(
                     ending_sfx_path=resolved_sfx_path,
                     enable_loudnorm=bool(style_cfg.get("enable_loudnorm", False)),
                 )
+                verify_rendered_mp4(output_path, expected_duration=total_video_dur, require_audio=True)
                 _emit_prog(100.0, f"✅ {stage_label} 平行合成完成！")
                 return output_path
 

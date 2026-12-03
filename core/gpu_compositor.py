@@ -16,6 +16,12 @@ from typing import Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image
 
+from core.config import (
+    normalize_bg_motion_key,
+    normalize_particle_style_key,
+    normalize_storyboard_transition_key,
+    normalize_wave_style_key,
+)
 from core.logging_utils import get_logger
 
 logger = get_logger("gpu_compositor")
@@ -223,9 +229,11 @@ vec3 apply_gpu_waveform(vec3 col, vec2 px) {
         float p_val = clamp(u_wave_p[idx], 0.0, 105.0) / 100.0;
         vec3 bar_col = mix(u_c1, u_c2, float(idx) / float(max(1, u_wave_n - 1)));
 
+        float min_dim = min(u_res.x, u_res.y);
+
         if (u_wave_mode == 2) {
-            // bottom_spectrum
-            float max_h = u_res.y * ((u_res.y > u_res.x) ? 0.14 : 0.19);
+            // bottom_spectrum（以 min(W, H) 縮放，避免 9:16 直式聲浪過高撞到字幕）
+            float max_h = min_dim * ((u_res.y > u_res.x) ? 0.155 : 0.19);
             float bh = max(4.0 * sc, h_val * max_h);
             float top_y = u_wave_bot_y - bh;
             float dy_bar = max(0.0, max(top_y - px.y, px.y - u_wave_bot_y));
@@ -241,7 +249,7 @@ vec3 apply_gpu_waveform(vec3 col, vec2 px) {
             col = mix(col, vec3(1.0), cap_m * 0.85);
         } else {
             // symmetric_neon (1) or classic_horizontal (3)
-            float max_hh = u_res.y * ((u_wave_mode == 1) ? 0.125 : 0.095);
+            float max_hh = min_dim * ((u_wave_mode == 1) ? 0.125 : 0.095);
             float hh = max(3.0 * sc, h_val * max_hh);
             float dy_bar = max(0.0, abs(px.y - u_wave_cy) - hh);
             float dist = length(vec2(dx_bar, dy_bar));
@@ -285,7 +293,7 @@ vec3 apply_gpu_waveform(vec3 col, vec2 px) {
         if (px.x < margin_x || px.x > u_res.x - margin_x) return col;
         float rel_x = (px.x - margin_x) / span_w;
         float env = sin(3.14159265 * rel_x);
-        float amp = (sample_wave_smooth(rel_x) / 100.0) * (u_res.y * 0.115) * env;
+        float amp = (sample_wave_smooth(rel_x) / 100.0) * (min(u_res.x, u_res.y) * 0.115) * env;
         float y1 = u_wave_cy - amp * sin(rel_x * 16.0 + u_time * 3.8);
         float y2 = u_wave_cy + amp * cos(rel_x * 13.0 - u_time * 3.1) * 0.82;
         float d1 = abs(px.y - y1);
@@ -375,32 +383,44 @@ class GpuFrameCompositor:
 
         self.W = int(width)
         self.H = int(height)
-        self.ctx = moderngl.create_standalone_context()
-        self.renderer_name = str(self.ctx.info.get("GL_RENDERER") or "OpenGL GPU")
-        self.prog = self.ctx.program(vertex_shader=_VERT_SRC, fragment_shader=_FRAG_SRC)
-
-        # 直接在 NDC Y 軸輸出 Top-Down 座標，讓 fbo.read_into() 讀回即為正向 RGB，免除每幀 CPU 垂直翻轉拷貝
-        quad = np.array([
-            -1.0, -1.0, 0.0, 0.0,
-             1.0, -1.0, 1.0, 0.0,
-            -1.0,  1.0, 0.0, 1.0,
-             1.0,  1.0, 1.0, 1.0,
-        ], dtype="f4")
-        self.vbo = self.ctx.buffer(quad.tobytes())
-        self.vao = self.ctx.simple_vertex_array(self.prog, self.vbo, "in_pos", "in_uv")
-
-        self.fbo_tex = self.ctx.texture((self.W, self.H), 3)
-        self.fbo = self.ctx.framebuffer(color_attachments=[self.fbo_tex])
-        self._readback_buf = np.empty((self.H, self.W, 3), dtype=np.uint8)
-
+        self.ctx = None
+        self.prog = None
+        self.vbo = None
+        self.vao = None
+        self.fbo_tex = None
+        self.fbo = None
         self._bg_tex = None
         self._bg_key = None
         self._bg_b_tex = None
         self._bg_b_key = None
-        self._ov_tex = self.ctx.texture((self.W, self.H), 4)
-        self._ov_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
-        self._zeros96 = [0.0] * 96
+        self._ov_tex = None
         self._released = False
+
+        try:
+            self.ctx = moderngl.create_standalone_context()
+            self.renderer_name = str(self.ctx.info.get("GL_RENDERER") or "OpenGL GPU")
+            self.prog = self.ctx.program(vertex_shader=_VERT_SRC, fragment_shader=_FRAG_SRC)
+
+            # 直接在 NDC Y 軸輸出 Top-Down 座標，讓 fbo.read_into() 讀回即為正向 RGB，免除每幀 CPU 垂直翻轉拷貝
+            quad = np.array([
+                -1.0, -1.0, 0.0, 0.0,
+                 1.0, -1.0, 1.0, 0.0,
+                -1.0,  1.0, 0.0, 1.0,
+                 1.0,  1.0, 1.0, 1.0,
+            ], dtype="f4")
+            self.vbo = self.ctx.buffer(quad.tobytes())
+            self.vao = self.ctx.simple_vertex_array(self.prog, self.vbo, "in_pos", "in_uv")
+
+            self.fbo_tex = self.ctx.texture((self.W, self.H), 3)
+            self.fbo = self.ctx.framebuffer(color_attachments=[self.fbo_tex])
+            self._readback_buf = np.empty((self.H, self.W, 3), dtype=np.uint8)
+
+            self._ov_tex = self.ctx.texture((self.W, self.H), 4)
+            self._ov_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            self._zeros96 = [0.0] * 96
+        except Exception:
+            self.release()
+            raise
 
     def _upload_rgb_bytes(self, slot: str, bw: int, bh: int, raw: bytes, key: object = None) -> None:
         import moderngl
@@ -535,7 +555,9 @@ class GpuFrameCompositor:
         self.prog["u_uv_scale_b"].value = uv_sb
         self.prog["u_uv_offset_b"].value = uv_ob
         self.prog["u_blend"].value = max(0.0, min(1.0, float(blend_ratio))) if (self._bg_b_tex is not None) else 0.0
-        self.prog["u_trans_mode"].value = _TRANS_MODE_MAP.get(str(transition or "crossfade"), 0)
+        self.prog["u_trans_mode"].value = _TRANS_MODE_MAP.get(
+            normalize_storyboard_transition_key(transition or "crossfade"), 0
+        )
         self.prog["u_dim_factor"].value = max(0.15, 1.0 - max(0, min(80, int(bg_dim_pct))) / 100.0)
         self.prog["u_vignette"].value = 1.0 if enable_vignette else 0.0
         self.prog["u_scrim"].value = 1.0 if enable_scrim else 0.0
@@ -543,12 +565,15 @@ class GpuFrameCompositor:
         self.prog["u_flash_alpha"].value = max(0.0, min(0.85, float(flash_alpha)))
         self.prog["u_fade_mul"].value = max(0.0, min(1.0, float(fade_mul)))
 
-        self.prog["u_particle_mode"].value = _PARTICLE_MODE_MAP.get(str(particle_style or "none"), 0)
+        self.prog["u_particle_mode"].value = _PARTICLE_MODE_MAP.get(
+            normalize_particle_style_key(particle_style or "none"), 0
+        )
         self.prog["u_c1"].value = (color_primary[0] / 255.0, color_primary[1] / 255.0, color_primary[2] / 255.0)
         self.prog["u_c2"].value = (color_secondary[0] / 255.0, color_secondary[1] / 255.0, color_secondary[2] / 255.0)
         self.prog["u_cglow"].value = (color_glow[0] / 255.0, color_glow[1] / 255.0, color_glow[2] / 255.0)
 
-        w_mode = _WAVE_MODE_MAP.get(str(wave_style or "none"), 0)
+        w_key = "none" if not wave_style or str(wave_style).strip().lower() == "none" else normalize_wave_style_key(wave_style)
+        w_mode = _WAVE_MODE_MAP.get(w_key, 0)
         if w_mode > 0 and wave_heights is not None and len(wave_heights) > 1:
             n_w = min(96, len(wave_heights))
             h_pad = [float(wave_heights[i]) for i in range(n_w)] + [0.0] * (96 - n_w)
@@ -606,19 +631,22 @@ def compute_motion_uv_params(
     is_chorus: bool = False,
 ) -> Tuple[float, float, float]:
     """計算靜態背景在 GPU Shader 中的 (zoom, pan_x_norm, pan_y_norm) 參數。"""
-    if motion_style == "static":
+    motion_key = normalize_bg_motion_key(motion_style)
+    if motion_key == "static":
         return 1.0, 0.0, 0.0
-    if motion_style == "beat_pulse":
-        z = 1.04 + 0.045 * max(0.0, min(1.0, beat_pulse)) + (0.02 if is_chorus else 0.0)
+    if motion_key == "beat_pulse":
+        bp = max(0.0, min(1.0, float(beat_pulse)))
+        be = max(0.0, min(1.0, float(bass_energy)))
+        z = 1.04 + 0.045 * bp + 0.015 * be + (0.02 if is_chorus else 0.0)
         px = math.sin(t * 0.55) * 0.35
         py = math.cos(t * 0.43) * 0.35
         return z, px, py
-    if motion_style == "cinema_pan":
+    if motion_key == "cinema_pan":
         z = 1.10 + 0.02 * math.sin(t * 0.35)
         px = math.sin(t * 0.32) * 0.85
         py = math.cos(t * 0.24) * 0.40
         return z, px, py
-    z = 1.05 + 0.035 * math.sin(t * 0.55) + 0.015 * max(0.0, min(1.0, beat_pulse))
+    z = 1.05 + 0.035 * math.sin(t * 0.55) + 0.015 * max(0.0, min(1.0, float(beat_pulse)))
     px = math.sin(t * 0.36) * 0.45
     py = math.cos(t * 0.28) * 0.35
     return z, px, py

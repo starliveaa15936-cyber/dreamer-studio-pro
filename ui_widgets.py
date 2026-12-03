@@ -837,7 +837,7 @@ class DropLineEdit(QLineEdit):
         urls = event.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
-            if path and os.path.exists(path):
+            if path and os.path.isfile(path):
                 self.fileDropped.emit(path)
                 event.acceptProposedAction()
 
@@ -919,7 +919,7 @@ class CinemaPreviewCanvas(QWidget):
             pil_rgb = pil_rgb.convert("RGB")
         w, h = pil_rgb.size
         raw = pil_rgb.tobytes("raw", "RGB")
-        qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888)
         self._pixmap = QPixmap.fromImage(qimg)
         self._canvas_wh = canvas_wh
         self._is_short_mode = is_short_mode
@@ -3404,16 +3404,16 @@ class BatchQueueDialog(QDialog):
         self.btn_cancel.clicked.connect(self._cancel_batch)
         bot.addWidget(self.btn_cancel)
 
-        btn_close = QPushButton("關閉")
-        btn_close.setProperty("variant", "ghost")
-        btn_close.setFixedHeight(34)
-        btn_close.clicked.connect(self.accept)
-        bot.addWidget(btn_close)
+        self.btn_close = QPushButton("關閉")
+        self.btn_close.setProperty("variant", "ghost")
+        self.btn_close.setFixedHeight(34)
+        self.btn_close.clicked.connect(self.accept)
+        bot.addWidget(self.btn_close)
         lay.addLayout(bot)
 
         self._refresh()
 
-    def _refresh(self):
+    def _format_job_row(self, j: dict) -> str:
         icon_map = {
             "pending": "⏳ 等待",
             "running": "⚡ 渲染中",
@@ -3421,12 +3421,26 @@ class BatchQueueDialog(QDialog):
             "error": "❌ 失敗",
             "cancelled": "⏹ 已取消",
         }
+        st = icon_map.get(j.get("status", "pending"), "⏳")
+        dual = "（主片+9:16）" if j.get("short_job") else "（主片）"
+        err = f" — {j['error'][:40]}" if j.get("error") else ""
+        return f"{st}  |  {j['title']} {dual}  →  {os.path.basename(j['output_path'])}{err}"
+
+    def _refresh(self):
         self.list_w.clear()
         for j in self._queue.jobs:
-            st = icon_map.get(j.get("status", "pending"), "⏳")
-            dual = "（主片+9:16）" if j.get("short_job") else "（主片）"
-            err = f" — {j['error'][:40]}" if j.get("error") else ""
-            self.list_w.addItem(f"{st}  |  {j['title']} {dual}  →  {os.path.basename(j['output_path'])}{err}")
+            self.list_w.addItem(self._format_job_row(j))
+
+    def _refresh_in_place(self):
+        if self.list_w.count() != len(self._queue.jobs):
+            self._refresh()
+            return
+        for idx, j in enumerate(self._queue.jobs):
+            item = self.list_w.item(idx)
+            if item is not None:
+                txt = self._format_job_row(j)
+                if item.text() != txt:
+                    item.setText(txt)
 
     def _add_current(self):
         if self._on_add_current is not None:
@@ -3457,6 +3471,7 @@ class BatchQueueDialog(QDialog):
         self.btn_add_cur.setEnabled(False)
         self.btn_rm.setEnabled(False)
         self.btn_cancel.setEnabled(True)
+        self.btn_close.setEnabled(False)
         self.pbar.setValue(0)
 
         def _worker():
@@ -3476,7 +3491,7 @@ class BatchQueueDialog(QDialog):
     def _on_prog(self, _j_i: int, overall_pct: float, msg: str):
         self.pbar.setValue(int(max(0.0, min(100.0, overall_pct)) * 10))
         self.lbl_status.setText(msg)
-        self._refresh()
+        self._refresh_in_place()
 
     def _on_done(self, res: dict):
         self._running = False
@@ -3484,12 +3499,32 @@ class BatchQueueDialog(QDialog):
         self.btn_add_cur.setEnabled(True)
         self.btn_rm.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        self.btn_close.setEnabled(True)
         self._refresh()
         if res.get("cancelled"):
             self.lbl_status.setText(f"⏹ 批次渲染已中止（已完成 {res.get('done', 0)} 首）")
         else:
             self.pbar.setValue(1000)
             self.lbl_status.setText(f"🎉 批次渲染結束：成功 {res.get('done', 0)} 首、失敗 {res.get('failed', 0)} 首！")
+
+    def accept(self):
+        if self._running:
+            self.lbl_status.setText("⚠️ 批次渲染進行中，請先按「⏹ 取消」等待中止後再關閉視窗。")
+            return
+        super().accept()
+
+    def reject(self):
+        if self._running:
+            self.lbl_status.setText("⚠️ 批次渲染進行中，請先按「⏹ 取消」等待中止後再關閉視窗。")
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._running:
+            self.lbl_status.setText("⚠️ 批次渲染進行中，請先按「⏹ 取消」等待中止後再關閉視窗。")
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 class WordTimingEditorDialog(QDialog):

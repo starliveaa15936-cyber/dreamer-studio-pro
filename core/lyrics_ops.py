@@ -8,12 +8,22 @@ import re
 from typing import Dict, List, Optional, Set, Tuple
 
 
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
 def clean_filename(name: str, fallback: str = "MV_Rendered") -> str:
-    """移除 Windows 檔名非法字元並回傳乾淨檔名。"""
-    s = str(name or "")
+    """移除 Windows 檔名非法字元、尾端點號與保留裝置名稱，回傳乾淨檔名。"""
+    s = re.sub(r"[\x00-\x1f]", "", str(name or ""))
     for ch in ("\\", "/", ":", "*", "?", '"', "<", ">", "|"):
         s = s.replace(ch, "")
-    return s.strip() or fallback
+    s = s.strip(" .")
+    if not s or s.upper() in _WIN_RESERVED_NAMES:
+        return fallback
+    return s
 
 
 def parse_time_str(val_str: str) -> float:
@@ -35,7 +45,10 @@ def parse_time_str(val_str: str) -> float:
 
 def format_mmss_short(sec: float) -> str:
     sec = max(0.0, float(sec))
-    return f"{int(sec // 60):02d}:{sec % 60.0:04.1f}"
+    total_ds = int(round(sec * 10.0))
+    m, rem_ds = divmod(total_ds, 600)
+    s, ds = divmod(rem_ds, 10)
+    return f"{m:02d}:{s:02d}.{ds}"
 
 
 def strip_line_timestamp(line: str) -> str:

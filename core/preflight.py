@@ -144,7 +144,20 @@ def estimate_subtitle_region_brightness(
         return None
     W, H = get_canvas_size(normalize_aspect_key(aspect_ratio))
     small_w, small_h = (160, 284) if H > W else ((180, 180) if H == W else (240, 135))
-    arr = np.asarray(bg_image.convert("RGB").resize((small_w, small_h), Image.Resampling.BILINEAR), dtype=np.float32)
+    # 與正式渲染 cover_resize 一致：等比縮放後中心裁切，避免 16:9 壓扁成 9:16 採樣到被裁掉的區域
+    rgb = bg_image.convert("RGB")
+    bw, bh = rgb.size
+    if bw > 0 and bh > 0:
+        scale_c = max(small_w / float(bw), small_h / float(bh))
+        nw = max(small_w, int(round(bw * scale_c)))
+        nh = max(small_h, int(round(bh * scale_c)))
+        resized = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
+        x_c = (nw - small_w) // 2
+        y_c = (nh - small_h) // 2
+        cropped = resized.crop((x_c, y_c, x_c + small_w, y_c + small_h))
+    else:
+        cropped = rgb.resize((small_w, small_h), Image.Resampling.BILINEAR)
+    arr = np.asarray(cropped, dtype=np.float32)
 
     # 估算字幕中心 Y 比例（與 mv_renderer.draw_subtitle_on_overlay 一致）
     base_y_ratio = 0.61 if H > W else (0.74 if H == W else 0.77)
@@ -179,6 +192,7 @@ def check_shorts_safe_zone(
     short_sub_off_x: int,
     short_sub_off_y: int,
     short_font_size: int = 56,
+    enable_subtitles: bool = True,
 ) -> List[PreflightIssue]:
     """
     檢查 9:16 (1080×1920) Shorts 模式下，字幕或黑膠 CD 是否掉進 YouTube Shorts / Reels 介面遮擋區：
@@ -189,11 +203,12 @@ def check_shorts_safe_zone(
     W, H = 1080, 1920
     issues: List[PreflightIssue] = []
 
-    # 1. 字幕矩形推估
+    # 1. 字幕矩形推估（寬度採實際安全半寬 0.34*W，避免置中往右微移 1px 就誤報）
     sub_cx = W // 2 + int(short_sub_off_x)
     sub_cy = int(H * 0.61) + int(short_sub_off_y)
-    sub_half_w = int(W * 0.36)
+    sub_half_w = int(W * 0.34)
     sub_half_h = max(44, int(short_font_size * 1.45))
+    sub_x1 = sub_cx - sub_half_w
     sub_x2 = sub_cx + sub_half_w
     sub_y1 = sub_cy - sub_half_h
     sub_y2 = sub_cy + sub_half_h
@@ -203,10 +218,12 @@ def check_shorts_safe_zone(
         sub_hits.append("底部說明欄區")
     if sub_x2 > int(W * 0.86) and sub_y2 > int(H * 0.43):
         sub_hits.append("右側按讚／分享按鈕區")
+    if sub_x1 < 0:
+        sub_hits.append("左側畫面外緣")
     if sub_y1 < int(H * 0.08):
         sub_hits.append("頂部狀態列區")
 
-    if sub_hits:
+    if enable_subtitles and sub_hits:
         zones = "、".join(sub_hits)
         issues.append(PreflightIssue(
             severity="warning",
@@ -425,6 +442,7 @@ def run_export_preflight(
             short_sub_off_x=int(sc.get("sub_offset_x", 0)),
             short_sub_off_y=int(sc.get("sub_offset_y", 0)),
             short_font_size=int(sc.get("font_size", 56)),
+            enable_subtitles=bool(sc.get("enable_subtitles", True)),
         ))
 
     # 5.5 渲染效能建議：未開啟 GPU 加速時提示使用者

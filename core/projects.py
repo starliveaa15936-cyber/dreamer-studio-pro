@@ -135,6 +135,8 @@ class BatchRenderQueue:
         style_cfg: Dict,
         subtitles: List,
         short_job: Optional[Dict] = None,
+        start_sec: float = 0.0,
+        end_sec: Optional[float] = None,
     ) -> Dict:
         job = {
             "id": uuid.uuid4().hex[:8],
@@ -147,6 +149,8 @@ class BatchRenderQueue:
             "style_cfg": dict(style_cfg),
             "subtitles": list(subtitles),
             "short_job": dict(short_job) if short_job else None,
+            "start_sec": float(start_sec or 0.0),
+            "end_sec": (float(end_sec) if end_sec is not None else None),
             "status": "pending",
             "error": "",
             "outputs": [],
@@ -172,8 +176,8 @@ class BatchRenderQueue:
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[int, int, float, str], None]] = None,
     ) -> Dict:
-        """依序執行所有 pending 任務，回傳 {'done': int, 'failed': int, 'cancelled': bool, 'outputs': List[str]}。"""
-        pending_indices = [i for i, j in enumerate(self.jobs) if j.get("status") in ("pending", "error")]
+        """依序執行所有 pending / error / cancelled 任務，回傳 {'done': int, 'failed': int, 'cancelled': bool, 'outputs': List[str]}。"""
+        pending_indices = [i for i, j in enumerate(self.jobs) if j.get("status") in ("pending", "error", "cancelled")]
         total = len(pending_indices)
         done_cnt = 0
         fail_cnt = 0
@@ -206,6 +210,8 @@ class BatchRenderQueue:
                     output_path=job["output_path"],
                     full_subtitles=job["subtitles"],
                     style_cfg=job["style_cfg"],
+                    start_sec=float(job.get("start_sec") or 0.0),
+                    end_sec=job.get("end_sec"),
                     stage_label=job["title"],
                     prog_range=(0.0, 72.0) if has_short else (0.0, 100.0),
                     cancel_event=cancel_event,

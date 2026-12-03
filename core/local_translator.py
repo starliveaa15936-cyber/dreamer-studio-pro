@@ -31,8 +31,13 @@ TARGET_LANGUAGES: Dict[str, str] = {
     "韓文 (한국어)": "자연스럽고 시적인 한국어 (가사 스타일)",
 }
 
+class TranslatorTransportError(RuntimeError):
+    """LLM 端點連線失敗、逾時或 HTTP 錯誤（不應做對半拆批重試風暴）。"""
+
+
 _TS_PREFIX_RE = re.compile(
-    r"^(\s*(?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]|\d{1,2}:\d{2}(?:[.:]\d{1,3})?\s*,\s*)\s*)(.*)$"
+    r"^(\s*(?:(?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\])+|"
+    r"\d{1,2}:\d{2}(?:[.:]\d{1,3})?(?:\s*[-~]\s*\d{1,2}:\d{2}(?:[.:]\d{1,3})?)?\s*[,，]\s*)\s*)(.*)$"
 )
 
 
@@ -154,7 +159,6 @@ def _call_chat_completion(
             {"role": "user", "content": user_prompt},
         ],
     }
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -162,19 +166,38 @@ def _call_chat_completion(
     if api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
 
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
+    def _send_once(pl: dict) -> str:
+        body = json.dumps(pl, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.read().decode("utf-8", errors="replace")
+
+    try:
+        raw = _send_once(payload)
     except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            pass
-        raise RuntimeError(f"LLM 端點 HTTP {exc.code}：{detail or exc.reason}") from exc
+        if exc.code == 400 and ("reasoning_effort" in payload or "chat_template_kwargs" in payload):
+            # 部分嚴格 OpenAI 相容端點拒絕非標準欄位，移除後重試一次
+            fallback_payload = {k: v for k, v in payload.items() if k not in ("reasoning_effort", "chat_template_kwargs")}
+            try:
+                raw = _send_once(fallback_payload)
+            except urllib.error.HTTPError as exc2:
+                detail2 = ""
+                try:
+                    detail2 = exc2.read().decode("utf-8", errors="replace")[:300]
+                except Exception:
+                    pass
+                raise TranslatorTransportError(f"LLM 端點 HTTP {exc2.code}：{detail2 or exc2.reason}") from exc2
+            except Exception as exc2:
+                raise TranslatorTransportError(f"無法連線至本機 LLM 端點 ({url})：{exc2}") from exc2
+        else:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            raise TranslatorTransportError(f"LLM 端點 HTTP {exc.code}：{detail or exc.reason}") from exc
     except Exception as exc:
-        raise RuntimeError(f"無法連線至本機 LLM 端點 ({url})：{exc}") from exc
+        raise TranslatorTransportError(f"無法連線至本機 LLM 端點 ({url})：{exc}") from exc
 
     data = json.loads(raw)
     choices = data.get("choices") or []
@@ -258,6 +281,9 @@ def _translate_chunk_with_fallback(
             validated = _validate_translated_batch(chunk, parsed)
             if validated is not None:
                 return validated
+        except TranslatorTransportError:
+            # 連線失敗 / HTTP 錯誤 / 逾時直接中斷，絕不遞迴對半拆批造成請求風暴
+            raise
         except Exception as exc:
             last_err = exc
 
@@ -368,14 +394,18 @@ def translate_lyrics_text(
         all_translations.update(batch_res)
 
     out_lines: List[str] = []
+    translated_cnt = 0
     for prefix, orig, item_id in parsed_rows:
         if item_id is None:
             out_lines.append(prefix)
             continue
         tr = all_translations.get(item_id, orig)
+        if tr and tr != orig:
+            translated_cnt += 1
         if bilingual and tr and tr != orig:
-            out_lines.append(f"{prefix}{orig} || {tr}")
+            safe_tr = tr.replace("||", "／").strip()
+            out_lines.append(f"{prefix}{orig} || {safe_tr}")
         else:
             out_lines.append(f"{prefix}{tr}")
 
-    return "\n".join(out_lines), len(translatable)
+    return "\n".join(out_lines), translated_cnt
