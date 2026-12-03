@@ -1,4 +1,4 @@
-# Dreamer Studio Pro (v3.4.0)
+# Dreamer Studio Pro (v3.4.2)
 
 核心功能可純本機免費離線執行（LRCLIB 抓詞與 GitHub 檢查更新需連網）：AI 歌詞對齊、自動掃漏詞與 OpenGL 3.3 全 GPU 統一預覽／FFmpeg 直寫渲染 MV 雙重輸出剪輯工作室（Windows / PyQt6 / ModernGL / FFmpeg / Whisper `stable-ts`）。
 
