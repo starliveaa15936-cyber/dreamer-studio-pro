@@ -5,10 +5,12 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 from PIL import Image
 
-try:
-    from moviepy import VideoFileClip
-except ImportError:
-    from moviepy.editor import VideoFileClip
+def VideoFileClip(*args, **kwargs):
+    try:
+        from moviepy import VideoFileClip as _VFC
+    except ImportError:
+        from moviepy.editor import VideoFileClip as _VFC
+    return _VFC(*args, **kwargs)
 
 try:
     import lyrics_aligner

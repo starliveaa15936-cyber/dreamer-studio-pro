@@ -28,10 +28,23 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 
-try:
-    from moviepy import AudioFileClip, VideoClip, VideoFileClip
-except ImportError:
-    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+# moviepy 延遲載入：避免開程式啟動階段耗費 0.6~5 秒載入 imageio/moviepy 相依樹
+def _get_moviepy_classes():
+    try:
+        from moviepy import AudioFileClip, VideoFileClip
+    except ImportError:
+        from moviepy.editor import AudioFileClip, VideoFileClip
+    return AudioFileClip, VideoFileClip
+
+
+def VideoFileClip(*args, **kwargs):
+    _, _VFC = _get_moviepy_classes()
+    return _VFC(*args, **kwargs)
+
+
+def AudioFileClip(*args, **kwargs):
+    _AFC, _ = _get_moviepy_classes()
+    return _AFC(*args, **kwargs)
 
 try:
     from proglog import ProgressBarLogger as BASE_LOGGER

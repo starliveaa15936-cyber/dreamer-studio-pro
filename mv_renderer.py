@@ -12,12 +12,22 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
-try:
-    import sounddevice as sd
-    HAS_SD = True
-except Exception:
-    sd = None
-    HAS_SD = False
+# sounddevice 延遲載入：避免開程式當下初始化 PortAudio 列舉藍牙／USB 音效裝置造成 1~8 秒卡頓
+sd = None
+HAS_SD: Optional[bool] = None
+
+
+def _ensure_sounddevice():
+    global sd, HAS_SD
+    if HAS_SD is None:
+        try:
+            import sounddevice as _sd
+            sd = _sd
+            HAS_SD = True
+        except Exception:
+            sd = None
+            HAS_SD = False
+    return sd if HAS_SD else None
 
 from core.config import (
     key_to_label,
@@ -3430,7 +3440,7 @@ class AudioPreviewPlayer:
 
     @property
     def backend_name(self) -> str:
-        return "SoundDevice 極速播音" if HAS_SD else "Windows 內建 MCI 播音"
+        return "SoundDevice 極速播音" if (HAS_SD is not False) else "Windows 內建 MCI 播音"
 
     def set_audio_data(self, source_path: str, mono_data: Optional[np.ndarray], sr: int, duration: float):
         self.stop()
@@ -3487,12 +3497,13 @@ class AudioPreviewPlayer:
         self.stop()
         start_sec = max(0.0, min(start_sec, max(0.0, self.duration - 0.05)))
 
-        if HAS_SD and self._sd_data is not None and len(self._sd_data) > 0:
+        _sd = _ensure_sounddevice()
+        if _sd is not None and self._sd_data is not None and len(self._sd_data) > 0:
             try:
                 idx = int(start_sec * self._sd_sr)
                 seg = self._sd_data[idx:].astype(np.float32)
                 if len(seg) > 0:
-                    sd.play(seg, self._sd_sr)
+                    _sd.play(seg, self._sd_sr)
                     self.is_playing = True
                     self.start_audio_sec = start_sec
                     self.start_wall_time = time.perf_counter()
@@ -3511,7 +3522,7 @@ class AudioPreviewPlayer:
         return False
 
     def stop(self):
-        if HAS_SD:
+        if HAS_SD and sd is not None:
             try:
                 sd.stop()
             except Exception:

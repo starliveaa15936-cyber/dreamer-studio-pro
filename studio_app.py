@@ -50,10 +50,12 @@ from PyQt6.QtWidgets import (
 # 僅過濾已知第三方套件棄用雜訊，保留專案本身與資源類警告
 warnings.filterwarnings("ignore", category=UserWarning, module=r"torch|torchaudio|whisper|faster_whisper|ctranslate2|moviepy")
 
-try:
-    from moviepy import AudioFileClip, VideoClip, VideoFileClip
-except ImportError:
-    from moviepy.editor import AudioFileClip, VideoClip, VideoFileClip
+def VideoFileClip(*args, **kwargs):
+    try:
+        from moviepy import VideoFileClip as _VFC
+    except ImportError:
+        from moviepy.editor import VideoFileClip as _VFC
+    return _VFC(*args, **kwargs)
 
 try:
     from proglog import ProgressBarLogger as BASE_LOGGER
@@ -4212,7 +4214,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         super().closeEvent(event)
 
 
-def launch_studio_app():
+def launch_studio_app(splash=None):
     multiprocessing.freeze_support()
     setup_logging()
     app = QApplication.instance() or QApplication(sys.argv)
@@ -4220,6 +4222,11 @@ def launch_studio_app():
     app.setStyleSheet(STUDIO_QSS)
     win = DreamerStudioWindow()
     win.show()
+    if splash is not None:
+        try:
+            splash.close()
+        except Exception:
+            pass
     sys.exit(app.exec())
 
 
