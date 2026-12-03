@@ -2535,14 +2535,14 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
     def _highlight_active_lyric_line(self, cur_t: float):
         if not HAS_ALIGNER:
             return
-        lines = self.txt_lyrics.toPlainText().splitlines()
+        # 直接使用已快取的 _cached_subs_with_ln，避免 25fps 播放時每 40ms 重掃整份歌詞框與 Regex
+        self._get_cached_subtitles()
         best_line = None
         best_ts = -1.0
-        for i, ln in enumerate(lines, start=1):
-            ts = lyrics_aligner.extract_line_timestamp(ln)
-            if ts is not None and ts <= cur_t + 0.05 and ts >= best_ts:
-                best_ts = ts
-                best_line = i
+        for s_t, _e_t, _txt, ln in (self._cached_subs_with_ln or ()):
+            if s_t <= cur_t + 0.05 and s_t >= best_ts:
+                best_ts = s_t
+                best_line = ln
         if best_line == self.last_highlighted_line:
             return
         self.last_highlighted_line = best_line
@@ -3154,6 +3154,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.update_live_preview()
 
     def _on_visual_selected(self, path: str):
+        self._close_preview_video()
         self.ent_visual.setText(path)
         self.load_visual_cache(path)
         self.cached_cd_key = None
@@ -3172,6 +3173,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.update_live_preview()
 
     def _on_short_visual_selected(self, path: str):
+        self._close_preview_video()
         self.ent_short_visual.setText(path)
         self.load_short_visual_cache(path)
         self.cached_bg_treated_key = None
@@ -3180,6 +3182,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._set_status(f"📱 已載入直版短影音素材：{os.path.basename(path)}（已切換 9:16 預覽）", "#34D399")
 
     def _clear_short_visual(self):
+        self._close_preview_video()
         self.ent_short_visual.clear()
         self.cached_short_bg_raw = None
         self.cached_short_bg_size = None
@@ -3629,12 +3632,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             self.sw_pb.isChecked(),
         )
 
-    def _widget_to_canvas_xy(self, wx: int, wy: int) -> Optional[Tuple[int, int]]:
+    def _widget_to_canvas_xy(self, wx: int, wy: int, clamp: bool = False) -> Optional[Tuple[int, int]]:
         rect = self.canvas.get_image_rect()
         if rect.width() <= 0 or rect.height() <= 0:
             return None
         if not rect.contains(wx, wy):
-            return None
+            if not clamp:
+                return None
+            wx = max(rect.left(), min(rect.right(), wx))
+            wy = max(rect.top(), min(rect.bottom(), wy))
         aspect = self._get_active_aspect_and_offsets()[0]
         W, H = get_canvas_size(aspect)
         cx = int(round((wx - rect.x()) * W / rect.width()))
@@ -3725,7 +3731,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
     def _on_canvas_drag_move(self, wx: int, wy: int):
         if not self.dragging_target:
             return
-        pt = self._widget_to_canvas_xy(wx, wy)
+        pt = self._widget_to_canvas_xy(wx, wy, clamp=True)
         if not pt:
             return
         dx = pt[0] - self.drag_start_canvas[0]
@@ -3976,8 +3982,6 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.stop_preview_playback()
         self._close_preview_video()
         self._release_preview_gpu_compositor()
-        if self.txt_lyrics.toPlainText().strip() or self.ent_song_title.text().strip():
-            self._push_undo_snapshot("開啟全新工作區")
         self.audio_player.cleanup()
         self.save_last_config()
         self.save_session_state()

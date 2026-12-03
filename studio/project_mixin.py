@@ -119,10 +119,14 @@ class ProjectMixin:
                 (self.cb_sub_effect, "sub_effect"),
                 (self.cb_sub_backdrop, "sub_backdrop"),
                 (self.cb_bg_motion, "bg_motion"),
+                (self.cb_particle_style, "particle_style"),
+                (self.cb_storyboard_transition, "storyboard_transition"),
                 (self.cb_ending_effect, "ending_effect"),
             ):
                 if k in st and cb.findText(str(st[k])) >= 0:
                     cb.setCurrentText(str(st[k]))
+            if hasattr(self, "cb_short_ending_effect"):
+                self.cb_short_ending_effect.setCurrentText(self.cb_ending_effect.currentText())
             if "bg_dim" in st:
                 self.sl_dim.setValue(int(st["bg_dim"]))
                 self.lbl_dim_val.setText(f"{self.sl_dim.value()}%")
@@ -144,7 +148,11 @@ class ProjectMixin:
             self._suppress_ui_events = False
             self._undo_applying = False
         self._cached_subs_text = None
+        self.cached_cd_key = None
+        self.cached_atmo_key = None
+        self.cached_bg_treated_key = None
         self.preview_sub_cache.clear()
+        self._refresh_color_swatch()
         self._sync_timeline()
         self.update_live_preview()
 
@@ -245,13 +253,34 @@ class ProjectMixin:
             self._set_status("🔤 已套用卡拉 OK 逐字時間軸微調", "#34D399")
 
     def check_for_updates_action(self):
+        if getattr(self, "_update_check_running", False):
+            return
+        self._update_check_running = True
         self._set_status("🔄 正在檢查 GitHub 最新版本...", "#38BDF8")
 
-        def _worker():
-            res = check_github_update(APP_VERSION)
-            QTimer.singleShot(0, lambda r=res: self._on_update_check_done(r))
+        done = threading.Event()
+        holder: dict = {}
 
-        threading.Thread(target=_worker, daemon=True).start()
+        def _worker():
+            # 背景執行緒不碰任何 Qt 物件（避免違反 QThread 規範或視窗提早關閉崩潰）
+            try:
+                holder["res"] = check_github_update(APP_VERSION)
+            except Exception as exc:
+                holder["res"] = {"ok": False, "has_update": False, "message": f"檢查更新失敗：{exc}", "url": ""}
+            finally:
+                done.set()
+
+        def _poll():
+            if done.is_set():
+                self._update_poll_timer.stop()
+                self._update_check_running = False
+                self._on_update_check_done(holder.get("res") or {"ok": False, "has_update": False, "message": "檢查更新失敗"})
+
+        self._update_poll_timer = QTimer(self)
+        self._update_poll_timer.setInterval(150)
+        self._update_poll_timer.timeout.connect(_poll)
+        self._update_poll_timer.start()
+        threading.Thread(target=_worker, name="github-update-check", daemon=True).start()
 
     def _on_update_check_done(self, res: dict):
         msg = str(res.get("message") or "")
@@ -757,24 +786,30 @@ class ProjectMixin:
             try:
                 self.session_rendered = bool(data.get("last_rendered", False))
                 self.session_rendered_at = str(data.get("last_rendered_at") or "").strip()
-                if data.get("song_title"):
-                    self.ent_song_title.setText(data["song_title"])
-                if data.get("cd_cover_path") and os.path.exists(data["cd_cover_path"]):
-                    self.ent_cd_cover.setText(data["cd_cover_path"])
+                self.ent_song_title.setText(str(data.get("song_title") or ""))
+                cd_p = str(data.get("cd_cover_path") or "")
+                self.ent_cd_cover.setText(cd_p if (cd_p and os.path.exists(cd_p)) else "")
+                self.cached_cd_key = None
                 if data.get("visual_path") and os.path.exists(data["visual_path"]):
+                    self._close_preview_video()
                     self.ent_visual.setText(data["visual_path"])
                     self.load_visual_cache(data["visual_path"])
                 if data.get("audio_path") and os.path.exists(data["audio_path"]):
                     self.ent_audio.setText(data["audio_path"])
                     self.load_audio_cache(data["audio_path"])
-                if data.get("aligned_lines_cache"):
-                    self.aligned_lines_cache = data["aligned_lines_cache"]
+                self.aligned_lines_cache = list(data.get("aligned_lines_cache") or [])
+                self.unmatched_lines = set()
+                self.supplemented_lines = set()
                 if data.get("lyrics_text"):
                     self.txt_lyrics.setPlainText(data["lyrics_text"])
                     if data.get("unmatched_lines"):
                         self._apply_unmatched_marks(data["unmatched_lines"])
                     if data.get("supplemented_lines"):
                         self._apply_supplemented_marks(data["supplemented_lines"])
+                else:
+                    self.txt_lyrics.clear()
+                    self._apply_unmatched_marks([])
+                    self._apply_supplemented_marks([])
                 sv = self.ent_short_visual.text().strip()
                 if sv and os.path.exists(sv):
                     self.load_short_visual_cache(sv)
@@ -796,6 +831,10 @@ class ProjectMixin:
                     self._reload_storyboard_cache()
                     self._refresh_storyboard_schedule()
                 else:
+                    self.storyboard_items = []
+                    self.storyboard_paths = []
+                    self.cached_storyboard_raws = []
+                    self.storyboard_schedule = None
                     self._refresh_storyboard_info_label()
             finally:
                 self._suppress_ui_events = False

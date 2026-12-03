@@ -52,6 +52,91 @@ logger = get_logger('studio.render')
 class RenderMixin:
     """MV 渲染、極速燒錄、字幕匯出、輸出前健檢與批次佇列模組。"""
 
+    def _unique_batch_output_path(self, path: str) -> str:
+        """避免批次佇列中兩個同名任務互相覆蓋輸出檔案。"""
+        used = set()
+        for j in self.batch_queue.jobs:
+            if j.get("output_path"):
+                used.add(os.path.normcase(os.path.abspath(j["output_path"])))
+            sj = j.get("short_job")
+            if isinstance(sj, dict) and sj.get("output_path"):
+                used.add(os.path.normcase(os.path.abspath(sj["output_path"])))
+        cand = path
+        stem, ext = os.path.splitext(path)
+        idx = 2
+        while os.path.normcase(os.path.abspath(cand)) in used:
+            cand = f"{stem}_{idx}{ext}"
+            idx += 1
+        return cand
+
+    def _style_cfg_from_project_settings(self, proj_cfg: dict, fallback_cfg: dict) -> dict:
+        """將專案檔 (.dsp.json) 內存的 settings 字典還原為渲染用 style_cfg，不汙染或依賴當前工作區 UI。"""
+        cfg = dict(fallback_cfg)
+        if not isinstance(proj_cfg, dict) or not proj_cfg:
+            return cfg
+        if "aspect_ratio" in proj_cfg:
+            cfg["aspect_ratio"] = normalize_aspect_key(proj_cfg["aspect_ratio"])
+        if "wave_style" in proj_cfg:
+            cfg["wave_style"] = normalize_wave_style_key(proj_cfg["wave_style"])
+        if "wave_color" in proj_cfg:
+            cfg["wave_color"] = normalize_color_key(proj_cfg["wave_color"])
+        if "font_size" in proj_cfg:
+            cfg["font_size"] = parse_font_size_int(proj_cfg["font_size"], cfg.get("font_size", 50))
+        if "custom_font_path" in proj_cfg:
+            cfg["custom_font"] = str(proj_cfg.get("custom_font_path") or "").strip()
+        if "subtitle_effect" in proj_cfg:
+            cfg["subtitle_effect"] = normalize_subtitle_effect_key(proj_cfg["subtitle_effect"])
+        if "sub_backdrop" in proj_cfg:
+            cfg["sub_backdrop"] = normalize_sub_backdrop_key(proj_cfg["sub_backdrop"])
+        if "cd_size_label" in proj_cfg:
+            cd_lbl = str(proj_cfg["cd_size_label"])
+            cfg["cd_diameter"] = CD_SIZE_MAP.get(cd_lbl, {"small": 160, "medium": 200, "large": 260}.get(cd_lbl.lower(), cfg.get("cd_diameter", 200)))
+        if "bg_motion" in proj_cfg:
+            cfg["bg_motion"] = normalize_bg_motion_key(proj_cfg["bg_motion"])
+        if "video_loop_mode" in proj_cfg:
+            vlm = str(proj_cfg["video_loop_mode"] or "")
+            cfg["video_loop_mode"] = "pingpong" if "ping" in vlm.lower() else ("loop" if vlm.lower() == "loop" or "硬切" in vlm else "crossfade")
+        if "particle_style" in proj_cfg:
+            cfg["particle_style"] = normalize_particle_style_key(proj_cfg["particle_style"])
+        if "storyboard_transition" in proj_cfg:
+            cfg["storyboard_transition"] = normalize_storyboard_transition_key(proj_cfg["storyboard_transition"])
+        if "ending_effect" in proj_cfg:
+            cfg["ending_effect"] = normalize_ending_effect_key(proj_cfg["ending_effect"])
+        if "short_cta_style" in proj_cfg:
+            cfg["short_cta_style"] = normalize_short_cta_style_key(proj_cfg["short_cta_style"])
+        if "short_cta_timing" in proj_cfg:
+            cfg["short_cta_timing"] = normalize_short_cta_timing_key(proj_cfg["short_cta_timing"])
+        if "output_fps" in proj_cfg:
+            cfg["fps"] = parse_fps_value(proj_cfg["output_fps"], cfg.get("fps", 30))
+        if "quality_mode" in proj_cfg:
+            cfg["quality_mode"] = label_to_key("quality_mode", proj_cfg["quality_mode"], cfg.get("quality_mode", "hq"))
+
+        for bool_k in (
+            "enable_glow", "enable_section_styles", "enable_gpu", "enable_loudnorm",
+            "enable_watermark", "enable_cd", "enable_wave", "enable_pb", "enable_subtitles",
+            "enable_short_cta", "enable_vignette", "enable_scrim", "enable_letterbox",
+            "enable_intro_card", "enable_kinetic_chorus", "enable_ending_sfx", "enable_end_black_tail",
+        ):
+            if bool_k in proj_cfg:
+                cfg[bool_k] = bool(proj_cfg[bool_k])
+        for str_k in ("watermark_path", "ending_sfx_path"):
+            if str_k in proj_cfg:
+                cfg[str_k] = str(proj_cfg.get(str_k) or "").strip()
+        for int_k in (
+            "bg_dim", "bg_blur", "watermark_size_pct", "watermark_opacity",
+            "watermark_offset_x", "watermark_offset_y",
+            "cd_offset_x", "cd_offset_y", "wave_offset_y",
+            "pb_offset_x", "pb_offset_y", "sub_offset_x", "sub_offset_y",
+            "short_cta_offset_x", "short_cta_offset_y",
+            "short_cta_sub_offset_x", "short_cta_sub_offset_y",
+        ):
+            if int_k in proj_cfg:
+                try:
+                    cfg[int_k] = int(proj_cfg[int_k])
+                except Exception:
+                    pass
+        return cfg
+
     def _enqueue_current_workspace_job(self) -> Optional[dict]:
         a_path = self.ent_audio.text().strip()
         v_path = self.ent_visual.text().strip()
@@ -63,12 +148,13 @@ class RenderMixin:
         clean_title = self._clean_filename(s_title)
         style_cfg = self._collect_render_style_cfg()
         subs, _ = self._get_cached_subtitles()
+        main_s, main_e = self._get_main_trim_range() if hasattr(self, "_get_main_trim_range") else (0.0, None)
         short_job = None
         if self.sw_dual_short.isChecked():
             spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
             short_job = {
                 "visual_path": spec["visual_path"],
-                "output_path": spec["output_path"],
+                "output_path": self._unique_batch_output_path(spec["output_path"]),
                 "style_cfg": self._build_short_style_cfg(style_cfg, spec),
                 "start_sec": spec["start_sec"],
                 "end_sec": spec["end_sec"],
@@ -79,10 +165,12 @@ class RenderMixin:
             visual_path=v_path,
             cd_cover_path=self.ent_cd_cover.text().strip(),
             lyrics_text=self.txt_lyrics.toPlainText(),
-            output_path=os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
+            output_path=self._unique_batch_output_path(os.path.join(out_dir, f"{clean_title}_rendered.mp4")),
             style_cfg=style_cfg,
             subtitles=list(subs),
             short_job=short_job,
+            start_sec=main_s,
+            end_sec=main_e,
         )
 
     def _enqueue_project_doc(self, doc: dict):
@@ -96,14 +184,14 @@ class RenderMixin:
         out_dir = self._get_valid_output_dir(create_if_missing=True)
         s_title = str(sess.get("song_title") or doc.get("name") or "MV_Rendered").strip()
         clean_title = self._clean_filename(s_title)
-        base_cfg = self._collect_render_style_cfg()
+        base_cfg = self._style_cfg_from_project_settings(proj_cfg, self._collect_render_style_cfg())
         base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
         base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
         base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
         lrc_txt = str(sess.get("lyrics_text") or "")
         subs = parse_lyrics_with_cache(lrc_txt, base_cfg["aligned_lines_cache"])
 
-        # 若專案原本啟用 9:16 雙重輸出，加入批次佇列時同步帶入 9:16 短片任務
+        # 若專案原本啟用 9:16 雙重輸出，加入批次佇列時同步帶入該專案自己的 9:16 設定
         short_job = None
         if bool(proj_cfg.get("enable_dual_short", self.sw_dual_short.isChecked())):
             sv = str(proj_cfg.get("short_visual_path") or "").strip()
@@ -111,6 +199,38 @@ class RenderMixin:
             spec = self._build_short_job_spec(eff_sv, out_dir, clean_title, suffix="short")
             if sv and os.path.exists(sv):
                 spec["has_dedicated_visual"] = True
+            if "short_font_size" in proj_cfg:
+                spec["font_size"] = parse_font_size_int(proj_cfg["short_font_size"], spec["font_size"])
+            if "short_sub_backdrop" in proj_cfg:
+                spec["sub_backdrop"] = normalize_sub_backdrop_key(proj_cfg["short_sub_backdrop"])
+            if "short_wave_style" in proj_cfg:
+                raw_sws = str(proj_cfg.get("short_wave_style") or "").strip()
+                spec["wave_style"] = "" if (not raw_sws or raw_sws == "follow" or "跟隨" in raw_sws) else normalize_wave_style_key(raw_sws)
+            for sk, pk in (
+                ("enable_cd", "enable_short_cd"), ("enable_wave", "enable_short_wave"),
+                ("enable_pb", "enable_short_pb"), ("enable_short_cta", "enable_short_cta"),
+            ):
+                if pk in proj_cfg:
+                    spec[sk] = bool(proj_cfg[pk])
+            if "enable_short_fade" in proj_cfg:
+                spec["fade_sec"] = 0.8 if bool(proj_cfg["enable_short_fade"]) else 0.0
+            if "short_cta_style" in proj_cfg:
+                spec["short_cta_style"] = normalize_short_cta_style_key(proj_cfg["short_cta_style"])
+            if "short_cta_timing" in proj_cfg:
+                spec["short_cta_timing"] = normalize_short_cta_timing_key(proj_cfg["short_cta_timing"])
+            for sk, pk in (
+                ("cd_offset_x", "short_cd_offset_x"), ("cd_offset_y", "short_cd_offset_y"),
+                ("wave_offset_y", "short_wave_offset_y"),
+                ("pb_offset_x", "short_pb_offset_x"), ("pb_offset_y", "short_pb_offset_y"),
+                ("sub_offset_x", "short_sub_offset_x"), ("sub_offset_y", "short_sub_offset_y"),
+                ("short_cta_offset_x", "short_cta_offset_x"), ("short_cta_offset_y", "short_cta_offset_y"),
+                ("short_cta_sub_offset_x", "short_cta_sub_offset_x"), ("short_cta_sub_offset_y", "short_cta_sub_offset_y"),
+            ):
+                if pk in proj_cfg:
+                    try:
+                        spec[sk] = int(proj_cfg[pk])
+                    except Exception:
+                        pass
             s_str = str(proj_cfg.get("short_start_str") or "").strip()
             e_str = str(proj_cfg.get("short_end_str") or "").strip()
             ps = self._parse_time_str(s_str)
@@ -120,10 +240,15 @@ class RenderMixin:
                 spec["end_sec"] = pe
                 tag = f"{int(ps//60):02d}m{int(ps%60):02d}s-{int(pe//60):02d}m{int(pe%60):02d}s"
                 spec["output_path"] = os.path.join(out_dir, f"{clean_title}_short_{tag}.mp4")
+            short_sc = self._build_short_style_cfg(base_cfg, spec)
+            if "short_watermark_offset_x" in proj_cfg:
+                short_sc["watermark_offset_x"] = int(proj_cfg["short_watermark_offset_x"])
+            if "short_watermark_offset_y" in proj_cfg:
+                short_sc["watermark_offset_y"] = int(proj_cfg["short_watermark_offset_y"])
             short_job = {
                 "visual_path": spec["visual_path"],
-                "output_path": spec["output_path"],
-                "style_cfg": self._build_short_style_cfg(base_cfg, spec),
+                "output_path": self._unique_batch_output_path(spec["output_path"]),
+                "style_cfg": short_sc,
                 "start_sec": spec["start_sec"],
                 "end_sec": spec["end_sec"],
             }
@@ -134,7 +259,7 @@ class RenderMixin:
             visual_path=v_path,
             cd_cover_path=str(sess.get("cd_cover_path") or ""),
             lyrics_text=lrc_txt,
-            output_path=os.path.join(out_dir, f"{clean_title}_rendered.mp4"),
+            output_path=self._unique_batch_output_path(os.path.join(out_dir, f"{clean_title}_rendered.mp4")),
             style_cfg=base_cfg,
             subtitles=list(subs),
             short_job=short_job,
@@ -877,6 +1002,11 @@ class RenderMixin:
                             exp_lines = self._slice_export_lines_for_range(exp_lines, s_t, e_t)
                             srt_name = f"{clean_title}_short.srt"
                         else:
+                            if exp_lines and hasattr(self, "_get_main_trim_range"):
+                                ms_t, me_t = self._get_main_trim_range()
+                                if ms_t > 0.0 or me_t is not None:
+                                    eff_end = me_t if me_t is not None else float(self.audio_duration or 1e9)
+                                    exp_lines = self._slice_export_lines_for_range(exp_lines, ms_t, eff_end)
                             srt_name = f"{clean_title}.srt"
                         if exp_lines:
                             srt_path = os.path.join(out_dir, srt_name)

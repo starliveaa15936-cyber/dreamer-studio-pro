@@ -110,7 +110,7 @@ CD_SIZE_KEY_TO_LABEL: Dict[str, str] = {
 
 QUALITY_KEY_TO_LABEL: Dict[str, str] = {
     QualityKey.HQ.value: "高畫質 (小檔清晰)",
-    QualityKey.FAST.value: "極速壓製 (較大檔)",
+    QualityKey.FAST.value: "極速渲染",
 }
 
 FPS_KEY_TO_LABEL: Dict[str, str] = {

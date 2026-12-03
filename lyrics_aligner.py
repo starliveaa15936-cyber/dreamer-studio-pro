@@ -371,13 +371,24 @@ def parse_any_subtitles(text: str) -> List[Tuple[float, float, str]]:
 
         lrc_matches = list(_LRC_TS_RE.finditer(line))
         if lrc_matches:
-            for idx, m in enumerate(lrc_matches):
-                sec = int(m.group(1)) * 60 + float(m.group(2))
-                txt_start = m.end()
-                txt_end = lrc_matches[idx + 1].start() if idx + 1 < len(lrc_matches) else len(line)
-                ly = _SECTION_TAG_RE.sub("", line[txt_start:txt_end]).strip()
-                # 保留空白時間戳（如 [00:19.00]）作為上一句的間奏結束界線，避免間奏全程掛著上一句！
-                raw_entries.append((sec, None, ly))
+            # 若多個時間戳連續排在行首（標準重複副歌 LRC，如 [00:12.00][01:20.00] 副歌），共用尾段歌詞
+            trailing_txt = _SECTION_TAG_RE.sub("", line[lrc_matches[-1].end():]).strip()
+            all_consecutive = all(
+                not line[lrc_matches[i].end():lrc_matches[i + 1].start()].strip()
+                for i in range(len(lrc_matches) - 1)
+            )
+            if len(lrc_matches) > 1 and all_consecutive and trailing_txt:
+                for m in lrc_matches:
+                    sec = int(m.group(1)) * 60 + float(m.group(2))
+                    raw_entries.append((sec, None, trailing_txt))
+            else:
+                for idx, m in enumerate(lrc_matches):
+                    sec = int(m.group(1)) * 60 + float(m.group(2))
+                    txt_start = m.end()
+                    txt_end = lrc_matches[idx + 1].start() if idx + 1 < len(lrc_matches) else len(line)
+                    ly = _SECTION_TAG_RE.sub("", line[txt_start:txt_end]).strip()
+                    # 保留空白時間戳（如 [00:19.00]）作為上一句的間奏結束界線，避免間奏全程掛著上一句！
+                    raw_entries.append((sec, None, ly))
             continue
 
         m_app = _APP_TS_LINE_RE.match(line)
@@ -410,34 +421,31 @@ def parse_any_subtitles(text: str) -> List[Tuple[float, float, str]]:
 
 def format_timestamp_mmss(sec: float, with_ms: bool = True) -> str:
     sec = max(0.0, float(sec))
-    m = int(sec // 60)
-    s = sec % 60
     if with_ms:
-        return f"{m:02d}:{s:05.2f}"
-    return f"{m:02d}:{int(round(s)):02d}"
+        total_cs = int(round(sec * 100.0))
+        m, rem_cs = divmod(total_cs, 6000)
+        s, cs = divmod(rem_cs, 100)
+        return f"{m:02d}:{s:02d}.{cs:02d}"
+    total_s = int(round(sec))
+    m, s = divmod(total_s, 60)
+    return f"{m:02d}:{s:02d}"
 
 
 def format_timestamp_srt(sec: float) -> str:
     sec = max(0.0, float(sec))
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = int(sec % 60)
-    ms = int(round((sec - int(sec)) * 1000))
-    if ms >= 1000:
-        ms -= 1000
-        s += 1
+    total_ms = int(round(sec * 1000.0))
+    total_s, ms = divmod(total_ms, 1000)
+    h, rem = divmod(total_s, 3600)
+    m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
 def format_timestamp_ass(sec: float) -> str:
     sec = max(0.0, float(sec))
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = int(sec % 60)
-    cs = int(round((sec - int(sec)) * 100))
-    if cs >= 100:
-        cs -= 100
-        s += 1
+    total_cs = int(round(sec * 100.0))
+    total_s, cs = divmod(total_cs, 100)
+    h, rem = divmod(total_s, 3600)
+    m, s = divmod(rem, 60)
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
@@ -484,12 +492,17 @@ def shift_aligned_cache(cache: List[Dict], delta_sec: float) -> List[Dict]:
             ws = round(max(0.0, float(w["start"]) + delta_sec), 3)
             we = round(max(ws + 0.02, float(w["end"]) + delta_sec), 3)
             new_words.append({"word": w["word"], "start": ws, "end": we})
-        shifted.append({
+        entry = {
             "start": new_start,
             "end": new_end,
             "text": item["text"],
             "words": new_words,
-        })
+        }
+        if item.get("unmatched"):
+            entry["unmatched"] = True
+        if item.get("supplemented"):
+            entry["supplemented"] = True
+        shifted.append(entry)
     return shifted
 
 

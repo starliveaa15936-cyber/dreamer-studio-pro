@@ -33,8 +33,20 @@ def analyze_audio_rhythm(y_mono: np.ndarray, sr: int = 22050, duration: Optional
             "duration": dur,
         }
 
-    y = np.asarray(y_mono, dtype=np.float32)
+    y = np.nan_to_num(np.asarray(y_mono, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     dur = float(duration) if (duration is not None and duration > 0) else (len(y) / float(sr))
+
+    # 全靜音或近靜音保護：避免對全 0 頻譜做自相關誤報 175 BPM 或將整段靜音標成副歌
+    if float(np.max(np.abs(y))) < 1e-4:
+        return {
+            "bpm": 120.0,
+            "beats": [],
+            "chorus_ranges": [],
+            "section_cuts": [],
+            "onset_fps": float(sr) / 512.0,
+            "onset_env": [],
+            "duration": dur,
+        }
 
     n_fft = 1024
     hop = 512
@@ -74,9 +86,12 @@ def analyze_audio_rhythm(y_mono: np.ndarray, sr: int = 22050, duration: Optional
         cand_bpms = 60.0 * env_fps / lags
         prior = np.exp(-0.5 * ((np.log2(cand_bpms / 118.0)) / 0.45) ** 2)
         scores = np.maximum(0.0, ac[min_lag : max_lag + 1]) * prior
-        best_idx = int(np.argmax(scores))
-        best_lag = float(lags[best_idx])
-        bpm = round(float(60.0 * env_fps / best_lag), 1)
+        if float(np.max(scores)) > 1e-6:
+            best_idx = int(np.argmax(scores))
+            best_lag = float(lags[best_idx])
+            bpm = round(float(60.0 * env_fps / best_lag), 1)
+        else:
+            best_lag = env_fps * 0.5
     else:
         best_lag = env_fps * 0.5
 
@@ -406,7 +421,7 @@ def suggest_short_chorus_range(
     """
     dur = float(duration or 0.0)
     if dur <= 1.0:
-        return 0.0, min_dur
+        return 0.0, round(max(0.0, dur), 1)
     if dur <= min_dur + 0.5:
         return 0.0, round(dur, 1)
 

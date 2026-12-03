@@ -3277,5 +3277,353 @@ class TestHdrSdrCache(unittest.TestCase):
             shutil.rmtree(td, ignore_errors=True)
 
 
+class TestBatch1AuditFixes(unittest.TestCase):
+    """驗證第 1 批體檢修復：節拍防呆、GPU 標籤正規化與空背景渲染保護。"""
+
+    def test_beat_analyzer_silent_nan_and_short_duration(self):
+        from core.beat_analyzer import analyze_audio_rhythm, suggest_short_chorus_range
+
+        sr = 22050
+        silent = np.zeros(sr * 15, dtype=np.float32)
+        res_silent = analyze_audio_rhythm(silent, sr=sr, duration=15.0)
+        self.assertEqual(res_silent["bpm"], 120.0)
+        self.assertEqual(res_silent["beats"], [])
+        self.assertEqual(res_silent["chorus_ranges"], [])
+
+        corrupt = np.zeros(sr * 4, dtype=np.float32)
+        corrupt[100:200] = np.nan
+        corrupt[300:350] = np.inf
+        res_corrupt = analyze_audio_rhythm(corrupt, sr=sr, duration=4.0)
+        self.assertFalse(np.isnan(res_corrupt["bpm"]))
+        self.assertEqual(res_corrupt["beats"], [])
+
+        s0, e0 = suggest_short_chorus_range(res_silent, duration=0.8, min_dur=30.0)
+        self.assertEqual((s0, e0), (0.0, 0.8))
+
+    def test_gpu_motion_uv_normalizes_chinese_labels_and_uses_bass(self):
+        from core.gpu_compositor import compute_motion_uv_params
+
+        self.assertEqual(compute_motion_uv_params(1.2, "靜止 (無動態)"), (1.0, 0.0, 0.0))
+        z0, _, _ = compute_motion_uv_params(1.0, "節拍低音律動 (重拍微震)", bass_energy=0.0, beat_pulse=0.5)
+        z1, _, _ = compute_motion_uv_params(1.0, "節拍低音律動 (重拍微震)", bass_energy=1.0, beat_pulse=0.5)
+        self.assertGreater(z1, z0)
+
+    def test_build_frame_renderer_empty_visual_fallback_and_missing_custom_font(self):
+        sr = 22050
+        y = np.zeros(sr * 2, dtype=np.float32)
+        cfg = {
+            "aspect_ratio": "9:16",
+            "bg_dim": 20,
+            "bg_blur": 0,
+            "bg_motion": "靜止 (無動態)",
+            "wave_style": "底部頻譜柱形圖",
+            "color_theme": "electric_blue",
+            "subtitle_effect": "karaoke_sweep",
+            "sub_backdrop": "none",
+            "cd_size": "medium",
+            "enable_glow": True,
+            "enable_vignette": True,
+            "enable_scrim": True,
+            "enable_gpu": False,
+            "enable_cd": False,
+            "enable_wave": True,
+            "enable_pb": False,
+            "enable_subtitles": True,
+            "sub_offset_x": 0,
+            "sub_offset_y": 0,
+            "wave_offset_y": 0,
+            "cd_offset_x": 0,
+            "cd_offset_y": 0,
+            "pb_offset_y": 0,
+        }
+        make_frame, clips = render_engine._build_frame_renderer(
+            y_vis=y,
+            sr_vis=sr,
+            duration=2.0,
+            visual_path="",
+            cd_cover_path="",
+            display_title="FallbackTest",
+            subtitles=[(0.0, 1.5, "Hello world second line")],
+            word_timing_map={},
+            style_cfg=cfg,
+            fd=0.0,
+            cancel_check=lambda: False,
+            fps=10,
+        )
+        try:
+            frame = make_frame(0.5)
+            self.assertEqual(frame.shape, (1920, 1080, 3))
+        finally:
+            for c in clips:
+                render_engine._safe_close_clip(c)
+
+
+class TestBatch2AuditFixes(unittest.TestCase):
+    """驗證第 2 批體檢修復：品質還原、批次佇列重試/去重/專案設定還原與視窗關閉保護。"""
+
+    def test_quality_fast_label_roundtrip(self):
+        from core.config import QUALITY_KEY_TO_LABEL, label_to_key, migrate_config_for_ui
+
+        self.assertEqual(QUALITY_KEY_TO_LABEL["fast"], "極速渲染")
+        self.assertEqual(label_to_key("quality_mode", "極速渲染", "hq"), "fast")
+        self.assertEqual(migrate_config_for_ui({"quality_mode": "fast"})["quality_mode"], "極速渲染")
+        # 舊版標籤仍相容
+        self.assertEqual(label_to_key("quality_mode", "極速壓製 (較大檔)", "hq"), "fast")
+        self.assertEqual(migrate_config_for_ui({"quality_mode": "極速壓製 (較大檔)"})["quality_mode"], "極速渲染")
+
+    def test_batch_queue_retries_cancelled_and_passes_trim(self):
+        from core.projects import BatchRenderQueue
+
+        q = BatchRenderQueue()
+        q.add_job(
+            title="TrimSong",
+            audio_path="a.mp3",
+            visual_path="b.jpg",
+            cd_cover_path="",
+            lyrics_text="",
+            output_path="out.mp4",
+            style_cfg={},
+            subtitles=[],
+            start_sec=12.5,
+            end_sec=45.0,
+        )
+        calls = []
+
+        def _fake_render(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise InterruptedError("cancelled")
+            return kwargs["output_path"]
+
+        res1 = q.run_all(_fake_render)
+        self.assertTrue(res1["cancelled"])
+        self.assertEqual(q.jobs[0]["status"], "cancelled")
+
+        res2 = q.run_all(_fake_render)
+        self.assertFalse(res2["cancelled"])
+        self.assertEqual(res2["done"], 1)
+        self.assertEqual(q.jobs[0]["status"], "done")
+        self.assertEqual(calls[-1]["start_sec"], 12.5)
+        self.assertEqual(calls[-1]["end_sec"], 45.0)
+
+    def test_batch_project_settings_and_unique_path(self):
+        from core.projects import BatchRenderQueue
+        from studio.render_mixin import RenderMixin
+
+        class _Dummy(RenderMixin):
+            def __init__(self):
+                self.batch_queue = BatchRenderQueue()
+
+        d = _Dummy()
+        base = {
+            "aspect_ratio": "16:9",
+            "wave_style": "symmetric_neon",
+            "wave_color": "electric_blue",
+            "font_size": 50,
+            "fps": 30,
+            "quality_mode": "hq",
+            "enable_loudnorm": False,
+        }
+        proj = {
+            "aspect_ratio": "9:16",
+            "wave_style": "底部頻譜柱形圖",
+            "wave_color": "櫻花柔粉",
+            "font_size": "64 (特大)",
+            "output_fps": "60fps (超順)",
+            "quality_mode": "極速渲染",
+            "enable_loudnorm": True,
+        }
+        restored = d._style_cfg_from_project_settings(proj, base)
+        self.assertEqual(restored["aspect_ratio"], "9:16")
+        self.assertEqual(restored["wave_style"], "bottom_spectrum")
+        self.assertEqual(restored["wave_color"], "sakura_pink")
+        self.assertEqual(restored["font_size"], 64)
+        self.assertEqual(restored["fps"], 60)
+        self.assertEqual(restored["quality_mode"], "fast")
+        self.assertTrue(restored["enable_loudnorm"])
+
+        p1 = d._unique_batch_output_path("C:/tmp/Song_rendered.mp4")
+        d.batch_queue.add_job(
+            title="Song", audio_path="a", visual_path="v", cd_cover_path="",
+            lyrics_text="", output_path=p1, style_cfg={}, subtitles=[],
+        )
+        p2 = d._unique_batch_output_path("C:/tmp/Song_rendered.mp4")
+        self.assertNotEqual(os.path.normcase(p1), os.path.normcase(p2))
+        self.assertTrue(p2.endswith("_2.mp4"))
+
+    def test_batch_dialog_blocks_close_while_running(self):
+        from PyQt6.QtWidgets import QApplication
+        from core.projects import BatchRenderQueue
+        from ui_widgets import BatchQueueDialog
+
+        app = QApplication.instance() or QApplication([])
+        dlg = BatchQueueDialog(queue=BatchRenderQueue(), render_fn=lambda **kw: "")
+        try:
+            dlg._running = True
+            dlg.accept()
+            dlg.reject()
+            self.assertIn("請先按", dlg.lbl_status.text())
+            dlg._running = False
+            dlg.accept()
+            self.assertEqual(dlg.result(), dlg.DialogCode.Accepted)
+        finally:
+            dlg.close()
+            app.processEvents()
+
+
+class TestBatch3AuditFixes(unittest.TestCase):
+    """驗證第 3 批體檢修復：CLI --align 與預設鍵、本機翻譯器、時間戳進位與 YouTube 章節規範。"""
+
+    def test_timestamp_rollover_never_produces_60_seconds(self):
+        from core.lyrics_ops import clean_filename, format_mmss_short
+
+        self.assertEqual(lyrics_aligner.format_timestamp_mmss(59.996, with_ms=True), "01:00.00")
+        self.assertEqual(lyrics_aligner.format_timestamp_mmss(59.6, with_ms=False), "01:00")
+        self.assertEqual(lyrics_aligner.format_timestamp_srt(59.9999), "00:01:00,000")
+        self.assertEqual(lyrics_aligner.format_timestamp_srt(3599.9999), "01:00:00,000")
+        self.assertEqual(lyrics_aligner.format_timestamp_ass(59.996), "0:01:00.00")
+        self.assertEqual(format_mmss_short(59.96), "01:00.0")
+        self.assertEqual(clean_filename("CON"), "MV_Rendered")
+        self.assertEqual(clean_filename("Song... "), "Song")
+
+    def test_local_translator_range_prefix_and_transport_error_no_storm(self):
+        from core.local_translator import (
+            TranslatorTransportError,
+            split_timestamp_prefix,
+            translate_lyrics_text,
+        )
+
+        p1, t1 = split_timestamp_prefix("00:12.34-00:16.50, Hello world")
+        self.assertEqual(p1, "00:12.34-00:16.50, ")
+        self.assertEqual(t1, "Hello world")
+
+        p2, t2 = split_timestamp_prefix("[00:12.00][01:20.00] Chorus line")
+        self.assertEqual(p2, "[00:12.00][01:20.00] ")
+        self.assertEqual(t2, "Chorus line")
+
+        # TransportError 不應觸發遞迴對半拆批風暴（只呼叫 1 次即中止）
+        call_cnt = [0]
+
+        def _failing_transport(**_kw):
+            call_cnt[0] += 1
+            raise TranslatorTransportError("connection refused")
+
+        with self.assertRaises(TranslatorTransportError):
+            translate_lyrics_text(
+                "\n".join(f"00:{i:02d}.00, Line {i}" for i in range(10)),
+                model="test-model",
+                chat_fn=_failing_transport,
+            )
+        self.assertEqual(call_cnt[0], 1)
+
+    def test_cli_defaults_and_align_pipeline_signature(self):
+        from pathlib import Path
+        import cli
+
+        cfg = cli.build_default_style_cfg()
+        self.assertEqual(cfg["subtitle_effect"], "karaoke_sweep")
+        self.assertEqual(cfg["sub_backdrop"], "frosted_pill")
+
+        td = tempfile.mkdtemp(prefix="dreamer_cli_align_")
+        try:
+            audio_p = os.path.join(td, "song.wav")
+            img_p = os.path.join(td, "bg.png")
+            out_p = os.path.join(td, "out.mp4")
+            Path(audio_p).write_bytes(b"RIFF")
+            Image.new("RGB", (64, 64), (10, 20, 30)).save(img_p)
+
+            align_calls = []
+
+            def _fake_align(**kw):
+                align_calls.append(kw)
+                return {"lines": [{"start": 0.5, "end": 2.0, "text": "Aligned line", "words": []}]}
+
+            with mock.patch.object(lyrics_aligner, "align_lyrics", side_effect=_fake_align), \
+                    mock.patch.object(cli, "render_mv_video", return_value=out_p), \
+                    mock.patch.object(cli, "_release_gpu_vram"):
+                res = cli.render_single_song_pipeline(
+                    audio_path=audio_p,
+                    visual_path=img_p,
+                    output_mp4=out_p,
+                    align=True,
+                    whisper_model="small",
+                    quiet=True,
+                )
+            self.assertEqual(len(align_calls), 1)
+            self.assertEqual(align_calls[0]["media_path"], str(Path(audio_p).resolve()))
+            self.assertEqual(res["main_mp4"], out_p)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_youtube_chapters_min_10s_and_over_one_hour(self):
+        from core.youtube_kit import _fmt_yt_chapter_time, build_youtube_chapters
+
+        self.assertEqual(_fmt_yt_chapter_time(3665), "1:01:05")
+        # 第一句在 5 秒（< 10 秒）不可產生 5 秒前奏章節
+        ch_short_intro = build_youtube_chapters("00:05.00, First line\n00:35.00, Chorus\n", duration=60.0)
+        self.assertEqual(ch_short_intro[0], ("00:00", "主歌 Verse"))
+        self.assertFalse(any(ts == "00:05" for ts, _ in ch_short_intro))
+
+        # 第一句在 12 秒（>= 10 秒）則保留前奏＋主歌
+        ch_long_intro = build_youtube_chapters("00:12.00, First line\n", duration=60.0)
+        self.assertEqual(ch_long_intro[0], ("00:00", "前奏 Intro"))
+        self.assertEqual(ch_long_intro[1], ("00:12", "主歌 Verse"))
+
+
+class TestBatch4And5AuditFixes(unittest.TestCase):
+    """驗證第 4、5 批體檢修復：FFT/Alpha 優化、多時間戳 LRC、shift_aligned_cache 保留標記與 Preflight 安全區。"""
+
+    def test_multi_timestamp_lrc_and_shift_preserves_marks(self):
+        lrc = "[00:12.00][01:20.00] 副歌重複句\n[00:16.00] 下一句\n"
+        subs = lyrics_aligner.parse_any_subtitles(lrc)
+        starts = [round(s, 1) for s, _e, t in subs if "副歌重複句" in t]
+        self.assertEqual(starts, [12.0, 80.0])
+
+        shifted = lyrics_aligner.shift_aligned_cache(
+            [{"start": 1.0, "end": 3.0, "text": "A", "words": [], "unmatched": True, "supplemented": True}],
+            delta_sec=2.0,
+        )
+        self.assertEqual(shifted[0]["start"], 3.0)
+        self.assertTrue(shifted[0].get("unmatched"))
+        self.assertTrue(shifted[0].get("supplemented"))
+
+    def test_preflight_shorts_safe_zone_no_1px_cliff_and_respects_enable_subtitles(self):
+        from core.preflight import check_shorts_safe_zone
+
+        # 置中微調 +1px 不應誤報右側按鈕遮擋
+        issues_1px = check_shorts_safe_zone(
+            enable_cd=False, cd_diameter=200,
+            short_cd_off_x=0, short_cd_off_y=0,
+            short_sub_off_x=1, short_sub_off_y=0,
+            short_font_size=56,
+        )
+        self.assertEqual(issues_1px, [])
+
+        # 關閉字幕時不應報字幕安全區警告
+        issues_disabled = check_shorts_safe_zone(
+            enable_cd=False, cd_diameter=200,
+            short_cd_off_x=0, short_cd_off_y=0,
+            short_sub_off_x=400, short_sub_off_y=600,
+            short_font_size=56,
+            enable_subtitles=False,
+        )
+        self.assertEqual(issues_disabled, [])
+
+    def test_fft_cache_and_alpha_scale_lut(self):
+        from mv_renderer import _apply_alpha_scale, compute_log_spectrum
+
+        sr = 22050
+        t = np.linspace(0, 2048 / sr, 2048, dtype=np.float32)
+        wave = np.sin(2 * np.pi * 440.0 * t).astype(np.float32)
+        h1 = compute_log_spectrum(wave, sr, 60)
+        h2 = compute_log_spectrum(wave, sr, 60)
+        np.testing.assert_allclose(h1, h2)
+        self.assertGreater(float(np.max(h1)), 0.0)
+
+        img = Image.new("RGBA", (16, 16), (100, 150, 200, 200))
+        scaled = _apply_alpha_scale(img, 0.5)
+        self.assertEqual(scaled.getpixel((0, 0)), (100, 150, 200, 100))
+
+
 if __name__ == "__main__":
     unittest.main()
