@@ -2817,8 +2817,15 @@ def draw_subtitle_on_overlay(
     elif eff_key == "word_pop":
         prog_chars = len(main_text) if (is_live_preview and active_idx == 0 and t < sub_start) else _compute_karaoke_progress(t, sub_start, sub_end, main_text, ai_words)
         vis_cnt = max(1, min(len(main_text), int(prog_chars) + 1))
-        vis_lines = wrap_text_lines(draw_tmp, main_text[:vis_cnt], font_main, max_text_w)
-        patch_raw, pad_x, pad_y, _ = _render_styled_text_patch(vis_lines or [main_text[:1]], font_main, (255, 255, 255), glow_rgb, enable_glow, stroke_width=2)
+        wp_sub = main_text[:vis_cnt]
+        wp_key = ("word_pop", wp_sub, max_text_w, getattr(font_main, "size", 42), glow_rgb, enable_glow)
+        cached_wp = cache.get(wp_key) if cache else None
+        if cached_wp is None:
+            vis_lines = wrap_text_lines(draw_tmp, wp_sub, font_main, max_text_w)
+            cached_wp = _render_styled_text_patch(vis_lines or [main_text[:1]], font_main, (255, 255, 255), glow_rgb, enable_glow, stroke_width=2)
+            if cache:
+                cache.put(wp_key, cached_wp)
+        patch_raw, pad_x, pad_y, _ = cached_wp
         main_patch = _apply_alpha_scale(patch_raw, fade_alpha)
 
     elif eff_key == "bounce_pop":
@@ -2898,10 +2905,8 @@ def draw_subtitle_on_overlay(
         content_x2 = max(content_x2, sx + spatch.width - spx)
         content_y2 = max(content_y2, sy + spatch.height - spy)
 
-    # 繪製可選字幕底框（微霧膠囊 / 電影漸層底條）
+    # 繪製可選字幕底框（微霧膠囊 / 電影漸層底條；僅配置緊湊局部 patch 避免全螢幕 8MB 配置與合成）
     if bd_key != "none":
-        bd_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        bd_draw = ImageDraw.Draw(bd_layer)
         a_pill = int(148 * fade_alpha)
         a_border = int(95 * fade_alpha)
         if bd_key == "frosted_pill":
@@ -2909,20 +2914,26 @@ def draw_subtitle_on_overlay(
             ry1 = max(12, content_y1 - 14)
             rx2 = min(W - 16, content_x2 + 30)
             ry2 = min(H - 12, content_y2 + 16)
-            bd_draw.rounded_rectangle(
-                [rx1, ry1, rx2, ry2],
+            bw = max(4, rx2 - rx1 + 4)
+            bh = max(4, ry2 - ry1 + 4)
+            bd_patch = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+            ImageDraw.Draw(bd_patch).rounded_rectangle(
+                [2, 2, bw - 3, bh - 3],
                 radius=22,
                 fill=(10, 12, 24, a_pill),
                 outline=(glow_rgb[0], glow_rgb[1], glow_rgb[2], a_border),
                 width=2,
             )
+            _safe_alpha_paste(overlay, bd_patch, rx1 - 2, ry1 - 2)
         elif bd_key == "cinema_bar":
             ry1 = max(0, content_y1 - 18)
             ry2 = min(H, content_y2 + 18)
-            bd_draw.rectangle([0, ry1, W, ry2], fill=(6, 8, 16, int(135 * fade_alpha)))
-            bd_draw.line([(int(W * 0.12), ry1), (int(W * 0.88), ry1)], fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(85 * fade_alpha)), width=1)
-            bd_draw.line([(int(W * 0.12), ry2), (int(W * 0.88), ry2)], fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(85 * fade_alpha)), width=1)
-        overlay.alpha_composite(bd_layer)
+            bh = max(4, ry2 - ry1 + 1)
+            bd_patch = Image.new("RGBA", (W, bh), (6, 8, 16, int(135 * fade_alpha)))
+            bd_draw = ImageDraw.Draw(bd_patch)
+            bd_draw.line([(int(W * 0.12), 0), (int(W * 0.88), 0)], fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(85 * fade_alpha)), width=1)
+            bd_draw.line([(int(W * 0.12), bh - 1), (int(W * 0.88), bh - 1)], fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(85 * fade_alpha)), width=1)
+            _safe_alpha_paste(overlay, bd_patch, 0, ry1)
 
     _safe_alpha_paste(overlay, main_patch, paste_x, paste_y)
     if spatch is not None:

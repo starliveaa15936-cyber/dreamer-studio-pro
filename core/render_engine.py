@@ -562,6 +562,12 @@ def _build_frame_renderer(
             return None
         if is_static:
             bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
+            # 若將走 GPU Shader，不預先烘焙 atmo_overlay，改交由 GPU 統一套用（避免靜態圖＋影片分鏡轉場瞬間雙重變暗）
+            if bool(style_cfg.get("enable_gpu", False)) and bg_motion != "stardust":
+                blurred_only = apply_background_treatment(
+                    bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=None
+                ).convert("RGB")
+                return {"type": "static_gpu", "asset": blurred_only, "dur": 1.0, "path": path}
             treated = apply_background_treatment(
                 bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay
             ).convert("RGB")
@@ -765,10 +771,14 @@ def _build_frame_renderer(
         gpu_comp.set_background_image(ent["asset"], key=id(ent["asset"]), slot=slot)
         if ent["type"] == "overscan":
             return True, True
+        if ent["type"] == "static_gpu":
+            return False, True
         return False, False
 
     def _render_bg_index(idx: int, t: float, seg_start: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
         ent = media_entries[idx % len(media_entries)]
+        if ent["type"] == "static_gpu":
+            return apply_background_treatment(ent["asset"], blur_radius=0, atmosphere_overlay=atmo_overlay)
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
             # 分鏡影片從該鏡位切入點 (0.0s) 起播，並依無縫循環模式（Crossfade / Ping-Pong）平滑銜接！
@@ -1189,12 +1199,11 @@ def _measure_loudnorm_stats(
     供 Pass 2 以 linear=true 固定線性增益處理（避免單次動態模式讓大動態歌曲音量忽大忽小）。
     """
     ffmpeg = get_ffmpeg_exe()
-    cmd = [ffmpeg, "-hide_banner", "-nostats"]
+    cmd = [ffmpeg, "-hide_banner", "-nostats", "-i", audio_path]
     if start_sec > 0.0:
         cmd.extend(["-ss", f"{start_sec:.3f}"])
     cmd.extend([
         "-t", f"{music_dur:.3f}",
-        "-i", audio_path,
         "-vn",
         "-af", f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json",
         "-f", "null",
@@ -1294,17 +1303,18 @@ def _mux_video_with_audio_and_sfx(
     if out_parent:
         os.makedirs(out_parent, exist_ok=True)
     ffmpeg = get_ffmpeg_exe()
-    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", *video_input_args]
-    if start_sec > 0.0:
-        cmd.extend(["-ss", f"{start_sec:.3f}"])
-    cmd.extend(["-t", f"{music_dur:.3f}", "-i", audio_path])
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", *video_input_args, "-i", audio_path]
 
     has_sfx = bool(ending_sfx_path and os.path.exists(ending_sfx_path) and ending_fx_key != "none")
     if has_sfx:
         cmd.extend(["-i", ending_sfx_path])
 
-    # 組裝主音軌濾鏡鏈（loudnorm 優先於 fade 與 apad，確保淡入淡出曲線與尾段靜音不被拉升）
+    # 組裝主音軌濾鏡鏈：先做樣本級精準 atrim（杜絕 VBR MP3 快速 -ss 造成 50–300ms 音畫微偏移）
     a_filters: List[str] = []
+    if start_sec > 0.0:
+        a_filters.append(f"atrim=start={start_sec:.4f}:duration={music_dur:.4f},asetpts=PTS-STARTPTS")
+    else:
+        a_filters.append(f"atrim=duration={music_dur:.4f},asetpts=PTS-STARTPTS")
     if enable_loudnorm:
         a_filters.append(_build_loudnorm_filter(audio_path, start_sec, music_dur, target_sr=48000))
     if fade_sec > 0.05 and music_dur > fade_sec * 2.0 + 0.4:
@@ -1347,7 +1357,7 @@ def _mux_video_with_audio_and_sfx(
         output_path,
     ])
     creationflags = 0x08000000 if os.name == "nt" else 0
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=creationflags)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=creationflags)
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg 影音與片尾音效合併失敗：{proc.stderr.strip()}")
 

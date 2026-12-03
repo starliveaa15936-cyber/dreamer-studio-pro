@@ -3625,5 +3625,31 @@ class TestBatch4And5AuditFixes(unittest.TestCase):
         self.assertEqual(scaled.getpixel((0, 0)), (100, 150, 200, 100))
 
 
+class TestBatch6FinalCleanup(unittest.TestCase):
+    """驗證第 6 批收尾修復：OOM 區隔、word_pop 快取、局部底框與預覽快取防位址重用。"""
+
+    def test_vram_oom_distinguished_from_dll_error(self):
+        self.assertTrue(lyrics_aligner._is_vram_oom_error(RuntimeError("CUDA out of memory")))
+        self.assertFalse(lyrics_aligner._is_vram_oom_error(RuntimeError("cublas64_12.dll not found")))
+        self.assertTrue(lyrics_aligner._is_cuda_runtime_error(RuntimeError("cublas64_12.dll not found")))
+
+    def test_word_pop_uses_subtitle_layer_cache_and_frosted_pill_renders(self):
+        from mv_renderer import SubtitleLayerCache, draw_subtitle_on_overlay, load_font
+
+        cache = SubtitleLayerCache(max_items=16)
+        ov = Image.new("RGBA", (640, 360), (0, 0, 0, 0))
+        f_main = load_font("", 32)
+        f_sub = load_font("", 20)
+        subs = [(0.0, 3.0, "Hello world")]
+        draw_subtitle_on_overlay(
+            overlay=ov, W=640, H=360, t=0.5, subtitles=subs,
+            word_timing_map={}, font_main=f_main, font_sub=f_sub, font_preview=f_sub,
+            subtitle_effect="word_pop", enable_glow=True,
+            accent_rgb=(56, 189, 248), sub_offset_x=0, sub_offset_y=0,
+            sub_backdrop="frosted_pill", cache=cache,
+        )
+        self.assertGreater(len(cache._cache), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

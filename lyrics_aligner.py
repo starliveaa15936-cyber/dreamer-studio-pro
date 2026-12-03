@@ -1066,10 +1066,30 @@ _LAST_ALIGN_DEVICE: str = "cpu (int8)"
 _CUDA_DISABLED: bool = False
 
 
+def _is_vram_oom_error(exc: Exception) -> bool:
+    """判斷是否為暫時性顯存不足（OOM），與永久性 CUDA DLL 缺失區隔。"""
+    msg = str(exc or "").lower()
+    return "out of memory" in msg or "cudaerrormemoryallocation" in msg
+
+
 def _is_cuda_runtime_error(exc: Exception) -> bool:
     """判斷是否為 CUDA / cuBLAS / cuDNN 動態庫缺失或顯存不足等推論期 GPU 錯誤。"""
     msg = str(exc or "").lower()
     return any(tok in msg for tok in ("cublas", "cudnn", "cuda", "out of memory", "curand", "cufft", "nvrtc"))
+
+
+def _evict_cuda_models() -> None:
+    """釋放快取中的所有 CUDA 模型並回收顯存。"""
+    import gc
+    for k in [k for k in list(_MODEL_CACHE.keys()) if len(k) >= 3 and k[2] == "cuda"]:
+        _MODEL_CACHE.pop(k, None)
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def _probe_cuda_model_inference(model) -> None:
@@ -1124,9 +1144,10 @@ def _load_alignment_model(
                 return model
             except Exception as exc:
                 if device == "cuda":
-                    _CUDA_DISABLED = True
-                    _MODEL_CACHE.pop((backend, model_size, "cuda"), None)
-                    logger.warning("CUDA 載入或推論探針失敗 (%s)，已停用 CUDA 並改用 CPU int8：%s", model_size, exc, exc_info=True)
+                    _evict_cuda_models()
+                    if not _is_vram_oom_error(exc):
+                        _CUDA_DISABLED = True
+                    logger.warning("CUDA 載入或推論探針失敗 (%s)，改用 CPU int8：%s", model_size, exc, exc_info=True)
                     try:
                         model = _try_load_fw("cpu", "int8", local_only=True)
                         _MODEL_CACHE[(backend, model_size, "cpu")] = model
@@ -1146,9 +1167,10 @@ def _load_alignment_model(
             return model
         except Exception as exc:
             if device == "cuda":
-                _CUDA_DISABLED = True
-                _MODEL_CACHE.pop((backend, model_size, "cuda"), None)
-                logger.warning("CUDA 線上載入或探針失敗 (%s)，已停用 CUDA 並退回 CPU int8：%s", model_size, exc, exc_info=True)
+                _evict_cuda_models()
+                if not _is_vram_oom_error(exc):
+                    _CUDA_DISABLED = True
+                logger.warning("CUDA 線上載入或探針失敗 (%s)，退回 CPU int8：%s", model_size, exc, exc_info=True)
                 model = _try_load_fw("cpu", "int8", local_only=False)
                 _MODEL_CACHE[(backend, model_size, "cpu")] = model
                 _LAST_ALIGN_DEVICE = "cpu (int8)"
@@ -2262,18 +2284,26 @@ def align_lyrics(
                 cands = []
 
             if cands:
-                # 全曲原詞重複防護：不論時間距離遠近，只要候選句與任何既有原詞高度近似（同音異字誤聽），絕不重複塞入！
-                all_existing_norms = [
-                    _normalize_for_match(split_bilingual(c["text"])[0] or c["text"])
+                # 鄰近時間窗（±12s）原詞重複防護：避免誤聽重複塞入鄰近既有句，同時保留真正漏貼的重複副歌
+                existing_records = [
+                    (
+                        float(c.get("start", 0.0)),
+                        float(c.get("end", 0.0)),
+                        _normalize_for_match(split_bilingual(c["text"])[0] or c["text"]),
+                    )
                     for c in cleaned_lines
                 ]
                 filtered_cands = []
                 for cand in cands:
+                    cand_s = float(cand.get("start", 0.0))
+                    cand_e = float(cand.get("end", cand_s))
                     c_norm = _normalize_for_match(str(cand.get("text") or ""))
                     c_han = "".join(_HAN_CHAR_RE.findall(c_norm))
                     is_dup_existing = False
-                    for u_norm in all_existing_norms:
+                    for ex_s, ex_e, u_norm in existing_records:
                         if not u_norm or not c_norm:
+                            continue
+                        if cand_e < ex_s - 12.0 or cand_s > ex_e + 12.0:
                             continue
                         if difflib.SequenceMatcher(None, c_norm, u_norm).ratio() >= 0.45:
                             is_dup_existing = True
@@ -2971,18 +3001,41 @@ def realign_single_line(
         raise InterruptedError("使用者已取消局部重對齊。")
 
     _report(55.0, f"🎯 AI 正在 {format_timestamp_mmss(ws, False)}~{format_timestamp_mmss(we, False)} 內局部對齊單句...")
-    re_res = model.align(
-        sub_audio,
-        primary_txt,
-        language=lang,
-        token_step=250,
-        original_split=True,
-        only_voice_freq=only_voice_freq,
-        suppress_silence=True,
-        suppress_word_ts=True,
-        nonspeech_skip=3.0,
-        verbose=None,
-    )
+    try:
+        re_res = model.align(
+            sub_audio,
+            primary_txt,
+            language=lang,
+            token_step=250,
+            original_split=True,
+            only_voice_freq=only_voice_freq,
+            suppress_silence=True,
+            suppress_word_ts=True,
+            nonspeech_skip=3.0,
+            verbose=None,
+        )
+    except Exception as exc:
+        if _is_cuda_runtime_error(exc):
+            global _CUDA_DISABLED
+            _evict_cuda_models()
+            if not _is_vram_oom_error(exc):
+                _CUDA_DISABLED = True
+            logger.warning("局部單句重對齊 CUDA 失敗，自動切換 CPU 重試：%s", exc)
+            cpu_model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report, force_cpu=True)
+            re_res = cpu_model.align(
+                sub_audio,
+                primary_txt,
+                language=lang,
+                token_step=250,
+                original_split=True,
+                only_voice_freq=only_voice_freq,
+                suppress_silence=True,
+                suppress_word_ts=True,
+                nonspeech_skip=3.0,
+                verbose=None,
+            )
+        else:
+            raise
     segs = list(re_res.segments) if (re_res and getattr(re_res, "segments", None)) else []
     if not segs:
         raise RuntimeError("在指定視窗內未能對齊此句人聲，請手動調整前後句位置或使用 F2 打點。")
