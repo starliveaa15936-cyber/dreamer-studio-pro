@@ -401,6 +401,9 @@ class RenderMixin:
             "sub_backdrop": normalize_sub_backdrop_key(self.cb_sub_backdrop.currentText()),
             "enable_glow": self.sw_glow.isChecked(),
             "enable_section_styles": self.sw_section_styles.isChecked() if hasattr(self, "sw_section_styles") else False,
+            "bilingual_sub_color": label_to_key("bilingual_sub_color", self.cb_bilingual_color.currentText(), "soft_white") if hasattr(self, "cb_bilingual_color") else "soft_white",
+            "color_grade": label_to_key("color_grade", self.cb_color_grade.currentText(), "none") if hasattr(self, "cb_color_grade") else "none",
+            "enable_beat_chroma": self.sw_beat_chroma.isChecked() if hasattr(self, "sw_beat_chroma") else False,
             "enable_gpu": self.sw_gpu.isChecked(),
             "enable_loudnorm": self.sw_loudnorm.isChecked(),
             "enable_watermark": self.sw_watermark.isChecked(),
@@ -921,6 +924,20 @@ class RenderMixin:
                 style_cfg, v_path, out_dir, clean_title,
                 prog_start=72.0, prog_end=100.0, is_short_only=False,
             ))
+        if hasattr(self, "sw_ktv_instrumental") and self.sw_ktv_instrumental.isChecked():
+            ktv_cfg = dict(style_cfg)
+            ktv_cfg["subtitle_effect"] = "karaoke_sweep"
+            ktv_cfg["enable_subtitles"] = True
+            jobs.append({
+                "label": "🎤 純伴奏 KTV 版",
+                "visual_path": v_path,
+                "output_path": os.path.join(out_dir, f"{clean_title}_KTV.mp4"),
+                "style_cfg": ktv_cfg,
+                "start_sec": trim_s,
+                "end_sec": trim_e,
+                "prog_range": (0.0, 100.0),
+                "use_ktv_instrumental": True,
+            })
 
         self._set_status("⚡ 啟動雙重高畫質渲染（整首主片 + 9:16 短片）..." if dual_on else "⚡ 啟動高畫質渲染引擎中...", "#F59E0B")
         threading.Thread(
@@ -938,8 +955,13 @@ class RenderMixin:
             for job in jobs:
                 if self.cancel_render_event.is_set():
                     raise InterruptedError("使用者已取消合成。")
+                eff_audio_path = audio_path
+                if job.get("use_ktv_instrumental"):
+                    from core.audio_io import separate_instrumental_demucs
+                    self._signals.progress.emit(5.0, "🎤 正在以 Demucs 分離人聲產生純伴奏音軌...", "#F59E0B")
+                    eff_audio_path = separate_instrumental_demucs(audio_path)
                 self._render_single_mv(
-                    audio_path=audio_path,
+                    audio_path=eff_audio_path,
                     visual_path=job["visual_path"],
                     cd_cover_path=cd_cover_path,
                     song_title=song_title,

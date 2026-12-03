@@ -2650,6 +2650,7 @@ def draw_subtitle_on_overlay(
     is_chorus: bool = False,
     beat_pulse: float = 0.0,
     enable_section_styles: bool = False,
+    bilingual_sub_color: str = "soft_white",
 ) -> Optional[Tuple[int, int, int, int]]:
     """
     高質感 MV 字幕引擎（支援多行卡拉OK逐字掃光、雙語排版、底框風格、段落級動態切換與安全裁切）。
@@ -2849,6 +2850,49 @@ def draw_subtitle_on_overlay(
         pad_y = int(round(pad_y * b_scale))
         main_patch = _apply_alpha_scale(scaled_p, fade_alpha)
 
+    elif eff_key == "word_highlight":
+        # TikTok / CapCut 爆款逐字高亮跳動：整句顯示柔白，當前唱到的字／詞以主題色發光高亮＋彈起
+        prog_chars = len(main_text) * 0.45 if (is_live_preview and active_idx == 0 and t < sub_start) else _compute_karaoke_progress(t, sub_start, sub_end, main_text, ai_words)
+        cur_c = max(0, min(max(0, len(main_text) - 1), int(prog_chars)))
+        # 若為英文單字，將高亮範圍擴展到整個單字
+        hl_s = cur_c
+        hl_e = min(len(main_text), cur_c + 1)
+        if hl_s < len(main_text) and main_text[hl_s].isascii() and main_text[hl_s].isalnum():
+            while hl_s > 0 and main_text[hl_s - 1].isascii() and main_text[hl_s - 1].isalnum():
+                hl_s -= 1
+            while hl_e < len(main_text) and main_text[hl_e].isascii() and main_text[hl_e].isalnum():
+                hl_e += 1
+        wh_key = ("wh", tuple(wrapped_main), hl_s, hl_e, getattr(font_main, "size", 42), accent_rgb, glow_rgb, enable_glow)
+        cached_wh = cache.get(wh_key) if cache else None
+        if cached_wh is None:
+            base_p, bpx, bpy, b_rects = _render_styled_text_patch(wrapped_main, font_main, (245, 248, 255), (12, 16, 32), False, stroke_width=3)
+            lit_p, lpx, lpy, l_rects = _render_styled_text_patch(wrapped_main, font_main, accent_rgb, glow_rgb, True, stroke_width=3)
+            comb = Image.new("RGBA", lit_p.size, (0, 0, 0, 0))
+            _safe_alpha_paste(comb, base_p, (lit_p.width - base_p.width) // 2, (lit_p.height - base_p.height) // 2)
+            cc = 0
+            for li, (ln_t, rect) in enumerate(zip(wrapped_main, l_rects)):
+                ln_start = cc
+                ln_end = cc + len(ln_t)
+                cc = ln_end + (1 if li + 1 < len(wrapped_main) and main_text[ln_end:ln_end + 1] == " " else 0)
+                ov_s = max(hl_s, ln_start) - ln_start
+                ov_e = min(hl_e, ln_end) - ln_start
+                if ov_e > ov_s:
+                    full_w = max(1.0, _measure_text_width(draw_tmp, ln_t, font_main))
+                    x_s = _measure_text_width(draw_tmp, ln_t[:ov_s], font_main)
+                    x_e = _measure_text_width(draw_tmp, ln_t[:ov_e], font_main)
+                    rx1 = max(0, int(rect[0] + (rect[2] - rect[0]) * (x_s / full_w)) - 6)
+                    rx2 = min(lit_p.width, int(rect[0] + (rect[2] - rect[0]) * (x_e / full_w)) + 6)
+                    ry1 = max(0, rect[1] - 12)
+                    ry2 = min(lit_p.height, rect[3] + 12)
+                    if rx2 > rx1 and ry2 > ry1:
+                        tok_strip = lit_p.crop((rx1, ry1, rx2, ry2))
+                        _safe_alpha_paste(comb, tok_strip, rx1, max(0, ry1 - 4))
+            cached_wh = (comb, lpx, lpy, l_rects)
+            if cache:
+                cache.put(wh_key, cached_wh)
+        patch_raw, pad_x, pad_y, _ = cached_wh
+        main_patch = _apply_alpha_scale(patch_raw, fade_alpha)
+
     else:
         m_key = ("main", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow)
         cached = cache.get(m_key) if cache else None
@@ -2859,16 +2903,25 @@ def draw_subtitle_on_overlay(
         patch_raw, pad_x, pad_y, _ = cached
         main_patch = _apply_alpha_scale(patch_raw, fade_alpha)
 
-    # 預先計算雙語副歌詞 patch（方便底框一起包覆）
+    # 預先計算雙語副歌詞 patch（支援獨立雙語譯文配色，方便底框一起包覆）
     spatch = None
     spx = spy = 0
     if sub_text:
         wrapped_sub = wrap_text_lines(draw_tmp, sub_text, font_sub, max_text_w)
         if wrapped_sub:
-            s_key = ("sub", tuple(wrapped_sub), getattr(font_sub, "size", 28))
+            bi_key = str(bilingual_sub_color or "soft_white").strip().lower()
+            if bi_key == "accent" or "主題" in bi_key:
+                sub_rgb = accent_rgb
+            elif bi_key == "warm_gold" or "暖金" in bi_key:
+                sub_rgb = (255, 224, 150)
+            elif bi_key == "mint_cyan" or "薄荷" in bi_key:
+                sub_rgb = (165, 243, 252)
+            else:
+                sub_rgb = (224, 232, 255)
+            s_key = ("sub", tuple(wrapped_sub), getattr(font_sub, "size", 28), sub_rgb)
             scached = cache.get(s_key) if cache else None
             if scached is None:
-                scached = _render_styled_text_patch(wrapped_sub, font_sub, (224, 232, 255), (20, 24, 48), False, stroke_width=2)
+                scached = _render_styled_text_patch(wrapped_sub, font_sub, sub_rgb, (20, 24, 48), False, stroke_width=2)
                 if cache:
                     cache.put(s_key, scached)
             sp_raw, spx, spy, _ = scached

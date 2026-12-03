@@ -3760,5 +3760,115 @@ class TestMVEditingFeatures(unittest.TestCase):
             shutil.rmtree(td, ignore_errors=True)
 
 
+class TestMainstreamUpgrades(unittest.TestCase):
+    """驗證 5 大主流加值功能：爆款逐字高亮＋雙語配色、GPU調色＋色差、KTV伴奏、多平台安全區＋Spotify Canvas、專案ZIP搬家。"""
+
+    def test_word_highlight_and_bilingual_color_render(self):
+        from core.config import normalize_bilingual_color_key, normalize_color_grade_key, normalize_subtitle_effect_key
+        from mv_renderer import SubtitleLayerCache, draw_subtitle_on_overlay, load_font
+
+        self.assertEqual(normalize_subtitle_effect_key("🔥 逐字高亮跳動 (TikTok爆款)"), "word_highlight")
+        self.assertEqual(normalize_bilingual_color_key("暖金電影"), "warm_gold")
+        self.assertEqual(normalize_color_grade_key("🌃 賽博冷藍"), "cyber_cool")
+
+        cache = SubtitleLayerCache(max_items=16)
+        ov = Image.new("RGBA", (640, 360), (0, 0, 0, 0))
+        f_main = load_font("", 32)
+        f_sub = load_font("", 20)
+        subs = [(0.0, 3.0, "Hello world || 你好世界")]
+        bbox = draw_subtitle_on_overlay(
+            overlay=ov, W=640, H=360, t=0.8, subtitles=subs,
+            word_timing_map={}, font_main=f_main, font_sub=f_sub, font_preview=f_sub,
+            subtitle_effect="word_highlight", enable_glow=True,
+            accent_rgb=(56, 189, 248), sub_offset_x=0, sub_offset_y=0,
+            sub_backdrop="none", cache=cache, bilingual_sub_color="warm_gold",
+        )
+        self.assertIsNotNone(bbox)
+        self.assertGreater(int(np.asarray(ov)[:, :, 3].max()), 100)
+
+    def test_gpu_color_grade_and_chromatic_aberration(self):
+        from core.gpu_compositor import create_gpu_compositor
+
+        comp = create_gpu_compositor(160, 90)
+        if comp is None:
+            self.skipTest("無可用 OpenGL 3.3 GPU 環境")
+        try:
+            bg = Image.new("RGB", (160, 90), (120, 120, 120))
+            ov = Image.new("RGBA", (160, 90), (0, 0, 0, 0))
+            comp.set_background_image(bg, key="grade_test", slot="a")
+            f_none = comp.compose_frame(ov, bg_dim_pct=0, enable_vignette=False, enable_scrim=False, color_grade="none").copy()
+            f_warm = comp.compose_frame(ov, bg_dim_pct=0, enable_vignette=False, enable_scrim=False, color_grade="warm_film", chroma_ab=0.004).copy()
+            # warm_film 應拉高 R/B 比例
+            self.assertGreater(float(f_warm[:, :, 0].mean()), float(f_warm[:, :, 2].mean()))
+            self.assertFalse(np.array_equal(f_none, f_warm))
+        finally:
+            comp.release()
+
+    def test_multi_platform_guide_and_spotify_canvas_e2e(self):
+        from PyQt6.QtWidgets import QApplication
+        from ui_widgets import CinemaPreviewCanvas
+
+        app = QApplication.instance() or QApplication([])
+        cv = CinemaPreviewCanvas()
+        cv.set_short_platform("TikTok")
+        self.assertEqual(cv._short_platform, "tiktok")
+        cv.set_short_platform("IG Reels")
+        self.assertEqual(cv._short_platform, "reels")
+        cv.set_short_platform("YouTube Shorts")
+        self.assertEqual(cv._short_platform, "youtube")
+        cv.close()
+        app.processEvents()
+
+        td = tempfile.mkdtemp(prefix="dreamer_canvas_test_")
+        try:
+            bg_p = os.path.join(td, "cover.png")
+            out_p = os.path.join(td, "canvas.mp4")
+            Image.new("RGB", (180, 320), (40, 80, 140)).save(bg_p)
+            render_engine.export_spotify_canvas(bg_p, out_p, duration=3.0, fps=15, width=180, height=320)
+            info = render_engine.probe_media_info(out_p)
+            self.assertTrue(info["has_video"])
+            self.assertFalse(info["has_audio"])
+            self.assertGreaterEqual(info["duration"], 2.7)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_project_bundle_zip_export_and_import_roundtrip(self):
+        from core.projects import export_project_bundle_zip, import_project_bundle_zip
+
+        td = tempfile.mkdtemp(prefix="dreamer_bundle_test_")
+        try:
+            src_dir = os.path.join(td, "src")
+            ext_dir = os.path.join(td, "extracted")
+            os.makedirs(src_dir, exist_ok=True)
+            a_p = os.path.join(src_dir, "song.mp3")
+            v_p = os.path.join(src_dir, "bg.png")
+            with open(a_p, "wb") as f:
+                f.write(b"FAKE_MP3")
+            Image.new("RGB", (32, 32), (10, 20, 30)).save(v_p)
+
+            doc = {
+                "name": "PortableSong",
+                "settings": {"watermark_path": v_p},
+                "session": {
+                    "song_title": "PortableSong",
+                    "audio_path": a_p,
+                    "visual_path": v_p,
+                    "storyboard_items": [{"path": v_p, "start_sec": 0.0}],
+                },
+            }
+            zip_p = os.path.join(td, "PortableSong_bundle.zip")
+            res = export_project_bundle_zip(doc, zip_p)
+            self.assertEqual(res["asset_count"], 2)
+            self.assertTrue(os.path.isfile(zip_p))
+
+            restored = import_project_bundle_zip(zip_p, ext_dir)
+            self.assertTrue(os.path.isfile(restored["session"]["audio_path"]))
+            self.assertTrue(os.path.isfile(restored["session"]["visual_path"]))
+            self.assertTrue(restored["session"]["audio_path"].startswith(os.path.abspath(ext_dir)))
+            self.assertEqual(restored["session"]["visual_path"], restored["settings"]["watermark_path"])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

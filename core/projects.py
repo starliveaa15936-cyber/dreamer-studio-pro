@@ -258,3 +258,115 @@ class BatchRenderQueue:
             "cancelled": was_cancelled,
             "outputs": all_outputs,
         }
+
+
+_SESSION_ASSET_KEYS = ("audio_path", "visual_path", "cd_cover_path")
+_SETTINGS_ASSET_KEYS = (
+    "short_visual_path", "custom_font_path", "watermark_path",
+    "ending_sfx_path", "intro_video_path", "outro_video_path",
+)
+
+
+def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
+    """
+    將專案設定 (.dsp.json) 與所有引用的本機素材（音訊、背景、分鏡、字體、浮水印、片頭片尾）
+    一鍵打包為可攜式 .zip 搬家包，換電腦解壓即可無痛開啟。
+    """
+    import copy
+    import json
+    import zipfile
+
+    doc = copy.deepcopy(project_doc)
+    sess = doc.setdefault("session", {})
+    cfg = doc.setdefault("settings", {})
+    packed_map: Dict[str, str] = {}
+
+    def _pack_path(raw_p: str) -> str:
+        p = str(raw_p or "").strip()
+        if not p or not os.path.isfile(p):
+            return p
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm in packed_map:
+            return packed_map[norm]
+        rel = f"assets/{len(packed_map) + 1:02d}_{os.path.basename(p)}"
+        packed_map[norm] = rel
+        return rel
+
+    for k in _SESSION_ASSET_KEYS:
+        if sess.get(k):
+            sess[k] = _pack_path(sess[k])
+    if sess.get("storyboard_paths"):
+        sess["storyboard_paths"] = [_pack_path(p) for p in sess["storyboard_paths"]]
+    if sess.get("storyboard_items"):
+        for it in sess["storyboard_items"]:
+            if isinstance(it, dict) and it.get("path"):
+                it["path"] = _pack_path(it["path"])
+    for k in _SETTINGS_ASSET_KEYS:
+        if cfg.get(k):
+            cfg[k] = _pack_path(cfg[k])
+
+    parent = os.path.dirname(os.path.abspath(output_zip_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    with zipfile.ZipFile(output_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("project.dsp.json", json.dumps(doc, ensure_ascii=False, indent=2))
+        for abs_p, rel_p in packed_map.items():
+            # 找回原始大小寫路徑寫入
+            if os.path.isfile(abs_p):
+                zf.write(abs_p, arcname=rel_p)
+
+    return {"zip_path": output_zip_path, "asset_count": len(packed_map)}
+
+
+def import_project_bundle_zip(zip_path: str, extract_dir: str) -> Dict:
+    """
+    安全解壓可攜式專案搬家包 (.zip)，防 Zip Slip 路徑穿越，並將相對素材路徑還原為本機絕對路徑。
+    """
+    import json
+    import zipfile
+
+    if not zip_path or not os.path.isfile(zip_path):
+        raise FileNotFoundError(f"找不到搬家包：{zip_path}")
+    os.makedirs(extract_dir, exist_ok=True)
+    root_abs = os.path.abspath(extract_dir)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            target = os.path.abspath(os.path.join(root_abs, member.filename))
+            if not (target == root_abs or target.startswith(root_abs + os.sep)):
+                raise ValueError(f"偵測到不安全的壓縮檔路徑：{member.filename}")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(member, "r") as src_f, open(target, "wb") as dst_f:
+                dst_f.write(src_f.read())
+
+    proj_json = os.path.join(root_abs, "project.dsp.json")
+    if not os.path.isfile(proj_json):
+        raise ValueError("搬家包內缺少 project.dsp.json")
+    with open(proj_json, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+
+    def _resolve_rel(raw_p: str) -> str:
+        p = str(raw_p or "").strip()
+        if not p:
+            return p
+        cand = os.path.abspath(os.path.join(root_abs, p))
+        return cand if os.path.isfile(cand) else p
+
+    sess = doc.get("session") or {}
+    cfg = doc.get("settings") or {}
+    for k in _SESSION_ASSET_KEYS:
+        if sess.get(k):
+            sess[k] = _resolve_rel(sess[k])
+    if sess.get("storyboard_paths"):
+        sess["storyboard_paths"] = [_resolve_rel(p) for p in sess["storyboard_paths"]]
+    if sess.get("storyboard_items"):
+        for it in sess["storyboard_items"]:
+            if isinstance(it, dict) and it.get("path"):
+                it["path"] = _resolve_rel(it["path"])
+    for k in _SETTINGS_ASSET_KEYS:
+        if cfg.get(k):
+            cfg[k] = _resolve_rel(cfg[k])
+    return doc

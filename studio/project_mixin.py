@@ -397,6 +397,9 @@ class ProjectMixin:
             "local_translate_bilingual": bool(getattr(self, "local_translate_bilingual", True)),
             "intro_video_path": self.ent_intro_video.text().strip() if hasattr(self, "ent_intro_video") else "",
             "outro_video_path": self.ent_outro_video.text().strip() if hasattr(self, "ent_outro_video") else "",
+            "bilingual_sub_color": self.cb_bilingual_color.currentText() if hasattr(self, "cb_bilingual_color") else "柔白 (預設)",
+            "color_grade": self.cb_color_grade.currentText() if hasattr(self, "cb_color_grade") else "原色 (無調色)",
+            "enable_beat_chroma": self.sw_beat_chroma.isChecked() if hasattr(self, "sw_beat_chroma") else False,
         }
 
     def _apply_settings_dict(self, data: dict):
@@ -456,6 +459,12 @@ class ProjectMixin:
             if hasattr(self, "ent_outro_video") and "outro_video_path" in data:
                 p_ov = str(data.get("outro_video_path") or "").strip()
                 self.ent_outro_video.setText(p_ov if (p_ov and os.path.exists(p_ov)) else "")
+            if hasattr(self, "cb_bilingual_color"):
+                _set_cb(self.cb_bilingual_color, "bilingual_sub_color")
+            if hasattr(self, "cb_color_grade"):
+                _set_cb(self.cb_color_grade, "color_grade")
+            if hasattr(self, "sw_beat_chroma") and "enable_beat_chroma" in data:
+                self.sw_beat_chroma.setChecked(bool(data["enable_beat_chroma"]))
             if hasattr(self, "cb_short_ending_effect"):
                 self.cb_short_ending_effect.setCurrentText(self.cb_ending_effect.currentText())
 
@@ -863,6 +872,56 @@ class ProjectMixin:
                 QMessageBox.information(self, "成功", "風格預設集已成功儲存！")
             else:
                 QMessageBox.critical(self, "錯誤", "風格預設集寫入失敗，詳見 dreamer.log。")
+
+    def export_project_bundle_action(self):
+        from core.projects import export_project_bundle_zip
+        s_title = self.ent_song_title.text().strip() or "DreamerProject"
+        default_name = f"{self._clean_filename(s_title)}_bundle.zip"
+        out_zip, _ = QFileDialog.getSaveFileName(self, "打包專案與素材 (.zip 搬家包)", default_name, "專案搬家包 (*.zip)")
+        if not out_zip:
+            return
+        doc = {
+            "name": s_title,
+            "settings": self._collect_settings_dict(),
+            "session": {
+                "song_title": s_title,
+                "audio_path": self.ent_audio.text().strip(),
+                "visual_path": self.ent_visual.text().strip(),
+                "cd_cover_path": self.ent_cd_cover.text().strip(),
+                "lyrics_text": self.txt_lyrics.toPlainText(),
+                "aligned_lines_cache": list(self.aligned_lines_cache),
+                "unmatched_lines": sorted(self.unmatched_lines),
+                "supplemented_lines": sorted(self.supplemented_lines),
+                "storyboard_paths": list(self.storyboard_paths),
+                "storyboard_items": [dict(it) for it in self.storyboard_items],
+            },
+        }
+        try:
+            res = export_project_bundle_zip(doc, out_zip)
+            self._set_status(f"📦 已打包專案搬家包（含 {res['asset_count']} 個素材）", "#34D399")
+            QMessageBox.information(self, "打包完成", f"已將專案設定與 {res['asset_count']} 個素材打包至：\n{out_zip}")
+        except Exception as exc:
+            logger.exception("專案打包失敗")
+            QMessageBox.critical(self, "打包失敗", str(exc))
+
+    def import_project_bundle_action(self):
+        from core.projects import import_project_bundle_zip
+        zip_p, _ = QFileDialog.getOpenFileName(self, "選擇專案搬家包 (.zip)", "", "專案搬家包 (*.zip)")
+        if not zip_p:
+            return
+        extract_dir = QFileDialog.getExistingDirectory(self, "選擇解壓還原資料夾")
+        if not extract_dir:
+            return
+        try:
+            doc = import_project_bundle_zip(zip_p, extract_dir)
+            if doc.get("settings"):
+                self._apply_settings_dict(doc["settings"])
+            if doc.get("session"):
+                self.load_session_state(preloaded=doc["session"])
+            self._set_status(f"📥 已還原專案搬家包：{doc.get('name', '')}", "#34D399")
+        except Exception as exc:
+            logger.exception("還原專案搬家包失敗")
+            QMessageBox.critical(self, "還原失敗", str(exc))
 
     def load_preset(self):
         path, _ = QFileDialog.getOpenFileName(self, "載入風格設定檔", "", "JSON 風格設定檔 (*.json)")

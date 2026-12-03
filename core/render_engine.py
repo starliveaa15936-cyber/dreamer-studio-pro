@@ -914,6 +914,7 @@ def _build_frame_renderer(
                 is_chorus=(is_chorus and enable_kinetic_chorus),
                 beat_pulse=(beat_pulse if enable_kinetic_chorus else 0.0),
                 enable_section_styles=bool(style_cfg.get("enable_section_styles", False)),
+                bilingual_sub_color=str(style_cfg.get("bilingual_sub_color") or "soft_white"),
             )
         if enable_short_cta:
             draw_short_cta_on_overlay(
@@ -992,6 +993,12 @@ def _build_frame_renderer(
                 color_primary=c_primary,
                 color_secondary=c_secondary,
                 color_glow=c_glow,
+                color_grade=str(style_cfg.get("color_grade") or "none"),
+                chroma_ab=(
+                    0.0045 * float(beat_pulse)
+                    if (bool(style_cfg.get("enable_beat_chroma", False)) and is_chorus and beat_pulse > 0.55)
+                    else 0.0
+                ),
             )
         else:
             # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
@@ -1394,6 +1401,70 @@ def _mux_video_with_audio_and_sfx(
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=creationflags)
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg 影音與片尾音效合併失敗：{proc.stderr.strip()}")
+
+
+def export_spotify_canvas(
+    visual_path: str,
+    output_path: str,
+    duration: float = 8.0,
+    fps: int = 30,
+    width: int = 1080,
+    height: int = 1920,
+) -> str:
+    """
+    匯出符合 Spotify for Artists 規範的 9:16 無聲無縫循環 Canvas MP4（3~8 秒、yuv420p、無音軌 -an）。
+    支援圖片（呼吸微縮放循環）與影片（pingpong 無縫循環）。
+    """
+    dur = max(3.0, min(8.0, float(duration or 8.0)))
+    fps_i = max(15, min(60, int(fps or 30)))
+    W, H = int(width), int(height)
+    out_parent = os.path.dirname(os.path.abspath(output_path))
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
+
+    is_vid = bool(visual_path and os.path.isfile(visual_path) and visual_path.lower().endswith(_VIDEO_EXTS))
+    vc = None
+    over_img = None
+    try:
+        if is_vid:
+            vc = VideoFileClip(visual_path).without_audio()
+            vid_dur = max(0.2, float(vc.duration or 1.0))
+            def _make_canvas_frame(t: float) -> np.ndarray:
+                fr = _sample_video_loop_frame(vc, t, vid_dur, loop_mode="pingpong")
+                im = cover_resize(Image.fromarray(fr).convert("RGB"), W, H, resample=Image.BILINEAR)
+                return np.asarray(im, dtype=np.uint8)
+        else:
+            if visual_path and os.path.isfile(visual_path):
+                with Image.open(visual_path) as im:
+                    raw = im.convert("RGB")
+            else:
+                raw = create_default_studio_backdrop(W, H).convert("RGB")
+            over_img = prepare_animated_bg_base(raw, W, H, blur_radius=0, overscan=1.12).convert("RGB")
+            def _make_canvas_frame(t: float) -> np.ndarray:
+                # 8 秒正弦閉環縮放，確保第 0 秒與最後一幀 100% 無縫銜接
+                phase = (t / dur) * 2.0 * math.pi
+                zoom = 1.04 + 0.035 * (0.5 - 0.5 * math.cos(phase))
+                cw_z = max(16, int(round(W / zoom)))
+                ch_z = max(16, int(round(H / zoom)))
+                ow, oh = over_img.size
+                x0 = max(0, (ow - cw_z) // 2)
+                y0 = max(0, (oh - ch_z) // 2)
+                cropped = over_img.crop((x0, y0, x0 + cw_z, y0 + ch_z)).resize((W, H), Image.BILINEAR)
+                return np.asarray(cropped, dtype=np.uint8)
+
+        _encode_frames_via_ffmpeg_pipe(
+            make_frame=_make_canvas_frame,
+            duration=dur,
+            fps=fps_i,
+            output_path=output_path,
+            codec="libx264",
+            preset="fast",
+            ffmpeg_params=["-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an"],
+            cancel_check=lambda: False,
+        )
+        return output_path
+    finally:
+        _safe_close_clip(vc)
 
 
 def concat_intro_outro_videos(
