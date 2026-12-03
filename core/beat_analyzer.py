@@ -497,3 +497,77 @@ def suggest_preview_10s_range(
     s_t = max(lo, min(s_t, hi - preview_len))
     e_t = min(hi, s_t + preview_len)
     return round(s_t, 2), round(e_t, 2)
+
+
+def suggest_multi_short_ranges(
+    rhythm_data: Optional[Dict],
+    duration: float,
+    count: int = 3,
+    min_dur: float = 28.0,
+    max_dur: float = 42.0,
+) -> List[Tuple[float, float, str]]:
+    """
+    從單首歌曲自動挑選多段（預設 2~3 段）不重疊的 9:16 精華短片區間：
+      - 優先使用偵測到的各段副歌／高潮並吸附重拍
+      - 若副歌段數不足，補上歌曲中後段均勻分佈的精華區間
+    回傳：[(start_sec, end_sec, label), ...]
+    """
+    dur = float(duration or 0.0)
+    if dur <= 1.0:
+        return []
+    if dur <= min_dur + 10.0:
+        s0, e0 = suggest_short_chorus_range(rhythm_data, dur, min_dur=min_dur, max_dur=max_dur)
+        return [(s0, e0, "副歌1")]
+
+    target_cnt = max(1, min(int(count), max(1, int(dur // (min_dur + 4.0)))))
+    beats = [float(b) for b in ((rhythm_data or {}).get("beats") or [])]
+    choruses = list((rhythm_data or {}).get("chorus_ranges") or [])
+    seg_len = min(max_dur, max(min_dur, 34.0))
+
+    picked: List[Tuple[float, float]] = []
+
+    def _overlaps(s: float, e: float) -> bool:
+        for ps, pe in picked:
+            if min(e, pe) - max(s, ps) > 4.0:
+                return True
+        return False
+
+    # 1. 先從所有偵測到的副歌挑起
+    for cs, ce in choruses:
+        if len(picked) >= target_cnt:
+            break
+        s0 = max(0.0, _snap_time_to_beat(max(0.0, float(cs) - 1.0), beats, tolerance=0.85))
+        raw_e = min(dur, max(s0 + min_dur, min(s0 + max_dur, float(ce) + 1.5)))
+        e0 = min(dur, max(s0 + min_dur, _snap_time_to_beat(raw_e, beats, tolerance=0.85)))
+        if e0 - s0 < min_dur and dur >= min_dur:
+            s0 = max(0.0, e0 - min_dur)
+        if e0 - s0 >= 10.0 and not _overlaps(s0, e0):
+            picked.append((round(s0, 1), round(e0, 1)))
+
+    # 2. 不足時從剩餘最大空檔中自動補齊不重疊精華段（對齊重拍）
+    while len(picked) < target_cnt:
+        picked.sort(key=lambda x: x[0])
+        gaps: List[Tuple[float, float]] = []
+        cursor = 0.0
+        for ps, pe in picked:
+            if ps - cursor >= min_dur:
+                gaps.append((cursor, ps))
+            cursor = max(cursor, pe)
+        if dur - cursor >= min_dur:
+            gaps.append((cursor, dur))
+        if not gaps:
+            break
+        gs, ge = max(gaps, key=lambda g: g[1] - g[0])
+        use_len = min(seg_len, ge - gs)
+        raw_s = gs + max(0.0, (ge - gs - use_len) * 0.35)
+        s0 = max(gs, _snap_time_to_beat(raw_s, beats, tolerance=0.85))
+        if s0 + use_len > ge:
+            s0 = max(gs, ge - use_len)
+        e0 = min(ge, s0 + use_len)
+        if e0 - s0 < 10.0:
+            break
+        picked.append((round(s0, 1), round(e0, 1)))
+
+    picked.sort(key=lambda x: x[0])
+    labels = ["副歌1", "高潮2", "尾段3", "精華4", "精華5"]
+    return [(s, e, labels[i] if i < len(labels) else f"精華{i + 1}") for i, (s, e) in enumerate(picked)]

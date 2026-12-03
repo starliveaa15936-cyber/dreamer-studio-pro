@@ -439,6 +439,8 @@ class RenderMixin:
             "enable_ending_sfx": self.sw_ending_sfx.isChecked(),
             "ending_sfx_path": self.ent_ending_sfx.text().strip(),
             "enable_end_black_tail": self.sw_end_black_tail.isChecked(),
+            "intro_video_path": self.ent_intro_video.text().strip() if hasattr(self, "ent_intro_video") else "",
+            "outro_video_path": self.ent_outro_video.text().strip() if hasattr(self, "ent_outro_video") else "",
             "cd_offset_x": self.cd_offset_x_val,
             "cd_offset_y": self.cd_offset_y_val,
             "wave_offset_y": self.wave_offset_y_val,
@@ -481,6 +483,8 @@ class RenderMixin:
         sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
         sc["watermark_offset_x"] = self.short_watermark_offset_x_val
         sc["watermark_offset_y"] = self.short_watermark_offset_y_val
+        sc["intro_video_path"] = ""
+        sc["outro_video_path"] = ""
         if spec.get("has_dedicated_visual"):
             sc["storyboard_items"] = []
             sc["storyboard_paths"] = []
@@ -799,6 +803,51 @@ class RenderMixin:
         finally:
             self._signals.workerFinished.emit("render")
 
+    def _build_all_short_jobs(
+        self,
+        base_cfg: dict,
+        v_path: str,
+        out_dir: str,
+        clean_title: str,
+        prog_start: float = 0.0,
+        prog_end: float = 100.0,
+        is_short_only: bool = False,
+    ) -> List[dict]:
+        """建立 1 支主 9:16 切片 ＋ 所有額外排程的多段精華 9:16 切片任務。"""
+        spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
+        short_cfg = self._build_short_style_cfg(base_cfg, spec)
+        extras = list(getattr(self, "extra_short_clips", None) or ())
+        total_n = 1 + len(extras)
+        span = (prog_end - prog_start) / float(max(1, total_n))
+        jobs = [
+            {
+                "label": f"📱 9:16 短影音 [1/{total_n}]" if total_n > 1 else ("📱 9:16 短影音切片" if is_short_only else "[2/2 9:16短片]"),
+                "visual_path": spec["visual_path"],
+                "output_path": spec["output_path"],
+                "style_cfg": short_cfg,
+                "start_sec": spec["start_sec"],
+                "end_sec": spec["end_sec"],
+                "prog_range": (prog_start, prog_start + span),
+                "is_short_only": is_short_only,
+            }
+        ]
+        for idx, (es, ee, elbl) in enumerate(extras, start=2):
+            p0 = prog_start + span * (idx - 1)
+            p1 = prog_start + span * idx
+            tag = f"{int(es // 60):02d}m{int(es % 60):02d}s-{int(ee // 60):02d}m{int(ee % 60):02d}s"
+            out_p = os.path.join(out_dir, f"{clean_title}_short_{idx:02d}_{tag}.mp4")
+            jobs.append({
+                "label": f"📱 9:16 短影音 [{idx}/{total_n} · {elbl}]",
+                "visual_path": spec["visual_path"],
+                "output_path": out_p,
+                "style_cfg": dict(short_cfg),
+                "start_sec": float(es),
+                "end_sec": float(ee),
+                "prog_range": (p0, p1),
+                "is_short_only": is_short_only,
+            })
+        return jobs
+
     def start_short_only_thread(self):
         if self.is_aligning or self.is_rendering:
             return
@@ -820,23 +869,14 @@ class RenderMixin:
         out_dir = self._get_valid_output_dir(create_if_missing=True)
         clean_title = self._clean_filename(s_title if s_title else "MV_Rendered")
         base_cfg = self._collect_render_style_cfg()
-        spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
-        short_cfg = self._build_short_style_cfg(base_cfg, spec)
+        short_jobs = self._build_all_short_jobs(
+            base_cfg, v_path, out_dir, clean_title,
+            prog_start=0.0, prog_end=100.0, is_short_only=True,
+        )
 
         threading.Thread(
             target=self._process_jobs_worker,
-            args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), [
-                {
-                    "label": "📱 9:16 短影音切片",
-                    "visual_path": spec["visual_path"],
-                    "output_path": spec["output_path"],
-                    "style_cfg": short_cfg,
-                    "start_sec": spec["start_sec"],
-                    "end_sec": spec["end_sec"],
-                    "prog_range": (0.0, 100.0),
-                    "is_short_only": True,
-                }
-            ]),
+            args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), short_jobs),
             daemon=True,
         ).start()
 
@@ -877,16 +917,10 @@ class RenderMixin:
             }
         ]
         if dual_on:
-            spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
-            jobs.append({
-                "label": "[2/2 9:16短片]",
-                "visual_path": spec["visual_path"],
-                "output_path": spec["output_path"],
-                "style_cfg": self._build_short_style_cfg(style_cfg, spec),
-                "start_sec": spec["start_sec"],
-                "end_sec": spec["end_sec"],
-                "prog_range": (72.0, 100.0),
-            })
+            jobs.extend(self._build_all_short_jobs(
+                style_cfg, v_path, out_dir, clean_title,
+                prog_start=72.0, prog_end=100.0, is_short_only=False,
+            ))
 
         self._set_status("⚡ 啟動雙重高畫質渲染（整首主片 + 9:16 短片）..." if dual_on else "⚡ 啟動高畫質渲染引擎中...", "#F59E0B")
         threading.Thread(

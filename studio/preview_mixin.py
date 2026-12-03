@@ -161,18 +161,35 @@ class PreviewMixin:
             return False
         return True
 
-    def _storyboard_item_video_path(self, idx: int) -> Optional[str]:
+    def _storyboard_item_video_spec(self, idx: int) -> Optional[Tuple[str, float, Optional[float], float]]:
         items = getattr(self, "storyboard_items", None) or []
         if not items:
             return None
         it = items[idx % len(items)]
         p = it.get("path", "") if isinstance(it, dict) else str(it)
         if p and p.lower().endswith(self._SB_VIDEO_EXTS) and os.path.exists(p):
-            return p
+            c_in = float(it.get("clip_in") or 0.0) if isinstance(it, dict) else 0.0
+            c_out = (float(it["clip_out"]) if (isinstance(it, dict) and it.get("clip_out") is not None) else None)
+            spd = float(it.get("speed") or 1.0) if isinstance(it, dict) else 1.0
+            return p, c_in, c_out, spd
         return None
 
-    def _get_storyboard_video_frame(self, path: str, t_local: float, PW: int, PH: int) -> Optional[Image.Image]:
-        """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面（多支影片各自快取，轉場期間不會互相沖刷重開）。"""
+    def _storyboard_item_video_path(self, idx: int) -> Optional[str]:
+        spec = self._storyboard_item_video_spec(idx)
+        return spec[0] if spec else None
+
+    def _get_storyboard_video_frame(
+        self,
+        path: str,
+        t_local: float,
+        PW: int,
+        PH: int,
+        clip_in: float = 0.0,
+        clip_out: Optional[float] = None,
+        speed: float = 1.0,
+    ) -> Optional[Image.Image]:
+        """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面（支援 In/Out 精剪與播速）。"""
+        from core.render_engine import compute_video_loop_sample
         cache = getattr(self, "_sb_preview_vids", None)
         if cache is None:
             cache = {}
@@ -186,7 +203,10 @@ class PreviewMixin:
                 clip = VideoFileClip(path).without_audio()
                 ent = {"clip": clip, "dur": max(0.1, float(clip.duration or 1.0)), "bucket": -1, "frame": None}
                 cache[path] = ent
-            t_bg = max(0.0, float(t_local)) % ent["dur"]
+            t_bg, _, _ = compute_video_loop_sample(
+                max(0.0, float(t_local)), ent["dur"], loop_mode="loop",
+                clip_in=clip_in, clip_out=clip_out, speed=speed,
+            )
             bucket = int(t_bg * 10.0)
             frame = ent["frame"]
             if bucket != ent["bucket"] or frame is None or frame.size != (PW, PH):
@@ -236,9 +256,10 @@ class PreviewMixin:
             self.cached_storyboard_key = sb_key
 
         def _one(idx: int, seg_start: float) -> Image.Image:
-            vp = self._storyboard_item_video_path(idx)
-            if vp:
-                fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH)
+            vspec = self._storyboard_item_video_spec(idx)
+            if vspec:
+                vp, c_in, c_out, spd = vspec
+                fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd)
                 if fr is not None:
                     return apply_background_treatment(fr, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
             return render_animated_bg_frame(
@@ -260,9 +281,10 @@ class PreviewMixin:
 
     def _upload_preview_storyboard_slot(self, gpu_comp, idx: int, seg_start: float, t: float, PW: int, PH: int, blur_scaled: int, slot: str) -> bool:
         """GPU 即時預覽：上傳分鏡鏡位至紋理槽，回傳是否需要套用背景運鏡（圖片 True／影片 False）。"""
-        vp = self._storyboard_item_video_path(idx)
-        if vp:
-            fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH)
+        vspec = self._storyboard_item_video_spec(idx)
+        if vspec:
+            vp, c_in, c_out, spd = vspec
+            fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd)
             if fr is not None:
                 vid_img = self._prepare_gpu_preview_bg_image(fr, PW, PH, blur_scaled, use_cache=False)
                 gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=None, slot=slot)
