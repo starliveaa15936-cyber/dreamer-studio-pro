@@ -469,7 +469,7 @@ class RenderMixin:
             sc["wave_style"] = normalize_wave_style_key(spec["wave_style"])
         sc["enable_pb"] = spec["enable_pb"]
         sc["enable_subtitles"] = True
-        sc["enable_short_cta"] = spec.get("enable_short_cta", True)
+        sc["enable_short_cta"] = spec.get("enable_short_cta", False)
         sc["short_cta_style"] = spec.get("short_cta_style", "youtube_red")
         sc["short_cta_timing"] = spec.get("short_cta_timing", "ending")
         sc["short_cta_offset_x"] = spec.get("short_cta_offset_x", 0)

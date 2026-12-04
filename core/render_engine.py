@@ -688,7 +688,7 @@ def _build_frame_renderer(
     enable_cd = bool(style_cfg.get("enable_cd", True))
     enable_wave = bool(style_cfg.get("enable_wave", True))
     enable_pb = bool(style_cfg.get("enable_pb", True))
-    enable_short_cta = bool(style_cfg.get("enable_short_cta", True)) and (H > W)
+    enable_short_cta = bool(style_cfg.get("enable_short_cta", False)) and (H > W)
     short_cta_style = normalize_short_cta_style_key(style_cfg.get("short_cta_style", "youtube_red"))
     short_cta_timing = normalize_short_cta_timing_key(style_cfg.get("short_cta_timing", "ending"))
     short_cta_offset_x = int(style_cfg.get("short_cta_offset_x", 0))
