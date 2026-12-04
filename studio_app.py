@@ -699,9 +699,14 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
     # ---------- Tab 1: 素材與 AI 歌詞 ----------
     def _build_tab_studio(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(0, 0, 4, 0)
         lay.setSpacing(10)
 
         # Card 1: 素材檔案
@@ -709,25 +714,30 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         g = QGridLayout()
         g.setHorizontalSpacing(8)
-        g.setVerticalSpacing(5)
+        g.setVerticalSpacing(7)
+        g.setColumnStretch(1, 1)
 
         lbl_a = QLabel("音樂本體")
         lbl_a.setObjectName("FieldLabel")
+        lbl_a.setFixedWidth(56)
         r_a, self.ent_audio = self._make_file_row(
             "拖入或選擇 .mp3 / .wav / .flac / .mp4",
             "音訊或影片 (*.mp3 *.wav *.flac *.m4a *.mp4)",
             self._on_audio_selected,
         )
+        self.ent_audio.setMinimumHeight(28)
         g.addWidget(lbl_a, 0, 0)
         g.addLayout(r_a, 0, 1)
 
         lbl_v = QLabel("背景圖影")
         lbl_v.setObjectName("FieldLabel")
+        lbl_v.setFixedWidth(56)
         r_v, self.ent_visual = self._make_file_row(
             "拖入或選擇 .mp4 / .jpg / .png（留空用預設極光）",
             "影片或圖片 (*.mp4 *.mov *.avi *.mkv *.jpg *.png *.jpeg *.webp)",
             self._on_visual_selected,
         )
+        self.ent_visual.setMinimumHeight(28)
         g.addWidget(lbl_v, 1, 0)
         g.addLayout(r_v, 1, 1)
 
@@ -800,8 +810,34 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         lay.addWidget(c_media)
 
-        # Card 1.5: DAW 音訊雙軌混音與時間軸音量曲線
-        c_mix, mix_lay = make_card("音訊混音與音量曲線 (DAW)", "可分離人聲／伴奏獨立調音量，並在底部波形軌繪製段落音量折線")
+        # Card 1.5: DAW 音訊雙軌混音與時間軸音量曲線（預設收合不佔空間，點一下即可展開）
+        c_mix = QFrame()
+        c_mix.setObjectName("StudioCard")
+        mix_lay = QVBoxLayout(c_mix)
+        mix_lay.setContentsMargins(12, 8, 12, 8)
+        mix_lay.setSpacing(7)
+
+        mix_hdr = QHBoxLayout()
+        mix_hdr.setSpacing(6)
+        lbl_mix_t = QLabel("🎚️ 音訊混音與音量曲線 (DAW)")
+        lbl_mix_t.setObjectName("CardTitle")
+        mix_hdr.addWidget(lbl_mix_t)
+
+        self.lbl_stems_status = QLabel("未分離")
+        self.lbl_stems_status.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+        mix_hdr.addWidget(self.lbl_stems_status, 1)
+
+        self.btn_toggle_mix_panel = QPushButton("展開混音 ▾")
+        self.btn_toggle_mix_panel.setProperty("variant", "chip")
+        self.btn_toggle_mix_panel.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        mix_hdr.addWidget(self.btn_toggle_mix_panel)
+        mix_lay.addLayout(mix_hdr)
+
+        self.mix_body = QWidget()
+        mix_body_lay = QVBoxLayout(self.mix_body)
+        mix_body_lay.setContentsMargins(0, 2, 0, 0)
+        mix_body_lay.setSpacing(7)
+
         mix_top = QHBoxLayout()
         mix_top.setSpacing(6)
         self.btn_sep_stems = QPushButton("🎤 分離人聲與伴奏")
@@ -809,19 +845,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.btn_sep_stems.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_sep_stems.setToolTip("使用本機 Demucs 分離人聲軌與背景伴奏軌（自動快取），分離後可各自調整音量與段落曲線")
         self.btn_sep_stems.clicked.connect(self.start_separate_stems_action)
-        mix_top.addWidget(self.btn_sep_stems)
+        mix_top.addWidget(self.btn_sep_stems, 1)
 
-        self.lbl_stems_status = QLabel("未分離（可先調整體曲線）")
-        self.lbl_stems_status.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
-        mix_top.addWidget(self.lbl_stems_status, 1)
-
-        btn_mix_reset = QPushButton("重置")
+        btn_mix_reset = QPushButton("重置混音")
         btn_mix_reset.setProperty("variant", "ghost")
         btn_mix_reset.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_mix_reset.setToolTip("重設人聲／伴奏音量與所有時間軸音量曲線為 0 dB")
         btn_mix_reset.clicked.connect(self._reset_all_audio_mix)
         mix_top.addWidget(btn_mix_reset)
-        mix_lay.addLayout(mix_top)
+        mix_body_lay.addLayout(mix_top)
 
         # 人聲與伴奏增益滑桿（未分離前先停用，分離後自動啟用）
         voc_row = QHBoxLayout()
@@ -849,7 +881,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         voc_row.addWidget(self.sl_mix_vocal, 1)
         voc_row.addWidget(self.lbl_mix_vocal)
         voc_row.addWidget(self.btn_mute_vocal)
-        mix_lay.addLayout(voc_row)
+        mix_body_lay.addLayout(voc_row)
 
         inst_row = QHBoxLayout()
         inst_row.setSpacing(6)
@@ -876,30 +908,39 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         inst_row.addWidget(self.sl_mix_inst, 1)
         inst_row.addWidget(self.lbl_mix_inst)
         inst_row.addWidget(self.btn_mute_inst)
-        mix_lay.addLayout(inst_row)
+        mix_body_lay.addLayout(inst_row)
 
         # 時間軸音量關鍵影格折線控制列
         curve_row = QHBoxLayout()
         curve_row.setSpacing(6)
-        self.sw_vol_curve_edit = ToggleSwitch("時間軸音量曲線", accent="#38BDF8")
+        self.sw_vol_curve_edit = ToggleSwitch("音量曲線", accent="#38BDF8")
         self.sw_vol_curve_edit.setToolTip("開啟後在底部音訊波形軌點一下新增音量節點、上下拖曳調 dB、右鍵或雙擊刪除節點")
         self.sw_vol_curve_edit.toggled.connect(self._on_vol_curve_edit_toggled)
         self.cb_vol_curve_track = QComboBox()
-        self.cb_vol_curve_track.addItems(["整體音量 (Master)", "人聲軌 (Vocals)", "伴奏軌 (Instrumental)"])
+        self.cb_vol_curve_track.addItems(["整體 (Master)", "人聲 (Vocals)", "伴奏 (Inst)"])
         self.cb_vol_curve_track.currentIndexChanged.connect(self._on_vol_curve_track_changed)
-        btn_clr_curve = QPushButton("清空此軌")
+        btn_clr_curve = QPushButton("清空")
         btn_clr_curve.setProperty("variant", "chip")
         btn_clr_curve.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_clr_curve.clicked.connect(self._clear_current_vol_curve)
         curve_row.addWidget(self.sw_vol_curve_edit)
         curve_row.addWidget(self.cb_vol_curve_track, 1)
         curve_row.addWidget(btn_clr_curve)
-        mix_lay.addLayout(curve_row)
+        mix_body_lay.addLayout(curve_row)
 
-        self.lbl_vol_curve_hint = QLabel("點一下波形軌加節點 · 上下拖曳調 dB（±0.6dB 吸附 0dB）· 雙擊或右鍵刪節點")
+        self.lbl_vol_curve_hint = QLabel("波形軌點一下加節點 · 上下拖調 dB · 雙擊或右鍵刪節點")
         self.lbl_vol_curve_hint.setStyleSheet("color: #64748B; font-size: 10px;")
+        self.lbl_vol_curve_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_vol_curve_hint.setWordWrap(True)
-        mix_lay.addWidget(self.lbl_vol_curve_hint)
+        mix_body_lay.addWidget(self.lbl_vol_curve_hint)
+
+        self.mix_body.setVisible(False)
+        def _toggle_mix_body():
+            show = not self.mix_body.isVisible()
+            self.mix_body.setVisible(show)
+            self.btn_toggle_mix_panel.setText("收合 ▴" if show else "展開混音 ▾")
+        self.btn_toggle_mix_panel.clicked.connect(_toggle_mix_body)
+        mix_lay.addWidget(self.mix_body)
 
         lay.addWidget(c_mix)
 
@@ -947,7 +988,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         ai_sw_row.addStretch()
         self.lbl_align_device = QLabel("")
         self.lbl_align_device.setStyleSheet("color: #64748B; font-size: 10.5px; font-weight: 600;")
-        ai_sw_row.addWidget(self.lbl_align_device)
+        self.lbl_align_device.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        ai_sw_row.addWidget(self.lbl_align_device, 1)
         l_lay.addLayout(ai_sw_row)
         self._refresh_align_device_badge()
 
@@ -1082,19 +1124,22 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
 
         # 專業附行號歌詞編輯器
         self.txt_lyrics = LyricsCodeEditor()
+        self.txt_lyrics.setMinimumHeight(200)
         self.txt_lyrics.setPlaceholderText("貼上 Suno 純歌詞（每行一句）後點上方「✨ AI 強制對齊歌詞」...\n也支援直接貼入 SRT / LRC 格式，或雙語格式：中文歌詞 || English Subtitle")
         self.txt_lyrics.textChanged.connect(lambda: self._debounce_timer.start())
         self.txt_lyrics.lineDoubleClicked.connect(self._on_lyrics_line_double_clicked)
         l_lay.addWidget(self.txt_lyrics, 1)
 
         lay.addWidget(c_lrc, 1)
-        return w
+        scroll.setWidget(w)
+        return scroll
 
     # ---------- Tab 2: 視覺與特效 ----------
     def _build_tab_visual(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         inner = QWidget()
         lay = QVBoxLayout(inner)
@@ -1512,6 +1557,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         inner = QWidget()
         lay = QVBoxLayout(inner)
@@ -1661,6 +1707,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         inner = QWidget()
         lay = QVBoxLayout(inner)
