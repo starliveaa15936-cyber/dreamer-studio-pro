@@ -400,6 +400,7 @@ class ProjectMixin:
             "bilingual_sub_color": self.cb_bilingual_color.currentText() if hasattr(self, "cb_bilingual_color") else "柔白 (預設)",
             "color_grade": self.cb_color_grade.currentText() if hasattr(self, "cb_color_grade") else "原色 (無調色)",
             "enable_beat_chroma": self.sw_beat_chroma.isChecked() if hasattr(self, "sw_beat_chroma") else False,
+            "audio_mix": getattr(self, "audio_mix_cfg", None),
         }
 
     def _apply_settings_dict(self, data: dict):
@@ -618,6 +619,12 @@ class ProjectMixin:
         swy = self.short_wave_offset_y_val
         self.sl_short_wave_y.setValue(swy)
         self.lbl_short_wave_y.setText(f"{swy:+d} px" if swy != 0 else "0 px")
+        if "audio_mix" in data and hasattr(self, "_sync_audio_mix_ui"):
+            from core.audio_mixer import normalize_audio_mix_config
+            self.audio_mix_cfg = normalize_audio_mix_config(data.get("audio_mix"))
+            self._sync_audio_mix_ui()
+            if hasattr(self, "_apply_audio_mix_to_preview"):
+                self._apply_audio_mix_to_preview()
         self._update_res_pill()
 
     def save_last_config(self):

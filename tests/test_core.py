@@ -3870,5 +3870,108 @@ class TestMainstreamUpgrades(unittest.TestCase):
             shutil.rmtree(td, ignore_errors=True)
 
 
+class TestAudioMixerAndVolumeCurve(unittest.TestCase):
+    """DAW 雙軌混音（人聲／伴奏）與時間軸音量關鍵影格折線單元測試。"""
+
+    def test_volume_curve_interpolation_and_flags(self):
+        from core.audio_mixer import (
+            default_audio_mix_config,
+            evaluate_volume_curve,
+            is_mix_active,
+            needs_stems,
+            normalize_volume_curve,
+        )
+
+        cfg = default_audio_mix_config()
+        self.assertFalse(is_mix_active(cfg))
+        self.assertFalse(needs_stems(cfg))
+
+        # 亂序與重複時間點（< 5ms）自動排序並合併
+        pts = normalize_volume_curve([[2.0, 6.0], [0.0, 0.0], [2.002, 4.0], [5.0, -30.0]], duration=4.0)
+        self.assertEqual(len(pts), 3)
+        self.assertEqual(pts[0], [0.0, 0.0])
+        self.assertEqual(pts[1][1], 4.0)
+        self.assertEqual(pts[2], [4.0, -24.0])  # clamped to duration & -24 dB
+
+        env = evaluate_volume_curve([[0.0, 0.0], [1.0, 6.0]], n_samples=1000, sr=1000)
+        self.assertAlmostEqual(float(env[0]), 1.0, places=3)
+        self.assertAlmostEqual(float(env[-1]), 10.0 ** (6.0 / 20.0), places=2)
+
+        cfg["curves"]["master"] = [[1.0, 3.0]]
+        self.assertTrue(is_mix_active(cfg))
+        self.assertFalse(needs_stems(cfg))
+
+        cfg["vocal_gain_db"] = 2.5
+        self.assertTrue(needs_stems(cfg))
+
+    def test_mix_audio_arrays_stems_mute_and_soft_limit(self):
+        from core.audio_mixer import default_audio_mix_config, mix_audio_arrays
+
+        sr = 1000
+        n = 2000
+        vocals = np.full((n, 2), 0.25, dtype=np.float32)
+        inst = np.full((n, 2), 0.25, dtype=np.float32)
+
+        # 靜音伴奏 + 推大人聲 +12 dB（應自動軟限幅 <= 0.99 不爆音）
+        cfg = default_audio_mix_config()
+        cfg["inst_mute"] = True
+        cfg["vocal_gain_db"] = 12.0
+        out = mix_audio_arrays(None, sr=sr, mix_cfg=cfg, vocals_audio=vocals, inst_audio=inst)
+        self.assertEqual(out.shape, (n, 2))
+        self.assertLessEqual(float(np.max(np.abs(out))), 0.991)
+        self.assertGreater(float(np.mean(out)), 0.85)
+
+        # 段落音量曲線：0~1s 正常 (0 dB)、1~2s 拉高 (+6 dB)
+        cfg2 = default_audio_mix_config()
+        cfg2["curves"]["master"] = [[0.0, 0.0], [0.99, 0.0], [1.01, 6.0], [2.0, 6.0]]
+        orig = np.full(n, 0.2, dtype=np.float32)
+        out2 = mix_audio_arrays(orig, sr=sr, mix_cfg=cfg2)
+        self.assertAlmostEqual(float(np.mean(out2[:900])), 0.2, places=2)
+        self.assertAlmostEqual(float(np.mean(out2[1100:])), 0.2 * (10.0 ** (6.0 / 20.0)), places=2)
+
+    def test_render_mixed_audio_wav_end_to_end(self):
+        from core.audio_io import load_audio_stereo_ffmpeg
+        from core.audio_mixer import default_audio_mix_config, render_mixed_audio_wav, write_wav_pcm16
+
+        td = tempfile.mkdtemp()
+        try:
+            sr = 22050
+            t = np.arange(sr * 2, dtype=np.float32) / sr
+            sig = (0.2 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+            stereo = np.stack([sig, sig], axis=1)
+            src_wav = os.path.join(td, "src.wav")
+            out_wav = os.path.join(td, "mixed.wav")
+            write_wav_pcm16(stereo, sr=sr, out_wav_path=src_wav)
+
+            cfg = default_audio_mix_config()
+            cfg["curves"]["master"] = [[0.0, -6.0], [0.95, -6.0], [1.05, 6.0], [2.0, 6.0]]
+            render_mixed_audio_wav(src_wav, cfg, out_wav, sr=22050)
+            self.assertTrue(os.path.isfile(out_wav))
+            dec, dur = load_audio_stereo_ffmpeg(out_wav, sr=22050)
+            self.assertGreater(dur, 1.9)
+            rms_first = float(np.sqrt(np.mean(dec[: sr // 2] ** 2)))
+            rms_second = float(np.sqrt(np.mean(dec[int(sr * 1.2) :] ** 2)))
+            self.assertGreater(rms_second / max(1e-6, rms_first), 3.0)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_timeline_volume_curve_mapping_and_snap(self):
+        from PyQt6.QtWidgets import QApplication
+        from ui_widgets import StudioTimelineWidget
+
+        app = QApplication.instance() or QApplication([])
+        tl = StudioTimelineWidget()
+        tl.resize(900, 148)
+        tl._duration = 60.0
+        tl.set_volume_curve_state(True, "vocals", [[10.0, 3.0], [30.0, -6.0]])
+        y0 = tl._db_to_y(0.0)
+        self.assertEqual(tl._y_to_db(y0), 0.0)
+        self.assertEqual(tl._y_to_db(y0 + 0.5), 0.0)  # magnetic snap to 0 dB
+        px = tl._sec_to_x(10.0)
+        py = tl._db_to_y(3.0)
+        self.assertEqual(tl._hit_vol_point(px, py), 0)
+        tl.close()
+
+
 if __name__ == "__main__":
     unittest.main()

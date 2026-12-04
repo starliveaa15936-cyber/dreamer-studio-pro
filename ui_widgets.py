@@ -15,7 +15,7 @@ import math
 import os
 import tempfile
 import threading
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PIL import Image
@@ -1190,6 +1190,8 @@ class StudioTimelineWidget(QWidget):
     contextRealignClipRequested = pyqtSignal(int)
     contextDeleteClipRequested = pyqtSignal(int)
     shortRangeChanged = pyqtSignal(float, float)
+    volumeCurveChanged = pyqtSignal(str, list)   # track_key, [[t, db], ...]
+    volumeCurveFinished = pyqtSignal(str, list)  # emitted on mouse release / delete
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -1238,6 +1240,70 @@ class StudioTimelineWidget(QWidget):
         self._drag_clip_moved: bool = False
         self._pan_press_x: float = 0.0
         self._pan_orig_start: float = 0.0
+
+        # DAW 音量關鍵影格折線狀態
+        self._vol_edit_mode: bool = False
+        self._vol_track_key: str = "master"  # "master" | "vocals" | "instrumental"
+        self._vol_points: List[List[float]] = []
+        self._vol_hover_idx: int = -1
+        self._vol_drag_idx: int = -1
+
+    def set_volume_curve_state(self, edit_mode: bool, track_key: str, points: Sequence[Sequence[float]]):
+        self._vol_edit_mode = bool(edit_mode)
+        self._vol_track_key = track_key if track_key in ("master", "vocals", "instrumental") else "master"
+        cleaned: List[List[float]] = []
+        for pt in points or ():
+            if len(pt) >= 2:
+                cleaned.append([round(max(0.0, float(pt[0])), 3), round(max(-24.0, min(12.0, float(pt[1]))), 2)])
+        cleaned.sort(key=lambda item: item[0])
+        self._vol_points = cleaned
+        self._vol_hover_idx = -1
+        self._vol_drag_idx = -1
+        self.update()
+
+    def _vol_track_color(self) -> QColor:
+        if self._vol_track_key == "vocals":
+            return QColor("#38BDF8")
+        if self._vol_track_key == "instrumental":
+            return QColor("#A78BFA")
+        return QColor("#F59E0B")
+
+    def _db_to_y(self, db: float) -> float:
+        w_top = self._ruler_h + 4
+        y_top = float(w_top + 5)
+        y_bot = float(w_top + self._wave_h - 5)
+        clamped = max(-24.0, min(12.0, float(db)))
+        ratio = (12.0 - clamped) / 36.0
+        return y_top + ratio * (y_bot - y_top)
+
+    def _y_to_db(self, y: float) -> float:
+        w_top = self._ruler_h + 4
+        y_top = float(w_top + 5)
+        y_bot = float(w_top + self._wave_h - 5)
+        ratio = (float(y) - y_top) / max(1.0, (y_bot - y_top))
+        ratio = max(0.0, min(1.0, ratio))
+        db = 12.0 - ratio * 36.0
+        if abs(db) <= 0.65:
+            return 0.0
+        return round(db, 1)
+
+    def _in_wave_track(self, x: float, y: float) -> bool:
+        w_top = self._ruler_h + 4
+        return (self._track_x0() <= x <= self._track_x0() + self._track_w()) and (w_top <= y <= w_top + self._wave_h)
+
+    def _hit_vol_point(self, x: float, y: float, radius: float = 9.0) -> int:
+        if not self._vol_points or self._duration <= 0:
+            return -1
+        best_i = -1
+        best_d2 = radius * radius
+        for i, (pt_t, pt_db) in enumerate(self._vol_points):
+            px = self._sec_to_x(pt_t)
+            py = self._db_to_y(pt_db)
+            d2 = (x - px) ** 2 + (y - py) ** 2
+            if d2 <= best_d2:
+                best_d2 = d2
+                best_i = i
+        return best_i
 
     def set_data(
         self,
@@ -1439,6 +1505,18 @@ class StudioTimelineWidget(QWidget):
         y = event.pos().y()
         if x < self._track_x0() - 4:
             return
+        # 右鍵點擊音量關鍵影格節點 → 直接刪除節點
+        if self._vol_edit_mode or self._vol_points:
+            v_hit = self._hit_vol_point(x, y)
+            if v_hit >= 0:
+                self._vol_points.pop(v_hit)
+                self._vol_hover_idx = -1
+                self.update()
+                pts_copy = [list(p) for p in self._vol_points]
+                self.volumeCurveChanged.emit(self._vol_track_key, pts_copy)
+                self.volumeCurveFinished.emit(self._vol_track_key, pts_copy)
+                event.accept()
+                return
         t_click = round(self._x_to_sec(x), 2)
         mm = int(t_click // 60)
         ss = t_click % 60
@@ -1509,7 +1587,20 @@ class StudioTimelineWidget(QWidget):
     def mouseDoubleClickEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton or self._duration <= 0:
             return
-        hit = self._hit_lyric_clip(event.position().x(), event.position().y())
+        x = event.position().x()
+        y = event.position().y()
+        if self._vol_edit_mode or self._vol_points:
+            v_hit = self._hit_vol_point(x, y)
+            if v_hit >= 0:
+                self._vol_points.pop(v_hit)
+                self._vol_hover_idx = -1
+                self.update()
+                pts_copy = [list(p) for p in self._vol_points]
+                self.volumeCurveChanged.emit(self._vol_track_key, pts_copy)
+                self.volumeCurveFinished.emit(self._vol_track_key, pts_copy)
+                event.accept()
+                return
+        hit = self._hit_lyric_clip(x, y)
         if hit is not None:
             _, s_c, e_c, ln_no, _ = hit
             self._selected_clip_ln = ln_no
@@ -1554,6 +1645,30 @@ class StudioTimelineWidget(QWidget):
                 return
             if abs(x - xe) <= 8:
                 self._drag_mode = "short_right"
+                return
+
+        # 1.5 DAW 音量曲線節點（點擊既有節點拖曳；開啟編輯模式時在波形區點一下新增節點並即時拖曳）
+        if self._in_wave_track(x, y):
+            v_hit = self._hit_vol_point(x, y)
+            if v_hit >= 0:
+                self._drag_mode = "vol_point"
+                self._vol_drag_idx = v_hit
+                self._vol_hover_idx = v_hit
+                self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+                self.update()
+                return
+            if self._vol_edit_mode:
+                new_t = round(max(0.0, min(self._duration, self._x_to_sec(x))), 2)
+                new_db = self._y_to_db(y)
+                new_pt = [new_t, new_db]
+                self._vol_points.append(new_pt)
+                self._vol_points.sort(key=lambda item: item[0])
+                self._vol_drag_idx = self._vol_points.index(new_pt)
+                self._vol_hover_idx = self._vol_drag_idx
+                self._drag_mode = "vol_point"
+                self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+                self.update()
+                self.volumeCurveChanged.emit(self._vol_track_key, [list(p) for p in self._vol_points])
                 return
 
         # 2. 歌詞色塊：左緣縮放 / 右緣縮放 / 本體點聽或防重疊移動！
@@ -1635,6 +1750,20 @@ class StudioTimelineWidget(QWidget):
                 self.update()
             return
 
+        if self._drag_mode == "vol_point" and 0 <= self._vol_drag_idx < len(self._vol_points):
+            new_t = round(max(0.0, min(self._duration, self._x_to_sec(x))), 2)
+            new_db = self._y_to_db(y)
+            pt = self._vol_points[self._vol_drag_idx]
+            pt[0] = new_t
+            pt[1] = new_db
+            self._vol_points.sort(key=lambda item: item[0])
+            self._vol_drag_idx = self._vol_points.index(pt)
+            self._vol_hover_idx = self._vol_drag_idx
+            self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+            self.update()
+            self.volumeCurveChanged.emit(self._vol_track_key, [list(p) for p in self._vol_points])
+            return
+
         if self._drag_mode == "scrub":
             t = self._x_to_sec(x)
             self._cur_time = t
@@ -1666,6 +1795,18 @@ class StudioTimelineWidget(QWidget):
             if abs(x - xs) <= 8 or abs(x - xe) <= 8:
                 self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
                 return
+
+        # 音量曲線節點懸停回饋
+        new_vol_hover = self._hit_vol_point(x, y) if (self._vol_edit_mode or self._vol_points) else -1
+        if new_vol_hover != self._vol_hover_idx:
+            self._vol_hover_idx = new_vol_hover
+            self.update()
+        if new_vol_hover >= 0:
+            self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+            return
+        if self._vol_edit_mode and self._in_wave_track(x, y):
+            self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
+            return
 
         hit = self._hit_lyric_clip(x, y)
         new_hover = hit[0] if hit else -1
@@ -1706,6 +1847,13 @@ class StudioTimelineWidget(QWidget):
             else:
                 self.lyricClipClicked.emit(orig_s, ln_no)
             return
+        if self._drag_mode == "vol_point":
+            self._drag_mode = None
+            self._vol_drag_idx = -1
+            self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+            self.update()
+            self.volumeCurveFinished.emit(self._vol_track_key, [list(p) for p in self._vol_points])
+            return
         if self._drag_mode == "scrub":
             t = self._x_to_sec(event.position().x())
             self._cur_time = t
@@ -1743,8 +1891,12 @@ class StudioTimelineWidget(QWidget):
         p.drawText(QRectF(8, 0, x0 - 14, r_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "TIMELINE")
 
         # 音訊軌標籤徽章
-        p.setPen(QColor("#38BDF8"))
-        p.drawText(QRectF(10, w_top, x0 - 16, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "🎵 音訊波形")
+        if self._vol_edit_mode:
+            p.setPen(self._vol_track_color())
+            p.drawText(QRectF(10, w_top, x0 - 16, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "🎚️ 音量曲線")
+        else:
+            p.setPen(QColor("#38BDF8"))
+            p.drawText(QRectF(10, w_top, x0 - 16, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "🎵 音訊波形")
         # 字幕軌標籤徽章
         p.setPen(QColor("#A78BFA"))
         p.drawText(QRectF(10, l_top, x0 - 16, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "💬 字幕色塊")
@@ -1889,6 +2041,71 @@ class StudioTimelineWidget(QWidget):
                 p.drawRoundedRect(tag_rect, 3, 3)
                 p.setPen(QColor("#0F172A"))
                 p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, f"#{int(sb_idx) + 1}")
+
+        # 3.8 DAW 音量關鍵影格折線（Master / Vocals / Instrumental）
+        if self._duration > 0 and (self._vol_edit_mode or self._vol_points):
+            vcol = self._vol_track_color()
+            y_zero = self._db_to_y(0.0)
+            # 0 dB 虛線基準線
+            p.setPen(QPen(QColor(vcol.red(), vcol.green(), vcol.blue(), 110 if self._vol_edit_mode else 55), 1.0, Qt.PenStyle.DashLine))
+            p.drawLine(int(x0), int(y_zero), int(x0 + tw), int(y_zero))
+            if self._vol_edit_mode:
+                p.setFont(QFont("Consolas", 7))
+                p.setPen(QColor(vcol.red(), vcol.green(), vcol.blue(), 175))
+                p.drawText(QRectF(x0 + 4, w_top + 1, 34, 11), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "+12dB")
+                p.drawText(QRectF(x0 + 4, y_zero - 6, 30, 11), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "0dB")
+                p.drawText(QRectF(x0 + 4, w_top + w_h - 12, 34, 11), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "-24dB")
+
+            if self._vol_points:
+                path_line = QPainterPath()
+                path_fill = QPainterPath()
+                first_y = self._db_to_y(self._vol_points[0][1])
+                last_y = self._db_to_y(self._vol_points[-1][1])
+                x_start = self._sec_to_x(0.0)
+                x_end = self._sec_to_x(self._duration)
+                path_line.moveTo(x_start, first_y)
+                path_fill.moveTo(x_start, y_zero)
+                path_fill.lineTo(x_start, first_y)
+                for pt_t, pt_db in self._vol_points:
+                    px = self._sec_to_x(pt_t)
+                    py = self._db_to_y(pt_db)
+                    path_line.lineTo(px, py)
+                    path_fill.lineTo(px, py)
+                path_line.lineTo(x_end, last_y)
+                path_fill.lineTo(x_end, last_y)
+                path_fill.lineTo(x_end, y_zero)
+                path_fill.closeSubpath()
+
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(vcol.red(), vcol.green(), vcol.blue(), 42 if self._vol_edit_mode else 24)))
+                p.drawPath(path_fill)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(vcol.red(), vcol.green(), vcol.blue(), 235 if self._vol_edit_mode else 155), 2.0 if self._vol_edit_mode else 1.5))
+                p.drawPath(path_line)
+
+                # 繪製關鍵影格節點與即時數值浮標
+                for i, (pt_t, pt_db) in enumerate(self._vol_points):
+                    px = self._sec_to_x(pt_t)
+                    if px < x0 - 8 or px > x0 + tw + 8:
+                        continue
+                    py = self._db_to_y(pt_db)
+                    is_active_node = (i == self._vol_drag_idx or i == self._vol_hover_idx)
+                    rad = 5.5 if is_active_node else (4.2 if self._vol_edit_mode else 3.2)
+                    p.setPen(QPen(QColor("#FFFFFF") if is_active_node else QColor("#0B0D14"), 1.6))
+                    p.setBrush(QBrush(vcol))
+                    p.drawEllipse(QPoint(int(round(px)), int(round(py))), int(round(rad)), int(round(rad)))
+                    if is_active_node:
+                        sign = "+" if pt_db > 0 else ""
+                        badge_txt = f"{sign}{pt_db:.1f} dB · {int(pt_t // 60):02d}:{pt_t % 60:04.1f}"
+                        p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+                        bw = 96.0
+                        bx = max(x0 + 2, min(x0 + tw - bw - 2, px - bw / 2.0))
+                        by = max(w_top + 2, py - 22.0) if (py - 22.0 >= w_top + 2) else min(w_top + w_h - 17, py + 8.0)
+                        p.setPen(QPen(vcol, 1.0))
+                        p.setBrush(QBrush(QColor(15, 23, 42, 235)))
+                        p.drawRoundedRect(QRectF(bx, by, bw, 15.0), 4, 4)
+                        p.setPen(QColor("#F8FAFC"))
+                        p.drawText(QRectF(bx, by, bw, 15.0), Qt.AlignmentFlag.AlignCenter, badge_txt)
 
         # 4. 逐句圓角字幕色塊（支援左右拉長／縮短握把＋防重疊移動＋即時區間長度浮標！）
         if self._duration > 0 and self._subtitles:

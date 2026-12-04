@@ -140,7 +140,15 @@ from ui_widgets import (
 )
 
 
-from core.audio_io import load_audio_mono_ffmpeg
+from core.audio_io import load_audio_mono_ffmpeg, separate_stems_demucs
+from core.audio_mixer import (
+    default_audio_mix_config,
+    is_mix_active,
+    mix_audio_arrays,
+    needs_stems,
+    normalize_audio_mix_config,
+    normalize_volume_curve,
+)
 from core.beat_analyzer import (
     analyze_audio_rhythm,
     plan_storyboard_schedule,
@@ -363,6 +371,13 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.preview_sub_cache = SubtitleLayerCache(max_items=32)
         self.preview_peak_tracker = PeakHoldTracker(72)
         self.audio_player = AudioPreviewPlayer()
+        self.audio_mix_cfg: dict = default_audio_mix_config()
+        self.stems_source_path: str = ""
+        self.stems_vocals_path: str = ""
+        self.stems_inst_path: str = ""
+        self.cached_vocals_mono: Optional[np.ndarray] = None
+        self.cached_inst_mono: Optional[np.ndarray] = None
+        self._is_separating_stems: bool = False
         self.is_aligning = False
         self.is_rendering = False
         self.cancel_render_event = threading.Event()
@@ -449,6 +464,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.timeline.contextRealignClipRequested.connect(self.start_realign_single_line)
         self.timeline.contextDeleteClipRequested.connect(self._delete_lyric_line_by_no)
         self.timeline.shortRangeChanged.connect(self._on_timeline_short_range_dragged)
+        self.timeline.volumeCurveChanged.connect(self._on_timeline_vol_curve_changed)
+        self.timeline.volumeCurveFinished.connect(self._on_timeline_vol_curve_finished)
         tl_lay.addWidget(self.timeline)
 
         # 底部極細狀態列 + 右下角縮放握把
@@ -782,6 +799,109 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         m_lay.addWidget(self.lbl_storyboard_info)
 
         lay.addWidget(c_media)
+
+        # Card 1.5: DAW 音訊雙軌混音與時間軸音量曲線
+        c_mix, mix_lay = make_card("音訊混音與音量曲線 (DAW)", "可分離人聲／伴奏獨立調音量，並在底部波形軌繪製段落音量折線")
+        mix_top = QHBoxLayout()
+        mix_top.setSpacing(6)
+        self.btn_sep_stems = QPushButton("🎤 分離人聲與伴奏")
+        self.btn_sep_stems.setProperty("variant", "cyan")
+        self.btn_sep_stems.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_sep_stems.setToolTip("使用本機 Demucs 分離人聲軌與背景伴奏軌（自動快取），分離後可各自調整音量與段落曲線")
+        self.btn_sep_stems.clicked.connect(self.start_separate_stems_action)
+        mix_top.addWidget(self.btn_sep_stems)
+
+        self.lbl_stems_status = QLabel("未分離（可先調整體曲線）")
+        self.lbl_stems_status.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+        mix_top.addWidget(self.lbl_stems_status, 1)
+
+        btn_mix_reset = QPushButton("重置")
+        btn_mix_reset.setProperty("variant", "ghost")
+        btn_mix_reset.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_mix_reset.setToolTip("重設人聲／伴奏音量與所有時間軸音量曲線為 0 dB")
+        btn_mix_reset.clicked.connect(self._reset_all_audio_mix)
+        mix_top.addWidget(btn_mix_reset)
+        mix_lay.addLayout(mix_top)
+
+        # 人聲與伴奏增益滑桿（未分離前先停用，分離後自動啟用）
+        voc_row = QHBoxLayout()
+        voc_row.setSpacing(6)
+        l_voc = QLabel("人聲音量")
+        l_voc.setObjectName("FieldLabel")
+        l_voc.setFixedWidth(54)
+        self.sl_mix_vocal = QSlider(Qt.Orientation.Horizontal)
+        self.sl_mix_vocal.setRange(-240, 120)  # -24.0 ~ +12.0 dB (0.1 dB 精度)
+        self.sl_mix_vocal.setValue(0)
+        self.sl_mix_vocal.setEnabled(False)
+        self.sl_mix_vocal.valueChanged.connect(self._on_mix_slider_changed)
+        self.sl_mix_vocal.sliderReleased.connect(self._apply_audio_mix_to_preview)
+        self.lbl_mix_vocal = QLabel("0.0 dB")
+        self.lbl_mix_vocal.setStyleSheet("color: #38BDF8; font-family: Consolas; font-size: 11px; font-weight: 700;")
+        self.lbl_mix_vocal.setFixedWidth(52)
+        self.lbl_mix_vocal.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.btn_mute_vocal = QPushButton("靜音")
+        self.btn_mute_vocal.setCheckable(True)
+        self.btn_mute_vocal.setEnabled(False)
+        self.btn_mute_vocal.setProperty("variant", "chip")
+        self.btn_mute_vocal.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_mute_vocal.toggled.connect(self._on_mix_mute_toggled)
+        voc_row.addWidget(l_voc)
+        voc_row.addWidget(self.sl_mix_vocal, 1)
+        voc_row.addWidget(self.lbl_mix_vocal)
+        voc_row.addWidget(self.btn_mute_vocal)
+        mix_lay.addLayout(voc_row)
+
+        inst_row = QHBoxLayout()
+        inst_row.setSpacing(6)
+        l_inst = QLabel("伴奏音量")
+        l_inst.setObjectName("FieldLabel")
+        l_inst.setFixedWidth(54)
+        self.sl_mix_inst = QSlider(Qt.Orientation.Horizontal)
+        self.sl_mix_inst.setRange(-240, 120)
+        self.sl_mix_inst.setValue(0)
+        self.sl_mix_inst.setEnabled(False)
+        self.sl_mix_inst.valueChanged.connect(self._on_mix_slider_changed)
+        self.sl_mix_inst.sliderReleased.connect(self._apply_audio_mix_to_preview)
+        self.lbl_mix_inst = QLabel("0.0 dB")
+        self.lbl_mix_inst.setStyleSheet("color: #A78BFA; font-family: Consolas; font-size: 11px; font-weight: 700;")
+        self.lbl_mix_inst.setFixedWidth(52)
+        self.lbl_mix_inst.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.btn_mute_inst = QPushButton("靜音")
+        self.btn_mute_inst.setCheckable(True)
+        self.btn_mute_inst.setEnabled(False)
+        self.btn_mute_inst.setProperty("variant", "chip")
+        self.btn_mute_inst.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_mute_inst.toggled.connect(self._on_mix_mute_toggled)
+        inst_row.addWidget(l_inst)
+        inst_row.addWidget(self.sl_mix_inst, 1)
+        inst_row.addWidget(self.lbl_mix_inst)
+        inst_row.addWidget(self.btn_mute_inst)
+        mix_lay.addLayout(inst_row)
+
+        # 時間軸音量關鍵影格折線控制列
+        curve_row = QHBoxLayout()
+        curve_row.setSpacing(6)
+        self.sw_vol_curve_edit = ToggleSwitch("時間軸音量曲線", accent="#38BDF8")
+        self.sw_vol_curve_edit.setToolTip("開啟後在底部音訊波形軌點一下新增音量節點、上下拖曳調 dB、右鍵或雙擊刪除節點")
+        self.sw_vol_curve_edit.toggled.connect(self._on_vol_curve_edit_toggled)
+        self.cb_vol_curve_track = QComboBox()
+        self.cb_vol_curve_track.addItems(["整體音量 (Master)", "人聲軌 (Vocals)", "伴奏軌 (Instrumental)"])
+        self.cb_vol_curve_track.currentIndexChanged.connect(self._on_vol_curve_track_changed)
+        btn_clr_curve = QPushButton("清空此軌")
+        btn_clr_curve.setProperty("variant", "chip")
+        btn_clr_curve.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_clr_curve.clicked.connect(self._clear_current_vol_curve)
+        curve_row.addWidget(self.sw_vol_curve_edit)
+        curve_row.addWidget(self.cb_vol_curve_track, 1)
+        curve_row.addWidget(btn_clr_curve)
+        mix_lay.addLayout(curve_row)
+
+        self.lbl_vol_curve_hint = QLabel("點一下波形軌加節點 · 上下拖曳調 dB（±0.6dB 吸附 0dB）· 雙擊或右鍵刪節點")
+        self.lbl_vol_curve_hint.setStyleSheet("color: #64748B; font-size: 10px;")
+        self.lbl_vol_curve_hint.setWordWrap(True)
+        mix_lay.addWidget(self.lbl_vol_curve_hint)
+
+        lay.addWidget(c_mix)
 
         # Card 2: AI 強制對齊與歌詞工作室
         c_lrc, l_lay = make_card("AI 對齊與歌詞時間軸")
@@ -3338,6 +3458,198 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             else:
                 subprocess.Popen(["xdg-open", out_dir])
 
+    # ==================== DAW 音訊雙軌混音與時間軸音量曲線 ====================
+    def _current_vol_curve_track_key(self) -> str:
+        if not hasattr(self, "cb_vol_curve_track"):
+            return "master"
+        idx = self.cb_vol_curve_track.currentIndex()
+        return ("master", "vocals", "instrumental")[idx] if 0 <= idx < 3 else "master"
+
+    def _has_loaded_stems_for_current_audio(self) -> bool:
+        cur = self.ent_audio.text().strip()
+        return (
+            bool(cur)
+            and bool(self.stems_source_path)
+            and os.path.abspath(cur) == os.path.abspath(self.stems_source_path)
+            and self.cached_vocals_mono is not None
+            and self.cached_inst_mono is not None
+        )
+
+    def _sync_audio_mix_ui(self):
+        cfg = normalize_audio_mix_config(getattr(self, "audio_mix_cfg", None))
+        self.audio_mix_cfg = cfg
+        has_stems = self._has_loaded_stems_for_current_audio()
+        if hasattr(self, "sl_mix_vocal"):
+            self._suppress_ui_events = True
+            try:
+                self.sl_mix_vocal.setEnabled(has_stems)
+                self.sl_mix_inst.setEnabled(has_stems)
+                self.btn_mute_vocal.setEnabled(has_stems)
+                self.btn_mute_inst.setEnabled(has_stems)
+                self.sl_mix_vocal.setValue(int(round(cfg["vocal_gain_db"] * 10)))
+                self.sl_mix_inst.setValue(int(round(cfg["inst_gain_db"] * 10)))
+                self.btn_mute_vocal.setChecked(bool(cfg["vocal_mute"]))
+                self.btn_mute_inst.setChecked(bool(cfg["inst_mute"]))
+                vg = cfg["vocal_gain_db"]
+                ig = cfg["inst_gain_db"]
+                self.lbl_mix_vocal.setText("MUTE" if cfg["vocal_mute"] else (f"{vg:+.1f} dB" if vg != 0 else "0.0 dB"))
+                self.lbl_mix_inst.setText("MUTE" if cfg["inst_mute"] else (f"{ig:+.1f} dB" if ig != 0 else "0.0 dB"))
+                if not self._is_separating_stems:
+                    if has_stems:
+                        self.lbl_stems_status.setText("✅ 已分離人聲與伴奏")
+                        self.lbl_stems_status.setStyleSheet("color: #34D399; font-size: 10.5px; font-weight: 700;")
+                    else:
+                        self.lbl_stems_status.setText("未分離（可先調整體曲線）")
+                        self.lbl_stems_status.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+            finally:
+                self._suppress_ui_events = False
+        if hasattr(self, "timeline") and hasattr(self, "sw_vol_curve_edit"):
+            tk = self._current_vol_curve_track_key()
+            self.timeline.set_volume_curve_state(
+                self.sw_vol_curve_edit.isChecked(),
+                tk,
+                cfg["curves"].get(tk, []),
+            )
+
+    def _apply_audio_mix_to_preview(self):
+        if self.cached_audio_data is None or len(self.cached_audio_data) == 0:
+            return
+        cfg = normalize_audio_mix_config(getattr(self, "audio_mix_cfg", None))
+        has_stems = self._has_loaded_stems_for_current_audio()
+        if not is_mix_active(cfg) or (needs_stems(cfg) and not has_stems and abs(cfg["master_gain_db"]) < 0.05 and not cfg["curves"]["master"]):
+            mixed = self.cached_audio_data
+        else:
+            mixed = mix_audio_arrays(
+                orig_audio=self.cached_audio_data,
+                sr=self.cached_sr,
+                mix_cfg=cfg,
+                vocals_audio=self.cached_vocals_mono if has_stems else None,
+                inst_audio=self.cached_inst_mono if has_stems else None,
+            )
+        was_playing = bool(self.audio_player.is_playing)
+        cur_t = self.audio_player.current_time() if was_playing else self.preview_time
+        self.audio_player._sd_data = mixed
+        if was_playing:
+            self.audio_player.play(cur_t)
+
+    def _on_mix_slider_changed(self):
+        if self._suppress_ui_events:
+            return
+        vg = round(self.sl_mix_vocal.value() / 10.0, 1)
+        ig = round(self.sl_mix_inst.value() / 10.0, 1)
+        self.audio_mix_cfg["vocal_gain_db"] = vg
+        self.audio_mix_cfg["inst_gain_db"] = ig
+        self.lbl_mix_vocal.setText("MUTE" if self.audio_mix_cfg.get("vocal_mute") else (f"{vg:+.1f} dB" if vg != 0 else "0.0 dB"))
+        self.lbl_mix_inst.setText("MUTE" if self.audio_mix_cfg.get("inst_mute") else (f"{ig:+.1f} dB" if ig != 0 else "0.0 dB"))
+        if not self.sl_mix_vocal.isSliderDown() and not self.sl_mix_inst.isSliderDown():
+            self._apply_audio_mix_to_preview()
+
+    def _on_mix_mute_toggled(self):
+        if self._suppress_ui_events:
+            return
+        self.audio_mix_cfg["vocal_mute"] = self.btn_mute_vocal.isChecked()
+        self.audio_mix_cfg["inst_mute"] = self.btn_mute_inst.isChecked()
+        self._sync_audio_mix_ui()
+        self._apply_audio_mix_to_preview()
+
+    def _on_vol_curve_edit_toggled(self, checked: bool):
+        tk = self._current_vol_curve_track_key()
+        if checked and tk in ("vocals", "instrumental") and not self._has_loaded_stems_for_current_audio():
+            self._set_status("💡 提示：目前編輯的是分軌曲線，請先點「分離人聲與伴奏」即可即時試聽分軌效果", "#F59E0B")
+        self._sync_audio_mix_ui()
+
+    def _on_vol_curve_track_changed(self):
+        tk = self._current_vol_curve_track_key()
+        if tk in ("vocals", "instrumental") and not self._has_loaded_stems_for_current_audio():
+            self._set_status("💡 分軌音量曲線需先執行「分離人聲與伴奏」才會於預覽生效（匯出時亦會自動分離）", "#F59E0B")
+        self._sync_audio_mix_ui()
+
+    def _on_timeline_vol_curve_changed(self, track_key: str, points: list):
+        if track_key in ("master", "vocals", "instrumental"):
+            self.audio_mix_cfg["curves"][track_key] = normalize_volume_curve(points, duration=self.audio_duration or None)
+
+    def _on_timeline_vol_curve_finished(self, track_key: str, points: list):
+        if track_key in ("master", "vocals", "instrumental"):
+            self.audio_mix_cfg["curves"][track_key] = normalize_volume_curve(points, duration=self.audio_duration or None)
+            self._apply_audio_mix_to_preview()
+            n_pts = len(self.audio_mix_cfg["curves"][track_key])
+            lbl_map = {"master": "整體音量", "vocals": "人聲軌", "instrumental": "伴奏軌"}
+            self._set_status(f"🎚️ 已更新「{lbl_map.get(track_key, track_key)}」音量曲線（共 {n_pts} 個節點，可立即按播放試聽）", "#38BDF8")
+
+    def _clear_current_vol_curve(self):
+        tk = self._current_vol_curve_track_key()
+        self.audio_mix_cfg["curves"][tk] = []
+        self._sync_audio_mix_ui()
+        self._apply_audio_mix_to_preview()
+        self._set_status("已清空目前軌道的音量曲線", "#94A3B8")
+
+    def _reset_all_audio_mix(self):
+        self.audio_mix_cfg = default_audio_mix_config()
+        self._sync_audio_mix_ui()
+        self._apply_audio_mix_to_preview()
+        self._set_status("已重設所有混音增益與音量曲線為 0 dB", "#94A3B8")
+
+    def start_separate_stems_action(self):
+        if self._is_separating_stems:
+            return
+        a_path = self.ent_audio.text().strip()
+        if not a_path or not os.path.isfile(a_path):
+            QMessageBox.warning(self, "尚未選擇音樂", "請先載入主要音樂檔，再進行 Demucs 人聲與伴奏分離。")
+            return
+        self._is_separating_stems = True
+        self.btn_sep_stems.setEnabled(False)
+        self.lbl_stems_status.setText("⏳ Demucs 分離人聲中...")
+        self.lbl_stems_status.setStyleSheet("color: #F59E0B; font-size: 10.5px; font-weight: 700;")
+        self._set_status("🎤 正在以 Demucs 分離人聲與背景伴奏（同一首歌會自動快取）...", "#F59E0B")
+
+        done_ev = threading.Event()
+        holder: dict = {}
+        sr_snap = self.cached_sr
+
+        def _worker():
+            try:
+                v_wav, i_wav = separate_stems_demucs(a_path)
+                v_mono, _ = load_audio_mono_ffmpeg(v_wav, sr=sr_snap)
+                i_mono, _ = load_audio_mono_ffmpeg(i_wav, sr=sr_snap)
+                holder["ok"] = (v_wav, i_wav, v_mono, i_mono)
+            except Exception as exc:
+                holder["err"] = str(exc)
+            finally:
+                done_ev.set()
+
+        def _poll():
+            if not done_ev.is_set():
+                return
+            self._stems_poll_timer.stop()
+            self._is_separating_stems = False
+            self.btn_sep_stems.setEnabled(True)
+            if "ok" in holder:
+                v_wav, i_wav, v_mono, i_mono = holder["ok"]
+                self.stems_source_path = a_path
+                self.stems_vocals_path = v_wav
+                self.stems_inst_path = i_wav
+                self.cached_vocals_mono = v_mono
+                self.cached_inst_mono = i_mono
+                self._sync_audio_mix_ui()
+                self._apply_audio_mix_to_preview()
+                self._set_status("✅ 人聲與伴奏分離完成！現在可即時調整人聲／伴奏音量與分軌曲線", "#34D399")
+            else:
+                self._sync_audio_mix_ui()
+                err_msg = holder.get("err", "未知錯誤")
+                self._set_status(f"❌ 人聲分離失敗：{err_msg[:90]}", "#FB7185")
+                QMessageBox.warning(self, "人聲分離失敗", err_msg)
+
+        if not hasattr(self, "_stems_poll_timer"):
+            self._stems_poll_timer = QTimer(self)
+            self._stems_poll_timer.setInterval(200)
+        try:
+            self._stems_poll_timer.timeout.disconnect()
+        except Exception:
+            pass
+        self._stems_poll_timer.timeout.connect(_poll)
+        self._stems_poll_timer.start()
+        threading.Thread(target=_worker, daemon=True).start()
+
     def load_audio_cache(self, path: str):
         self.stop_preview_playback()
         try:
@@ -3347,7 +3659,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             self._update_timecode(0.0)
 
             self.cached_audio_data = mono
+            if os.path.abspath(path) != os.path.abspath(self.stems_source_path) if self.stems_source_path else True:
+                self.stems_source_path = ""
+                self.stems_vocals_path = ""
+                self.stems_inst_path = ""
+                self.cached_vocals_mono = None
+                self.cached_inst_mono = None
             self.audio_player.set_audio_data(path, mono, self.cached_sr, self.audio_duration)
+            self._sync_audio_mix_ui()
+            self._apply_audio_mix_to_preview()
 
             n_bins = 640
             if len(mono) >= n_bins:
