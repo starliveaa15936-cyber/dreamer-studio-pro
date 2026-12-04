@@ -116,3 +116,11 @@
 - **v2.9.0 – v2.9.2**：Gemini 助理預設升級為 Vertex AI (`vertexai=True` + `gcloud ADC`)，自動偵測預設專案、音訊 inline base64 自動轉檔、Nano Banana 2.1 2K 生圖透過 `models.generate_content` 實測通過。
 - **v2.8.0**：合一「AI 對齊＆掃漏詞」共用模型引擎 ＋ 方式 B 編輯框與時間軸青綠字審核列。
 - **v2.6.0 – v2.7.2**：9:16 YT Shorts 雙點按讚／訂閱引導、中央十字磁吸格線、Gemini 雲端助理整合與自動備援、非最大化視窗零按鈕擠壓排版、測試設定隔離。
+
+---
+
+## 授權條款與免責聲明
+
+- 本專案採用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 授權開源。你可以免費使用、修改與散佈，惟修改後對外發佈時須同樣以 GPL-3.0 公開原始碼並保留授權聲明。
+- 介面與說明中提及之 YouTube Shorts、TikTok、Instagram Reels、Spotify Canvas、Apple Music 等名稱均屬其各自權利人之商標，僅用於說明輸出規格與安全區相容性，本專案與上述平台無任何官方關聯或背書關係。
+- 本軟體以「現狀（AS IS）」提供，不附帶任何明示或默示擔保；使用本工具處理之音訊、影像與歌詞素材版權責任由使用者自行承擔。
