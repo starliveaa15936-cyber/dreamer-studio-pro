@@ -951,11 +951,33 @@ class RenderMixin:
         outputs = []
         is_preview_10s = bool(jobs and all(j.get("is_preview_10s") for j in jobs))
         is_short_only = bool(jobs and all(j.get("is_short_only") for j in jobs))
+        mixed_temp_wav: Optional[str] = None
         try:
+            from core.audio_mixer import is_mix_active, needs_stems, normalize_audio_mix_config, render_mixed_audio_wav
+            mix_cfg = normalize_audio_mix_config(getattr(self, "audio_mix_cfg", None))
+            need_mix = is_mix_active(mix_cfg) and any(not j.get("use_ktv_instrumental") for j in jobs)
+            if need_mix:
+                v_stem, i_stem = None, None
+                if needs_stems(mix_cfg):
+                    from core.audio_io import separate_stems_demucs
+                    self._signals.progress.emit(3.0, "🎤 正在以 Demucs 準備人聲／伴奏雙軌進行混音...", "#38BDF8")
+                    v_stem, i_stem = separate_stems_demucs(audio_path)
+                self._signals.progress.emit(6.0, "🎚️ 正在渲染 DAW 雙軌混音與時間軸音量曲線...", "#38BDF8")
+                import tempfile
+                import uuid
+                mixed_temp_wav = os.path.join(tempfile.gettempdir(), f"dreamer_mix_{uuid.uuid4().hex[:10]}.wav")
+                render_mixed_audio_wav(
+                    audio_path=audio_path,
+                    mix_cfg=mix_cfg,
+                    out_wav_path=mixed_temp_wav,
+                    vocals_path=v_stem,
+                    inst_path=i_stem,
+                )
+
             for job in jobs:
                 if self.cancel_render_event.is_set():
                     raise InterruptedError("使用者已取消合成。")
-                eff_audio_path = audio_path
+                eff_audio_path = mixed_temp_wav if (mixed_temp_wav and not job.get("use_ktv_instrumental")) else audio_path
                 if job.get("use_ktv_instrumental"):
                     from core.audio_io import separate_instrumental_demucs
                     self._signals.progress.emit(5.0, "🎤 正在以 Demucs 分離人聲產生純伴奏音軌...", "#F59E0B")
@@ -987,6 +1009,11 @@ class RenderMixin:
             logger.exception("高畫質 MV 渲染任務失敗")
             self._signals.renderError.emit("合成失敗", str(e))
         finally:
+            if mixed_temp_wav and os.path.isfile(mixed_temp_wav):
+                try:
+                    os.remove(mixed_temp_wav)
+                except OSError:
+                    pass
             self._signals.workerFinished.emit("render")
 
     def _on_render_done(self, title: str, outputs: list):
