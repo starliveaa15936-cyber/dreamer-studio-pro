@@ -557,14 +557,11 @@ class RenderMixin:
             fast_burn=fast_burn,
         )
 
-        dlg = PreflightDialog(report, allow_10s_preview=(not fast_burn), parent=self)
+        dlg = PreflightDialog(report, allow_10s_preview=False, parent=self)
         if dlg.exec() != PreflightDialog.DialogCode.Accepted:
             return "cancel"
         if dlg.result_action == "jump" and dlg.jump_spec:
             self._execute_preflight_jump(*dlg.jump_spec)
-            return "cancel"
-        if dlg.result_action == "preview10s":
-            self.start_preview_10s_thread(force_short=(include_short and not include_main))
             return "cancel"
         return "proceed" if dlg.result_action == "proceed" else "cancel"
 

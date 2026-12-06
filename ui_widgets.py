@@ -3333,14 +3333,6 @@ class PreflightDialog(QDialog):
         btns.addWidget(btn_cancel)
         btns.addStretch()
 
-        if allow_10s_preview and not report.has_errors:
-            btn_10s = QPushButton("🎬 先渲染 10 秒副歌試看")
-            btn_10s.setProperty("variant", "cyan")
-            btn_10s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            btn_10s.setToolTip("自動挑副歌 10 秒快速產出預覽檔並自動開啟播放，滿意再跑整首")
-            btn_10s.clicked.connect(self._trigger_preview10s)
-            btns.addWidget(btn_10s)
-
         go_txt = "🚀 忽略警告繼續輸出" if report.warning_count > 0 else "🚀 立即開始合成"
         btn_go = QPushButton(go_txt)
         btn_go.setProperty("variant", "primary")
