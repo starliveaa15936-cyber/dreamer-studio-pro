@@ -3467,6 +3467,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
     def _on_audio_selected(self, path: str):
         self.session_rendered = False
         self.ent_audio.setText(path)
+        # 載入新歌時自動重設「主片頭尾裁切」為完整全曲，避免沿用上一首歌的裁切起點誤砍前奏／尾奏
+        if hasattr(self, "_reset_main_trim"):
+            self._reset_main_trim()
         if not self.ent_song_title.text().strip():
             self.ent_song_title.setText(os.path.splitext(os.path.basename(path))[0])
         self.load_audio_cache(path)
