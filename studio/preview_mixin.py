@@ -841,7 +841,9 @@ class PreviewMixin:
             bass_energy = float(np.mean(current_heights[:9]))
 
             p_key = normalize_particle_style_key(self.cb_particle_style.currentText()) if hasattr(self, "cb_particle_style") else "none"
-            gpu_comp = self._get_preview_gpu_compositor(PW, PH)
+            bg_motion_key = normalize_bg_motion_key(self.cb_bg_motion.currentText())
+            # 與 render_engine.py 保持 100% 一致：stardust 模式交由 CPU 管線繪製柔焦微光星塵（GPU 預覽原本漏畫光點）
+            gpu_comp = None if bg_motion_key == "stardust" else self._get_preview_gpu_compositor(PW, PH)
             overlay = Image.new("RGBA", (PW, PH), (0, 0, 0, 0))
 
             if gpu_comp is not None:

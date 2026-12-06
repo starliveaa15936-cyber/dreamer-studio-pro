@@ -629,9 +629,16 @@ class ProjectMixin:
 
     def save_last_config(self):
         raw_cfg = self._collect_settings_dict()
-        # 主片頭尾裁切屬於單曲設定，不寫入全域設定檔，避免換歌或重開程式時誤砍前奏／尾奏
+        # 單曲專屬設定（頭尾裁切、專屬背景、片頭尾影片、音量關鍵影格曲線）不寫入全域設定檔，避免換歌或重開程式時污染新歌
         raw_cfg["main_trim_start"] = "00:00.0"
         raw_cfg["main_trim_end"] = ""
+        raw_cfg["short_visual_path"] = ""
+        raw_cfg["intro_video_path"] = ""
+        raw_cfg["outro_video_path"] = ""
+        if isinstance(raw_cfg.get("audio_mix"), dict):
+            mix_clean = dict(raw_cfg["audio_mix"])
+            mix_clean["curves"] = {"master": [], "vocals": [], "instrumental": []}
+            raw_cfg["audio_mix"] = mix_clean
         cfg_v2 = normalize_config_for_save(raw_cfg)
         save_json_atomic(CONFIG_FILE, cfg_v2, compact=False)
 
@@ -644,6 +651,13 @@ class ProjectMixin:
             data = dict(data)
             data["main_trim_start"] = "00:00.0"
             data["main_trim_end"] = ""
+            data["short_visual_path"] = ""
+            data["intro_video_path"] = ""
+            data["outro_video_path"] = ""
+            if isinstance(data.get("audio_mix"), dict):
+                mix_clean = dict(data["audio_mix"])
+                mix_clean["curves"] = {"master": [], "vocals": [], "instrumental": []}
+                data["audio_mix"] = mix_clean
             try:
                 self._apply_settings_dict(data)
             except Exception:

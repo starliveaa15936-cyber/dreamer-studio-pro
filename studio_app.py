@@ -1333,7 +1333,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         g2.addWidget(self.sw_glow, 3, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self.sw_kinetic_chorus = ToggleSwitch("副歌高潮動態強化（字級放大＋重拍微震）", accent="#38BDF8")
-        self.sw_kinetic_chorus.setChecked(True)
+        self.sw_kinetic_chorus.setChecked(False)
         self.sw_kinetic_chorus.setToolTip("進入偵測到的副歌高能量段（或在歌詞句首手動加 [!]）時，自動觸發字體放大彈出、強化霓虹光暈與重拍微震")
         self.sw_kinetic_chorus.toggled.connect(lambda: self.update_live_preview())
         g2.addWidget(self.sw_kinetic_chorus, 4, 0, 1, 2)
@@ -3467,9 +3467,13 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
     def _on_audio_selected(self, path: str):
         self.session_rendered = False
         self.ent_audio.setText(path)
-        # 載入新歌時自動重設「主片頭尾裁切」為完整全曲，避免沿用上一首歌的裁切起點誤砍前奏／尾奏
+        # 載入新歌時自動重設單曲專屬設定（主片頭尾裁切、時間軸音量曲線），避免沿用上一首歌設定污染新歌
         if hasattr(self, "_reset_main_trim"):
             self._reset_main_trim()
+        if hasattr(self, "audio_mix_cfg") and isinstance(self.audio_mix_cfg, dict):
+            self.audio_mix_cfg["curves"] = {"master": [], "vocals": [], "instrumental": []}
+            if hasattr(self, "_sync_audio_mix_ui"):
+                self._sync_audio_mix_ui()
         if not self.ent_song_title.text().strip():
             self.ent_song_title.setText(os.path.splitext(os.path.basename(path))[0])
         self.load_audio_cache(path)

@@ -638,10 +638,10 @@ def render_animated_bg_frame(
         core_p = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         cp_draw = ImageDraw.Draw(core_p)
 
-        speed_mul = 1.42 if is_chorus else 1.0
-        alpha_mul = (1.18 + 0.22 * float(beat_pulse)) if is_chorus else (1.0 + 0.12 * float(beat_pulse))
+        # 維持連續恆定漂浮速度（禁止以不連續的 is_chorus 乘以 t 造成光點瞬移）
+        alpha_mul = 1.0 + 0.14 * float(beat_pulse)
         for i in range(len(_STARDUST_X)):
-            yn = (float(_STARDUST_Y0[i]) - t * float(_STARDUST_SPEED[i]) * speed_mul) % 1.0
+            yn = (float(_STARDUST_Y0[i]) - t * float(_STARDUST_SPEED[i])) % 1.0
             xn = float(_STARDUST_X[i]) + float(_STARDUST_SWAY[i]) * math.sin(t * 0.9 + float(_STARDUST_PHASE[i]))
             edge_fade = math.sin(yn * math.pi) ** 0.7
             twinkle = 0.58 + 0.42 * math.sin(t * 2.4 + float(_STARDUST_PHASE[i]) * 2.0)
@@ -1999,24 +1999,24 @@ def draw_beat_particles_on_overlay(
         h4 = (((i + 89) * 668265263) & 0xFFFFFFFF) / 4294967295.0
 
         if style_key == "snow":
-            speed_y = (0.055 + h3 * 0.095) * (1.0 + 0.18 * bp)
+            speed_y = 0.055 + h3 * 0.095
             y_norm = (h2 + t * speed_y) % 1.08 - 0.04
             x_norm = (h1 + math.sin(t * (0.7 + h4 * 1.1) + i) * 0.035 + t * (0.012 + 0.015 * h4)) % 1.06 - 0.03
             cx, cy = x_norm * W, y_norm * H
-            rad = max(1.6, (2.2 + h3 * 4.4) * scale * (1.0 + 0.14 * bp))
-            alpha = int(min(220, (95 + h4 * 105) * (0.85 + 0.25 * bp)))
+            rad = max(1.6, (2.2 + h3 * 4.4) * scale * (1.0 + 0.10 * bp))
+            alpha = int(min(220, (95 + h4 * 105) * (0.88 + 0.18 * bp)))
             draw.ellipse([cx - rad * 2.1, cy - rad * 2.1, cx + rad * 2.1, cy + rad * 2.1], fill=(210, 235, 255, int(alpha * 0.24)))
             draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(245, 250, 255, alpha))
 
         elif style_key == "embers":
-            speed_y = (0.085 + h3 * 0.16) * chorus_boost
-            y_norm = 1.05 - ((h2 + t * speed_y + bp * 0.025) % 1.12)
-            sway = math.sin(t * (1.6 + h4 * 2.2) + i * 1.7) * (0.025 + 0.018 * bp)
+            speed_y = 0.085 + h3 * 0.16
+            y_norm = 1.05 - ((h2 + t * speed_y) % 1.12)
+            sway = math.sin(t * (1.6 + h4 * 2.2) + i * 1.7) * 0.028
             x_norm = (h1 + sway + t * (h4 - 0.5) * 0.03) % 1.06 - 0.03
             cx, cy = x_norm * W, y_norm * H
             fade_top = max(0.0, min(1.0, y_norm * 1.35))
-            rad = max(1.5, (1.8 + h3 * 3.8) * scale * (1.0 + 0.35 * bp))
-            alpha = int(min(245, (120 + h4 * 115) * fade_top * (0.82 + 0.38 * bp)))
+            rad = max(1.5, (1.8 + h3 * 3.8) * scale * (1.0 + 0.24 * bp))
+            alpha = int(min(245, (120 + h4 * 115) * fade_top * (0.85 + 0.30 * bp)))
             if alpha <= 4:
                 continue
             r_col = (255, int(120 + 100 * h4), int(35 + 45 * h3))
@@ -2024,7 +2024,7 @@ def draw_beat_particles_on_overlay(
             draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(r_col[0], r_col[1], r_col[2], alpha))
 
         elif style_key == "petals":
-            speed_y = (0.06 + h3 * 0.09) * (1.0 + 0.15 * bp)
+            speed_y = 0.06 + h3 * 0.09
             y_norm = (h2 + t * speed_y) % 1.08 - 0.04
             x_norm = (h1 + t * (0.035 + 0.025 * h4) + math.sin(t * (1.2 + h3) + i) * 0.045) % 1.08 - 0.04
             cx, cy = x_norm * W, y_norm * H

@@ -135,32 +135,32 @@ vec3 apply_gpu_particles(vec3 col, vec2 px) {
         float h4 = hash1(fi * 5.19 + 47.9);
 
         if (u_particle_mode == 1) {
-            // snow: 飄雪微光
-            float sy = (0.055 + h3 * 0.095) * (1.0 + 0.18 * bp);
+            // snow: 飄雪微光（恆定下落速度避免 u_time*bp 造成粒子瞬移，重拍僅柔和增強光暈）
+            float sy = 0.055 + h3 * 0.095;
             float yn = fract(h2 + u_time * sy) * 1.08 - 0.04;
             float xn = fract(h1 + sin(u_time * (0.7 + h4 * 1.1) + fi) * 0.035 + u_time * (0.012 + 0.015 * h4)) * 1.06 - 0.03;
             vec2 c = vec2(xn * u_res.x, yn * u_res.y);
-            float rad = max(1.6, (2.2 + h3 * 4.4) * sc * (1.0 + 0.14 * bp));
+            float rad = max(1.6, (2.2 + h3 * 4.4) * sc * (1.0 + 0.10 * bp));
             float d = length(px - c);
             if (d < rad * 2.6) {
-                float a_base = min(0.86, (0.37 + h4 * 0.41) * (0.85 + 0.25 * bp));
+                float a_base = min(0.86, (0.37 + h4 * 0.41) * (0.88 + 0.18 * bp));
                 float halo = smoothstep(rad * 2.6, rad * 0.6, d) * a_base * 0.30;
                 float core = smoothstep(rad * 1.05, rad * 0.25, d) * a_base;
                 col = mix(col, vec3(0.82, 0.92, 1.0), halo);
                 col = mix(col, vec3(0.97, 0.99, 1.0), core);
             }
         } else if (u_particle_mode == 2) {
-            // embers: 熾熱火星 (重拍加速)
-            float sy = (0.085 + h3 * 0.16) * ch_boost;
-            float yn = 1.05 - fract(h2 + u_time * sy + bp * 0.025) * 1.12;
-            float sway = sin(u_time * (1.6 + h4 * 2.2) + fi * 1.7) * (0.025 + 0.018 * bp);
+            // embers: 熾熱火星（恆定上升速度避免副歌切換瞬移，重拍僅增強亮度與尺寸）
+            float sy = 0.085 + h3 * 0.16;
+            float yn = 1.05 - fract(h2 + u_time * sy) * 1.12;
+            float sway = sin(u_time * (1.6 + h4 * 2.2) + fi * 1.7) * 0.028;
             float xn = fract(h1 + sway + u_time * (h4 - 0.5) * 0.03) * 1.06 - 0.03;
             vec2 c = vec2(xn * u_res.x, yn * u_res.y);
-            float rad = max(1.5, (1.8 + h3 * 3.8) * sc * (1.0 + 0.35 * bp));
+            float rad = max(1.5, (1.8 + h3 * 3.8) * sc * (1.0 + 0.24 * bp));
             float d = length(px - c);
             if (d < rad * 2.8) {
                 float fade_top = clamp(yn * 1.35, 0.0, 1.0);
-                float a_base = min(0.95, (0.47 + h4 * 0.45) * fade_top * (0.82 + 0.38 * bp));
+                float a_base = min(0.95, (0.47 + h4 * 0.45) * fade_top * (0.85 + 0.30 * bp) * (0.95 + 0.15 * (ch_boost - 1.0)));
                 vec3 rcol = vec3(1.0, 0.47 + 0.39 * h4, 0.14 + 0.18 * h3);
                 float halo = smoothstep(rad * 2.8, rad * 0.4, d) * a_base * 0.36;
                 float core = smoothstep(rad * 1.05, rad * 0.2, d) * a_base;
@@ -168,8 +168,8 @@ vec3 apply_gpu_particles(vec3 col, vec2 px) {
                 col = mix(col, rcol, core);
             }
         } else if (u_particle_mode == 3) {
-            // petals: 櫻花飄瓣
-            float sy = (0.06 + h3 * 0.09) * (1.0 + 0.15 * bp);
+            // petals: 櫻花飄瓣（恆定飄落速度避免 u_time*bp 造成瞬移）
+            float sy = 0.06 + h3 * 0.09;
             float yn = fract(h2 + u_time * sy) * 1.08 - 0.04;
             float xn = fract(h1 + u_time * (0.035 + 0.025 * h4) + sin(u_time * (1.2 + h3) + fi) * 0.045) * 1.08 - 0.04;
             vec2 c = vec2(xn * u_res.x, yn * u_res.y);
