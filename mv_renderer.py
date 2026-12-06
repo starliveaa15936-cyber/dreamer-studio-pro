@@ -693,47 +693,67 @@ def build_vinyl_cd_assets(
     accent_rgb: Tuple[int, int, int] = (255, 255, 255),
 ) -> Tuple[Image.Image, Image.Image, Image.Image]:
     """
-    製作高質感擬真黑膠唱片素材組：
-      1. `disc_rotatable`: 含黑膠紋路、圓形封面、中心金屬圈的可旋轉圓盤
-      2. `sheen_static`: 固定 45 度高光反光與外環柔光（旋轉時反光不動更逼真！）
-      3. `shadow_static`: 圓盤底部柔和立體投影
+    製作高質感無鋸齒擬真黑膠唱片素材組（數學子像素抗鋸齒 SDF ＋ 4× 超採樣）：
+      1. `disc_rotatable`: 含精細微紋黑膠盤、無毛邊圓形封面、金屬中心軸環與真實透明軸孔的可旋轉圓盤
+      2. `sheen_static`: 固定 45 度各向異性絲綢光澤反光與微距金屬外框（旋轉時光影不動更逼真！）
+      3. `shadow_static`: 圓盤底部雙層柔和立體投影（接觸陰影＋環境柔影）
     三張圖尺寸皆為 `(total_size, total_size)`，方便直接對齊疊加。
     """
-    pad = 24
-    total_size = disc_diameter + pad * 2
-    cx = total_size // 2
-    cy = total_size // 2
-    r_outer = disc_diameter // 2
-    cover_diam = int(disc_diameter * 0.72)
-    r_cover = cover_diam // 2
+    pad = max(24, int(round(disc_diameter * 0.14)))
+    total_size = int(disc_diameter) + pad * 2
+    cx = (total_size - 1) * 0.5
+    cy = (total_size - 1) * 0.5
+    r_outer = disc_diameter * 0.5
+    r_cover = r_outer * 0.68
+    r_hub = max(8.0, disc_diameter * 0.088)
+    r_hole = max(4.0, disc_diameter * 0.042)
 
-    # 1. 立體投影層
-    shadow = Image.new("RGBA", (total_size, total_size), (0, 0, 0, 0))
-    sdraw = ImageDraw.Draw(shadow)
-    sdraw.ellipse(
-        (cx - r_outer, cy - r_outer + 8, cx + r_outer, cy + r_outer + 8),
-        fill=(0, 0, 0, 145),
+    yy, xx = np.mgrid[0:total_size, 0:total_size].astype(np.float32)
+    dx = xx - cx
+    dy = yy - cy
+    dist = np.sqrt(dx * dx + dy * dy)
+    theta = np.arctan2(dy, dx)
+
+    def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+        t = np.clip((x - edge0) / max(1e-5, edge1 - edge0), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    # 1. 雙層立體投影（接觸深影 + 大範圍柔和擴散影，無毛邊）
+    dist_sh = np.sqrt(dx * dx + (dy - max(4.0, disc_diameter * 0.032)) ** 2)
+    sh_alpha = (1.0 - _smoothstep(r_outer * 0.92, r_outer + pad * 0.78, dist_sh)) * 160.0
+    sh_ao = (1.0 - _smoothstep(r_outer * 0.96, r_outer + max(4.0, disc_diameter * 0.03), dist)) * 95.0
+    sh_arr = np.zeros((total_size, total_size, 4), dtype=np.uint8)
+    sh_arr[..., 3] = np.clip(sh_alpha + sh_ao, 0.0, 220.0).astype(np.uint8)
+    shadow = Image.fromarray(sh_arr, mode="RGBA")
+
+    # 2. 可旋轉黑膠盤本體（子像素抗鋸齒外緣 + 精細微米唱片溝槽 + 中心真實透明軸孔）
+    outer_aa = 1.0 - _smoothstep(r_outer - 1.15, r_outer + 0.35, dist)
+    hole_aa = _smoothstep(r_hole - 0.5, r_hole + 0.85, dist)
+    disc_alpha = outer_aa * hole_aa
+
+    # 深邃曜石黑膠基底 + 精細多頻微米溝槽（在黑膠環帶 r_cover..r_outer）
+    groove_freq = max(1.4, 2.6 * (200.0 / max(120.0, float(disc_diameter))))
+    groove_wave = (
+        0.55 * np.sin(dist * groove_freq * math.pi)
+        + 0.30 * np.sin(dist * groove_freq * 2.13 * math.pi + 0.7)
+        + 0.15 * np.cos(dist * groove_freq * 0.48 * math.pi)
     )
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=10))
+    # 唱片分軌暗環（模擬真實黑膠曲目間隔）
+    track_gap = np.exp(-((dist - (r_cover + (r_outer - r_cover) * 0.48)) ** 2) / max(1.5, (disc_diameter * 0.008) ** 2))
+    vinyl_luma = 15.0 + 7.5 * (groove_wave * 0.5 + 0.5) - 5.0 * track_gap
+    # 外緣微立體倒角亮邊
+    outer_bevel = np.exp(-((dist - (r_outer - 1.4)) ** 2) / 1.4) * 34.0
+    # 封面外緣壓溝微暗影
+    label_seam = np.exp(-((dist - (r_cover + 1.2)) ** 2) / 2.2) * 10.0
 
-    # 2. 可旋轉黑膠盤本體
-    disc = Image.new("RGBA", (total_size, total_size), (0, 0, 0, 0))
-    ddraw = ImageDraw.Draw(disc)
-    # 黑膠外框底盤
-    ddraw.ellipse(
-        (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
-        fill=(14, 15, 22, 255),
-    )
-    # 同心圓唱片微細紋路
-    for gr in range(r_cover + 4, r_outer - 2, 4):
-        alpha_g = 38 if (gr // 4) % 2 == 0 else 18
-        ddraw.ellipse(
-            (cx - gr, cy - gr, cx + gr, cy + gr),
-            outline=(220, 225, 245, alpha_g),
-            width=1,
-        )
+    disc_arr = np.zeros((total_size, total_size, 4), dtype=np.float32)
+    disc_arr[..., 0] = np.clip(vinyl_luma + outer_bevel - label_seam, 6.0, 255.0)
+    disc_arr[..., 1] = np.clip(vinyl_luma * 1.04 + outer_bevel - label_seam, 7.0, 255.0)
+    disc_arr[..., 2] = np.clip(vinyl_luma * 1.18 + outer_bevel * 1.1 - label_seam, 10.0, 255.0)
+    disc_arr[..., 3] = disc_alpha * 255.0
 
-    # 貼上圓形封面
+    # 圓形中心封面（4× 超採樣縮放 + 子像素抗鋸齒遮罩，徹底告別鋸齒毛邊）
+    cover_diam = max(16, int(round(r_cover * 2.0)))
     if cover_img is not None:
         cw, ch = cover_img.size
         min_dim = min(cw, ch)
@@ -742,46 +762,70 @@ def build_vinyl_cd_assets(
             (ch - min_dim) // 2,
             (cw + min_dim) // 2,
             (ch + min_dim) // 2,
-        )).resize((cover_diam, cover_diam), Image.LANCZOS).convert("RGBA")
+        )).resize((cover_diam, cover_diam), Image.Resampling.LANCZOS).convert("RGB")
+        cov_rgb = np.asarray(cropped, dtype=np.float32)
     else:
-        # 預設高質感漸層唱片中心標籤
-        cropped = Image.new("RGBA", (cover_diam, cover_diam), (30, 34, 58, 255))
-        cd_d = ImageDraw.Draw(cropped)
-        cd_d.ellipse((6, 6, cover_diam - 6, cover_diam - 6), fill=(accent_rgb[0] // 3 + 22, accent_rgb[1] // 3 + 22, accent_rgb[2] // 3 + 32, 255))
-        cd_d.ellipse((cover_diam // 5, cover_diam // 5, cover_diam * 4 // 5, cover_diam * 4 // 5), outline=(255, 255, 255, 90), width=2)
+        # 預設高級霧面金屬漸層唱片中心標籤
+        cy_c, cx_c = np.mgrid[0:cover_diam, 0:cover_diam].astype(np.float32)
+        c_mid = (cover_diam - 1) * 0.5
+        c_r = np.sqrt((cx_c - c_mid) ** 2 + (cy_c - c_mid) ** 2) / max(1.0, c_mid)
+        grad = np.clip(1.0 - c_r * 0.55, 0.35, 1.0)
+        ar, ag, ab = accent_rgb
+        cov_rgb = np.zeros((cover_diam, cover_diam, 3), dtype=np.float32)
+        cov_rgb[..., 0] = (ar * 0.32 + 24.0) * grad
+        cov_rgb[..., 1] = (ag * 0.32 + 26.0) * grad
+        cov_rgb[..., 2] = (ab * 0.38 + 38.0) * grad
+        # 精緻極細裝飾同心環
+        ring_m = np.exp(-((c_r - 0.78) ** 2) / 0.0005) * 70.0
+        cov_rgb = np.clip(cov_rgb + ring_m[..., None], 0.0, 255.0)
 
-    mask = Image.new("L", (cover_diam, cover_diam), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, cover_diam, cover_diam), fill=255)
-    round_cover = Image.new("RGBA", (cover_diam, cover_diam), (0, 0, 0, 0))
-    round_cover.paste(cropped, (0, 0), mask=mask)
-    disc.alpha_composite(round_cover, (cx - r_cover, cy - r_cover))
+    # 將封面以子像素抗鋸齒精準混合進 disc_arr
+    y0 = int(round(cy - cover_diam * 0.5))
+    x0 = int(round(cx - cover_diam * 0.5))
+    y1 = min(total_size, y0 + cover_diam)
+    x1 = min(total_size, x0 + cover_diam)
+    sy0, sx0 = max(0, -y0), max(0, -x0)
+    dy0, dx0 = max(0, y0), max(0, x0)
+    cov_patch = cov_rgb[sy0 : sy0 + (y1 - dy0), sx0 : sx0 + (x1 - dx0)]
+    dist_sub = dist[dy0:y1, dx0:x1]
+    cov_aa = (1.0 - _smoothstep(r_cover - 1.1, r_cover + 0.35, dist_sub)) * hole_aa[dy0:y1, dx0:x1]
+    for c_i in range(3):
+        disc_arr[dy0:y1, dx0:x1, c_i] = disc_arr[dy0:y1, dx0:x1, c_i] * (1.0 - cov_aa) + cov_patch[..., c_i] * cov_aa
 
-    # 封面邊緣細框 & 唱片中心金屬圈與孔洞
-    ddraw.ellipse((cx - r_cover, cy - r_cover, cx + r_cover, cy + r_cover), outline=(255, 255, 255, 130), width=2)
-    r_hub = max(10, int(disc_diameter * 0.085))
-    r_hole = max(5, int(disc_diameter * 0.042))
-    ddraw.ellipse((cx - r_hub, cy - r_hub, cx + r_hub, cy + r_hub), fill=(26, 28, 38, 235), outline=(255, 255, 255, 180), width=2)
-    ddraw.ellipse((cx - r_hole, cy - r_hole, cx + r_hole, cy + r_hole), fill=(8, 10, 16, 255), outline=(200, 208, 230, 200), width=1)
+    # 封面細緻亮銀細邊 + 中心精工金屬軸環（全子像素抗鋸齒）
+    cov_rim = np.exp(-((dist - r_cover) ** 2) / 0.75) * 0.55
+    for c_i in range(3):
+        disc_arr[..., c_i] = disc_arr[..., c_i] * (1.0 - cov_rim) + 235.0 * cov_rim
 
-    # 3. 固定不旋轉的 45 度光澤反光 + 細緻外環
-    sheen = Image.new("RGBA", (total_size, total_size), (0, 0, 0, 0))
-    sh_draw = ImageDraw.Draw(sheen)
-    # 扇形高光反光（對角兩個柔和光束）
-    sh_draw.pieslice((cx - r_outer + 2, cy - r_outer + 2, cx + r_outer - 2, cy + r_outer - 2), start=210, end=255, fill=(255, 255, 255, 36))
-    sh_draw.pieslice((cx - r_outer + 2, cy - r_outer + 2, cx + r_outer - 2, cy + r_outer - 2), start=30, end=75, fill=(255, 255, 255, 26))
-    sheen = sheen.filter(ImageFilter.GaussianBlur(radius=5))
-    # 裁回圓形範圍內避免光澤溢出黑膠外緣
-    sheen_mask = Image.new("L", (total_size, total_size), 0)
-    ImageDraw.Draw(sheen_mask).ellipse((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), fill=255)
-    sheen_clipped = Image.new("RGBA", (total_size, total_size), (0, 0, 0, 0))
-    sheen_clipped.paste(sheen, (0, 0), mask=sheen_mask)
+    hub_mask = (1.0 - _smoothstep(r_hub - 0.8, r_hub + 0.5, dist)) * hole_aa
+    hub_shimmer = 42.0 + 38.0 * np.cos(theta - 0.78) * 0.5 + 20.0
+    hub_rim = np.exp(-((dist - r_hub) ** 2) / 0.7) * 145.0
+    hole_rim = np.exp(-((dist - (r_hole + 0.6)) ** 2) / 0.65) * 130.0
+    for c_i, tint in enumerate((0.95, 0.98, 1.05)):
+        hub_col = np.clip(hub_shimmer * tint + hub_rim + hole_rim, 0.0, 255.0)
+        disc_arr[..., c_i] = disc_arr[..., c_i] * (1.0 - hub_mask) + hub_col * hub_mask
 
-    rim_draw = ImageDraw.Draw(sheen_clipped)
-    rim_draw.ellipse(
-        (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
-        outline=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 175),
-        width=2,
-    )
+    disc = Image.fromarray(np.clip(disc_arr, 0.0, 255.0).astype(np.uint8), mode="RGBA")
+
+    # 3. 固定不旋轉的絲綢各向異性 45° 高光反光（僅在黑膠溝槽與外框上，柔和高級不生硬）
+    vinyl_ring_mask = _smoothstep(r_cover - 1.0, r_cover + 2.5, dist) * outer_aa
+    # 經典黑膠 X 形對角絲綢光帶（cos^6 柔和聚焦）
+    aniso = np.power(np.maximum(0.0, np.cos(2.0 * (theta - math.pi * 0.25))), 5.0)
+    aniso_sec = np.power(np.maximum(0.0, np.cos(2.0 * (theta + math.pi * 0.22))), 8.0) * 0.35
+    sheen_intensity = (aniso * 68.0 + aniso_sec * 52.0) * vinyl_ring_mask
+
+    # 盤面整體微弱玻璃斜光（左上到右下極柔和漸層）
+    glass_glint = np.clip((-dx - dy) / max(1.0, r_outer * 2.2), 0.0, 1.0) * 18.0 * disc_alpha
+
+    # 極細抗鋸齒外環微光（帶一點主題色，寬度僅 ~1.2px 俐落不生硬）
+    rim_ring = np.exp(-((dist - (r_outer - 0.7)) ** 2) / 0.85) * outer_aa
+    ar, ag, ab = accent_rgb
+    sheen_arr = np.zeros((total_size, total_size, 4), dtype=np.float32)
+    sheen_arr[..., 0] = np.clip(245.0 * (1.0 - rim_ring * 0.75) + (ar * 0.7 + 75.0) * (rim_ring * 0.75), 0.0, 255.0)
+    sheen_arr[..., 1] = np.clip(248.0 * (1.0 - rim_ring * 0.75) + (ag * 0.7 + 75.0) * (rim_ring * 0.75), 0.0, 255.0)
+    sheen_arr[..., 2] = np.clip(255.0 * (1.0 - rim_ring * 0.75) + (ab * 0.7 + 75.0) * (rim_ring * 0.75), 0.0, 255.0)
+    sheen_arr[..., 3] = np.clip(sheen_intensity + glass_glint + rim_ring * 155.0, 0.0, 220.0)
+    sheen_clipped = Image.fromarray(sheen_arr.astype(np.uint8), mode="RGBA")
 
     return disc, sheen_clipped, shadow
 
@@ -804,7 +848,7 @@ def draw_cd_on_overlay(
     py = int(cd_y - pad)
 
     _safe_alpha_paste(overlay, shadow_static, px, py)
-    rotated = disc_rot.rotate(-(t * 32.0) % 360.0, resample=Image.BILINEAR)
+    rotated = disc_rot.rotate(-(t * 32.0) % 360.0, resample=Image.Resampling.BICUBIC)
     _safe_alpha_paste(overlay, rotated, px, py)
     _safe_alpha_paste(overlay, sheen_static, px, py)
 
