@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
+import threading
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -67,6 +68,96 @@ from core.logging_utils import get_logger
 from core.lyrics_ops import build_word_timing_map
 
 logger = get_logger('studio.preview')
+
+
+class _AsyncPreviewVideoReader:
+    """
+    非阻塞背景影片預覽解碼器：
+    - 播放中（is_playing=True）於獨立背景執行緒非同步解碼最新時間點，絕不卡死 Qt 主執行緒、歌詞與聲浪！
+    - 暫停／手動刷時間軸時支援同步精準取幀（所見即所得）。
+    """
+
+    def __init__(self, video_path: str, target_w: int, target_h: int):
+        self.video_path = video_path
+        self._clip = PreviewMixin._open_fast_preview_clip(video_path, target_w, target_h)
+        self.duration = max(0.1, float(self._clip.duration or 1.0))
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._closed = False
+        self._req_t: Optional[float] = None
+        self._req_size: Tuple[int, int] = (max(160, int(target_w)), max(160, int(target_h)))
+        self._last_bucket: int = -1
+        self._last_frame: Optional[Image.Image] = None
+        self._last_key: Optional[tuple] = None
+        self._worker = threading.Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    def _decode_one(self, t_bg: float, PW: int, PH: int) -> Optional[Image.Image]:
+        bucket = int(t_bg * 30.0)
+        if bucket == self._last_bucket and self._last_frame is not None and self._last_frame.size == (PW, PH):
+            return self._last_frame
+        arr = self._clip.get_frame(t_bg)
+        img = cover_resize(Image.fromarray(arr), PW, PH, resample=Image.BILINEAR)
+        with self._lock:
+            self._last_bucket = bucket
+            self._last_frame = img
+            self._last_key = (self.video_path, bucket, PW, PH)
+        return img
+
+    def _run(self):
+        while not self._closed:
+            self._wake.wait(timeout=0.25)
+            self._wake.clear()
+            while not self._closed:
+                with self._lock:
+                    req_t = self._req_t
+                    PW, PH = self._req_size
+                    self._req_t = None
+                if req_t is None:
+                    break
+                try:
+                    self._decode_one(req_t, PW, PH)
+                except Exception:
+                    pass
+
+    def get_frame(self, t: float, PW: int, PH: int, is_playing: bool) -> Tuple[Optional[Image.Image], Optional[tuple]]:
+        t_bg = float(t) % self.duration
+        if not is_playing:
+            with self._lock:
+                self._req_t = None
+            try:
+                img = self._decode_one(t_bg, PW, PH)
+                return img, self._last_key
+            except Exception:
+                return self._last_frame, self._last_key
+        with self._lock:
+            self._req_t = t_bg
+            self._req_size = (PW, PH)
+            cur_img = self._last_frame
+            cur_key = self._last_key
+        self._wake.set()
+        if cur_img is None:
+            # 僅首幀同步解碼一次避免黑屏，後續播放全程非阻塞
+            try:
+                cur_img = self._decode_one(t_bg, PW, PH)
+                cur_key = self._last_key
+            except Exception:
+                pass
+        return cur_img, cur_key
+
+    def close(self):
+        self._closed = True
+        self._wake.set()
+        try:
+            self._worker.join(timeout=0.35)
+        except Exception:
+            pass
+        try:
+            if self._clip is not None:
+                self._clip.close()
+        except Exception:
+            pass
+        self._clip = None
 
 
 class PreviewMixin:
@@ -141,22 +232,19 @@ class PreviewMixin:
 
     def _get_preview_video_frame(self, video_path: str, t: float, PW: int, PH: int):
         try:
-            if self._preview_vid_path != video_path or self._preview_vid_clip is None:
+            reader = getattr(self, "_preview_vid_reader", None)
+            if self._preview_vid_path != video_path or reader is None:
                 self._close_preview_video()
-                self._preview_vid_clip = self._open_fast_preview_clip(video_path, PW, PH)
-                self._preview_vid_dur = max(0.1, float(self._preview_vid_clip.duration or 1.0))
+                reader = _AsyncPreviewVideoReader(video_path, PW, PH)
+                self._preview_vid_reader = reader
+                self._preview_vid_dur = reader.duration
                 self._preview_vid_path = video_path
-                self._preview_vid_last_bucket = -1
                 self._preview_vid_frame_key = None
-            t_bg = t % self._preview_vid_dur
-            bucket = int(t_bg * 30.0)
-            if bucket != self._preview_vid_last_bucket or self._preview_vid_frame_rgba is None or self._preview_vid_frame_rgba.size != (PW, PH):
-                arr = self._preview_vid_clip.get_frame(t_bg)
-                raw = Image.fromarray(arr)
-                self._preview_vid_frame_rgba = cover_resize(raw, PW, PH, resample=Image.BILINEAR)
-                self._preview_vid_last_bucket = bucket
-                self._preview_vid_frame_key = (video_path, bucket, PW, PH)
-            return self._preview_vid_frame_rgba
+            is_playing = bool(getattr(getattr(self, "audio_player", None), "is_playing", False))
+            img, fkey = reader.get_frame(t, PW, PH, is_playing=is_playing)
+            self._preview_vid_frame_rgba = img
+            self._preview_vid_frame_key = fkey
+            return img
         except Exception:
             return None
 

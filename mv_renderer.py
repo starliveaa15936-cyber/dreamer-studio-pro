@@ -2432,8 +2432,8 @@ def _draw_apple_music_scroll_subtitles(
         use_subs = subtitles
         cur_idx = active_idx
         if cur_idx == -1:
-            # 間奏過渡：若距離下一句 <= 1.8 秒，先優雅預顯示即將到來的段落
-            upcoming = next((i for i, (s_s, _, _) in enumerate(use_subs) if 0.0 < s_s - t <= 1.8), -1)
+            # 間奏過渡：距離下一句 <= 0.45 秒時再柔滑進場預顯示，避免提早 1.8 秒卡在畫面上顯得不即時
+            upcoming = next((i for i, (s_s, _, _) in enumerate(use_subs) if 0.0 < s_s - t <= 0.45), -1)
             if upcoming >= 0:
                 cur_idx = upcoming
                 sub_start = use_subs[upcoming][0]

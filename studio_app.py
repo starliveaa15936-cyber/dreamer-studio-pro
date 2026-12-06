@@ -4017,6 +4017,13 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             self.cached_short_bg_size = None
 
     def _close_preview_video(self):
+        reader = getattr(self, "_preview_vid_reader", None)
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
+            self._preview_vid_reader = None
         if self._preview_vid_clip is not None:
             try:
                 self._preview_vid_clip.close()
