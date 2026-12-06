@@ -1115,6 +1115,82 @@ class RenderMixin:
             return sv
         return self._main_cover_source()
 
+    def export_cover_only_action(self, mode: str = "landscape", pick_custom_image: bool = False):
+        """免渲染影片，單獨匯出 16:9 橫式 (1280×720) 或 9:16 直式 (720×1280) 封面圖檔。"""
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+        s_title = self.ent_song_title.text().strip() or "Dreamer_Cover"
+        clean_title = self._clean_filename(s_title)
+        color_key = normalize_color_key(self.cb_color.currentText())
+        font_path = self.ent_font.text().strip()
+
+        custom_src = ""
+        if pick_custom_image:
+            picked, _ = QFileDialog.getOpenFileName(
+                self,
+                "選擇要製作成封面的圖片或影片",
+                out_dir,
+                "圖片或影片 (*.jpg *.jpeg *.png *.webp *.mp4 *.mov *.mkv)",
+            )
+            if not picked:
+                return
+            custom_src = picked
+
+        saved: List[str] = []
+        try:
+            if mode == "both":
+                jobs = [
+                    (os.path.join(out_dir, f"{clean_title}_thumb.jpg"), custom_src or self._main_cover_source(), 1280, 720),
+                    (os.path.join(out_dir, f"{clean_title}_short_cover.jpg"), custom_src or self._short_cover_source(), 720, 1280),
+                ]
+                for dst, src, tw, th in jobs:
+                    generate_youtube_thumbnail(
+                        visual_path=src,
+                        output_path=dst,
+                        song_title=s_title,
+                        color_key=color_key,
+                        custom_font_path=font_path,
+                        width=tw,
+                        height=th,
+                    )
+                    saved.append(dst)
+            else:
+                is_portrait = (mode == "portrait")
+                tw, th = (720, 1280) if is_portrait else (1280, 720)
+                default_name = f"{clean_title}_short_cover.jpg" if is_portrait else f"{clean_title}_thumb.jpg"
+                default_path = os.path.join(out_dir, default_name)
+                dst, _ = QFileDialog.getSaveFileName(
+                    self,
+                    "儲存直式封面 (720×1280)" if is_portrait else "儲存橫式封面 (1280×720)",
+                    default_path,
+                    "JPEG 圖片 (*.jpg);;PNG 圖片 (*.png)",
+                )
+                if not dst:
+                    return
+                src = custom_src or (self._short_cover_source() if is_portrait else self._main_cover_source())
+                generate_youtube_thumbnail(
+                    visual_path=src,
+                    output_path=dst,
+                    song_title=s_title,
+                    color_key=color_key,
+                    custom_font_path=font_path,
+                    width=tw,
+                    height=th,
+                )
+                saved.append(dst)
+        except Exception as exc:
+            logger.exception("單獨匯出封面失敗")
+            QMessageBox.critical(self, "匯出封面失敗", str(exc))
+            return
+
+        if saved:
+            names = "、".join(os.path.basename(p) for p in saved)
+            self._set_status(f"🖼️ 封面已單獨匯出：{names}", "#34D399")
+            QMessageBox.information(
+                self,
+                "封面匯出完成",
+                "已成功產出以下封面圖檔：\n\n" + "\n".join(saved),
+            )
+
     def _on_render_cancelled(self, msg: str):
         self.progress_bar.setValue(0)
         self._set_status(msg, "#F59E0B")

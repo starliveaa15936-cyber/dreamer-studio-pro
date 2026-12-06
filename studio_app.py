@@ -571,6 +571,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         proj_menu.addAction("📦 打包專案與素材搬家 (.zip)...", self.export_project_bundle_action)
         proj_menu.addAction("📥 匯入專案搬家包 (.zip)...", self.import_project_bundle_action)
         proj_menu.addAction("📺 YouTube 上架文案與大字縮圖套件...", self.open_youtube_publish_dialog)
+        proj_menu.addAction("🖼️ 單獨匯出橫式封面 (1280×720)...", lambda: self.export_cover_only_action("landscape"))
+        proj_menu.addAction("📱 單獨匯出直式封面 (720×1280)...", lambda: self.export_cover_only_action("portrait"))
         proj_menu.addAction("✨ 開啟全新工作區（保留風格）", lambda: self.start_new_workspace(confirm=True, keep_style=True, persist=True))
         proj_menu.addSeparator()
         proj_menu.addAction("💾 儲存目前風格設定", self.save_preset)
@@ -2251,6 +2253,27 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.btn_fast_burn.setToolTip("FFmpeg 硬壓字幕（約 10~20 秒完工，不含 CD/聲浪；支援同步輸出 9:16 短片）")
         self.btn_fast_burn.clicked.connect(self.start_fast_burn_thread)
         act_row.addWidget(self.btn_fast_burn, 2)
+
+        btn_cov_menu = QPushButton("封面 ▾")
+        btn_cov_menu.setFixedHeight(35)
+        btn_cov_menu.setProperty("variant", "chip")
+        btn_cov_menu.setToolTip("免渲染影片，單獨匯出 16:9 橫式或 9:16 直式封面縮圖（亦可臨時指定任意圖片生成）")
+        btn_cov_menu.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        cov_menu = QMenu(btn_cov_menu)
+        cov_menu.setStyleSheet(
+            "QMenu { background-color: #141926; color: #E2E8F0; border: 1px solid #2A3550; border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; }"
+            "QMenu::item:selected { background-color: #1E293B; color: #38BDF8; }"
+            "QMenu::separator { height: 1px; background: #25304A; margin: 4px 8px; }"
+        )
+        cov_menu.addAction("🖼️ 匯出橫式封面 (16:9 · 1280×720)...", lambda: self.export_cover_only_action("landscape"))
+        cov_menu.addAction("📱 匯出直式封面 (9:16 · 720×1280)...", lambda: self.export_cover_only_action("portrait"))
+        cov_menu.addAction("✨ 同時匯出橫＋直兩張封面", lambda: self.export_cover_only_action("both"))
+        cov_menu.addSeparator()
+        cov_menu.addAction("📂 另選圖片生成橫式封面...", lambda: self.export_cover_only_action("landscape", pick_custom_image=True))
+        cov_menu.addAction("📂 另選圖片生成直式封面...", lambda: self.export_cover_only_action("portrait", pick_custom_image=True))
+        btn_cov_menu.setMenu(cov_menu)
+        act_row.addWidget(btn_cov_menu)
 
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setProperty("variant", "danger")
