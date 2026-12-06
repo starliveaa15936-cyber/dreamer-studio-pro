@@ -628,7 +628,11 @@ class ProjectMixin:
         self._update_res_pill()
 
     def save_last_config(self):
-        cfg_v2 = normalize_config_for_save(self._collect_settings_dict())
+        raw_cfg = self._collect_settings_dict()
+        # 主片頭尾裁切屬於單曲設定，不寫入全域設定檔，避免換歌或重開程式時誤砍前奏／尾奏
+        raw_cfg["main_trim_start"] = "00:00.0"
+        raw_cfg["main_trim_end"] = ""
+        cfg_v2 = normalize_config_for_save(raw_cfg)
         save_json_atomic(CONFIG_FILE, cfg_v2, compact=False)
 
     def load_last_config(self):
@@ -637,6 +641,9 @@ class ProjectMixin:
         if data:
             if "gemini_api_key" in data:
                 had_legacy_plain_key = True
+            data = dict(data)
+            data["main_trim_start"] = "00:00.0"
+            data["main_trim_end"] = ""
             try:
                 self._apply_settings_dict(data)
             except Exception:
