@@ -400,9 +400,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             else (os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen")
         )
 
-        # 25fps 播放定時器 & 預覽節流計時器
+        # 30fps 播放定時器 & 預覽節流計時器
         self._play_timer = QTimer(self)
-        self._play_timer.setInterval(40)
+        self._play_timer.setInterval(33)
         self._play_timer.timeout.connect(self._on_playback_tick)
 
         self._debounce_timer = QTimer(self)

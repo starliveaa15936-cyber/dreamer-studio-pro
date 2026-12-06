@@ -128,11 +128,14 @@ class PreviewMixin:
         return self._cached_subs, self._cached_word_map
 
     @staticmethod
-    def _open_fast_preview_clip(video_path: str, target_h: int):
-        """以 FFmpeg 降採樣開啟即時預覽影片（略過音訊解碼，4K/1080p 直降預覽高度，速度提升 4~8 倍）。"""
-        th = max(360, int(target_h))
+    def _open_fast_preview_clip(video_path: str, target_w: int, target_h: int):
+        """以 FFmpeg 降採樣開啟即時預覽影片（略過音訊解碼，4K/1080p 直降預覽尺寸，速度提升 4~8 倍）。"""
+        tw = max(480, min(960, int(target_w)))
+        th = max(360, min(720, int(target_h)))
+        # MoviePy 2.x target_resolution 為 (width, height)；以較短邊自適應避免直式影片被放大
+        tr = (tw, None) if tw >= th else (None, th)
         try:
-            return VideoFileClip(video_path, audio=False, target_resolution=(th, None), resize_algorithm="fast_bilinear")
+            return VideoFileClip(video_path, audio=False, target_resolution=tr, resize_algorithm="fast_bilinear")
         except Exception:
             return VideoFileClip(video_path, audio=False)
 
@@ -140,13 +143,13 @@ class PreviewMixin:
         try:
             if self._preview_vid_path != video_path or self._preview_vid_clip is None:
                 self._close_preview_video()
-                self._preview_vid_clip = self._open_fast_preview_clip(video_path, max(PW, PH))
+                self._preview_vid_clip = self._open_fast_preview_clip(video_path, PW, PH)
                 self._preview_vid_dur = max(0.1, float(self._preview_vid_clip.duration or 1.0))
                 self._preview_vid_path = video_path
                 self._preview_vid_last_bucket = -1
                 self._preview_vid_frame_key = None
             t_bg = t % self._preview_vid_dur
-            bucket = int(t_bg * 12.0)
+            bucket = int(t_bg * 30.0)
             if bucket != self._preview_vid_last_bucket or self._preview_vid_frame_rgba is None or self._preview_vid_frame_rgba.size != (PW, PH):
                 arr = self._preview_vid_clip.get_frame(t_bg)
                 raw = Image.fromarray(arr)
@@ -213,14 +216,14 @@ class PreviewMixin:
                 if len(cache) >= 4:
                     self._close_storyboard_preview_videos()
                     cache = self._sb_preview_vids
-                clip = self._open_fast_preview_clip(path, max(PW, PH))
+                clip = self._open_fast_preview_clip(path, PW, PH)
                 ent = {"clip": clip, "dur": max(0.1, float(clip.duration or 1.0)), "bucket": -1, "frame": None}
                 cache[path] = ent
             t_bg, _, _ = compute_video_loop_sample(
                 max(0.0, float(t_local)), ent["dur"], loop_mode="loop",
                 clip_in=clip_in, clip_out=clip_out, speed=speed,
             )
-            bucket = int(t_bg * 12.0)
+            bucket = int(t_bg * 30.0)
             frame = ent["frame"]
             if bucket != ent["bucket"] or frame is None or frame.size != (PW, PH):
                 arr = ent["clip"].get_frame(t_bg)
