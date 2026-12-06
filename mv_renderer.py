@@ -2677,8 +2677,15 @@ def draw_subtitle_on_overlay(
     # 段落級動態排版：依主歌／副歌／口白自動切換字幕動畫與光暈色調
     if enable_section_styles and active_idx >= 0:
         act_s, _, act_txt = subtitles[active_idx]
+        def _wt_key_sec(k) -> Optional[float]:
+            val = k[0] if (isinstance(k, (tuple, list)) and len(k) >= 1) else k
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return None
         has_wt = bool(word_timing_map) and any(
-            abs(float(k) - float(act_s)) <= 0.15 for k in word_timing_map.keys()
+            (ks is not None and abs(ks - float(act_s)) <= 0.15)
+            for ks in (_wt_key_sec(k) for k in word_timing_map.keys())
         )
         eff_key, _sec_kind, sec_glow = resolve_section_subtitle_style(
             act_txt, is_chorus=is_chorus, base_eff_key=eff_key, has_word_timings=has_wt

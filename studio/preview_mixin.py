@@ -999,7 +999,8 @@ class PreviewMixin:
                     is_chorus=is_chorus,
                     beat_pulse=beat_pulse,
                 )
-                composed = Image.alpha_composite(img, overlay).convert("RGB")
+                base_rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+                composed = Image.alpha_composite(base_rgba, overlay).convert("RGB")
             # 若時間遊標進入最後 0.45s / 0.60s，即時預覽真實 CRT 電視關機／中心漩渦坍縮動畫！
             if hasattr(self, "cb_ending_effect"):
                 end_fx_key = normalize_ending_effect_key(self.cb_ending_effect.currentText())
