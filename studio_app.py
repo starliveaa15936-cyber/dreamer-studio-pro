@@ -140,10 +140,13 @@ from ui_widgets import (
 )
 
 
+from core.ambient_sfx import AMBIENT_PRESETS
 from core.audio_io import load_audio_mono_ffmpeg, separate_stems_demucs
 from core.audio_mixer import (
     default_audio_mix_config,
+    has_active_ambient,
     is_mix_active,
+    is_video_file_path,
     mix_audio_arrays,
     needs_stems,
     normalize_audio_mix_config,
@@ -377,6 +380,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.stems_inst_path: str = ""
         self.cached_vocals_mono: Optional[np.ndarray] = None
         self.cached_inst_mono: Optional[np.ndarray] = None
+        self.cached_bg_audio_path: str = ""
+        self.cached_bg_audio_mono: Optional[np.ndarray] = None
         self._is_separating_stems: bool = False
         self.is_aligning = False
         self.is_rendering = False
@@ -909,6 +914,71 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         inst_row.addWidget(self.lbl_mix_inst)
         inst_row.addWidget(self.btn_mute_inst)
         mix_body_lay.addLayout(inst_row)
+
+        # 背景環境音（氛圍軌：細雨 / 黑膠 / 粉紅噪 / 白噪音 / 自訂音檔，免分軌即可直接混音）
+        amb_row = QHBoxLayout()
+        amb_row.setSpacing(6)
+        l_amb = QLabel("環境音")
+        l_amb.setObjectName("FieldLabel")
+        l_amb.setFixedWidth(54)
+        self.cb_ambient_preset = QComboBox()
+        for _akey, _albl in AMBIENT_PRESETS:
+            self.cb_ambient_preset.addItem(_albl, _akey)
+        self.cb_ambient_preset.setToolTip("為整首歌疊加自然背景環境音（細雨、黑膠、粉紅／白噪音或自訂音檔），即時預覽與正式匯出同步混音")
+        self.cb_ambient_preset.currentIndexChanged.connect(self._on_ambient_preset_changed)
+        self.btn_pick_ambient = QPushButton("選檔")
+        self.btn_pick_ambient.setProperty("variant", "chip")
+        self.btn_pick_ambient.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_pick_ambient.setToolTip("匯入自訂背景環境音檔（.mp3 / .wav / .flac / .m4a / .ogg），將自動無縫循環對齊整首歌")
+        self.btn_pick_ambient.setVisible(False)
+        self.btn_pick_ambient.clicked.connect(self._pick_custom_ambient_file)
+        amb_row.addWidget(l_amb)
+        amb_row.addWidget(self.cb_ambient_preset, 1)
+        amb_row.addWidget(self.btn_pick_ambient)
+        mix_body_lay.addLayout(amb_row)
+
+        amb_vol_row = QHBoxLayout()
+        amb_vol_row.setSpacing(6)
+        l_amb_v = QLabel("環境音量")
+        l_amb_v.setObjectName("FieldLabel")
+        l_amb_v.setFixedWidth(54)
+        self.sl_mix_ambient = QSlider(Qt.Orientation.Horizontal)
+        self.sl_mix_ambient.setRange(-400, -40)  # -40.0 ~ -4.0 dB
+        self.sl_mix_ambient.setValue(-220)
+        self.sl_mix_ambient.setEnabled(False)
+        self.sl_mix_ambient.setToolTip("調整背景環境音音量（建議 -26 dB ~ -18 dB 維持自然氛圍不搶人聲）")
+        self.sl_mix_ambient.valueChanged.connect(self._on_ambient_slider_changed)
+        self.sl_mix_ambient.sliderReleased.connect(self._apply_audio_mix_to_preview)
+        self.lbl_mix_ambient = QLabel("-22.0 dB")
+        self.lbl_mix_ambient.setStyleSheet("color: #34D399; font-family: Consolas; font-size: 11px; font-weight: 700;")
+        self.lbl_mix_ambient.setFixedWidth(52)
+        self.lbl_mix_ambient.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        amb_vol_row.addWidget(l_amb_v)
+        amb_vol_row.addWidget(self.sl_mix_ambient, 1)
+        amb_vol_row.addWidget(self.lbl_mix_ambient)
+        mix_body_lay.addLayout(amb_vol_row)
+
+        # 背景影片原音開關＋音量滑桿（當背景圖影為 MP4/MOV 等影片時可選擇保留原音並自動無縫循環混音）
+        bg_aud_row = QHBoxLayout()
+        bg_aud_row.setSpacing(6)
+        self.sw_bg_video_audio = ToggleSwitch("背景片原音", accent="#38BDF8")
+        self.sw_bg_video_audio.setToolTip("背景圖影為 MP4/MOV 等影片時，開啟此開關可保留背景影片原本的環境音並自動循環混入（預設靜音）")
+        self.sw_bg_video_audio.toggled.connect(self._on_bg_video_audio_toggled)
+        self.sl_bg_video_audio = QSlider(Qt.Orientation.Horizontal)
+        self.sl_bg_video_audio.setRange(-300, 60)  # -30.0 ~ +6.0 dB
+        self.sl_bg_video_audio.setValue(-120)
+        self.sl_bg_video_audio.setEnabled(False)
+        self.sl_bg_video_audio.setToolTip("調整背景影片原音音量（建議 -18 dB ~ -8 dB 避免蓋過人聲）")
+        self.sl_bg_video_audio.valueChanged.connect(self._on_bg_video_audio_slider_changed)
+        self.sl_bg_video_audio.sliderReleased.connect(self._apply_audio_mix_to_preview)
+        self.lbl_bg_video_audio = QLabel("關閉")
+        self.lbl_bg_video_audio.setStyleSheet("color: #38BDF8; font-family: Consolas; font-size: 11px; font-weight: 700;")
+        self.lbl_bg_video_audio.setFixedWidth(52)
+        self.lbl_bg_video_audio.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bg_aud_row.addWidget(self.sw_bg_video_audio)
+        bg_aud_row.addWidget(self.sl_bg_video_audio, 1)
+        bg_aud_row.addWidget(self.lbl_bg_video_audio)
+        mix_body_lay.addLayout(bg_aud_row)
 
         # 時間軸音量關鍵影格折線控制列
         curve_row = QHBoxLayout()
@@ -3404,7 +3474,13 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
     def _on_visual_selected(self, path: str):
         self._close_preview_video()
         self.ent_visual.setText(path)
+        self.cached_bg_audio_path = ""
+        self.cached_bg_audio_mono = None
         self.load_visual_cache(path)
+        if hasattr(self, "_sync_audio_mix_ui"):
+            self._sync_audio_mix_ui()
+            if self.audio_mix_cfg.get("bg_video_audio_enabled"):
+                self._apply_audio_mix_to_preview()
         self.cached_cd_key = None
         self.cached_bg_treated_key = None
         self.cached_storyboard_key = None
@@ -3541,6 +3617,32 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
                 ig = cfg["inst_gain_db"]
                 self.lbl_mix_vocal.setText("MUTE" if cfg["vocal_mute"] else (f"{vg:+.1f} dB" if vg != 0 else "0.0 dB"))
                 self.lbl_mix_inst.setText("MUTE" if cfg["inst_mute"] else (f"{ig:+.1f} dB" if ig != 0 else "0.0 dB"))
+                if hasattr(self, "cb_ambient_preset"):
+                    amb_key = cfg["ambient_preset"]
+                    idx = self.cb_ambient_preset.findData(amb_key)
+                    if idx >= 0:
+                        self.cb_ambient_preset.setCurrentIndex(idx)
+                    is_custom = amb_key == "custom"
+                    self.btn_pick_ambient.setVisible(is_custom)
+                    if is_custom and cfg["ambient_path"] and os.path.isfile(cfg["ambient_path"]):
+                        fname = os.path.basename(cfg["ambient_path"])
+                        self.btn_pick_ambient.setText(fname[:10] + ("…" if len(fname) > 10 else ""))
+                        self.btn_pick_ambient.setToolTip(f"目前環境音檔：{cfg['ambient_path']}\n點擊可更換檔案")
+                    else:
+                        self.btn_pick_ambient.setText("選檔")
+                        self.btn_pick_ambient.setToolTip("匯入自訂背景環境音檔（.mp3 / .wav / .flac / .m4a / .ogg）")
+                    amb_on = amb_key != "none"
+                    self.sl_mix_ambient.setEnabled(amb_on)
+                    amb_db = cfg["ambient_gain_db"]
+                    self.sl_mix_ambient.setValue(int(round(amb_db * 10)))
+                    self.lbl_mix_ambient.setText(f"{amb_db:.1f} dB" if amb_on else "關閉")
+                if hasattr(self, "sw_bg_video_audio"):
+                    bg_on = bool(cfg["bg_video_audio_enabled"])
+                    bg_db = float(cfg["bg_video_audio_db"])
+                    self.sw_bg_video_audio.setChecked(bg_on)
+                    self.sl_bg_video_audio.setEnabled(bg_on)
+                    self.sl_bg_video_audio.setValue(int(round(bg_db * 10)))
+                    self.lbl_bg_video_audio.setText(f"{bg_db:+.1f} dB" if (bg_on and bg_db > 0) else (f"{bg_db:.1f} dB" if bg_on else "關閉"))
                 if not self._is_separating_stems:
                     if has_stems:
                         self.lbl_stems_status.setText("✅ 已分離人聲與伴奏")
@@ -3558,12 +3660,71 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
                 cfg["curves"].get(tk, []),
             )
 
+    def _ensure_bg_video_audio_loaded(self) -> Optional[np.ndarray]:
+        v_path = self.ent_visual.text().strip() if hasattr(self, "ent_visual") else ""
+        if not is_video_file_path(v_path):
+            self.cached_bg_audio_path = ""
+            self.cached_bg_audio_mono = None
+            return None
+        abs_v = os.path.abspath(v_path)
+        if self.cached_bg_audio_path == abs_v and self.cached_bg_audio_mono is not None:
+            return self.cached_bg_audio_mono
+        try:
+            mono, _ = load_audio_mono_ffmpeg(v_path, sr=self.cached_sr)
+            if mono is not None and len(mono) > 0:
+                self.cached_bg_audio_path = abs_v
+                self.cached_bg_audio_mono = mono
+                return mono
+        except Exception:
+            pass
+        self.cached_bg_audio_path = abs_v
+        self.cached_bg_audio_mono = np.zeros(0, dtype=np.float32)
+        return None
+
+    def _on_bg_video_audio_toggled(self, checked: bool):
+        if self._suppress_ui_events:
+            return
+        self.audio_mix_cfg["bg_video_audio_enabled"] = bool(checked)
+        self._sync_audio_mix_ui()
+        if checked:
+            v_path = self.ent_visual.text().strip() if hasattr(self, "ent_visual") else ""
+            if not is_video_file_path(v_path):
+                self._set_status("💡 已開啟「背景片原音」，載入 MP4/MOV 等影片作為背景圖影時將自動混入原音", "#38BDF8")
+            else:
+                arr = self._ensure_bg_video_audio_loaded()
+                if arr is None or len(arr) == 0:
+                    self._set_status("⚠️ 目前背景影片本身沒有音軌，無法混入背景原音", "#F59E0B")
+                else:
+                    self._set_status("🔊 已開啟背景影片原音（可調整音量並立即試聽）", "#34D399")
+        else:
+            self._set_status("🔇 已關閉背景影片原音（背景影片維持靜音）", "#94A3B8")
+        self._apply_audio_mix_to_preview()
+
+    def _on_bg_video_audio_slider_changed(self):
+        if self._suppress_ui_events:
+            return
+        db = round(self.sl_bg_video_audio.value() / 10.0, 1)
+        self.audio_mix_cfg["bg_video_audio_db"] = db
+        if self.audio_mix_cfg.get("bg_video_audio_enabled"):
+            self.lbl_bg_video_audio.setText(f"{db:+.1f} dB" if db > 0 else f"{db:.1f} dB")
+        if not self.sl_bg_video_audio.isSliderDown():
+            self._apply_audio_mix_to_preview()
+
     def _apply_audio_mix_to_preview(self):
         if self.cached_audio_data is None or len(self.cached_audio_data) == 0:
             return
         cfg = normalize_audio_mix_config(getattr(self, "audio_mix_cfg", None))
         has_stems = self._has_loaded_stems_for_current_audio()
-        if not is_mix_active(cfg) or (needs_stems(cfg) and not has_stems and abs(cfg["master_gain_db"]) < 0.05 and not cfg["curves"]["master"]):
+        bg_mono = self._ensure_bg_video_audio_loaded() if cfg["bg_video_audio_enabled"] else None
+        has_bg_aud = bool(bg_mono is not None and len(bg_mono) > 0)
+        need_preview_mix = (
+            has_active_ambient(cfg)
+            or has_bg_aud
+            or abs(cfg["master_gain_db"]) >= 0.05
+            or bool(cfg["curves"]["master"])
+            or (needs_stems(cfg) and has_stems)
+        )
+        if not is_mix_active(cfg) or not need_preview_mix:
             mixed = self.cached_audio_data
         else:
             mixed = mix_audio_arrays(
@@ -3572,6 +3733,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
                 mix_cfg=cfg,
                 vocals_audio=self.cached_vocals_mono if has_stems else None,
                 inst_audio=self.cached_inst_mono if has_stems else None,
+                bg_video_audio=bg_mono if has_bg_aud else None,
             )
         was_playing = bool(self.audio_player.is_playing)
         cur_t = self.audio_player.current_time() if was_playing else self.preview_time
@@ -3598,6 +3760,51 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.audio_mix_cfg["inst_mute"] = self.btn_mute_inst.isChecked()
         self._sync_audio_mix_ui()
         self._apply_audio_mix_to_preview()
+
+    def _on_ambient_preset_changed(self):
+        if self._suppress_ui_events:
+            return
+        key = self.cb_ambient_preset.currentData() or "none"
+        self.audio_mix_cfg["ambient_preset"] = str(key)
+        if key == "custom" and (not self.audio_mix_cfg.get("ambient_path") or not os.path.isfile(self.audio_mix_cfg.get("ambient_path", ""))):
+            self._sync_audio_mix_ui()
+            self._pick_custom_ambient_file()
+            return
+        self._sync_audio_mix_ui()
+        self._apply_audio_mix_to_preview()
+        if key == "none":
+            self._set_status("已關閉背景環境音", "#94A3B8")
+        else:
+            lbl = self.cb_ambient_preset.currentText()
+            self._set_status(f"🎧 已套用背景環境音：{lbl}（{self.audio_mix_cfg['ambient_gain_db']:.1f} dB，可立即按播放試聽）", "#34D399")
+
+    def _on_ambient_slider_changed(self):
+        if self._suppress_ui_events:
+            return
+        db = round(self.sl_mix_ambient.value() / 10.0, 1)
+        self.audio_mix_cfg["ambient_gain_db"] = db
+        self.lbl_mix_ambient.setText(f"{db:.1f} dB")
+        if not self.sl_mix_ambient.isSliderDown():
+            self._apply_audio_mix_to_preview()
+
+    def _pick_custom_ambient_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "選擇背景環境音檔",
+            "",
+            "音訊檔案 (*.mp3 *.wav *.flac *.m4a *.ogg *.aac);;所有檔案 (*.*)",
+        )
+        if path and os.path.isfile(path):
+            self.audio_mix_cfg["ambient_preset"] = "custom"
+            self.audio_mix_cfg["ambient_path"] = path
+            self._sync_audio_mix_ui()
+            self._apply_audio_mix_to_preview()
+            self._set_status(f"📂 已載入自訂環境音：{os.path.basename(path)}（自動無縫循環）", "#34D399")
+        else:
+            if not self.audio_mix_cfg.get("ambient_path") or not os.path.isfile(self.audio_mix_cfg.get("ambient_path", "")):
+                self.audio_mix_cfg["ambient_preset"] = "none"
+                self._sync_audio_mix_ui()
+                self._apply_audio_mix_to_preview()
 
     def _on_vol_curve_edit_toggled(self, checked: bool):
         tk = self._current_vol_curve_track_key()

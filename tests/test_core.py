@@ -3972,6 +3972,129 @@ class TestAudioMixerAndVolumeCurve(unittest.TestCase):
         self.assertEqual(tl._hit_vol_point(px, py), 0)
         tl.close()
 
+    def test_ambient_sfx_presets_and_mixer_integration(self):
+        from core.ambient_sfx import generate_ambient_array
+        from core.audio_mixer import (
+            default_audio_mix_config,
+            has_active_ambient,
+            is_mix_active,
+            mix_audio_arrays,
+            needs_stems,
+            normalize_audio_mix_config,
+            write_wav_pcm16,
+        )
+
+        sr = 22050
+        n = sr * 3
+        for preset in ("rain", "vinyl", "pink", "white"):
+            st = generate_ambient_array(preset, n_samples=n, sr=sr, channels=2)
+            self.assertIsNotNone(st)
+            self.assertEqual(st.shape, (n, 2))
+            self.assertEqual(st.dtype, np.float32)
+            self.assertTrue(np.all(np.isfinite(st)))
+            # 中段應有穩定能量，起點與終點經餘弦淡入淡出應趨近 0
+            mid_rms = float(np.sqrt(np.mean(st[sr : 2 * sr] ** 2)))
+            self.assertGreater(mid_rms, 0.05)
+            self.assertLess(float(np.max(np.abs(st[:4]))), 0.01)
+            self.assertLess(float(np.max(np.abs(st[-4:]))), 0.01)
+
+            mono = generate_ambient_array(preset, n_samples=n, sr=sr, channels=1)
+            self.assertEqual(mono.shape, (n,))
+
+        # 僅開啟背景環境音時：is_mix_active=True，但 needs_stems=False（免跑 Demucs）
+        cfg = default_audio_mix_config()
+        cfg["ambient_preset"] = "rain"
+        cfg["ambient_gain_db"] = -18.0
+        self.assertTrue(has_active_ambient(cfg))
+        self.assertTrue(is_mix_active(cfg))
+        self.assertFalse(needs_stems(cfg))
+
+        # 參數正規化防護
+        bad_cfg = normalize_audio_mix_config({"ambient_preset": "unknown_xyz", "ambient_gain_db": 99.0})
+        self.assertEqual(bad_cfg["ambient_preset"], "none")
+        self.assertEqual(bad_cfg["ambient_gain_db"], -4.0)
+
+        # 混音輸出應將環境音疊加進原音訊且不超過軟限幅上限
+        silence = np.zeros((n, 2), dtype=np.float32)
+        mixed = mix_audio_arrays(silence, sr=sr, mix_cfg=cfg)
+        self.assertEqual(mixed.shape, (n, 2))
+        self.assertGreater(float(np.sqrt(np.mean(mixed[sr : 2 * sr] ** 2))), 0.01)
+        self.assertLessEqual(float(np.max(np.abs(mixed))), 0.991)
+
+        # 自訂環境音無縫循環（0.6s 短檔循環填滿 3.0s）
+        td = tempfile.mkdtemp()
+        try:
+            short_n = int(sr * 0.6)
+            t = np.arange(short_n, dtype=np.float32) / sr
+            tone = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+            custom_wav = os.path.join(td, "loop_amb.wav")
+            write_wav_pcm16(np.stack([tone, tone], axis=1), sr=sr, out_wav_path=custom_wav)
+            looped = generate_ambient_array("custom", n_samples=n, sr=sr, channels=2, custom_path=custom_wav)
+            self.assertIsNotNone(looped)
+            self.assertEqual(looped.shape, (n, 2))
+            self.assertGreater(float(np.sqrt(np.mean(looped[sr : 2 * sr] ** 2))), 0.08)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_bg_video_audio_looping_and_render_mix(self):
+        """背景 MP4 原音可選開關、無縫循環至整首歌長度並依 dB 音量混入。"""
+        import subprocess
+        from core.audio_io import load_audio_stereo_ffmpeg
+        from core.audio_mixer import (
+            default_audio_mix_config,
+            is_mix_active,
+            mix_audio_arrays,
+            render_mixed_audio_wav,
+            write_wav_pcm16,
+        )
+        from lyrics_aligner import get_ffmpeg_exe
+
+        cfg = default_audio_mix_config()
+        self.assertFalse(cfg["bg_video_audio_enabled"])
+        cfg["bg_video_audio_enabled"] = True
+        cfg["bg_video_audio_db"] = -6.0
+        self.assertTrue(is_mix_active(cfg))
+
+        # 陣列級：短背景音（0.5s）自動無縫循環到 2.0s 並依 -6 dB 混入靜音主軌
+        sr = 22050
+        orig = np.zeros(sr * 2, dtype=np.float32)
+        short_bg = np.full(sr // 2, 0.4, dtype=np.float32)
+        out = mix_audio_arrays(orig, sr=sr, mix_cfg=cfg, bg_video_audio=short_bg)
+        expected_amp = 0.4 * (10.0 ** (-6.0 / 20.0))
+        self.assertAlmostEqual(float(np.mean(np.abs(out[int(sr * 1.1) : int(sr * 1.4)]))), expected_amp, places=2)
+
+        # 端到端：用 FFmpeg 建一支 1 秒帶 440Hz 原音的 MP4，混入 2 秒靜音主音檔
+        td = tempfile.mkdtemp()
+        try:
+            src_wav = os.path.join(td, "silent_main.wav")
+            write_wav_pcm16(np.zeros((sr * 2, 2), dtype=np.float32), sr=sr, out_wav_path=src_wav)
+            bg_mp4 = os.path.join(td, "bg_with_audio.mp4")
+            subprocess.run(
+                [
+                    get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=0x112233:s=160x90:r=10:d=1",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050:duration=1",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", bg_mp4,
+                ],
+                check=True,
+            )
+            out_wav = os.path.join(td, "mixed_with_bg.wav")
+            render_mixed_audio_wav(src_wav, cfg, out_wav, bg_video_path=bg_mp4, sr=sr)
+            dec, dur = load_audio_stereo_ffmpeg(out_wav, sr=sr)
+            self.assertGreater(dur, 1.9)
+            # 第 1.2~1.8 秒（已循環第 2 次）仍應有明顯的 440Hz 背景片原音能量（FFmpeg sine 預設約 -18 dBFS，再乘 -6 dB）
+            rms_looped = float(np.sqrt(np.mean(dec[int(sr * 1.2) : int(sr * 1.8)] ** 2)))
+            self.assertGreater(rms_looped, 0.02)
+
+            # 關閉背景片原音時應維持完全靜音
+            cfg_off = default_audio_mix_config()
+            out_wav_off = os.path.join(td, "mixed_no_bg.wav")
+            render_mixed_audio_wav(src_wav, cfg_off, out_wav_off, bg_video_path=bg_mp4, sr=sr)
+            dec_off, _ = load_audio_stereo_ffmpeg(out_wav_off, sr=sr)
+            self.assertLess(float(np.sqrt(np.mean(dec_off ** 2))), 1e-4)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

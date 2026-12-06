@@ -966,12 +966,14 @@ class RenderMixin:
                 import tempfile
                 import uuid
                 mixed_temp_wav = os.path.join(tempfile.gettempdir(), f"dreamer_mix_{uuid.uuid4().hex[:10]}.wav")
+                bg_vid_src = next((j.get("visual_path") for j in jobs if j.get("visual_path")), "")
                 render_mixed_audio_wav(
                     audio_path=audio_path,
                     mix_cfg=mix_cfg,
                     out_wav_path=mixed_temp_wav,
                     vocals_path=v_stem,
                     inst_path=i_stem,
+                    bg_video_path=bg_vid_src,
                 )
 
             for job in jobs:

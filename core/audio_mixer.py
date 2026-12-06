@@ -13,11 +13,21 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from core.ambient_sfx import (
+    AMBIENT_GAIN_DB_DEFAULT,
+    AMBIENT_GAIN_DB_MAX,
+    AMBIENT_GAIN_DB_MIN,
+    VALID_AMBIENT_PRESETS,
+    generate_ambient_array,
+)
 from core.audio_io import load_audio_stereo_ffmpeg
 
 VOLUME_DB_MIN = -24.0
 VOLUME_DB_MAX = 12.0
+BG_AUDIO_DB_MIN = -30.0
+BG_AUDIO_DB_MAX = 6.0
 VALID_CURVE_TRACKS = ("master", "vocals", "instrumental")
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
 
 def default_audio_mix_config() -> Dict[str, Any]:
@@ -27,6 +37,11 @@ def default_audio_mix_config() -> Dict[str, Any]:
         "inst_gain_db": 0.0,
         "vocal_mute": False,
         "inst_mute": False,
+        "ambient_preset": "none",
+        "ambient_gain_db": AMBIENT_GAIN_DB_DEFAULT,
+        "ambient_path": "",
+        "bg_video_audio_enabled": False,
+        "bg_video_audio_db": -12.0,
         "curves": {
             "master": [],
             "vocals": [],
@@ -81,6 +96,20 @@ def normalize_audio_mix_config(cfg: Optional[Dict[str, Any]], duration: Optional
     base["inst_gain_db"] = _clamp_db(cfg.get("inst_gain_db", 0.0))
     base["vocal_mute"] = bool(cfg.get("vocal_mute", False))
     base["inst_mute"] = bool(cfg.get("inst_mute", False))
+    amb_preset = str(cfg.get("ambient_preset", "none") or "none").strip().lower()
+    base["ambient_preset"] = amb_preset if amb_preset in VALID_AMBIENT_PRESETS else "none"
+    try:
+        amb_db = float(cfg.get("ambient_gain_db", AMBIENT_GAIN_DB_DEFAULT))
+    except (TypeError, ValueError):
+        amb_db = AMBIENT_GAIN_DB_DEFAULT
+    base["ambient_gain_db"] = round(max(AMBIENT_GAIN_DB_MIN, min(AMBIENT_GAIN_DB_MAX, amb_db)), 1)
+    base["ambient_path"] = str(cfg.get("ambient_path", "") or "").strip()
+    base["bg_video_audio_enabled"] = bool(cfg.get("bg_video_audio_enabled", False))
+    try:
+        bg_db = float(cfg.get("bg_video_audio_db", -12.0))
+    except (TypeError, ValueError):
+        bg_db = -12.0
+    base["bg_video_audio_db"] = round(max(BG_AUDIO_DB_MIN, min(BG_AUDIO_DB_MAX, bg_db)), 1)
     raw_curves = cfg.get("curves") if isinstance(cfg.get("curves"), dict) else {}
     for k in VALID_CURVE_TRACKS:
         base["curves"][k] = normalize_volume_curve(raw_curves.get(k), duration=duration)
@@ -106,10 +135,25 @@ def needs_stems(mix_cfg: Optional[Dict[str, Any]]) -> bool:
     return False
 
 
+def has_active_ambient(mix_cfg: Optional[Dict[str, Any]]) -> bool:
+    """是否啟用了有效的背景環境音（內建預設或存在的自訂環境音檔）。"""
+    cfg = normalize_audio_mix_config(mix_cfg)
+    preset = cfg["ambient_preset"]
+    if preset == "none":
+        return False
+    if preset == "custom":
+        return bool(cfg["ambient_path"] and os.path.isfile(cfg["ambient_path"]))
+    return True
+
+
 def is_mix_active(mix_cfg: Optional[Dict[str, Any]]) -> bool:
     """混音器是否有任何非零調整（若為 False 則正式輸出可直接零損耗沿用原音檔）。"""
     cfg = normalize_audio_mix_config(mix_cfg)
     if needs_stems(cfg):
+        return True
+    if has_active_ambient(cfg):
+        return True
+    if cfg["bg_video_audio_enabled"]:
         return True
     if abs(cfg["master_gain_db"]) >= 0.05:
         return True
@@ -174,12 +218,40 @@ def _align_lengths(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, np.ndarray
     return a[:n], b[:n]
 
 
+def _tile_audio_to_length(audio: np.ndarray, target_len: int, fade_samples: int = 1024) -> np.ndarray:
+    """將背景影片原音無縫循環或裁切至 target_len（循環接點套用短淡入淡出避免爆音）。"""
+    n_src = len(audio)
+    if n_src <= 0 or target_len <= 0:
+        return np.zeros((target_len, audio.shape[1]) if audio.ndim == 2 else (target_len,), dtype=np.float32)
+    src = audio.astype(np.float32, copy=True)
+    if n_src >= target_len:
+        return src[:target_len]
+    # 循環邊界套用微小頭尾淡入淡出，確保無縫循環不出現咔嗒聲
+    fade = min(fade_samples, n_src // 6)
+    if fade > 8:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        if src.ndim == 2:
+            ramp = ramp[:, None]
+        src[:fade] *= ramp
+        src[-fade:] *= ramp[::-1]
+    reps = (target_len + n_src - 1) // n_src
+    tiled = np.tile(src, (reps, 1)) if src.ndim == 2 else np.tile(src, reps)
+    return tiled[:target_len]
+
+
+def is_video_file_path(path: Optional[str]) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    return os.path.splitext(path)[1].lower() in VIDEO_EXTS
+
+
 def mix_audio_arrays(
     orig_audio: Optional[np.ndarray],
     sr: int,
     mix_cfg: Optional[Dict[str, Any]],
     vocals_audio: Optional[np.ndarray] = None,
     inst_audio: Optional[np.ndarray] = None,
+    bg_video_audio: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     通用音訊混音核心（同時支援 1D mono 與 2D (N, 2) stereo float32 陣列）。
@@ -215,6 +287,28 @@ def mix_audio_arrays(
         m_env = evaluate_volume_curve(cfg["curves"]["master"], n, sr, base_gain_db=cfg["master_gain_db"])
         mixed = mixed * (m_env[:, None] if mixed.ndim == 2 else m_env)
 
+    if has_active_ambient(cfg):
+        ch = 2 if (mixed.ndim == 2 and mixed.shape[1] == 2) else 1
+        amb = generate_ambient_array(
+            preset=cfg["ambient_preset"],
+            n_samples=n,
+            sr=sr,
+            channels=ch,
+            custom_path=cfg["ambient_path"],
+        )
+        if amb is not None and len(amb) == n:
+            amb_gain = db_to_linear(cfg["ambient_gain_db"])
+            mixed = mixed + amb * amb_gain
+
+    if cfg["bg_video_audio_enabled"] and bg_video_audio is not None and len(bg_video_audio) > 0:
+        bg_arr = bg_video_audio
+        if mixed.ndim == 2 and bg_arr.ndim == 1:
+            bg_arr = np.stack([bg_arr, bg_arr], axis=1)
+        elif mixed.ndim == 1 and bg_arr.ndim == 2:
+            bg_arr = bg_arr.mean(axis=1)
+        bg_tiled = _tile_audio_to_length(bg_arr, n, fade_samples=max(64, int(sr * 0.04)))
+        mixed = mixed + bg_tiled * db_to_linear(cfg["bg_video_audio_db"])
+
     return soft_limit(mixed)
 
 
@@ -238,19 +332,29 @@ def render_mixed_audio_wav(
     out_wav_path: str,
     vocals_path: Optional[str] = None,
     inst_path: Optional[str] = None,
+    bg_video_path: Optional[str] = None,
     sr: int = 48000,
 ) -> str:
     """
-    正式匯出用：以 48kHz 立體聲解碼、套用人聲／伴奏雙軌增益與時間軸音量曲線，
+    正式匯出用：以 48kHz 立體聲解碼、套用人聲／伴奏雙軌增益、背景影片原音與時間軸音量曲線，
     輸出高音質 16-bit PCM WAV 供 FFmpeg 無損封裝與響度標準化。
     """
     cfg = normalize_audio_mix_config(mix_cfg)
+    bg_st: Optional[np.ndarray] = None
+    if cfg["bg_video_audio_enabled"] and is_video_file_path(bg_video_path):
+        try:
+            bg_st, _ = load_audio_stereo_ffmpeg(bg_video_path, sr=sr)
+            if bg_st is not None and len(bg_st) == 0:
+                bg_st = None
+        except Exception:
+            bg_st = None
+
     want_stems = needs_stems(cfg) and bool(vocals_path and inst_path and os.path.isfile(vocals_path) and os.path.isfile(inst_path))
     if want_stems:
         v_st, _ = load_audio_stereo_ffmpeg(vocals_path, sr=sr)
         i_st, _ = load_audio_stereo_ffmpeg(inst_path, sr=sr)
-        mixed = mix_audio_arrays(None, sr=sr, mix_cfg=cfg, vocals_audio=v_st, inst_audio=i_st)
+        mixed = mix_audio_arrays(None, sr=sr, mix_cfg=cfg, vocals_audio=v_st, inst_audio=i_st, bg_video_audio=bg_st)
     else:
         orig_st, _ = load_audio_stereo_ffmpeg(audio_path, sr=sr)
-        mixed = mix_audio_arrays(orig_st, sr=sr, mix_cfg=cfg)
+        mixed = mix_audio_arrays(orig_st, sr=sr, mix_cfg=cfg, bg_video_audio=bg_st)
     return write_wav_pcm16(mixed, sr=sr, out_wav_path=out_wav_path)
