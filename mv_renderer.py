@@ -584,16 +584,18 @@ def render_animated_bg_frame(
             pan_x_ratio = 0.18 * math.sin(t * 0.40) + shake * math.sin(t * 23.0)
             pan_y_ratio = 0.16 * math.cos(t * 0.33) + shake * math.cos(t * 19.0)
         elif motion_key == "cinema_pan":
-            zoom = 1.055 + 0.028 * math.sin(t * 0.36) + (0.012 * float(beat_pulse) if is_chorus else 0.0)
-            pan_x_ratio = 0.72 * math.sin(t * 0.26)
-            pan_y_ratio = 0.62 * math.sin(t * 0.52) * 0.65 + 0.25 * math.cos(t * 0.22)
+            zoom = 1.055 + 0.022 * math.sin(t * 0.30)
+            pan_x_ratio = 0.65 * math.sin(t * 0.24)
+            pan_y_ratio = 0.45 * math.sin(t * 0.42) * 0.65 + 0.20 * math.cos(t * 0.20)
         elif motion_key == "stardust":
-            zoom = 1.036 + 0.030 * math.sin(t * 0.48) + (0.016 * float(beat_pulse) if is_chorus else 0.0)
-            pan_x_ratio = 0.22 * math.sin(t * 0.30)
-            pan_y_ratio = 0.20 * math.cos(t * 0.25)
+            zoom = 1.032 + 0.024 * math.sin(t * 0.42)
+            pan_x_ratio = 0.14 * math.sin(t * 0.22)
+            pan_y_ratio = 0.12 * math.cos(t * 0.18)
         else:
-            if is_chorus and beat_pulse > 0.35:
-                zoom += float(beat_pulse) * 0.016
+            # 呼吸微縮放：維持平順緩慢呼吸，不隨重拍抖動
+            zoom = 1.032 + 0.024 * math.sin(t * 0.42)
+            pan_x_ratio = 0.14 * math.sin(t * 0.22)
+            pan_y_ratio = 0.12 * math.cos(t * 0.18)
 
         zoom = max(1.002, min(max_zoom * 0.995, zoom))
         view_w = ow / zoom

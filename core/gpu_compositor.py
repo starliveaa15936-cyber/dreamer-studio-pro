@@ -693,11 +693,12 @@ def compute_motion_uv_params(
         py = math.cos(t * 0.43) * 0.35
         return z, px, py
     if motion_key == "cinema_pan":
-        z = 1.10 + 0.02 * math.sin(t * 0.35)
-        px = math.sin(t * 0.32) * 0.85
-        py = math.cos(t * 0.24) * 0.40
+        z = 1.08 + 0.018 * math.sin(t * 0.30)
+        px = math.sin(t * 0.26) * 0.65
+        py = math.cos(t * 0.20) * 0.30
         return z, px, py
-    z = 1.05 + 0.035 * math.sin(t * 0.55) + 0.015 * max(0.0, min(1.0, float(beat_pulse)))
-    px = math.sin(t * 0.36) * 0.45
-    py = math.cos(t * 0.28) * 0.35
+    # 呼吸微縮放 / 呼吸＋微光點：純粹平順緩慢呼吸，嚴禁疊加重拍跳動造成畫面晃動
+    z = 1.032 + 0.024 * math.sin(t * 0.42)
+    px = math.sin(t * 0.22) * 0.14
+    py = math.cos(t * 0.18) * 0.12
     return z, px, py

@@ -927,7 +927,11 @@ class PreviewMixin:
                 w_key = self._get_effective_wave_style_key(is_short_prev) if use_wave else "none"
                 if w_key == "circular_cd" and not use_cd:
                     w_key = "none"
-                flash_alpha = (0.14 * beat_pulse) if is_chorus else (0.04 * beat_pulse if beat_pulse > 0.6 else 0.0)
+                flash_alpha = (
+                    (0.14 * beat_pulse if is_chorus else (0.04 * beat_pulse if beat_pulse > 0.6 else 0.0))
+                    if bg_motion_key == "beat_pulse"
+                    else 0.0
+                )
                 frame_rgb = gpu_comp.compose_frame(
                     overlay_rgba=overlay,
                     zoom=z_a,

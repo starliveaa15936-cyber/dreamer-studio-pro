@@ -882,7 +882,7 @@ def _build_frame_renderer(
             img = _render_bg_index(0, t_audio, 0.0, bass_e, beat_pulse, is_chorus)
 
         # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（純 RGB 快速混合，零多餘分配）
-        if img is not None and is_chorus and beat_pulse > 0.65 and not is_static:
+        if img is not None and bg_motion == "beat_pulse" and is_chorus and beat_pulse > 0.65 and not is_static:
             flash_alpha = (beat_pulse - 0.65) * (42.0 / 255.0)
             if flash_alpha > 0.008:
                 img = Image.blend(img, flash_solid_rgb, min(0.35, flash_alpha))
@@ -971,7 +971,7 @@ def _build_frame_renderer(
             z_b, px_b, py_b = (z_m, px_m, py_m) if mot_b else (1.0, 0.0, 0.0)
 
             fl_a = 0.0
-            if is_chorus and beat_pulse > 0.65 and not is_static:
+            if bg_motion == "beat_pulse" and is_chorus and beat_pulse > 0.65 and not is_static:
                 fl_a = min(0.35, (beat_pulse - 0.65) * (42.0 / 255.0))
             eff_gpu_wave = normalize_wave_style_key(style_cfg.get("wave_style", "none")) if enable_wave else "none"
             if eff_gpu_wave == "circular_cd" and not enable_cd:
