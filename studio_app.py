@@ -678,6 +678,46 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
+    def _make_collapsible_card(
+        self,
+        title: str,
+        btn_expand_txt: str = "展開 ▾",
+        btn_collapse_txt: str = "收合 ▴",
+        expanded: bool = False,
+    ) -> Tuple[QFrame, QVBoxLayout, QWidget, QPushButton]:
+        """建立預設可收合的極簡工作室卡片，降低視覺雜訊。"""
+        card = QFrame()
+        card.setObjectName("StudioCard")
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(12, 8, 12, 8)
+        outer.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        lbl = QLabel(title)
+        lbl.setObjectName("CardTitle")
+        hdr.addWidget(lbl, 1)
+        btn = QPushButton(btn_collapse_txt if expanded else btn_expand_txt)
+        btn.setProperty("variant", "chip")
+        btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        hdr.addWidget(btn)
+        outer.addLayout(hdr)
+
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(0, 2, 0, 0)
+        body_lay.setSpacing(7)
+        body.setVisible(expanded)
+
+        def _toggle():
+            show = not body.isVisible()
+            body.setVisible(show)
+            btn.setText(btn_collapse_txt if show else btn_expand_txt)
+
+        btn.clicked.connect(_toggle)
+        outer.addWidget(body)
+        return card, body_lay, body, btn
+
     def _make_file_row(self, placeholder: str, file_filter: str, on_pick, clear_cb=None) -> Tuple[QHBoxLayout, DropLineEdit]:
         row = QHBoxLayout()
         row.setSpacing(5)
@@ -1332,26 +1372,26 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.sw_glow.toggled.connect(lambda: self.update_live_preview())
         g2.addWidget(self.sw_glow, 3, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self.sw_kinetic_chorus = ToggleSwitch("副歌高潮動態強化（字級放大＋重拍微震）", accent="#38BDF8")
+        self.sw_kinetic_chorus = ToggleSwitch("副歌字級放大", accent="#38BDF8")
         self.sw_kinetic_chorus.setChecked(False)
-        self.sw_kinetic_chorus.setToolTip("進入偵測到的副歌高能量段（或在歌詞句首手動加 [!]）時，自動觸發字體放大彈出、強化霓虹光暈與重拍微震")
+        self.sw_kinetic_chorus.setToolTip("進入偵測到的副歌高能量段（或在歌詞句首手動加 [!]）時，自動觸發字體放大彈出與重拍微震")
         self.sw_kinetic_chorus.toggled.connect(lambda: self.update_live_preview())
-        g2.addWidget(self.sw_kinetic_chorus, 4, 0, 1, 2)
+        g2.addWidget(self.sw_kinetic_chorus, 4, 0)
 
-        self.sw_section_styles = ToggleSwitch("段落級動態排版（主歌柔和 → 副歌強化 → 口白電影感）", accent="#38BDF8")
+        self.sw_section_styles = ToggleSwitch("段落動態風格", accent="#38BDF8")
         self.sw_section_styles.setChecked(False)
         self.sw_section_styles.setToolTip("自動偵測口白（「…」）切為暖金電影對白、副歌自動升級掃光／跳字，主歌維持柔和敘事")
         self.sw_section_styles.toggled.connect(lambda: self.update_live_preview())
-        g2.addWidget(self.sw_section_styles, 5, 0, 1, 2)
+        g2.addWidget(self.sw_section_styles, 4, 1)
 
-        ls_bi = QLabel("雙語譯文配色（原文 || 譯文）")
+        ls_bi = QLabel("雙語譯文配色")
         ls_bi.setObjectName("FieldLabel")
         self.cb_bilingual_color = QComboBox()
         from core.config import BILINGUAL_COLOR_KEY_TO_LABEL, COLOR_GRADE_KEY_TO_LABEL
         self.cb_bilingual_color.addItems(list(BILINGUAL_COLOR_KEY_TO_LABEL.values()))
         self.cb_bilingual_color.currentTextChanged.connect(lambda: self.update_live_preview())
-        g2.addWidget(ls_bi, 6, 0)
-        g2.addWidget(self.cb_bilingual_color, 6, 1)
+        g2.addWidget(ls_bi, 5, 0)
+        g2.addWidget(self.cb_bilingual_color, 5, 1)
         sub_lay.addLayout(g2)
 
         lf = QLabel("自訂字體檔 (.ttf / .otf / .ttc，留空預設微軟正黑體)")
@@ -1501,8 +1541,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         a_lay.addLayout(vloop_row)
         lay.addWidget(c_atmo)
 
-        # 5. 片尾收束特效（CRT 電視關機 / 中心漩渦坍縮）
-        c_end, end_lay = make_card("片尾收束特效（主片 & 短片共用）")
+        # 5. 片尾收束特效與片頭尾拼接（預設收合，需要時再展開）
+        c_end, end_lay, _end_body, _end_btn = self._make_collapsible_card("🎞️ 片尾收束與片頭尾拼接", expanded=False)
 
         end_row = QHBoxLayout()
         end_row.setSpacing(8)
@@ -1559,8 +1599,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         end_lay.addLayout(r_outro_v)
         lay.addWidget(c_end)
 
-        # 6. 頻道 Logo / 浮水印層（16:9 與 9:16 各自獨立可拖曳）
-        c_wm, wm_lay = make_card("頻道 Logo / 浮水印")
+        # 6. 頻道 Logo / 浮水印層（預設收合，開啟浮水印或點擊展開）
+        c_wm, wm_lay, _wm_body, _wm_btn = self._make_collapsible_card("🏷️ 頻道 Logo / 浮水印", expanded=False)
 
         wm_top = QHBoxLayout()
         wm_top.setSpacing(10)
@@ -1656,10 +1696,24 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         m_grid.addWidget(self.sw_pb, 1, 0)
         m_grid.addWidget(self.sw_subtitles, 1, 1)
         mod_lay.addLayout(m_grid)
+
+        t_row = QHBoxLayout()
+        t_row.setSpacing(6)
+        self.sw_snap = ToggleSwitch("拖曳吸附中線", accent="#38BDF8")
+        self.sw_snap.setToolTip("拖曳元件靠近畫布中線 (±14px) 時自動吸附對齊")
+        self.sw_snap.setChecked(True)
+        t_row.addWidget(self.sw_snap)
+        t_row.addStretch()
+        btn_rst = QPushButton("↺ 重置主片位置")
+        btn_rst.setProperty("variant", "danger")
+        btn_rst.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_rst.clicked.connect(self.reset_all_positions)
+        t_row.addWidget(btn_rst)
+        mod_lay.addLayout(t_row)
         lay.addWidget(c_mod)
 
-        # 主片頭尾裁切（濾除 Suno 前奏雜音或尾奏過長空拍；留空則輸出完整音檔）
-        c_trim, trm_lay = make_card("主片頭尾裁切（選填）", "可裁掉前奏雜音或過長尾奏，留空即輸出完整全曲")
+        # 主片頭尾裁切（預設收合避免誤觸砍掉前奏；需要時再點開）
+        c_trim, trm_lay, _trm_body, _trm_btn = self._make_collapsible_card("✂️ 主片頭尾裁切（選填）", expanded=False)
         trm_g = QGridLayout()
         trm_g.setHorizontalSpacing(6)
         trm_g.setVerticalSpacing(5)
@@ -1698,7 +1752,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         trm_lay.addLayout(trm_g)
         lay.addWidget(c_trim)
 
-        c_pos, pos_lay = make_card("元件精準座標微調", "也可直接在右側預覽畫面滑鼠拖曳")
+        # 元件精準座標微調（預設收合，平常直接拖曳畫布即可）
+        c_pos, pos_lay, _pos_body, _pos_btn = self._make_collapsible_card("📐 元件精準座標微調（畫布可直接拖曳）", expanded=False)
         pg = QGridLayout()
         pg.setHorizontalSpacing(8)
         pg.setVerticalSpacing(6)
@@ -1724,49 +1779,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.cb_pb_y = _make_offset_cb(2, 1, "進度條 Y 偏移", self._on_offset_ui_changed)
         self.cb_wave_y = _make_offset_cb(3, 0, "聲浪 Y 偏移", self._on_offset_ui_changed)
         pos_lay.addLayout(pg)
-
-        t_row = QHBoxLayout()
-        t_row.setSpacing(6)
-        self.sw_snap = ToggleSwitch("拖曳吸附中線", accent="#38BDF8")
-        self.sw_snap.setToolTip("拖曳元件靠近畫布中線 (±14px) 時自動吸附對齊")
-        self.sw_snap.setChecked(True)
-        t_row.addWidget(self.sw_snap)
-        t_row.addStretch()
-        btn_rst = QPushButton("↺ 重置主片位置")
-        btn_rst.setProperty("variant", "danger")
-        btn_rst.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_rst.clicked.connect(self.reset_all_positions)
-        t_row.addWidget(btn_rst)
-        pos_lay.addLayout(t_row)
         lay.addWidget(c_pos)
-
-        c_key, key_lay = make_card("工作室效率快捷鍵")
-        guides = [
-            ("Space", "播放 / 暫停全曲即時對軸預覽（非輸入狀態）"),
-            ("← / →", "時間軸快退 / 快進 2 秒"),
-            ("F2", "將游標所在歌詞行設為目前時間並自動跳下一行"),
-            ("雙擊歌詞 / 點擊色塊", "提前 0.3 秒進點並立刻播音確認對軸"),
-            ("時間軸綠框拉桿", "直接拖曳 9:16 短片切片起終點"),
-        ]
-        for k, d in guides:
-            r = QHBoxLayout()
-            r.setSpacing(8)
-            k_wrap = QWidget()
-            k_wrap.setFixedWidth(124)
-            k_lay = QHBoxLayout(k_wrap)
-            k_lay.setContentsMargins(0, 0, 0, 0)
-            kb = QLabel(k)
-            kb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            kb.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            kb.setStyleSheet("background-color: #1A2236; color: #93C5FD; border: 1px solid #2F3C5C; border-bottom: 2px solid #232E47; border-radius: 5px; padding: 2px 8px; font-family: Consolas; font-size: 11px; font-weight: 700;")
-            k_lay.addWidget(kb)
-            k_lay.addStretch()
-            kd = QLabel(d)
-            kd.setStyleSheet("color: #CBD5E1; font-size: 11px;")
-            r.addWidget(k_wrap)
-            r.addWidget(kd, 1)
-            key_lay.addLayout(r)
-        lay.addWidget(c_key)
 
         lay.addStretch()
         scroll.setWidget(inner)
@@ -1936,7 +1949,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         st_grid.addWidget(self.sw_short_cta, 2, 1)
         st_lay.addLayout(st_grid)
 
-        cta_grid = QGridLayout()
+        self.short_cta_opts_box = QWidget()
+        cta_grid = QGridLayout(self.short_cta_opts_box)
+        cta_grid.setContentsMargins(0, 0, 0, 0)
         cta_grid.setHorizontalSpacing(10)
         l_cs = QLabel("引導視覺風格")
         l_cs.setObjectName("FieldLabel")
@@ -1956,7 +1971,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.cb_short_cta_timing.currentTextChanged.connect(lambda: self.update_live_preview() if (self.preview_mode == "short" or normalize_aspect_key(self.cb_aspect.currentText()) == "9:16") else None)
         cta_grid.addWidget(l_ct, 0, 1)
         cta_grid.addWidget(self.cb_short_cta_timing, 1, 1)
-        st_lay.addLayout(cta_grid)
+        self.short_cta_opts_box.setVisible(self.sw_short_cta.isChecked())
+        self.sw_short_cta.toggled.connect(self.short_cta_opts_box.setVisible)
+        st_lay.addWidget(self.short_cta_opts_box)
 
         sg = QGridLayout()
         sg.setHorizontalSpacing(10)
