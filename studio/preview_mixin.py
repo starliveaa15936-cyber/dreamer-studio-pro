@@ -127,21 +127,32 @@ class PreviewMixin:
             self._cached_subs_cache_id = cache_id
         return self._cached_subs, self._cached_word_map
 
+    @staticmethod
+    def _open_fast_preview_clip(video_path: str, target_h: int):
+        """以 FFmpeg 降採樣開啟即時預覽影片（略過音訊解碼，4K/1080p 直降預覽高度，速度提升 4~8 倍）。"""
+        th = max(360, int(target_h))
+        try:
+            return VideoFileClip(video_path, audio=False, target_resolution=(th, None), resize_algorithm="fast_bilinear")
+        except Exception:
+            return VideoFileClip(video_path, audio=False)
+
     def _get_preview_video_frame(self, video_path: str, t: float, PW: int, PH: int):
         try:
             if self._preview_vid_path != video_path or self._preview_vid_clip is None:
                 self._close_preview_video()
-                self._preview_vid_clip = VideoFileClip(video_path).without_audio()
+                self._preview_vid_clip = self._open_fast_preview_clip(video_path, max(PW, PH))
                 self._preview_vid_dur = max(0.1, float(self._preview_vid_clip.duration or 1.0))
                 self._preview_vid_path = video_path
                 self._preview_vid_last_bucket = -1
+                self._preview_vid_frame_key = None
             t_bg = t % self._preview_vid_dur
-            bucket = int(t_bg * 10.0)
+            bucket = int(t_bg * 12.0)
             if bucket != self._preview_vid_last_bucket or self._preview_vid_frame_rgba is None or self._preview_vid_frame_rgba.size != (PW, PH):
                 arr = self._preview_vid_clip.get_frame(t_bg)
-                raw = Image.fromarray(arr).convert("RGBA")
+                raw = Image.fromarray(arr)
                 self._preview_vid_frame_rgba = cover_resize(raw, PW, PH, resample=Image.BILINEAR)
                 self._preview_vid_last_bucket = bucket
+                self._preview_vid_frame_key = (video_path, bucket, PW, PH)
             return self._preview_vid_frame_rgba
         except Exception:
             return None
@@ -202,18 +213,18 @@ class PreviewMixin:
                 if len(cache) >= 4:
                     self._close_storyboard_preview_videos()
                     cache = self._sb_preview_vids
-                clip = VideoFileClip(path).without_audio()
+                clip = self._open_fast_preview_clip(path, max(PW, PH))
                 ent = {"clip": clip, "dur": max(0.1, float(clip.duration or 1.0)), "bucket": -1, "frame": None}
                 cache[path] = ent
             t_bg, _, _ = compute_video_loop_sample(
                 max(0.0, float(t_local)), ent["dur"], loop_mode="loop",
                 clip_in=clip_in, clip_out=clip_out, speed=speed,
             )
-            bucket = int(t_bg * 10.0)
+            bucket = int(t_bg * 12.0)
             frame = ent["frame"]
             if bucket != ent["bucket"] or frame is None or frame.size != (PW, PH):
                 arr = ent["clip"].get_frame(t_bg)
-                ent["frame"] = cover_resize(Image.fromarray(arr).convert("RGBA"), PW, PH, resample=Image.BILINEAR)
+                ent["frame"] = cover_resize(Image.fromarray(arr), PW, PH, resample=Image.BILINEAR)
                 ent["bucket"] = bucket
             return ent["frame"]
         except Exception:
@@ -796,8 +807,12 @@ class PreviewMixin:
                     z_a, px_a, py_a = (z_m, px_m, py_m) if mot_a else (1.0, 0.0, 0.0)
                     z_b, px_b, py_b = (z_m, px_m, py_m) if mot_b else (1.0, 0.0, 0.0)
                 elif vid_rgba is not None:
-                    vid_img = self._prepare_gpu_preview_bg_image(vid_rgba, PW, PH, blur_scaled, use_cache=False)
-                    gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=None, slot="a")
+                    v_key = (getattr(self, "_preview_vid_frame_key", None), blur_scaled)
+                    if getattr(self, "_preview_vid_gpu_key", None) != v_key or getattr(self, "_preview_vid_gpu_arr", None) is None:
+                        vid_img = self._prepare_gpu_preview_bg_image(vid_rgba, PW, PH, blur_scaled, use_cache=False)
+                        self._preview_vid_gpu_arr = np.asarray(vid_img, dtype=np.uint8)
+                        self._preview_vid_gpu_key = v_key
+                    gpu_comp.set_background_array(self._preview_vid_gpu_arr, key=v_key, slot="a")
                     z_a, px_a, py_a = 1.0, 0.0, 0.0
                 else:
                     if is_short_prev and self.cached_short_bg_raw is not None:

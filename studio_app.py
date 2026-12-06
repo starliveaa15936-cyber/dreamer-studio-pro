@@ -2710,6 +2710,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.btn_play.style().polish(self.btn_play)
 
     def _on_playback_tick(self):
+        if getattr(self, "_in_playback_tick", False):
+            return
+        self._in_playback_tick = True
+        try:
+            self._on_playback_tick_inner()
+        finally:
+            self._in_playback_tick = False
+
+    def _on_playback_tick_inner(self):
         if not self.audio_player.is_playing:
             self._play_timer.stop()
             return
@@ -4017,6 +4026,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._preview_vid_path = None
         self._preview_vid_last_bucket = -1
         self._preview_vid_frame_rgba = None
+        self._preview_vid_frame_key = None
+        self._preview_vid_gpu_key = None
+        self._preview_vid_gpu_arr = None
         if hasattr(self, "_close_storyboard_preview_videos"):
             self._close_storyboard_preview_videos()
 
