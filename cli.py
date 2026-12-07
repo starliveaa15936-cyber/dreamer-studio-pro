@@ -58,7 +58,7 @@ def build_default_style_cfg(
     wave_style: str = "symmetric_neon",
     particle_style: str = "none",
     enable_gpu: bool = True,
-    enable_loudnorm: bool = True,
+    enable_loudnorm: bool = False,
     enable_subtitles: bool = True,
     preset_path: str = "",
 ) -> Dict:
@@ -336,7 +336,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         wave_style=args.wave,
         particle_style=args.particles,
         enable_gpu=not args.cpu,
-        enable_loudnorm=not args.no_loudnorm,
+        enable_loudnorm=bool(getattr(args, "loudnorm", False) and not args.no_loudnorm),
         enable_subtitles=not args.no_subtitles,
         preset_path=args.preset or "",
     )
@@ -405,7 +405,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         wave_style=args.wave,
         particle_style=args.particles,
         enable_gpu=not args.cpu,
-        enable_loudnorm=not args.no_loudnorm,
+        enable_loudnorm=bool(getattr(args, "loudnorm", False) and not args.no_loudnorm),
         enable_subtitles=not args.no_subtitles,
         preset_path=args.preset or "",
     )
@@ -459,7 +459,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--fast", action="store_true", help="極速品質模式")
         sp.add_argument("--cpu", action="store_true", help="強制停用 GPU 加速")
         sp.add_argument("--no-parallel", action="store_true", help="停用多核心分段平行渲染")
-        sp.add_argument("--no-loudnorm", action="store_true", help="停用 -14 LUFS 響度標準化")
+        sp.add_argument("--loudnorm", action="store_true", help="啟用 -14 LUFS 全曲固定線性增益響度標準化（預設關閉）")
+        sp.add_argument("--no-loudnorm", action="store_true", help="停用 -14 LUFS 響度標準化（預設已停用）")
         sp.add_argument("--no-subtitles", action="store_true", help="主片不燒錄歌詞（僅留純淨畫面，仍可搭配 --srt 輸出 YouTube CC 字幕）")
         sp.add_argument("--theme", default="cyber_blue_pink", help="主題配色 key")
         sp.add_argument("--wave", default="symmetric_neon", help="聲浪樣式 key")

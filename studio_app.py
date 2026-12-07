@@ -2324,8 +2324,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         stat_row.addWidget(self.lbl_status, 1)
 
         self.sw_loudnorm = ToggleSwitch("-14 LUFS", accent="#38BDF8")
-        self.sw_loudnorm.setChecked(True)
-        self.sw_loudnorm.setToolTip("輸出時自動將音軌響度標準化至 YouTube / Spotify 標準 (-14 LUFS / -1.5 dBTP)")
+        self.sw_loudnorm.setChecked(False)
+        self.sw_loudnorm.setToolTip("選配：以全曲固定線性增益將音軌調整至 -14 LUFS（預設關閉以保留原音檔音量與動態）")
         stat_row.addWidget(self.sw_loudnorm)
 
         self.sw_export_extras = ToggleSwitch("縮圖 + SRT", accent="#38BDF8")

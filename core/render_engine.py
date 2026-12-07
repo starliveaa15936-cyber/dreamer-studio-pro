@@ -1312,27 +1312,32 @@ def _build_loudnorm_filter(
     start_sec: float,
     music_dur: float,
     target_sr: int = 48000,
+    target_i: float = -14.0,
+    target_tp: float = -1.5,
 ) -> str:
     """
-    組裝 EBU R128 響度標準化濾鏡字串：
-      - 優先使用 Two-Pass linear=true（母帶級線性增益）
-      - 若量測失敗或靜音軌則自動退回單次動態模式
-      - 末端強制串接 aresample=48000，修正 FFmpeg loudnorm 內部升頻至 192kHz 導致 AAC 停在 96kHz 的問題
+    組裝純線性固定增益響度標準化濾鏡字串：
+      - 先透過 EBU R128 Pass 1 量測整段實際響度 (measured_I) 與真峰值 (measured_TP)
+      - 計算全曲一致的固定線性增益 gain_db = min(target_I - measured_I, target_TP - measured_TP)
+      - 絕不使用 FFmpeg loudnorm 動態模式（避免動態壓縮/AGC 偷偷拉大安靜前段、壓低副歌）
+      - 若量測失敗、靜音軌或增益差異小於 0.05 dB，則保持原音量直通並重取樣至 target_sr
     """
-    stats = _measure_loudnorm_stats(audio_path, start_sec, music_dur)
-    if stats is not None:
-        ln = (
-            f"loudnorm=I=-14:TP=-1.5:LRA=11"
-            f":measured_I={stats['measured_I']:.2f}"
-            f":measured_TP={stats['measured_TP']:.2f}"
-            f":measured_LRA={stats['measured_LRA']:.2f}"
-            f":measured_thresh={stats['measured_thresh']:.2f}"
-            f":offset={stats['offset']:.2f}"
-            f":linear=true"
-        )
-    else:
-        ln = "loudnorm=I=-14:TP=-1.5:LRA=11"
-    return f"{ln},aresample={int(target_sr)}"
+    stats = _measure_loudnorm_stats(
+        audio_path,
+        start_sec,
+        music_dur,
+        target_i=target_i,
+        target_tp=target_tp,
+    )
+    if stats is None:
+        return f"aresample={int(target_sr)}"
+
+    desired_gain_db = float(target_i) - float(stats["measured_I"])
+    max_safe_gain_db = float(target_tp) - float(stats["measured_TP"])
+    applied_gain_db = min(desired_gain_db, max_safe_gain_db)
+    if abs(applied_gain_db) < 0.05:
+        return f"aresample={int(target_sr)}"
+    return f"volume={applied_gain_db:.2f}dB,aresample={int(target_sr)}"
 
 
 def _mux_video_with_audio_and_sfx(

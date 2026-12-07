@@ -1618,7 +1618,7 @@ class TestV22NewFeatures(unittest.TestCase):
             win.save_last_config = lambda: None
             win.save_session_state = lambda: None
             try:
-                self.assertTrue(win.sw_loudnorm.isChecked())
+                self.assertFalse(win.sw_loudnorm.isChecked())
                 win.txt_lyrics.setPlainText("00:01.00, 原本歌詞")
                 win.sub_offset_y_val = -20
                 win._push_undo_snapshot("改詞前")
@@ -2454,16 +2454,16 @@ class TestV22NewFeatures(unittest.TestCase):
                 wf.setframerate(sr)
                 wf.writeframes(pcm_zero.tobytes())
 
-            # 1. 有聲訊號應走 Two-Pass linear=true + aresample=48000
+            # 1. 有聲訊號應採純固定線性增益 volume=...dB + aresample=48000（絕不退回動態 loudnorm）
             flt_tone = render_engine._build_loudnorm_filter(wav_tone, 0.0, 2.0, target_sr=48000)
-            self.assertIn("linear=true", flt_tone)
-            self.assertIn("measured_I=", flt_tone)
+            self.assertIn("volume=", flt_tone)
+            self.assertNotIn("loudnorm=", flt_tone)
             self.assertTrue(flt_tone.endswith("aresample=48000"))
 
-            # 2. 純靜音應安全退回單次模式，且仍強制重取樣回 48000 Hz
+            # 2. 純靜音應原音直通，絕不套用動態 loudnorm，且仍強制重取樣回 48000 Hz
             flt_silent = render_engine._build_loudnorm_filter(wav_silent, 0.0, 2.0, target_sr=48000)
-            self.assertNotIn("linear=true", flt_silent)
-            self.assertTrue(flt_silent.endswith("aresample=48000"))
+            self.assertNotIn("loudnorm=", flt_silent)
+            self.assertEqual(flt_silent, "aresample=48000")
 
             # 3. 實際走 _mux_video_with_audio_and_sfx 封裝並驗證輸出音軌為 48000 Hz
             ffmpeg = get_ffmpeg_exe()
