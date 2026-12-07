@@ -79,6 +79,7 @@ class _AsyncPreviewVideoReader:
 
     def __init__(self, video_path: str, target_w: int, target_h: int, async_open: bool = False, initial_t: float = 0.0):
         self.video_path = video_path
+        self._async_open = bool(async_open)
         self._target_w = max(160, int(target_w))
         self._target_h = max(160, int(target_h))
         self._clip = None
@@ -163,8 +164,8 @@ class _AsyncPreviewVideoReader:
             cur_img = self._last_frame
             cur_key = self._last_key
         self._wake.set()
-        if cur_img is None and self._clip is not None:
-            # 僅在已開啟且尚未有快取幀時同步解碼首幀避免黑屏
+        if cur_img is None and (not self._async_open) and self._clip is not None:
+            # 僅在同步開啟且尚未有快取幀時解碼首幀避免黑屏；非同步開啟模式全程交由背景執行緒避免卡 UI 與競爭
             try:
                 cur_img = self._decode_one(t_bg, PW, PH)
                 cur_key = self._last_key
@@ -353,7 +354,7 @@ class PreviewMixin:
             return
         for i, (s_t, e_t, idx_a) in enumerate(sched):
             if t < e_t:
-                if i + 1 < len(sched) and (e_t - t) <= 2.5:
+                if i + 1 < len(sched) and (e_t - t) <= 4.0:
                     _, _, idx_b = sched[i + 1]
                     if idx_b != idx_a:
                         vspec = self._storyboard_item_video_spec(idx_b)
@@ -378,7 +379,7 @@ class PreviewMixin:
     ) -> Tuple[Optional[Image.Image], Optional[tuple]]:
         """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面與快取鍵（播放時走非同步背景解碼不卡 UI）。"""
         from core.render_engine import compute_video_loop_sample
-        is_playing = bool(getattr(self, "is_playing_preview", False))
+        is_playing = bool(getattr(getattr(self, "audio_player", None), "is_playing", False))
         reader = self._get_or_create_sb_video_reader(
             path, PW, PH, async_open=is_playing, initial_t=max(0.0, float(clip_in or 0.0))
         )
