@@ -2325,10 +2325,18 @@ class TestV22NewFeatures(unittest.TestCase):
         self.assertEqual(alpha, 0.0)
         self.assertAlmostEqual(t1, 2.44, delta=0.1)
 
-        c1, c2, c_alpha = render_engine.compute_video_loop_sample(4.1, 5.0, loop_mode="crossfade", fade_sec=0.6)
+        c1, c2, c_alpha = render_engine.compute_video_loop_sample(4.7, 5.0, loop_mode="crossfade", fade_sec=0.6)
         self.assertIsNotNone(c2)
         self.assertGreater(c_alpha, 0.0)
         self.assertLess(c_alpha, 1.0)
+        # 驗證接點不倒跳：4.99s 淡化至 ~0.59s 後，5.00s 應連續從 0.60s 繼續播而非跳回 0.0s
+        _, c2_end, a_end = render_engine.compute_video_loop_sample(4.99, 5.0, loop_mode="crossfade", fade_sec=0.6)
+        c1_next, c2_next, a_next = render_engine.compute_video_loop_sample(5.00, 5.0, loop_mode="crossfade", fade_sec=0.6)
+        self.assertIsNotNone(c2_end)
+        self.assertGreater(a_end, 0.99)
+        self.assertIsNone(c2_next)
+        self.assertEqual(a_next, 0.0)
+        self.assertAlmostEqual(c1_next, 0.60, delta=0.02)
 
         # 2. YouTube 大字縮圖新構圖＋右上角標
         from core.thumbnail import generate_youtube_thumbnail

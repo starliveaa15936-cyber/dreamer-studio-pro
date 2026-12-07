@@ -153,14 +153,17 @@ def compute_video_loop_sample(
         f = min(float(fade_sec), d * 0.25)
         if f >= 0.12 and d > f * 2.2:
             eff = d - f
-            pos = t_pos % eff
-            if t_pos >= eff - f and pos >= eff - f:
-                raw_a = (pos - (eff - f)) / f
+            if t_pos < f:
+                return c_in + min(safe_max, t_pos), None, 0.0
+            u = (t_pos - f) % eff
+            t1 = f + u
+            if u >= eff - f:
+                raw_a = (u - (eff - f)) / f
                 raw_a = max(0.0, min(1.0, raw_a))
                 alpha = raw_a * raw_a * (3.0 - 2.0 * raw_a)
-                t2 = min(safe_max, max(0.0, pos - (eff - f)))
-                return c_in + min(safe_max, pos), c_in + t2, float(alpha)
-            return c_in + min(safe_max, pos), None, 0.0
+                t2 = min(safe_max, max(0.0, u - (eff - f)))
+                return c_in + min(safe_max, t1), c_in + t2, float(alpha)
+            return c_in + min(safe_max, t1), None, 0.0
 
     return c_in + min(safe_max, t_pos % d), None, 0.0
 
@@ -1399,10 +1402,10 @@ def _mux_video_with_audio_and_sfx(
         main_chain = ",".join(a_filters) if a_filters else "anull"
         delay_ms = max(0, int(round(ending_fx_start * 1000.0)))
         fc = (
-            f"[1:a:0]{main_chain},aformat=channel_layouts=stereo[amain];"
+            f"[1:a:0]{main_chain},aresample=48000,aformat=channel_layouts=stereo[amain];"
             f"[2:a:0]adelay={delay_ms}:all=1,aresample=48000,aformat=channel_layouts=stereo,volume=0.68[asfx];"
             f"[amain][asfx]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,"
-            f"alimiter=limit=0.95:attack=5:release=50:level=disabled[aout]"
+            f"alimiter=limit=0.98:attack=5:release=50:level=disabled[aout]"
         )
         cmd.extend(["-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]"])
     else:

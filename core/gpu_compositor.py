@@ -494,10 +494,28 @@ class GpuFrameCompositor:
                 self._bg_tex.write(raw)
             self._bg_key = key
 
+    def _try_swap_cached_slot(self, slot: str, key: object) -> bool:
+        """若目標 key 已存在於另一個紋理槽（例如分鏡轉場結束時 slot B 變成新的 slot A），直接 O(1) 交換指標免重複上傳。"""
+        if key is None:
+            return False
+        if slot == "b":
+            if self._bg_b_key == key and self._bg_b_tex is not None:
+                return True
+            if self._bg_key == key and self._bg_tex is not None:
+                self._bg_tex, self._bg_b_tex = self._bg_b_tex, self._bg_tex
+                self._bg_key, self._bg_b_key = self._bg_b_key, self._bg_key
+                return True
+        else:
+            if self._bg_key == key and self._bg_tex is not None:
+                return True
+            if self._bg_b_key == key and self._bg_b_tex is not None:
+                self._bg_tex, self._bg_b_tex = self._bg_b_tex, self._bg_tex
+                self._bg_key, self._bg_b_key = self._bg_b_key, self._bg_key
+                return True
+        return False
+
     def set_background_image(self, bg_rgb: Image.Image, key: object = None, slot: str = "a") -> None:
-        if slot == "b" and key is not None and self._bg_b_key == key and self._bg_b_tex is not None:
-            return
-        if slot != "b" and key is not None and self._bg_key == key and self._bg_tex is not None:
+        if self._try_swap_cached_slot(slot, key):
             return
         if bg_rgb.mode != "RGB":
             bg_rgb = bg_rgb.convert("RGB")
@@ -505,6 +523,8 @@ class GpuFrameCompositor:
         self._upload_rgb_bytes(slot, bw, bh, bg_rgb.tobytes(), key=key)
 
     def set_background_array(self, arr_rgb: np.ndarray, key: object = None, slot: str = "a") -> None:
+        if self._try_swap_cached_slot(slot, key):
+            return
         if arr_rgb.ndim != 3 or arr_rgb.shape[2] < 3:
             raise ValueError("Expected RGB numpy array (H, W, 3)")
         if arr_rgb.shape[2] > 3:

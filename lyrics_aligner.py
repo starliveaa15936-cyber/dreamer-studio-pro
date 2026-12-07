@@ -861,6 +861,11 @@ def fast_burn_subtitles_ffmpeg(
     vf_parts.append(f"ass='{ass_escaped}'")
 
     af_chain: List[str] = []
+    if clip_dur is not None and clip_dur > 0:
+        if start_sec > 0.0:
+            af_chain.append(f"atrim=start={max(0.0, start_sec):.4f}:duration={clip_dur:.4f},asetpts=PTS-STARTPTS")
+        else:
+            af_chain.append(f"atrim=duration={clip_dur:.4f},asetpts=PTS-STARTPTS")
     if enable_loudnorm:
         from core.render_engine import _build_loudnorm_filter
         ln_start = max(0.0, start_sec) if (clip_dur is not None and clip_dur > 0) else 0.0
@@ -880,7 +885,7 @@ def fast_burn_subtitles_ffmpeg(
             input_args = ["-stream_loop", "-1", "-t", f"{clip_dur:.3f}", "-i", visual_path]
         else:
             input_args = ["-loop", "1", "-framerate", str(fps), "-t", f"{clip_dur:.3f}", "-i", visual_path]
-        input_args += ["-ss", f"{max(0.0, start_sec):.3f}", "-t", f"{clip_dur:.3f}", "-i", audio_path]
+        input_args += ["-i", audio_path]
     else:
         input_args = ["-stream_loop", "-1", "-i", visual_path] if is_bg_video else ["-loop", "1", "-framerate", str(fps), "-i", visual_path]
         input_args += ["-i", audio_path]

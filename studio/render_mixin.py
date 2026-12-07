@@ -761,9 +761,33 @@ class RenderMixin:
         def _on_short(pct, msg):
             self._signals.progress.emit(65.0 + pct * 0.35, f"[2/2 9:16短片] {msg}", "#38BDF8")
 
+        mixed_temp_wav: Optional[str] = None
         try:
+            eff_a_path = a_path
+            from core.audio_mixer import is_mix_active, needs_stems, normalize_audio_mix_config, render_mixed_audio_wav
+            mix_cfg = normalize_audio_mix_config(getattr(self, "audio_mix_cfg", None))
+            if is_mix_active(mix_cfg):
+                v_stem, i_stem = None, None
+                if needs_stems(mix_cfg):
+                    from core.audio_io import separate_stems_demucs
+                    self._signals.progress.emit(3.0, "🎤 正在以 Demucs 準備人聲／伴奏雙軌進行混音...", "#38BDF8")
+                    v_stem, i_stem = separate_stems_demucs(a_path)
+                self._signals.progress.emit(6.0, "🎚️ 正在渲染 DAW 雙軌混音與時間軸音量曲線...", "#38BDF8")
+                import tempfile
+                import uuid
+                mixed_temp_wav = os.path.join(tempfile.gettempdir(), f"dreamer_mix_{uuid.uuid4().hex[:10]}.wav")
+                render_mixed_audio_wav(
+                    audio_path=a_path,
+                    mix_cfg=mix_cfg,
+                    out_wav_path=mixed_temp_wav,
+                    vocals_path=v_stem,
+                    inst_path=i_stem,
+                    bg_video_path=v_path,
+                )
+                eff_a_path = mixed_temp_wav
+
             lyrics_aligner.fast_burn_subtitles_ffmpeg(
-                audio_path=a_path,
+                audio_path=eff_a_path,
                 visual_path=v_path,
                 output_path=output_path,
                 ass_content=ass_content,
@@ -783,7 +807,7 @@ class RenderMixin:
             outputs = [output_path]
             if short_fast_job:
                 lyrics_aligner.fast_burn_subtitles_ffmpeg(
-                    audio_path=a_path,
+                    audio_path=eff_a_path,
                     visual_path=short_fast_job["visual_path"],
                     output_path=short_fast_job["output_path"],
                     ass_content=short_fast_job["ass_content"],
@@ -810,6 +834,11 @@ class RenderMixin:
             logger.exception("FFmpeg 極速燒錄失敗")
             self._signals.renderError.emit("壓製失敗", str(e))
         finally:
+            if mixed_temp_wav and os.path.isfile(mixed_temp_wav):
+                try:
+                    os.remove(mixed_temp_wav)
+                except OSError:
+                    pass
             self._signals.workerFinished.emit("render")
 
     def _build_all_short_jobs(
@@ -1048,8 +1077,9 @@ class RenderMixin:
             s_title = self.ent_song_title.text().strip() or "MV_Rendered"
             clean_title = self._clean_filename(s_title)
             is_short_only = (title == "9:16 短片合成完成")
-            # 主片＋9:16 雙重輸出（高畫質或極速直壓）時，9:16 短片也要連動產出直式封面
-            is_dual_short = title in ("雙重輸出合成完成", "雙重極速直壓完成") and len(outputs) > 1
+            # 主片＋9:16 雙重輸出（高畫質或極速直壓）時，9:16 短片也要連動產出直式封面（排除僅多出 _KTV.mp4 的情況）
+            has_short_outputs = any(not str(p).endswith("_KTV.mp4") for p in outputs[1:])
+            is_dual_short = title in ("雙重輸出合成完成", "雙重極速直壓完成") and has_short_outputs
             main_aspect = normalize_aspect_key(self.cb_aspect.currentText())
             use_portrait_thumb = is_short_only or (main_aspect == "9:16")
 

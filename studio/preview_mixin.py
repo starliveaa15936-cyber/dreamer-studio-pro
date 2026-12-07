@@ -77,22 +77,50 @@ class _AsyncPreviewVideoReader:
     - 暫停／手動刷時間軸時支援同步精準取幀（所見即所得）。
     """
 
-    def __init__(self, video_path: str, target_w: int, target_h: int):
+    def __init__(self, video_path: str, target_w: int, target_h: int, async_open: bool = False, initial_t: float = 0.0):
         self.video_path = video_path
-        self._clip = PreviewMixin._open_fast_preview_clip(video_path, target_w, target_h)
-        self.duration = max(0.1, float(self._clip.duration or 1.0))
+        self._target_w = max(160, int(target_w))
+        self._target_h = max(160, int(target_h))
+        self._clip = None
+        self.duration = 1.0
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._closed = False
-        self._req_t: Optional[float] = None
-        self._req_size: Tuple[int, int] = (max(160, int(target_w)), max(160, int(target_h)))
+        self._req_t: Optional[float] = float(initial_t) if async_open else None
+        self._req_size: Tuple[int, int] = (self._target_w, self._target_h)
         self._last_bucket: int = -1
         self._last_frame: Optional[Image.Image] = None
         self._last_key: Optional[tuple] = None
+        if not async_open:
+            self._open_clip_sync()
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
+        if async_open:
+            self._wake.set()
+
+    def _open_clip_sync(self) -> bool:
+        if self._clip is not None:
+            return True
+        if self._closed:
+            return False
+        try:
+            clip = PreviewMixin._open_fast_preview_clip(self.video_path, self._target_w, self._target_h)
+            with self._lock:
+                if self._closed:
+                    try:
+                        clip.close()
+                    except Exception:
+                        pass
+                    return False
+                self._clip = clip
+                self.duration = max(0.1, float(clip.duration or 1.0))
+            return True
+        except Exception:
+            return False
 
     def _decode_one(self, t_bg: float, PW: int, PH: int) -> Optional[Image.Image]:
+        if self._clip is None and not self._open_clip_sync():
+            return self._last_frame
         bucket = int(t_bg * 30.0)
         if bucket == self._last_bucket and self._last_frame is not None and self._last_frame.size == (PW, PH):
             return self._last_frame
@@ -120,8 +148,7 @@ class _AsyncPreviewVideoReader:
                 except Exception:
                     pass
 
-    def get_frame(self, t: float, PW: int, PH: int, is_playing: bool) -> Tuple[Optional[Image.Image], Optional[tuple]]:
-        t_bg = float(t) % self.duration
+    def get_frame_at_bg_time(self, t_bg: float, PW: int, PH: int, is_playing: bool) -> Tuple[Optional[Image.Image], Optional[tuple]]:
         if not is_playing:
             with self._lock:
                 self._req_t = None
@@ -136,14 +163,18 @@ class _AsyncPreviewVideoReader:
             cur_img = self._last_frame
             cur_key = self._last_key
         self._wake.set()
-        if cur_img is None:
-            # 僅首幀同步解碼一次避免黑屏，後續播放全程非阻塞
+        if cur_img is None and self._clip is not None:
+            # 僅在已開啟且尚未有快取幀時同步解碼首幀避免黑屏
             try:
                 cur_img = self._decode_one(t_bg, PW, PH)
                 cur_key = self._last_key
             except Exception:
                 pass
         return cur_img, cur_key
+
+    def get_frame(self, t: float, PW: int, PH: int, is_playing: bool) -> Tuple[Optional[Image.Image], Optional[tuple]]:
+        t_bg = float(t) % max(0.1, self.duration)
+        return self.get_frame_at_bg_time(t_bg, PW, PH, is_playing=is_playing)
 
     def close(self):
         self._closed = True
@@ -282,6 +313,87 @@ class PreviewMixin:
         spec = self._storyboard_item_video_spec(idx)
         return spec[0] if spec else None
 
+    def _get_or_create_sb_video_reader(
+        self,
+        path: str,
+        PW: int,
+        PH: int,
+        async_open: bool = False,
+        initial_t: float = 0.0,
+    ) -> Optional[_AsyncPreviewVideoReader]:
+        cache = getattr(self, "_sb_preview_vids", None)
+        if cache is None:
+            cache = {}
+            self._sb_preview_vids = cache
+        reader = cache.get(path)
+        if reader is not None:
+            # 簡易 LRU：移到最尾端避免被淘汰
+            cache.pop(path, None)
+            cache[path] = reader
+            return reader
+        while len(cache) >= 6:
+            old_key, old_reader = next(iter(cache.items()))
+            cache.pop(old_key, None)
+            try:
+                old_reader.close()
+            except Exception:
+                pass
+        try:
+            reader = _AsyncPreviewVideoReader(path, PW, PH, async_open=async_open, initial_t=initial_t)
+            cache[path] = reader
+            return reader
+        except Exception:
+            logger.warning("分鏡影片預覽讀取器建立失敗：%s", path, exc_info=True)
+            return None
+
+    def _prewarm_upcoming_storyboard_video(self, t: float, PW: int, PH: int) -> None:
+        """在播放接近下一個分鏡切點前 2.5 秒於背景預開影片解碼器並預解首幀，避免切換瞬間卡一幀。"""
+        sched = getattr(self, "storyboard_schedule", None) or []
+        if len(sched) < 2:
+            return
+        for i, (s_t, e_t, idx_a) in enumerate(sched):
+            if t < e_t:
+                if i + 1 < len(sched) and (e_t - t) <= 2.5:
+                    _, _, idx_b = sched[i + 1]
+                    if idx_b != idx_a:
+                        vspec = self._storyboard_item_video_spec(idx_b)
+                        if vspec:
+                            vp, c_in, _, _ = vspec
+                            cache = getattr(self, "_sb_preview_vids", None) or {}
+                            if vp not in cache:
+                                self._get_or_create_sb_video_reader(
+                                    vp, PW, PH, async_open=True, initial_t=max(0.0, float(c_in or 0.0))
+                                )
+                break
+
+    def _get_storyboard_video_frame_with_key(
+        self,
+        path: str,
+        t_local: float,
+        PW: int,
+        PH: int,
+        clip_in: float = 0.0,
+        clip_out: Optional[float] = None,
+        speed: float = 1.0,
+    ) -> Tuple[Optional[Image.Image], Optional[tuple]]:
+        """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面與快取鍵（播放時走非同步背景解碼不卡 UI）。"""
+        from core.render_engine import compute_video_loop_sample
+        is_playing = bool(getattr(self, "is_playing_preview", False))
+        reader = self._get_or_create_sb_video_reader(
+            path, PW, PH, async_open=is_playing, initial_t=max(0.0, float(clip_in or 0.0))
+        )
+        if reader is None:
+            return None, None
+        try:
+            t_bg, _, _ = compute_video_loop_sample(
+                max(0.0, float(t_local)), reader.duration, loop_mode="loop",
+                clip_in=clip_in, clip_out=clip_out, speed=speed,
+            )
+            return reader.get_frame_at_bg_time(t_bg, PW, PH, is_playing=is_playing)
+        except Exception:
+            logger.warning("分鏡影片預覽讀取失敗：%s", path, exc_info=True)
+            return None, None
+
     def _get_storyboard_video_frame(
         self,
         path: str,
@@ -293,40 +405,19 @@ class PreviewMixin:
         speed: float = 1.0,
     ) -> Optional[Image.Image]:
         """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面（支援 In/Out 精剪與播速）。"""
-        from core.render_engine import compute_video_loop_sample
-        cache = getattr(self, "_sb_preview_vids", None)
-        if cache is None:
-            cache = {}
-            self._sb_preview_vids = cache
-        ent = cache.get(path)
-        try:
-            if ent is None:
-                if len(cache) >= 4:
-                    self._close_storyboard_preview_videos()
-                    cache = self._sb_preview_vids
-                clip = self._open_fast_preview_clip(path, PW, PH)
-                ent = {"clip": clip, "dur": max(0.1, float(clip.duration or 1.0)), "bucket": -1, "frame": None}
-                cache[path] = ent
-            t_bg, _, _ = compute_video_loop_sample(
-                max(0.0, float(t_local)), ent["dur"], loop_mode="loop",
-                clip_in=clip_in, clip_out=clip_out, speed=speed,
-            )
-            bucket = int(t_bg * 30.0)
-            frame = ent["frame"]
-            if bucket != ent["bucket"] or frame is None or frame.size != (PW, PH):
-                arr = ent["clip"].get_frame(t_bg)
-                ent["frame"] = cover_resize(Image.fromarray(arr), PW, PH, resample=Image.BILINEAR)
-                ent["bucket"] = bucket
-            return ent["frame"]
-        except Exception:
-            logger.warning("分鏡影片預覽讀取失敗：%s", path, exc_info=True)
-            return None
+        img, _ = self._get_storyboard_video_frame_with_key(
+            path, t_local, PW, PH, clip_in=clip_in, clip_out=clip_out, speed=speed
+        )
+        return img
 
     def _close_storyboard_preview_videos(self) -> None:
         cache = getattr(self, "_sb_preview_vids", None) or {}
-        for ent in cache.values():
+        for reader in cache.values():
             try:
-                ent["clip"].close()
+                if isinstance(reader, dict) and reader.get("clip") is not None:
+                    reader["clip"].close()
+                elif hasattr(reader, "close"):
+                    reader.close()
             except Exception:
                 pass
         self._sb_preview_vids = {}
@@ -373,6 +464,7 @@ class PreviewMixin:
                 accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
             )
 
+        self._prewarm_upcoming_storyboard_video(t, PW, PH)
         idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95)
         img = _one(idx_a, start_a)
         if idx_b is not None and blend_a > 0.01:
@@ -388,10 +480,14 @@ class PreviewMixin:
         vspec = self._storyboard_item_video_spec(idx)
         if vspec:
             vp, c_in, c_out, spd = vspec
-            fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd)
+            fr, fkey = self._get_storyboard_video_frame_with_key(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd)
             if fr is not None:
+                v_cache_key = (fkey, blur_scaled) if fkey is not None else None
+                swap_fn = getattr(gpu_comp, "_try_swap_cached_slot", None)
+                if v_cache_key is not None and callable(swap_fn) and swap_fn(slot, v_cache_key):
+                    return False
                 vid_img = self._prepare_gpu_preview_bg_image(fr, PW, PH, blur_scaled, use_cache=False)
-                gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=None, slot=slot)
+                gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=v_cache_key, slot=slot)
                 return False
         all_raws = self.cached_storyboard_raws
         raw = all_raws[idx % len(all_raws)]
@@ -550,26 +646,35 @@ class PreviewMixin:
         self._preview_gpu_size = None
 
     def _prepare_gpu_preview_bg_image(self, src: Image.Image, PW: int, PH: int, blur_scaled: int, use_cache: bool = True) -> Image.Image:
-        """預備上傳至 GPU Texture 的背景圖（靜態圖啟用高斯模糊快取，動態影片幀略過快取避免沖刷）。"""
-        if blur_scaled > 0:
-            if not use_cache:
+        """預備上傳至 GPU Texture 的背景圖（靜態圖快取預覽尺寸 RGB 與模糊結果，避免 4K 原圖在分鏡切換瞬間上傳卡頓）。"""
+        if not use_cache:
+            if blur_scaled > 0:
                 base_fit = cover_resize(src, PW, PH, resample=Image.BILINEAR)
                 return apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None).convert("RGB")
-            cache = getattr(self, "_gpu_blur_bg_cache", None)
-            if cache is None:
-                cache = {}
-                self._gpu_blur_bg_cache = cache
-            ckey = (id(src), PW, PH, blur_scaled)
-            hit = cache.get(ckey)
-            if hit is not None and hit[0] is src:
-                return hit[1]
+            return src.convert("RGB") if src.mode != "RGB" else src
+
+        cache = getattr(self, "_gpu_blur_bg_cache", None)
+        if cache is None:
+            cache = {}
+            self._gpu_blur_bg_cache = cache
+        ckey = (id(src), PW, PH, blur_scaled)
+        hit = cache.get(ckey)
+        if hit is not None and hit[0] is src:
+            return hit[1]
+        if blur_scaled > 0:
             base_fit = cover_resize(src, PW, PH, resample=Image.BILINEAR)
-            blurred = apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None).convert("RGB")
-            if len(cache) >= 8:
-                cache.clear()
-            cache[ckey] = (src, blurred)
-            return blurred
-        return src.convert("RGB") if src.mode != "RGB" else src
+            prepared = apply_background_treatment(base_fit, blur_radius=blur_scaled, atmosphere_overlay=None).convert("RGB")
+        else:
+            # 圖片超過預覽尺寸時先預縮為 RGB（保留 1.14x 運鏡空間），避免分鏡切換時把整張 4K 圖上傳 GPU 卡一幀
+            tw, th = max(PW, int(round(PW * 1.15))), max(PH, int(round(PH * 1.15)))
+            if src.width > tw or src.height > th:
+                prepared = cover_resize(src, tw, th, resample=Image.BILINEAR).convert("RGB")
+            else:
+                prepared = src.convert("RGB") if src.mode != "RGB" else src
+        if len(cache) >= 16:
+            cache.clear()
+        cache[ckey] = (src, prepared)
+        return prepared
 
     def _draw_preview_overlays(
         self,
@@ -915,6 +1020,7 @@ class PreviewMixin:
                 trans_key = normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()) if hasattr(self, "cb_storyboard_transition") else "crossfade"
                 if sb_active:
                     # 分鏡故事板優先（與匯出一致）：圖片鏡位套用運鏡，影片鏡位依鏡位起播時間實際播放
+                    self._prewarm_upcoming_storyboard_video(t, PW, PH)
                     idx_a, start_a, idx_b, start_b, blend_ratio = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95)
                     mot_a = self._upload_preview_storyboard_slot(gpu_comp, idx_a, start_a, t, PW, PH, blur_scaled, "a")
                     mot_b = mot_a
