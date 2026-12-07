@@ -1186,6 +1186,169 @@ class RenderMixin:
             return sv
         return self._main_cover_source()
 
+    def _collect_cover_candidates(self) -> List[Tuple[str, str]]:
+        """彙整目前專案中可用於產生封面的所有圖片／影片來源：[(顯示標籤, 檔案路徑), ...]。"""
+        out: List[Tuple[str, str]] = []
+        seen = set()
+
+        def _add(label: str, path: str):
+            p = (path or "").strip()
+            if not p or not os.path.exists(p):
+                return
+            norm = os.path.normcase(os.path.abspath(p))
+            if norm in seen:
+                return
+            seen.add(norm)
+            out.append((f"{label} · {os.path.basename(p)}", p))
+
+        _add("💿 CD 封面", self.ent_cd_cover.text().strip() if hasattr(self, "ent_cd_cover") else "")
+        _add("🎬 主背景", self.ent_visual.text().strip() if hasattr(self, "ent_visual") else "")
+        _add("📱 9:16 專屬背景", self.ent_short_visual.text().strip() if hasattr(self, "ent_short_visual") else "")
+        for idx, it in enumerate(getattr(self, "storyboard_items", None) or (), start=1):
+            p = it.get("path") if isinstance(it, dict) else str(it)
+            _add(f"🎞️ 分鏡 #{idx}", p)
+        for idx, sp in enumerate(getattr(self, "storyboard_paths", None) or (), start=1):
+            _add(f"🎞️ 分鏡 #{idx}", sp)
+        return out
+
+    def _pick_cover_source_dialog(self, mode: str, out_dir: str) -> Optional[str]:
+        """彈出含即時縮圖預覽的封面圖片來源選擇視窗，讓使用者任選專案內圖片／分鏡或另選本機檔案。"""
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QImage, QPixmap
+        from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout
+        from PIL import Image
+        from core.thumbnail import _load_source_image
+
+        candidates = self._collect_cover_candidates()
+        if not candidates:
+            picked, _ = QFileDialog.getOpenFileName(
+                self,
+                "選擇要製作成封面的圖片或影片",
+                out_dir,
+                "圖片或影片 (*.jpg *.jpeg *.png *.webp *.mp4 *.mov *.mkv)",
+            )
+            return picked or None
+
+        dlg = QDialog(self)
+        mode_lbl = {"landscape": "橫式封面 (16:9)", "portrait": "直式封面 (9:16)", "both": "橫＋直兩張封面"}.get(mode, "封面")
+        dlg.setWindowTitle(f"選擇{mode_lbl}底圖來源")
+        dlg.resize(640, 380)
+        dlg.setStyleSheet(
+            "QDialog { background-color: #0F172A; color: #E2E8F0; }"
+            "QListWidget { background-color: #141926; color: #E2E8F0; border: 1px solid #2A3550; border-radius: 8px; padding: 4px; }"
+            "QListWidget::item { padding: 7px 10px; border-radius: 5px; }"
+            "QListWidget::item:selected { background-color: #1E3A5F; color: #38BDF8; }"
+            "QPushButton { background-color: #1E293B; color: #E2E8F0; border: 1px solid #334155; border-radius: 6px; padding: 6px 14px; }"
+            "QPushButton:hover { background-color: #273549; border-color: #38BDF8; }"
+        )
+
+        root = QVBoxLayout(dlg)
+        root.setSpacing(10)
+        hint = QLabel("請點選要作為封面的圖片／分鏡，或點擊下方按鈕另選電腦中的圖片：")
+        hint.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        root.addWidget(hint)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+
+        lw = QListWidget()
+        default_src = self._short_cover_source() if mode == "portrait" else self._main_cover_source()
+        default_norm = os.path.normcase(os.path.abspath(default_src)) if (default_src and os.path.exists(default_src)) else ""
+        default_row = 0
+        for row_i, (lbl, path) in enumerate(candidates):
+            item = QListWidgetItem(lbl)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            lw.addItem(item)
+            if default_norm and os.path.normcase(os.path.abspath(path)) == default_norm:
+                default_row = row_i
+        body.addWidget(lw, 3)
+
+        prev_box = QVBoxLayout()
+        is_p = (mode == "portrait")
+        pw, ph = (160, 260) if is_p else (272, 153)
+        lbl_prev = QLabel("預覽載入中...")
+        lbl_prev.setFixedSize(pw, ph)
+        lbl_prev.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_prev.setStyleSheet("background-color: #0B1120; border: 1px solid #2A3550; border-radius: 8px; color: #64748B;")
+        prev_box.addWidget(lbl_prev, 0, Qt.AlignmentFlag.AlignCenter)
+        lbl_path = QLabel("")
+        lbl_path.setWordWrap(True)
+        lbl_path.setMaximumWidth(272)
+        lbl_path.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        prev_box.addWidget(lbl_path, 0, Qt.AlignmentFlag.AlignCenter)
+        prev_box.addStretch(1)
+        body.addLayout(prev_box, 2)
+        root.addLayout(body, 1)
+
+        thumb_cache = {}
+
+        def _update_preview(cur_item: Optional[QListWidgetItem]):
+            if cur_item is None:
+                return
+            p = str(cur_item.data(Qt.ItemDataRole.UserRole) or "")
+            lbl_path.setText(os.path.basename(p))
+            pm = thumb_cache.get(p)
+            if pm is None:
+                try:
+                    im = _load_source_image(p, pw, ph)
+                    if im is not None:
+                        rgb = im.convert("RGB")
+                        qim = QImage(rgb.tobytes(), rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888).copy()
+                        pm = QPixmap.fromImage(qim)
+                except Exception:
+                    pm = None
+                thumb_cache[p] = pm
+            if pm is not None:
+                lbl_prev.setPixmap(pm.scaled(pw, ph, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            else:
+                lbl_prev.setPixmap(QPixmap())
+                lbl_prev.setText("無法預覽")
+
+        lw.currentItemChanged.connect(lambda cur, _prev: _update_preview(cur))
+        lw.itemDoubleClicked.connect(lambda _it: dlg.accept())
+        lw.setCurrentRow(default_row)
+
+        btn_row = QHBoxLayout()
+        btn_browse = QPushButton("📂 瀏覽本機其他圖片／影片...")
+
+        def _on_browse():
+            picked, _ = QFileDialog.getOpenFileName(
+                dlg,
+                "選擇要製作成封面的圖片或影片",
+                out_dir,
+                "圖片或影片 (*.jpg *.jpeg *.png *.webp *.mp4 *.mov *.mkv)",
+            )
+            if not picked:
+                return
+            item = QListWidgetItem(f"📂 自訂檔案 · {os.path.basename(picked)}")
+            item.setData(Qt.ItemDataRole.UserRole, picked)
+            item.setToolTip(picked)
+            lw.addItem(item)
+            lw.setCurrentItem(item)
+
+        btn_browse.clicked.connect(_on_browse)
+        btn_row.addWidget(btn_browse)
+        btn_row.addStretch(1)
+
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_ok = QPushButton("確認匯出")
+        btn_ok.setDefault(True)
+        btn_ok.setStyleSheet(
+            "QPushButton { background-color: #0284C7; color: #FFFFFF; border: 1px solid #38BDF8; border-radius: 6px; padding: 6px 16px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #0369A1; }"
+        )
+        btn_ok.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_ok)
+        root.addLayout(btn_row)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        cur = lw.currentItem()
+        return str(cur.data(Qt.ItemDataRole.UserRole) or "") if cur is not None else None
+
     def export_cover_only_action(self, mode: str = "landscape", pick_custom_image: bool = False):
         """免渲染影片，單獨匯出 16:9 橫式 (1280×720) 或 9:16 直式 (720×1280) 封面圖檔。"""
         out_dir = self._get_valid_output_dir(create_if_missing=True)
@@ -1194,7 +1357,6 @@ class RenderMixin:
         color_key = normalize_color_key(self.cb_color.currentText())
         font_path = self.ent_font.text().strip()
 
-        custom_src = ""
         if pick_custom_image:
             picked, _ = QFileDialog.getOpenFileName(
                 self,
@@ -1205,6 +1367,11 @@ class RenderMixin:
             if not picked:
                 return
             custom_src = picked
+        else:
+            picked_src = self._pick_cover_source_dialog(mode=mode, out_dir=out_dir)
+            if not picked_src:
+                return
+            custom_src = picked_src
 
         saved: List[str] = []
         try:

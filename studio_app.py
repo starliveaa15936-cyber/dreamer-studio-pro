@@ -2292,10 +2292,11 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         )
         cov_menu.addAction("🖼️ 匯出橫式封面 (16:9 · 1280×720)...", lambda: self.export_cover_only_action("landscape"))
         cov_menu.addAction("📱 匯出直式封面 (9:16 · 720×1280)...", lambda: self.export_cover_only_action("portrait"))
-        cov_menu.addAction("✨ 同時匯出橫＋直兩張封面", lambda: self.export_cover_only_action("both"))
+        cov_menu.addAction("✨ 同時匯出橫＋直兩張封面...", lambda: self.export_cover_only_action("both"))
         cov_menu.addSeparator()
         cov_menu.addAction("📂 另選圖片生成橫式封面...", lambda: self.export_cover_only_action("landscape", pick_custom_image=True))
         cov_menu.addAction("📂 另選圖片生成直式封面...", lambda: self.export_cover_only_action("portrait", pick_custom_image=True))
+        cov_menu.addAction("📂 另選圖片同時生成橫＋直封面...", lambda: self.export_cover_only_action("both", pick_custom_image=True))
         btn_cov_menu.setMenu(cov_menu)
         act_row.addWidget(btn_cov_menu)
 
