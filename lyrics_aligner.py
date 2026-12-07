@@ -619,16 +619,28 @@ def format_lrc(aligned_lines: List[Dict]) -> str:
 
 
 def format_srt(aligned_lines: List[Dict]) -> str:
-    """輸出成標準 `.srt` 字幕檔內容（支援雙語自動換兩行，自動剝離高潮標記）"""
+    """輸出成標準 `.srt` 字幕檔內容（支援雙語自動換兩行、自動剝離高潮標記、防止相鄰字幕時間重疊）"""
+    ordered = sorted(
+        (it for it in (aligned_lines or []) if str(it.get("text") or "").strip()),
+        key=lambda x: float(x["start"]),
+    )
     blocks = []
-    for idx, item in enumerate(aligned_lines, start=1):
-        start_str = format_timestamp_srt(item["start"])
-        end_str = format_timestamp_srt(max(item["end"], item["start"] + 0.3))
+    for idx, item in enumerate(ordered, start=1):
+        s_t = max(0.0, float(item["start"]))
+        e_t = max(s_t + 0.05, float(item["end"]))
+        if idx < len(ordered):
+            next_s = max(0.0, float(ordered[idx]["start"]))
+            if next_s > s_t + 0.05:
+                e_t = min(max(e_t, min(s_t + 0.3, next_s)), next_s)
+        else:
+            e_t = max(e_t, s_t + 0.15)
+        start_str = format_timestamp_srt(s_t)
+        end_str = format_timestamp_srt(e_t)
         clean_text, _ = strip_climax_marker(item["text"])
         main_t, sub_t = split_bilingual(clean_text)
         body = f"{main_t}\n{sub_t}" if sub_t else main_t
         blocks.append(f"{idx}\n{start_str} --> {end_str}\n{body}")
-    return "\n\n".join(blocks)
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
 def _rgb_to_ass_bgr(rgb: Tuple[int, int, int], alpha: int = 0) -> str:

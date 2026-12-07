@@ -26,10 +26,10 @@ from core.beat_analyzer import analyze_audio_rhythm, suggest_short_chorus_range
 from core.config import load_json_safe, normalize_color_key
 from core.local_translator import translate_lyrics_text
 from core.logging_utils import get_logger, setup_logging
-from core.lyrics_ops import clean_filename, parse_lyrics_with_cache
+from core.lyrics_ops import clean_filename, parse_lyrics_with_cache, slice_subtitles_and_words
 from core.render_engine import render_mv_video
 from core.thumbnail import generate_youtube_thumbnail
-from lyrics_aligner import format_timestamp_srt
+from lyrics_aligner import format_srt
 
 logger = get_logger("cli")
 
@@ -113,18 +113,11 @@ def build_default_style_cfg(
 
 
 def write_srt_file(subtitles: List[Tuple[float, float, str]], out_path: str) -> str:
-    """將 (start, end, text) 陣列寫出為標準 UTF-8 SRT 字幕檔（雙語 || 自動轉上下兩行）。"""
+    """將 (start, end, text) 陣列寫出為標準 UTF-8 SRT 字幕檔（雙語 || 自動轉上下兩行、防重疊）。"""
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    blocks: List[str] = []
-    for idx, (s_t, e_t, txt) in enumerate(subtitles, start=1):
-        clean_txt = txt.strip()
-        for mk in ("[!] ", "【!】 ", "[!]", "【!】", "★ ", "★", "🔥 ", "🔥"):
-            if clean_txt.startswith(mk):
-                clean_txt = clean_txt[len(mk):].lstrip()
-        body = clean_txt.replace(" || ", "\n").replace("||", "\n").strip()
-        blocks.append(f"{idx}\n{format_timestamp_srt(s_t)} --> {format_timestamp_srt(e_t)}\n{body}\n")
-    out_p.write_text("\n".join(blocks), encoding="utf-8")
+    items = [{"start": float(s_t), "end": float(e_t), "text": str(txt)} for s_t, e_t, txt in subtitles]
+    out_p.write_text(format_srt(items), encoding="utf-8")
     return str(out_p)
 
 
@@ -269,6 +262,11 @@ def render_single_song_pipeline(
     if make_srt and subtitles:
         srt_out = out_mp4_p.with_suffix(".srt")
         outputs["srt"] = write_srt_file(subtitles, str(srt_out))
+        if outputs.get("short_mp4"):
+            short_subs, _ = slice_subtitles_and_words(subtitles, {}, s0, s1)
+            if short_subs:
+                short_srt_out = Path(outputs["short_mp4"]).with_suffix(".srt")
+                outputs["short_srt"] = write_srt_file(short_subs, str(short_srt_out))
 
     if make_thumb:
         thumb_src = str(Path(visual_path).resolve()) if visual_path and os.path.exists(visual_path) else ""

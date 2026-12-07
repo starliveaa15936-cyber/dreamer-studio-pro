@@ -38,6 +38,7 @@ from core.config import (
 from core.logging_utils import get_logger
 from core.lyrics_ops import (
     clean_filename,
+    offset_export_lines,
     parse_lyrics_with_cache,
     slice_export_lines_for_range,
     slice_subtitles_and_words,
@@ -129,6 +130,7 @@ class RenderMixin:
             "pb_offset_x", "pb_offset_y", "sub_offset_x", "sub_offset_y",
             "short_cta_offset_x", "short_cta_offset_y",
             "short_cta_sub_offset_x", "short_cta_sub_offset_y",
+            "intro_card_offset_x", "intro_card_offset_y",
         ):
             if int_k in proj_cfg:
                 try:
@@ -225,6 +227,7 @@ class RenderMixin:
                 ("sub_offset_x", "short_sub_offset_x"), ("sub_offset_y", "short_sub_offset_y"),
                 ("short_cta_offset_x", "short_cta_offset_x"), ("short_cta_offset_y", "short_cta_offset_y"),
                 ("short_cta_sub_offset_x", "short_cta_sub_offset_x"), ("short_cta_sub_offset_y", "short_cta_sub_offset_y"),
+                ("intro_card_offset_x", "short_intro_card_offset_x_val"), ("intro_card_offset_y", "short_intro_card_offset_y_val"),
             ):
                 if pk in proj_cfg:
                     try:
@@ -387,6 +390,8 @@ class RenderMixin:
             "sub_offset_x": self.short_sub_offset_x_val,
             "sub_offset_y": self.short_sub_offset_y_val,
             "wave_offset_y": self.short_wave_offset_y_val,
+            "intro_card_offset_x": self.short_intro_card_offset_x_val,
+            "intro_card_offset_y": self.short_intro_card_offset_y_val,
         }
 
     def _collect_render_style_cfg(self) -> dict:
@@ -451,6 +456,8 @@ class RenderMixin:
             "pb_offset_y": self.pb_offset_y_val,
             "sub_offset_x": self.sub_offset_x_val,
             "sub_offset_y": self.sub_offset_y_val,
+            "intro_card_offset_x": self.intro_card_offset_x_val,
+            "intro_card_offset_y": self.intro_card_offset_y_val,
             "fps": fps,
             "quality_mode": label_to_key("quality_mode", self.cb_quality.currentText(), "hq"),
             "aligned_lines_cache": list(self.aligned_lines_cache),
@@ -486,6 +493,8 @@ class RenderMixin:
         sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
         sc["watermark_offset_x"] = self.short_watermark_offset_x_val
         sc["watermark_offset_y"] = self.short_watermark_offset_y_val
+        sc["intro_card_offset_x"] = spec.get("intro_card_offset_x", self.short_intro_card_offset_x_val)
+        sc["intro_card_offset_y"] = spec.get("intro_card_offset_y", self.short_intro_card_offset_y_val)
         sc["intro_video_path"] = ""
         sc["outro_video_path"] = ""
         if spec.get("has_dedicated_visual"):
@@ -1075,26 +1084,58 @@ class RenderMixin:
                     except Exception:
                         logger.warning("自動產生封面縮圖失敗：%s", thumb_path, exc_info=True)
 
-                # 2. 自動存出對應長度的 .srt 字幕檔（單獨輸出 9:16 短片時自動裁切並歸零時間軸！）
+                # 2. 自動存出與每支輸出影片時間軸 100% 同步的 .srt 字幕檔
+                #    - 主片：套用頭尾裁切並加上固定片頭影片長度偏移
+                #    - 9:16 短片（含單獨輸出、雙重輸出、多段精華切片）：各自裁切歸零並以同檔名輸出 .srt
                 if HAS_ALIGNER:
                     try:
                         exp_lines = self._build_export_lines()
-                        if is_short_only and exp_lines:
-                            s_t, e_t = self._get_short_time_range(self.audio_duration)
-                            exp_lines = self._slice_export_lines_for_range(exp_lines, s_t, e_t)
-                            srt_name = f"{clean_title}_short.srt"
-                        else:
-                            if exp_lines and hasattr(self, "_get_main_trim_range"):
-                                ms_t, me_t = self._get_main_trim_range()
-                                if ms_t > 0.0 or me_t is not None:
-                                    eff_end = me_t if me_t is not None else float(self.audio_duration or 1e9)
-                                    exp_lines = self._slice_export_lines_for_range(exp_lines, ms_t, eff_end)
-                            srt_name = f"{clean_title}.srt"
                         if exp_lines:
-                            srt_path = os.path.join(out_dir, srt_name)
-                            with open(srt_path, "w", encoding="utf-8") as f:
-                                f.write(lyrics_aligner.format_srt(exp_lines))
-                            extra_outputs.append(srt_path)
+                            is_fast_burn = title in ("極速直壓完成", "雙重極速直壓完成")
+                            # 主片 SRT
+                            if not is_short_only:
+                                main_lines = list(exp_lines)
+                                if hasattr(self, "_get_main_trim_range"):
+                                    ms_t, me_t = self._get_main_trim_range()
+                                    if ms_t > 0.0 or me_t is not None:
+                                        eff_end = me_t if me_t is not None else float(self.audio_duration or 1e9)
+                                        main_lines = self._slice_export_lines_for_range(main_lines, ms_t, eff_end)
+                                if not is_fast_burn and hasattr(self, "ent_intro_video"):
+                                    intro_vp = self.ent_intro_video.text().strip()
+                                    if intro_vp and os.path.isfile(intro_vp):
+                                        intro_dur = float(lyrics_aligner._probe_media_duration(intro_vp) or 0.0)
+                                        if intro_dur > 0.05:
+                                            main_lines = offset_export_lines(main_lines, intro_dur)
+                                if main_lines:
+                                    srt_path = os.path.join(out_dir, f"{clean_title}.srt")
+                                    with open(srt_path, "w", encoding="utf-8") as f:
+                                        f.write(lyrics_aligner.format_srt(main_lines))
+                                    extra_outputs.append(srt_path)
+
+                            # 9:16 短片 SRT（單獨短片輸出或雙重輸出皆同步產出）
+                            if is_short_only or is_dual_short:
+                                s_t, e_t = self._get_short_time_range(self.audio_duration)
+                                extras = list(getattr(self, "extra_short_clips", None) or ())
+                                short_ranges = [(float(s_t), float(e_t))]
+                                if not is_fast_burn:
+                                    short_ranges.extend((float(es), float(ee)) for es, ee, _ in extras)
+                                short_mp4s = (
+                                    list(outputs)
+                                    if is_short_only
+                                    else [p for p in outputs[1:] if not str(p).endswith("_KTV.mp4")]
+                                )
+                                for idx_s, (sr_s, sr_e) in enumerate(short_ranges):
+                                    s_lines = self._slice_export_lines_for_range(exp_lines, sr_s, sr_e)
+                                    if not s_lines:
+                                        continue
+                                    if idx_s < len(short_mp4s) and short_mp4s[idx_s]:
+                                        srt_p = os.path.splitext(short_mp4s[idx_s])[0] + ".srt"
+                                    else:
+                                        suffix = f"_short_{idx_s + 1:02d}" if idx_s > 0 else "_short"
+                                        srt_p = os.path.join(out_dir, f"{clean_title}{suffix}.srt")
+                                    with open(srt_p, "w", encoding="utf-8") as f:
+                                        f.write(lyrics_aligner.format_srt(s_lines))
+                                    extra_outputs.append(srt_p)
                     except Exception:
                         logger.warning("自動匯出 .srt 字幕檔失敗", exc_info=True)
 

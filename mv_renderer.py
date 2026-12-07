@@ -1365,19 +1365,29 @@ def draw_progress_bar_on_overlay(
     cur_str = f"{int(t // 60):02d}:{int(t % 60):02d}"
     tot_str = f"{int(dur // 60):02d}:{int(dur % 60):02d}" if duration > 0 else "--:--"
 
-    # 時間文字（左目前 / 右總時長，自適應預覽與 1080p 縮放比例）
-    tb_tot = draw.textbbox((0, 0), tot_str, font=font_time)
-    tot_w = tb_tot[2] - tb_tot[0]
-    tot_h = max(12, tb_tot[3] - tb_tot[1])
-    ty = pb_y - tot_h - max(8, int(round(pb_w * 0.035)))
-    draw.text((pb_x1 + 1, ty + 1), cur_str, font=font_time, fill=(0, 0, 0, 160))
-    draw.text((pb_x1, ty), cur_str, font=font_time, fill=(255, 255, 255, 245))
-    draw.text((pb_x2 - tot_w + 1, ty + 1), tot_str, font=font_time, fill=(0, 0, 0, 140))
-    draw.text((pb_x2 - tot_w, ty), tot_str, font=font_time, fill=(210, 218, 240, 195))
-
-    # 圓角軌道底槽
+    # 圓角軌道與發光播放頭尺寸（先計算以便為上方時間數字保留足夠間距，避免數字底部被軌道／圓點吃掉）
     bar_h = max(3, min(6, int(round(pb_w * 0.018))))
     rad_b = max(1, bar_h // 2)
+    r_glow = max(5, min(13, int(round(pb_w * 0.036))))
+    r_dot = max(3, min(8, int(round(pb_w * 0.022))))
+
+    # 時間文字（左目前 / 右總時長，以真實字形底部 tb[3] 對齊並避開播放頭光環，徹底避免重疊吃字）
+    tb_cur = draw.textbbox((0, 0), cur_str, font=font_time)
+    tb_tot = draw.textbbox((0, 0), tot_str, font=font_time)
+    tot_w = tb_tot[2] - tb_tot[0]
+    max_bottom = max(int(tb_cur[3]), int(tb_tot[3]), 12)
+    min_top = min(int(tb_cur[1]), int(tb_tot[1]))
+    gap = max(6, int(round(pb_w * 0.024)))
+    ty = pb_y - max(r_glow, r_dot, rad_b) - gap - max_bottom
+
+    cur_x = pb_x1 - int(tb_cur[0])
+    tot_x = pb_x2 - tot_w - int(tb_tot[0])
+    draw.text((cur_x + 1, ty + 1), cur_str, font=font_time, fill=(0, 0, 0, 160))
+    draw.text((cur_x, ty), cur_str, font=font_time, fill=(255, 255, 255, 245))
+    draw.text((tot_x + 1, ty + 1), tot_str, font=font_time, fill=(0, 0, 0, 140))
+    draw.text((tot_x, ty), tot_str, font=font_time, fill=(210, 218, 240, 195))
+
+    # 圓角軌道底槽
     draw.rounded_rectangle([pb_x1, pb_y - rad_b, pb_x2, pb_y + rad_b], radius=rad_b, fill=(255, 255, 255, 65))
 
     # 已播放高亮進度段
@@ -1394,12 +1404,10 @@ def draw_progress_bar_on_overlay(
         )
 
     # 發光播放頭光環
-    r_glow = max(5, min(13, int(round(pb_w * 0.036))))
-    r_dot = max(3, min(8, int(round(pb_w * 0.022))))
     draw.ellipse((dot_x - r_glow, pb_y - r_glow, dot_x + r_glow, pb_y + r_glow), fill=(glow_c[0], glow_c[1], glow_c[2], 80))
     draw.ellipse((dot_x - r_dot, pb_y - r_dot, dot_x + r_dot, pb_y + r_dot), fill=(255, 255, 255, 255), outline=(c1[0], c1[1], c1[2], 255), width=max(1, r_dot // 4))
 
-    return (pb_x1 - 16, ty - 6, pb_x2 + 16, pb_y + r_glow + 8)
+    return (pb_x1 - 16, ty + min_top - 6, pb_x2 + 16, pb_y + r_glow + 8)
 
 
 def wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_width: int) -> List[str]:
@@ -1672,41 +1680,56 @@ def draw_intro_title_card_on_overlay(
     glow_rgb: Tuple[int, int, int] = (129, 140, 248),
     duration_sec: float = 4.2,
     eyebrow: str = "OFFICIAL LYRIC VIDEO",
-) -> None:
-    """開場前 4 秒電影感歌名標題卡（柔和淡入＋主題發光分隔線＋平滑淡出，提升原創作品完整度）。"""
-    if t < 0.0 or t > duration_sec or not (song_title or "").strip():
-        return
-    if t < 0.85:
-        alpha = max(0.0, min(1.0, (t - 0.15) / 0.70))
-    elif t > duration_sec - 0.90:
-        alpha = max(0.0, min(1.0, (duration_sec - t) / 0.90))
-    else:
+    offset_x: int = 0,
+    offset_y: int = 0,
+    is_live_preview: bool = False,
+) -> Optional[Tuple[int, int, int, int]]:
+    """開場前 4 秒電影感歌名標題卡（柔和淡入＋主題發光分隔線＋平滑淡出，支援 X/Y 偏移並回傳外框供拖曳）。"""
+    if not (song_title or "").strip():
+        return None
+    if is_live_preview:
         alpha = 1.0
-    if alpha <= 0.02:
-        return
+        grow = 1.0
+    else:
+        if t < 0.0 or t > duration_sec:
+            return None
+        if t < 0.85:
+            alpha = max(0.0, min(1.0, (t - 0.15) / 0.70))
+        elif t > duration_sec - 0.90:
+            alpha = max(0.0, min(1.0, (duration_sec - t) / 0.90))
+        else:
+            alpha = 1.0
+        if alpha <= 0.02:
+            return None
+        grow = min(1.0, max(0.0, (t - 0.20) / 0.75))
 
     card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(card)
     title_txt = song_title.strip()
 
-    # 上方 1/3 區間（避免與底部歌詞或中央聲浪重疊）
-    cy = int(H * (0.28 if H > W else 0.30))
+    # 上方 1/3 區間（避免與底部歌詞或中央聲浪重疊），支援 X/Y 自訂偏移
+    base_cx = W // 2 + int(offset_x)
+    cy = int(H * (0.28 if H > W else 0.30)) + int(offset_y)
     max_w = int(W * 0.82)
     lines = wrap_text_lines(draw, title_txt, font_title, max_w)[:2]
     if not lines:
-        return
+        return None
 
     # 眉標
     eb = draw.textbbox((0, 0), eyebrow, font=font_sub)
     ew = eb[2] - eb[0]
     eh = eb[3] - eb[1]
     ey = cy - eh - 22
+    ex = base_cx - ew // 2
     draw.text(
-        ((W - ew) // 2, ey),
+        (ex, ey),
         eyebrow,
         font=font_sub,
         fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], int(225 * alpha)),
     )
+
+    min_x, min_y = ex, ey
+    max_x, max_y = ex + ew, ey + eh
 
     # 主歌名
     f_sz = int(getattr(font_title, "size", 46))
@@ -1715,7 +1738,8 @@ def draw_intro_title_card_on_overlay(
     for ln in lines:
         lb = draw.textbbox((0, 0), ln, font=font_title)
         lw = lb[2] - lb[0]
-        tx = (W - lw) // 2
+        lh = lb[3] - lb[1]
+        tx = base_cx - lw // 2
         draw.text((tx, cur_y + 3), ln, font=font_title, fill=(0, 0, 0, int(160 * alpha)))
         draw.text(
             (tx, cur_y),
@@ -1725,20 +1749,32 @@ def draw_intro_title_card_on_overlay(
             stroke_width=2,
             stroke_fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(150 * alpha)),
         )
+        min_x = min(min_x, tx)
+        max_x = max(max_x, tx + lw)
+        max_y = max(max_y, cur_y + lh + 4)
         cur_y += line_step
 
     # 底部發光細分隔線（隨進場平滑展開）
-    grow = min(1.0, max(0.0, (t - 0.20) / 0.75))
     half_line = int(min(W * 0.24, max(90, W * 0.14)) * (1.0 - (1.0 - grow) ** 3))
     ly = cur_y + 10
     if half_line > 4:
         draw.line(
-            [(W // 2 - half_line, ly), (W // 2 + half_line, ly)],
+            [(base_cx - half_line, ly), (base_cx + half_line, ly)],
             fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], int(215 * alpha)),
             width=max(2, int(round(2.5 * min(W, H) / 1080.0))),
         )
+        min_x = min(min_x, base_cx - half_line)
+        max_x = max(max_x, base_cx + half_line)
+        max_y = max(max_y, ly + 6)
 
     overlay.alpha_composite(card)
+    pad = max(8, int(round(12 * min(W, H) / 1080.0)))
+    return (
+        max(0, int(min_x - pad)),
+        max(0, int(min_y - pad)),
+        min(W, int(max_x + pad)),
+        min(H, int(max_y + pad)),
+    )
 
 
 # ==================== 9:16 短影音右側「訂閱／按讚」動態引導引擎 ====================

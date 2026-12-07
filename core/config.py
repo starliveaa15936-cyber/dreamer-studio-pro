@@ -467,6 +467,13 @@ def clamp_element_offset(
         max_y = int(H * 0.88) - base_cy
         return max(min_x, min(max_x, int(ox))), max(min_y, min(max_y, int(oy)))
 
+    if target == "intro_card":
+        base_cy = int(H * (0.28 if H > W else 0.30))
+        max_x = int(W * 0.40)
+        min_y = int(H * 0.08) - base_cy
+        max_y = int(H * 0.84) - base_cy
+        return max(-max_x, min(max_x, int(ox))), max(min_y, min(max_y, int(oy)))
+
     return int(ox), int(oy)
 
 

@@ -91,7 +91,9 @@ def parse_lyrics_with_cache(
 ) -> List[Tuple[float, float, str]]:
     """
     解析歌詞文字為 [(start, end, text), ...]。
-    若有 AI 對齊快取且該行未手動指定起迄區間，優先套用 AI 精準結尾時間。
+    若有 AI 對齊快取且該行未手動指定起迄區間，優先套用 AI 精準結尾時間；
+    即使使用者改字、加上雙語翻譯 `||` 或高潮標記 `[!]`，仍能依去標記／主歌詞／唯一時間點找回結尾時間，
+    並保證相鄰字幕絕不重疊。
     """
     import lyrics_aligner
 
@@ -102,19 +104,45 @@ def parse_lyrics_with_cache(
             s_r, e_r = lyrics_aligner.extract_line_range(ln)
             if s_r is not None and e_r is not None:
                 explicit_starts.add(round(s_r, 2))
-        end_map = {
-            (round(float(item["start"]), 2), str(item["text"]).strip()): float(item["end"])
-            for item in aligned_lines_cache
+
+        end_map_exact: Dict[Tuple[float, str], float] = {}
+        end_map_primary: Dict[Tuple[float, str], float] = {}
+        start_buckets: Dict[float, List[float]] = {}
+        for item in aligned_lines_cache:
+            st_key = round(float(item["start"]), 2)
+            en_val = float(item["end"])
+            raw_t = str(item["text"]).strip()
+            clean_t, _ = strip_climax_marker(raw_t)
+            prim_t, _ = lyrics_aligner.split_bilingual(clean_t)
+            end_map_exact[(st_key, raw_t)] = en_val
+            if clean_t:
+                end_map_exact.setdefault((st_key, clean_t), en_val)
+            if prim_t:
+                end_map_primary.setdefault((st_key, prim_t), en_val)
+            start_buckets.setdefault(st_key, []).append(en_val)
+        end_map_unique_start = {
+            k: vals[0] for k, vals in start_buckets.items() if len(vals) == 1
         }
+
         refined: List[Tuple[float, float, str]] = []
         for idx, (s_sec, e_sec, ly_text) in enumerate(parsed):
-            if round(float(s_sec), 2) not in explicit_starts:
-                ai_end = end_map.get((round(float(s_sec), 2), ly_text.strip()))
+            st_key = round(float(s_sec), 2)
+            next_start = parsed[idx + 1][0] if idx + 1 < len(parsed) else None
+            if st_key not in explicit_starts:
+                raw_ly = ly_text.strip()
+                clean_ly, _ = strip_climax_marker(raw_ly)
+                prim_ly, _ = lyrics_aligner.split_bilingual(clean_ly)
+                ai_end = (
+                    end_map_exact.get((st_key, raw_ly))
+                    or end_map_exact.get((st_key, clean_ly))
+                    or end_map_primary.get((st_key, prim_ly))
+                    or end_map_unique_start.get(st_key)
+                )
                 if ai_end is not None:
-                    next_start = parsed[idx + 1][0] if idx + 1 < len(parsed) else ai_end + 0.3
-                    target_end = max(s_sec + 0.2, ai_end + 0.15)
-                    e_sec = min(next_start, target_end) if next_start > s_sec + 0.15 else target_end
-            refined.append((s_sec, max(s_sec + 0.15, e_sec), ly_text))
+                    e_sec = max(s_sec + 0.15, ai_end)
+            if next_start is not None and next_start > s_sec + 0.05:
+                e_sec = min(e_sec, next_start)
+            refined.append((s_sec, max(s_sec + 0.05, e_sec), ly_text))
         return refined
     return parsed
 
@@ -155,7 +183,7 @@ def slice_export_lines_for_range(
     start_t: float,
     end_t: float,
 ) -> List[dict]:
-    """將 SRT/LRC/ASS 匯出用行資料裁切並平移到 [0, end_t - start_t]。"""
+    """將 SRT/LRC/ASS 匯出用行資料裁切並平移到 [0, end_t - start_t]，保證不超出片長。"""
     clip_dur = max(0.5, float(end_t) - float(start_t))
     out: List[dict] = []
     for item in export_lines:
@@ -173,7 +201,28 @@ def slice_export_lines_for_range(
             we = min(clip_dur, float(w["end"]) - start_t)
             if we > ws + 0.01:
                 nw.append({"word": w["word"], "start": ws, "end": we})
-        out.append({"start": ns, "end": max(ns + 0.15, ne), "text": item["text"], "words": nw})
+        clamped_end = min(clip_dur, max(ns + 0.15, ne))
+        if clamped_end <= ns + 0.05:
+            continue
+        out.append({"start": ns, "end": clamped_end, "text": item["text"], "words": nw})
+    return out
+
+
+def offset_export_lines(export_lines: List[dict], delta_sec: float) -> List[dict]:
+    """將匯出用行資料整體平移 delta_sec 秒（例如拼接固定片頭影片時往後平移片頭長度）。"""
+    delta = float(delta_sec or 0.0)
+    if abs(delta) < 1e-6:
+        return list(export_lines or [])
+    out: List[dict] = []
+    for item in export_lines or []:
+        ns = max(0.0, float(item["start"]) + delta)
+        ne = max(ns + 0.05, float(item["end"]) + delta)
+        nw = []
+        for w in item.get("words") or []:
+            ws = max(0.0, float(w["start"]) + delta)
+            we = max(ws + 0.02, float(w["end"]) + delta)
+            nw.append({"word": w["word"], "start": ws, "end": we})
+        out.append({"start": ns, "end": ne, "text": item["text"], "words": nw})
     return out
 
 

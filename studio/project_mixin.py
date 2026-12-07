@@ -47,6 +47,7 @@ class ProjectMixin:
                 "sub_x": self.sub_offset_x_val, "sub_y": self.sub_offset_y_val,
                 "wave_y": self.wave_offset_y_val,
                 "wm_x": self.watermark_offset_x_val, "wm_y": self.watermark_offset_y_val,
+                "ic_x": self.intro_card_offset_x_val, "ic_y": self.intro_card_offset_y_val,
                 "s_cd_x": self.short_cd_offset_x_val, "s_cd_y": self.short_cd_offset_y_val,
                 "s_pb_x": self.short_pb_offset_x_val, "s_pb_y": self.short_pb_offset_y_val,
                 "s_sub_x": self.short_sub_offset_x_val, "s_sub_y": self.short_sub_offset_y_val,
@@ -54,6 +55,7 @@ class ProjectMixin:
                 "s_cta_x": self.short_cta_offset_x_val, "s_cta_y": self.short_cta_offset_y_val,
                 "s_ctas_x": self.short_cta_sub_offset_x_val, "s_ctas_y": self.short_cta_sub_offset_y_val,
                 "s_wm_x": self.short_watermark_offset_x_val, "s_wm_y": self.short_watermark_offset_y_val,
+                "s_ic_x": self.short_intro_card_offset_x_val, "s_ic_y": self.short_intro_card_offset_y_val,
             },
             "style": {
                 "aspect": self.cb_aspect.currentText(),
@@ -95,6 +97,8 @@ class ProjectMixin:
             self.wave_offset_y_val = int(off.get("wave_y", 0))
             self.watermark_offset_x_val = int(off.get("wm_x", 0))
             self.watermark_offset_y_val = int(off.get("wm_y", 0))
+            self.intro_card_offset_x_val = int(off.get("ic_x", 0))
+            self.intro_card_offset_y_val = int(off.get("ic_y", 0))
             self.short_cd_offset_x_val = int(off.get("s_cd_x", 0))
             self.short_cd_offset_y_val = int(off.get("s_cd_y", 0))
             self.short_pb_offset_x_val = int(off.get("s_pb_x", 0))
@@ -108,7 +112,11 @@ class ProjectMixin:
             self.short_cta_sub_offset_y_val = int(off.get("s_ctas_y", 0))
             self.short_watermark_offset_x_val = int(off.get("s_wm_x", 0))
             self.short_watermark_offset_y_val = int(off.get("s_wm_y", 0))
+            self.short_intro_card_offset_x_val = int(off.get("s_ic_x", 0))
+            self.short_intro_card_offset_y_val = int(off.get("s_ic_y", 0))
             self._sync_offset_combos()
+            if hasattr(self, "_sync_short_intro_slider"):
+                self._sync_short_intro_slider()
 
             st = snap.get("style") or {}
             for cb, k in (
@@ -391,6 +399,10 @@ class ProjectMixin:
             "short_cta_offset_y_val": self.short_cta_offset_y_val,
             "short_cta_sub_offset_x_val": self.short_cta_sub_offset_x_val,
             "short_cta_sub_offset_y_val": self.short_cta_sub_offset_y_val,
+            "intro_card_offset_x_val": self.intro_card_offset_x_val,
+            "intro_card_offset_y_val": self.intro_card_offset_y_val,
+            "short_intro_card_offset_x_val": self.short_intro_card_offset_x_val,
+            "short_intro_card_offset_y_val": self.short_intro_card_offset_y_val,
             "local_translate_url": getattr(self, "local_translate_url", "http://localhost:11434/v1"),
             "local_translate_model": getattr(self, "local_translate_model", "qwen2.5:7b"),
             "local_translate_lang": getattr(self, "local_translate_lang", "繁體中文（台灣慣用語）"),
@@ -572,6 +584,8 @@ class ProjectMixin:
                 "short_cta_sub_offset_x_val", "short_cta_sub_offset_y_val",
                 "watermark_offset_x_val", "watermark_offset_y_val",
                 "short_watermark_offset_x_val", "short_watermark_offset_y_val",
+                "intro_card_offset_x_val", "intro_card_offset_y_val",
+                "short_intro_card_offset_x_val", "short_intro_card_offset_y_val",
             ):
                 if attr in data:
                     setattr(self, attr, int(data[attr]))
@@ -611,6 +625,14 @@ class ProjectMixin:
         self.short_cta_sub_offset_x_val, self.short_cta_sub_offset_y_val = clamp_element_offset(
             "cta_sub", 1080, 1920, self.short_cta_sub_offset_x_val, self.short_cta_sub_offset_y_val, cd_diam
         )
+        self.intro_card_offset_x_val, self.intro_card_offset_y_val = clamp_element_offset(
+            "intro_card", W_main, H_main, self.intro_card_offset_x_val, self.intro_card_offset_y_val, cd_diam
+        )
+        self.short_intro_card_offset_x_val, self.short_intro_card_offset_y_val = clamp_element_offset(
+            "intro_card", 1080, 1920, self.short_intro_card_offset_x_val, self.short_intro_card_offset_y_val, cd_diam
+        )
+        if hasattr(self, "_sync_short_intro_slider"):
+            self._sync_short_intro_slider()
         if hasattr(self, "canvas") and hasattr(self, "sw_short_yt_guide"):
             self.canvas.set_yt_shorts_guide(self.sw_short_yt_guide.isChecked())
 

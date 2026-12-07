@@ -349,6 +349,10 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.watermark_offset_y_val = 0
         self.short_watermark_offset_x_val = 0
         self.short_watermark_offset_y_val = 0
+        self.intro_card_offset_x_val = 0
+        self.intro_card_offset_y_val = 0
+        self.short_intro_card_offset_x_val = 0
+        self.short_intro_card_offset_y_val = 0
 
         self.last_sub_bbox = None
         self.last_cd_bbox = None
@@ -357,6 +361,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.last_cta_like_bbox = None
         self.last_cta_sub_bbox = None
         self.last_watermark_bbox = None
+        self.last_intro_card_bbox = None
         self._watermark_preview_cache_key = None
         self._watermark_preview_cache_img = None
         self.undo_stack = UndoRedoStack(max_depth=50)
@@ -2029,6 +2034,25 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.sl_short_wave_y.setValue(0)
         self.sl_short_wave_y.valueChanged.connect(self._on_short_wave_slider_changed)
         st_lay.addWidget(self.sl_short_wave_y)
+
+        # 9:16 開場歌名標題卡上下位置微調滑桿（也可直接在 9:16 預覽畫布上自由拖曳 X/Y！）
+        si_hdr = QHBoxLayout()
+        l_siy = QLabel("開場歌名上下位置偏移")
+        l_siy.setObjectName("FieldLabel")
+        l_siy.setToolTip("調整 9:16 直式短片進場 4 秒歌名標題卡的高度；也可直接在右側 9:16 預覽畫布上滑鼠拖曳微調")
+        self.lbl_short_intro_y = QLabel("0 px")
+        self.lbl_short_intro_y.setStyleSheet("color: #38BDF8; font-family: Consolas; font-weight: 700;")
+        si_hdr.addWidget(l_siy)
+        si_hdr.addStretch()
+        si_hdr.addWidget(self.lbl_short_intro_y)
+        st_lay.addLayout(si_hdr)
+
+        self.sl_short_intro_y = QSlider(Qt.Orientation.Horizontal)
+        self.sl_short_intro_y.setRange(-380, 960)
+        self.sl_short_intro_y.setValue(0)
+        self.sl_short_intro_y.setToolTip("往左移上、往右移下；也可直接在 9:16 預覽畫布上用滑鼠拖曳開場歌名調整 X/Y 位置")
+        self.sl_short_intro_y.valueChanged.connect(self._on_short_intro_slider_changed)
+        st_lay.addWidget(self.sl_short_intro_y)
 
         # 單排底部動作列（移除與舞台頂部重複的「切換 9:16 預覽」按鈕）
         act_row = QHBoxLayout()
@@ -4230,6 +4254,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.sub_offset_x_val = self.sub_offset_y_val = 0
         self.pb_offset_x_val = self.pb_offset_y_val = 0
         self.wave_offset_y_val = 0
+        self.intro_card_offset_x_val = self.intro_card_offset_y_val = 0
         self._sync_offset_combos()
         self.update_live_preview()
         self._set_status("↺ 已重置主片全部元件位置", "#34D399")
@@ -4240,6 +4265,27 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         if not self._suppress_ui_events and self.preview_mode == "short":
             self.update_live_preview()
 
+    def _on_short_intro_slider_changed(self, val: int):
+        self.short_intro_card_offset_y_val = int(val)
+        self.lbl_short_intro_y.setText(f"{val:+d} px" if val != 0 else "0 px")
+        if not self._suppress_ui_events:
+            if self.preview_mode != "short":
+                self.set_preview_mode("short")
+            else:
+                self.update_live_preview()
+
+    def _sync_short_intro_slider(self):
+        if not hasattr(self, "sl_short_intro_y"):
+            return
+        self._suppress_ui_events = True
+        try:
+            v = int(self.short_intro_card_offset_y_val)
+            clamped = max(self.sl_short_intro_y.minimum(), min(self.sl_short_intro_y.maximum(), v))
+            self.sl_short_intro_y.setValue(clamped)
+            self.lbl_short_intro_y.setText(f"{v:+d} px" if v != 0 else "0 px")
+        finally:
+            self._suppress_ui_events = False
+
     def reset_short_positions(self):
         self.short_cd_offset_x_val = self.short_cd_offset_y_val = 0
         self.short_sub_offset_x_val = self.short_sub_offset_y_val = 0
@@ -4247,10 +4293,14 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.short_wave_offset_y_val = 0
         self.short_cta_offset_x_val = self.short_cta_offset_y_val = 0
         self.short_cta_sub_offset_x_val = self.short_cta_sub_offset_y_val = 0
+        self.short_intro_card_offset_x_val = self.short_intro_card_offset_y_val = 0
         self._suppress_ui_events = True
         try:
             self.sl_short_wave_y.setValue(0)
             self.lbl_short_wave_y.setText("0 px")
+            if hasattr(self, "sl_short_intro_y"):
+                self.sl_short_intro_y.setValue(0)
+                self.lbl_short_intro_y.setText("0 px")
         finally:
             self._suppress_ui_events = False
         self.update_live_preview()
@@ -4482,6 +4532,10 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         return cx, cy
 
     def _hit_test(self, cx: int, cy: int) -> Optional[str]:
+        if self.last_intro_card_bbox:
+            x1, y1, x2, y2 = self.last_intro_card_bbox
+            if x1 - 12 <= cx <= x2 + 12 and y1 - 12 <= cy <= y2 + 12:
+                return "intro_card"
         if self.last_sub_bbox:
             x1, y1, x2, y2 = self.last_sub_bbox
             if x1 - 16 <= cx <= x2 + 16 and y1 - 14 <= cy <= y2 + 14:
@@ -4517,7 +4571,9 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         bbox = None
         label = ""
         color = "#22D3EE"
-        if target == "sub" and self.last_sub_bbox:
+        if target == "intro_card" and self.last_intro_card_bbox:
+            bbox, label, color = self.last_intro_card_bbox, "開場歌名標題卡（拖曳調整）", "#FBBF24"
+        elif target == "sub" and self.last_sub_bbox:
             bbox, label, color = self.last_sub_bbox, "字幕（拖曳調整）", "#38BDF8"
         elif target == "cd" and self.last_cd_bbox:
             bbox, label, color = self.last_cd_bbox, "黑膠 CD（拖曳調整）", "#A78BFA"
@@ -4589,7 +4645,30 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
                 return (target_center - base_center if snap_on else cur_offset), True
             return cur_offset, False
 
-        if self.dragging_target == "sub":
+        if self.dragging_target == "intro_card":
+            ic_base_y = int(H * (0.28 if H > W else 0.30))
+            if is_short:
+                nx, ny = clamp_element_offset(
+                    "intro_card", W, H,
+                    self.short_intro_card_offset_x_val + dx,
+                    self.short_intro_card_offset_y_val + dy,
+                    cd_diam,
+                )
+                nx, self.snap_guide_v = _snap_to_center(nx, W // 2, W // 2)
+                ny, self.snap_guide_h = _snap_to_center(ny, ic_base_y, H // 2)
+                self.short_intro_card_offset_x_val, self.short_intro_card_offset_y_val = nx, ny
+                self._sync_short_intro_slider()
+            else:
+                nx, ny = clamp_element_offset(
+                    "intro_card", W, H,
+                    self.intro_card_offset_x_val + dx,
+                    self.intro_card_offset_y_val + dy,
+                    cd_diam,
+                )
+                nx, self.snap_guide_v = _snap_to_center(nx, W // 2, W // 2)
+                ny, self.snap_guide_h = _snap_to_center(ny, ic_base_y, H // 2)
+                self.intro_card_offset_x_val, self.intro_card_offset_y_val = nx, ny
+        elif self.dragging_target == "sub":
             sub_base_y = int(H * (0.61 if H > W else (0.76 if H == W else 0.80)))
             if is_short:
                 nx, ny = clamp_element_offset("sub", W, H, self.short_sub_offset_x_val + dx, self.short_sub_offset_y_val + dy, cd_diam)

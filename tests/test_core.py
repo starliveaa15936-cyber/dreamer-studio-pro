@@ -4095,6 +4095,142 @@ class TestAudioMixerAndVolumeCurve(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_srt_timeline_sync_no_overlap_cache_recovery_and_trim_start(self):
+        from core.lyrics_ops import (
+            offset_export_lines,
+            parse_lyrics_with_cache,
+            slice_export_lines_for_range,
+        )
+
+        # 1. format_srt 必須防重疊並依起始時間排序
+        overlapping = [
+            {"start": 2.00, "end": 4.50, "text": "第二句"},
+            {"start": 1.00, "end": 2.80, "text": "第一句（原本超時重疊）"},
+            {"start": 4.50, "end": 4.60, "text": "超短句"},
+            {"start": 4.70, "end": 5.50, "text": "緊接句"},
+        ]
+        srt_text = lyrics_aligner.format_srt(overlapping)
+        parsed_srt = lyrics_aligner.parse_any_subtitles(srt_text)
+        self.assertEqual(len(parsed_srt), 4)
+        for i in range(len(parsed_srt) - 1):
+            self.assertLessEqual(
+                parsed_srt[i][1],
+                parsed_srt[i + 1][0] + 1e-3,
+                f"第 {i + 1} 句結尾不應超過第 {i + 2} 句起點：{parsed_srt}",
+            )
+        self.assertAlmostEqual(parsed_srt[0][0], 1.0, places=2)
+        self.assertAlmostEqual(parsed_srt[0][1], 2.0, places=2)
+        self.assertAlmostEqual(parsed_srt[2][1], 4.7, places=2)
+
+        # 2. parse_lyrics_with_cache：改錯字、加雙語 ||、加 [!] 高潮標記後仍能找回 AI 結尾時間
+        ai_cache = [
+            {"start": 10.00, "end": 12.40, "text": "原歌詞一", "words": []},
+            {"start": 25.00, "end": 27.20, "text": "Hello world", "words": []},
+            {"start": 40.00, "end": 41.80, "text": "高潮句", "words": []},
+        ]
+        edited_txt = (
+            "00:10.00, 修正錯字一\n"
+            "00:25.00, Hello world || 你好世界\n"
+            "00:40.00, [!] 高潮句\n"
+        )
+        refined = parse_lyrics_with_cache(edited_txt, ai_cache)
+        self.assertEqual(len(refined), 3)
+        self.assertAlmostEqual(refined[0][1], 12.40, places=2)
+        self.assertAlmostEqual(refined[1][1], 27.20, places=2)
+        self.assertAlmostEqual(refined[2][1], 41.80, places=2)
+
+        # 3. slice_export_lines_for_range 結尾不超出 clip_dur，且 offset_export_lines 正確平移片頭
+        raw_exp = [
+            {"start": 10.0, "end": 13.0, "text": "A", "words": [{"word": "A", "start": 10.0, "end": 13.0}]},
+            {"start": 19.90, "end": 20.50, "text": "Tail", "words": []},
+        ]
+        sliced = slice_export_lines_for_range(raw_exp, 10.0, 20.0)
+        self.assertEqual(len(sliced), 2)
+        self.assertAlmostEqual(sliced[0]["start"], 0.0, places=2)
+        self.assertAlmostEqual(sliced[0]["end"], 3.0, places=2)
+        self.assertLessEqual(sliced[-1]["end"], 10.0 + 1e-6)
+
+        shifted = offset_export_lines(sliced, 3.5)
+        self.assertAlmostEqual(shifted[0]["start"], 3.5, places=2)
+        self.assertAlmostEqual(shifted[0]["end"], 6.5, places=2)
+        self.assertAlmostEqual(shifted[0]["words"][0]["start"], 3.5, places=2)
+
+        # 4. render_mv_video 僅設 start_sec > 0 且 end_sec=None 時也必須實際裁切影片，與 SRT 同步
+        import wave
+        from core.audio_io import load_audio_mono_ffmpeg
+        from core.render_engine import render_mv_video
+
+        with tempfile.TemporaryDirectory() as td:
+            sr = 22050
+            dur = 3.0
+            t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+            tone = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+            pcm = (np.clip(np.stack([tone, tone], axis=1), -1.0, 1.0) * 32767.0).astype(np.int16)
+            wav_p = os.path.join(td, "trim_start.wav")
+            with wave.open(wav_p, "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            bg_p = os.path.join(td, "bg.png")
+            Image.new("RGB", (320, 180), (30, 40, 60)).save(bg_p)
+            out_p = os.path.join(td, "trimmed.mp4")
+            style_min = {
+                "aspect_ratio": "16:9", "wave_style": "none", "wave_color": "cyber_blue_pink",
+                "font_size": 36, "subtitle_effect": "soft_fade", "sub_backdrop": "none",
+                "enable_glow": False, "enable_gpu": False, "enable_cd": False, "cd_diameter": 160,
+                "enable_wave": False, "enable_pb": False, "custom_font": "",
+                "cd_offset_x": 0, "cd_offset_y": 0, "pb_offset_x": 0, "pb_offset_y": 0,
+                "sub_offset_x": 0, "sub_offset_y": 0, "wave_offset_y": 0,
+                "bg_dim": 0, "bg_blur": 0, "bg_motion": "static",
+                "enable_vignette": False, "enable_scrim": False, "fps": 10,
+                "quality_mode": "fast", "ending_effect": "none", "enable_end_black_tail": False,
+            }
+            render_mv_video(
+                audio_path=wav_p,
+                visual_path=bg_p,
+                cd_cover_path="",
+                song_title="TrimStart",
+                output_path=out_p,
+                full_subtitles=[(1.2, 2.5, "Trimmed Line")],
+                style_cfg=style_min,
+                start_sec=1.0,
+                end_sec=None,
+                enable_parallel=False,
+            )
+            _, out_dur = load_audio_mono_ffmpeg(out_p, sr=22050)
+            self.assertGreaterEqual(out_dur, 1.7)
+            self.assertLessEqual(out_dur, 2.3)
+
+    def test_intro_title_card_offset_bbox_clamp_and_916_preview(self):
+        from core.config import clamp_element_offset
+        from mv_renderer import draw_intro_title_card_on_overlay, load_font
+
+        font_m = load_font("", 52)
+        font_s = load_font("", 30)
+
+        # 1. 9:16 畫布：offset_x / offset_y 應正確移動標題卡與回傳 bbox
+        ov0 = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+        b0 = draw_intro_title_card_on_overlay(
+            ov0, 1080, 1920, t=1.5, song_title="測試歌名", font_title=font_m, font_sub=font_s,
+            offset_x=0, offset_y=0, is_live_preview=True,
+        )
+        self.assertIsNotNone(b0)
+
+        ov1 = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+        b1 = draw_intro_title_card_on_overlay(
+            ov1, 1080, 1920, t=1.5, song_title="測試歌名", font_title=font_m, font_sub=font_s,
+            offset_x=120, offset_y=260, is_live_preview=True,
+        )
+        self.assertIsNotNone(b1)
+        self.assertEqual(b1[0] - b0[0], 120)
+        self.assertEqual(b1[1] - b0[1], 260)
+
+        # 2. clamp_element_offset("intro_card") 必須限制在安全可視區內
+        cx, cy = clamp_element_offset("intro_card", 1080, 1920, 9999, -9999)
+        self.assertLessEqual(cx, int(1080 * 0.40))
+        self.assertGreaterEqual(int(1920 * 0.28) + cy, int(1920 * 0.08))
+
 
 if __name__ == "__main__":
     unittest.main()

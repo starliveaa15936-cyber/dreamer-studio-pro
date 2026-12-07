@@ -697,19 +697,45 @@ class PreviewMixin:
         show_sub_fallback = (not self.audio_player.is_playing) and (not subtitles or t < 0.05)
 
         if hasattr(self, "sw_intro_card") and self.sw_intro_card.isChecked():
-            t_intro = t if t > 0.05 else 1.5
-            if t <= 4.3:
-                draw_intro_title_card_on_overlay(
+            if is_short_prev:
+                s_rng_ic, _ = self._get_short_time_range(self.audio_duration)
+                intro_rel_t = max(0.0, t - s_rng_ic)
+                ic_ox = int(getattr(self, "short_intro_card_offset_x_val", 0))
+                ic_oy = int(getattr(self, "short_intro_card_offset_y_val", 0))
+            else:
+                intro_rel_t = t
+                ic_ox = int(getattr(self, "intro_card_offset_x_val", 0))
+                ic_oy = int(getattr(self, "intro_card_offset_y_val", 0))
+
+            is_playing_now = bool(self.audio_player.is_playing)
+            is_dragging_ic = getattr(self, "dragging_target", None) == "intro_card"
+            # 9:16 暫停預覽時一律顯示開場歌名方便拖曳排版；播放中依真實前 4.2 秒平滑淡入淡出
+            show_intro_preview = (
+                is_dragging_ic
+                or (intro_rel_t <= 4.3)
+                or (is_short_prev and not is_playing_now)
+            )
+            if show_intro_preview:
+                live_full = (not is_playing_now) and (intro_rel_t <= 0.05 or is_short_prev or is_dragging_ic)
+                ic_bbox_s = draw_intro_title_card_on_overlay(
                     overlay=overlay,
                     W=PW,
                     H=PH,
-                    t=t_intro,
+                    t=intro_rel_t,
                     song_title=self.ent_song_title.text().strip() or "Dreamer Studio",
                     font_title=font_main,
                     font_sub=font_sub,
                     accent_rgb=c_primary,
                     glow_rgb=c_glow,
+                    offset_x=int(round(ic_ox * r_scale)),
+                    offset_y=int(round(ic_oy * r_scale)),
+                    is_live_preview=live_full,
                 )
+                self.last_intro_card_bbox = tuple(int(round(v / r_scale)) for v in ic_bbox_s) if ic_bbox_s else None
+            else:
+                self.last_intro_card_bbox = None
+        else:
+            self.last_intro_card_bbox = None
 
         show_sub = True if is_short_prev else (self.sw_subtitles.isChecked() if hasattr(self, "sw_subtitles") else True)
         if show_sub:

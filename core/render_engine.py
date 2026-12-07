@@ -915,6 +915,8 @@ def _build_frame_renderer(
             draw_intro_title_card_on_overlay(
                 overlay=overlay, W=W, H=H, t=t_audio, song_title=display_title,
                 font_title=font_main, font_sub=font_sub, accent_rgb=c_primary, glow_rgb=c_glow,
+                offset_x=int(style_cfg.get("intro_card_offset_x", 0) or 0),
+                offset_y=int(style_cfg.get("intro_card_offset_y", 0) or 0),
             )
         if bool(style_cfg.get("enable_subtitles", True)):
             draw_subtitle_on_overlay(
@@ -1654,9 +1656,10 @@ def render_mv_video(
             raise RuntimeError(f"音訊長度為 0，無法合成：{audio_path}")
         full_word_map = build_word_timing_map(style_cfg.get("aligned_lines_cache", []))
 
-        if end_sec is not None:
-            s_t = max(0.0, min(float(start_sec), max(0.0, full_dur - 0.5)))
-            e_t = min(full_dur, max(s_t + 0.5, float(end_sec)))
+        eff_start = float(start_sec or 0.0)
+        if end_sec is not None or eff_start > 0.0:
+            s_t = max(0.0, min(eff_start, max(0.0, full_dur - 0.5)))
+            e_t = min(full_dur, max(s_t + 0.5, float(end_sec) if end_sec is not None else full_dur))
             subtitles, word_timing_map = slice_subtitles_and_words(full_subtitles, full_word_map, s_t, e_t)
             duration = float(e_t - s_t)
             i0 = max(0, int(round(s_t * sr_vis)))
@@ -1708,7 +1711,7 @@ def render_mv_video(
         ]
         # 分鏡時間表一律以「整首歌」規劃：裁切片段（如 9:16 副歌短片）時，再用 storyboard_time_offset
         # 對齊到片段起點，確保短片裡的換景點與主片同一個歌曲時間（手動切入時間也以整首歌為準）。
-        is_clip = end_sec is not None and s_t > 0.0
+        is_clip = (end_sec is not None or eff_start > 0.0) and s_t > 0.0
         sb_plan_dur = full_dur if is_clip else duration
         sb_rhythm = analyze_audio_rhythm(y_full, sr=sr_vis, duration=full_dur) if is_clip else rhythm_data
         storyboard_time_offset = s_t if is_clip else 0.0
