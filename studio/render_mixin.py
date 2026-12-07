@@ -1074,6 +1074,8 @@ class RenderMixin:
         extra_outputs: List[str] = []
         if hasattr(self, "sw_export_extras") and self.sw_export_extras.isChecked():
             out_dir = self.ent_output_dir.text().strip()
+            if (not out_dir or not os.path.isdir(out_dir)) and outputs:
+                out_dir = os.path.dirname(os.path.abspath(outputs[0]))
             s_title = self.ent_song_title.text().strip() or "MV_Rendered"
             clean_title = self._clean_filename(s_title)
             is_short_only = (title == "9:16 短片合成完成")

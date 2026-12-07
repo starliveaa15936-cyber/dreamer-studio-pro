@@ -695,20 +695,27 @@ def build_vinyl_cd_assets(
     accent_rgb: Tuple[int, int, int] = (255, 255, 255),
 ) -> Tuple[Image.Image, Image.Image, Image.Image]:
     """
-    製作高質感無鋸齒擬真黑膠唱片素材組（數學子像素抗鋸齒 SDF ＋ 4× 超採樣）：
-      1. `disc_rotatable`: 含精細微紋黑膠盤、無毛邊圓形封面、金屬中心軸環與真實透明軸孔的可旋轉圓盤
-      2. `sheen_static`: 固定 45 度各向異性絲綢光澤反光與微距金屬外框（旋轉時光影不動更逼真！）
-      3. `shadow_static`: 圓盤底部雙層柔和立體投影（接觸陰影＋環境柔影）
+    製作精品級無鋸齒擬真黑膠唱片素材組（數學子像素抗鋸齒 SDF ＋ 物理各向異性光學反射）：
+      1. `disc_rotatable`: 黃金比例深邃漆黑唱片盤（含引導槽、多道分軌暗環、內圈光面無音槽、
+                           凹壓感精裝圓形封面與精細紙質內圈壓痕）
+      2. `sheen_static`: 固定光源的精品光學層（雙重各向異性絲綢光錐＋微距稜鏡折射光澤＋
+                         半透明煙燻玻璃外框＋左上角立體金屬倒角高光＋固定光影精工金屬軸環）
+      3. `shadow_static`: 雙層柔和立體懸浮投影（底部接觸深影＋大範圍環境柔影＋極克制主題微光暈）
     三張圖尺寸皆為 `(total_size, total_size)`，方便直接對齊疊加。
     """
-    pad = max(24, int(round(disc_diameter * 0.14)))
+    pad = max(26, int(round(disc_diameter * 0.16)))
     total_size = int(disc_diameter) + pad * 2
     cx = (total_size - 1) * 0.5
     cy = (total_size - 1) * 0.5
-    r_outer = disc_diameter * 0.5
-    r_cover = r_outer * 0.68
-    r_hub = max(8.0, disc_diameter * 0.088)
-    r_hole = max(4.0, disc_diameter * 0.042)
+
+    # 外層預留 ~4.5% 作為精品半透明煙燻玻璃外框（類似高端黑膠唱盤／旗艦音樂播放器質感）
+    r_bezel = disc_diameter * 0.5
+    r_outer = r_bezel * 0.955
+    # 黃金黑膠比例：封面佔 0.57，留出足夠寬闊深邃的黑膠溝槽環帶（告別「圓形大頭貼加黑邊」的廉價感）
+    r_cover = r_outer * 0.575
+    r_deadwax = r_cover * 1.13  # 內圈光面無音槽 (Run-out dead wax)
+    r_hub = max(8.5, disc_diameter * 0.086)
+    r_hole = max(3.8, disc_diameter * 0.036)
 
     yy, xx = np.mgrid[0:total_size, 0:total_size].astype(np.float32)
     dx = xx - cx
@@ -720,41 +727,56 @@ def build_vinyl_cd_assets(
         t = np.clip((x - edge0) / max(1e-5, edge1 - edge0), 0.0, 1.0)
         return t * t * (3.0 - 2.0 * t)
 
-    # 1. 雙層立體投影（接觸深影 + 大範圍柔和擴散影，無毛邊）
-    dist_sh = np.sqrt(dx * dx + (dy - max(4.0, disc_diameter * 0.032)) ** 2)
-    sh_alpha = (1.0 - _smoothstep(r_outer * 0.92, r_outer + pad * 0.78, dist_sh)) * 160.0
-    sh_ao = (1.0 - _smoothstep(r_outer * 0.96, r_outer + max(4.0, disc_diameter * 0.03), dist)) * 95.0
-    sh_arr = np.zeros((total_size, total_size, 4), dtype=np.uint8)
-    sh_arr[..., 3] = np.clip(sh_alpha + sh_ao, 0.0, 220.0).astype(np.uint8)
-    shadow = Image.fromarray(sh_arr, mode="RGBA")
+    ar, ag, ab = accent_rgb
 
-    # 2. 可旋轉黑膠盤本體（子像素抗鋸齒外緣 + 精細微米唱片溝槽 + 中心真實透明軸孔）
-    outer_aa = 1.0 - _smoothstep(r_outer - 1.15, r_outer + 0.35, dist)
-    hole_aa = _smoothstep(r_hole - 0.5, r_hole + 0.85, dist)
+    # 1. 雙層立體懸浮投影 + 極克制的主題色底層微光暈
+    dist_sh = np.sqrt(dx * dx + (dy - max(5.0, disc_diameter * 0.038)) ** 2)
+    sh_soft = (1.0 - _smoothstep(r_bezel * 0.86, r_bezel + pad * 0.85, dist_sh)) * 168.0
+    sh_ao = (1.0 - _smoothstep(r_bezel * 0.94, r_bezel + max(4.0, disc_diameter * 0.032), dist)) * 110.0
+    halo = (1.0 - _smoothstep(r_bezel * 0.95, r_bezel + pad * 0.72, dist)) * _smoothstep(r_bezel * 0.82, r_bezel * 1.02, dist) * 32.0
+    sh_arr = np.zeros((total_size, total_size, 4), dtype=np.uint8)
+    # 陰影主體為純黑，僅最外緣帶一絲極克制的主題氛圍光
+    halo_ratio = np.clip(halo / np.maximum(1.0, sh_soft + sh_ao + halo), 0.0, 0.45)
+    sh_arr[..., 0] = np.clip(ar * halo_ratio * 0.85, 0.0, 255.0).astype(np.uint8)
+    sh_arr[..., 1] = np.clip(ag * halo_ratio * 0.85, 0.0, 255.0).astype(np.uint8)
+    sh_arr[..., 2] = np.clip(ab * halo_ratio * 0.85, 0.0, 255.0).astype(np.uint8)
+    sh_arr[..., 3] = np.clip(sh_soft + sh_ao + halo, 0.0, 232.0).astype(np.uint8)
+    shadow = Image.fromarray(sh_arr)
+
+    # 2. 可旋轉黑膠唱片本體（極深曜石黑漆面 + 多層微米音軌溝槽 + 內圈光面無音槽 + 精裝封面）
+    outer_aa = 1.0 - _smoothstep(r_outer - 1.05, r_outer + 0.35, dist)
+    hole_aa = _smoothstep(r_hole - 0.45, r_hole + 0.80, dist)
     disc_alpha = outer_aa * hole_aa
 
-    # 深邃曜石黑膠基底 + 精細多頻微米溝槽（在黑膠環帶 r_cover..r_outer）
-    groove_freq = max(1.4, 2.6 * (200.0 / max(120.0, float(disc_diameter))))
-    groove_wave = (
-        0.55 * np.sin(dist * groove_freq * math.pi)
-        + 0.30 * np.sin(dist * groove_freq * 2.13 * math.pi + 0.7)
-        + 0.15 * np.cos(dist * groove_freq * 0.48 * math.pi)
+    # 僅在音軌區 (r_deadwax .. r_outer*0.97) 雕刻微米級密紋溝槽，內圈保留真實黑膠的鏡面無音槽
+    groove_zone = _smoothstep(r_deadwax - 1.2, r_deadwax + 1.8, dist) * (1.0 - _smoothstep(r_outer * 0.955, r_outer * 0.985, dist))
+    groove_freq = max(1.9, 3.2 * (200.0 / max(120.0, float(disc_diameter))))
+    groove_fine = (
+        0.52 * np.sin(dist * groove_freq * math.pi)
+        + 0.31 * np.sin(dist * groove_freq * 2.17 * math.pi + 0.6)
+        + 0.17 * np.cos(dist * groove_freq * 0.53 * math.pi + 1.4)
     )
-    # 唱片分軌暗環（模擬真實黑膠曲目間隔）
-    track_gap = np.exp(-((dist - (r_cover + (r_outer - r_cover) * 0.48)) ** 2) / max(1.5, (disc_diameter * 0.008) ** 2))
-    vinyl_luma = 15.0 + 7.5 * (groove_wave * 0.5 + 0.5) - 5.0 * track_gap
-    # 外緣微立體倒角亮邊
-    outer_bevel = np.exp(-((dist - (r_outer - 1.4)) ** 2) / 1.4) * 34.0
-    # 封面外緣壓溝微暗影
-    label_seam = np.exp(-((dist - (r_cover + 1.2)) ** 2) / 2.2) * 10.0
+    # 模擬真實 LP 的 2 道曲目分軌暗環（track bands）
+    span = max(1.0, r_outer - r_deadwax)
+    gap_w = max(1.3, (disc_diameter * 0.0075) ** 2)
+    track_gap1 = np.exp(-((dist - (r_deadwax + span * 0.34)) ** 2) / gap_w)
+    track_gap2 = np.exp(-((dist - (r_deadwax + span * 0.69)) ** 2) / gap_w)
+    track_gaps = np.clip(track_gap1 + track_gap2, 0.0, 1.0)
+
+    # 極深曜石漆黑基底（#08090D），搭配細膩溝槽微反差，質感沉穩不發灰
+    vinyl_luma = 8.5 + (6.8 * (groove_fine * 0.5 + 0.5)) * groove_zone - 4.2 * track_gaps
+    # 內圈無音槽微暗凹溝 + 外緣立體倒角
+    deadwax_seam = np.exp(-((dist - r_deadwax) ** 2) / 1.4) * 3.5
+    outer_rim_lip = np.exp(-((dist - (r_outer - 1.1)) ** 2) / 1.1) * 24.0
+    label_recess = np.exp(-((dist - (r_cover + 1.1)) ** 2) / 2.6) * 7.5
 
     disc_arr = np.zeros((total_size, total_size, 4), dtype=np.float32)
-    disc_arr[..., 0] = np.clip(vinyl_luma + outer_bevel - label_seam, 6.0, 255.0)
-    disc_arr[..., 1] = np.clip(vinyl_luma * 1.04 + outer_bevel - label_seam, 7.0, 255.0)
-    disc_arr[..., 2] = np.clip(vinyl_luma * 1.18 + outer_bevel * 1.1 - label_seam, 10.0, 255.0)
+    disc_arr[..., 0] = np.clip(vinyl_luma + outer_rim_lip - deadwax_seam - label_recess, 4.0, 255.0)
+    disc_arr[..., 1] = np.clip(vinyl_luma * 1.02 + outer_rim_lip - deadwax_seam - label_recess, 5.0, 255.0)
+    disc_arr[..., 2] = np.clip(vinyl_luma * 1.08 + outer_rim_lip * 1.06 - deadwax_seam - label_recess, 7.0, 255.0)
     disc_arr[..., 3] = disc_alpha * 255.0
 
-    # 圓形中心封面（4× 超採樣縮放 + 子像素抗鋸齒遮罩，徹底告別鋸齒毛邊）
+    # 圓形中心封面（高品質 LANCZOS 縮放 + 微弱邊緣暗角營造紙質印刷貼合感）
     cover_diam = max(16, int(round(r_cover * 2.0)))
     if cover_img is not None:
         cw, ch = cover_img.size
@@ -767,67 +789,109 @@ def build_vinyl_cd_assets(
         )).resize((cover_diam, cover_diam), Image.Resampling.LANCZOS).convert("RGB")
         cov_rgb = np.asarray(cropped, dtype=np.float32)
     else:
-        # 預設高級霧面金屬漸層唱片中心標籤
+        # 預設高階精裝唱片中心標籤（深邃絲絨漸層 + 極細燙金／主題雙細環）
         cy_c, cx_c = np.mgrid[0:cover_diam, 0:cover_diam].astype(np.float32)
         c_mid = (cover_diam - 1) * 0.5
         c_r = np.sqrt((cx_c - c_mid) ** 2 + (cy_c - c_mid) ** 2) / max(1.0, c_mid)
-        grad = np.clip(1.0 - c_r * 0.55, 0.35, 1.0)
-        ar, ag, ab = accent_rgb
+        grad = np.clip(1.0 - c_r * 0.48, 0.42, 1.0)
         cov_rgb = np.zeros((cover_diam, cover_diam, 3), dtype=np.float32)
-        cov_rgb[..., 0] = (ar * 0.32 + 24.0) * grad
-        cov_rgb[..., 1] = (ag * 0.32 + 26.0) * grad
-        cov_rgb[..., 2] = (ab * 0.38 + 38.0) * grad
-        # 精緻極細裝飾同心環
-        ring_m = np.exp(-((c_r - 0.78) ** 2) / 0.0005) * 70.0
-        cov_rgb = np.clip(cov_rgb + ring_m[..., None], 0.0, 255.0)
+        cov_rgb[..., 0] = (ar * 0.24 + 18.0) * grad
+        cov_rgb[..., 1] = (ag * 0.24 + 20.0) * grad
+        cov_rgb[..., 2] = (ab * 0.28 + 28.0) * grad
+        ring_outer = np.exp(-((c_r - 0.86) ** 2) / 0.00028) * 95.0
+        ring_inner = np.exp(-((c_r - 0.78) ** 2) / 0.00020) * 45.0
+        cov_rgb[..., 0] = np.clip(cov_rgb[..., 0] + (ring_outer + ring_inner) * (0.65 + 0.35 * (ar / 255.0)), 0.0, 255.0)
+        cov_rgb[..., 1] = np.clip(cov_rgb[..., 1] + (ring_outer + ring_inner) * (0.65 + 0.35 * (ag / 255.0)), 0.0, 255.0)
+        cov_rgb[..., 2] = np.clip(cov_rgb[..., 2] + (ring_outer + ring_inner) * (0.65 + 0.35 * (ab / 255.0)), 0.0, 255.0)
 
-    # 將封面以子像素抗鋸齒精準混合進 disc_arr
+    # 封面微距印刷紙感邊緣暗角 + 內環壓痕（讓封面像真實貼印在黑膠盤中央，而不是浮貼的一張圓圖）
     y0 = int(round(cy - cover_diam * 0.5))
     x0 = int(round(cx - cover_diam * 0.5))
     y1 = min(total_size, y0 + cover_diam)
     x1 = min(total_size, x0 + cover_diam)
     sy0, sx0 = max(0, -y0), max(0, -x0)
     dy0, dx0 = max(0, y0), max(0, x0)
-    cov_patch = cov_rgb[sy0 : sy0 + (y1 - dy0), sx0 : sx0 + (x1 - dx0)]
+    cov_patch = cov_rgb[sy0 : sy0 + (y1 - dy0), sx0 : sx0 + (x1 - dx0)].copy()
     dist_sub = dist[dy0:y1, dx0:x1]
-    cov_aa = (1.0 - _smoothstep(r_cover - 1.1, r_cover + 0.35, dist_sub)) * hole_aa[dy0:y1, dx0:x1]
+    cov_edge_vig = 1.0 - 0.16 * _smoothstep(r_cover * 0.78, r_cover, dist_sub)
+    cov_press_ring = 1.0 - 0.12 * np.exp(-((dist_sub - r_cover * 0.34) ** 2) / max(0.8, (disc_diameter * 0.004) ** 2))
+    cov_shade = (cov_edge_vig * cov_press_ring)[..., None]
+    cov_patch *= cov_shade
+    cov_aa = (1.0 - _smoothstep(r_cover - 1.0, r_cover + 0.35, dist_sub)) * hole_aa[dy0:y1, dx0:x1]
     for c_i in range(3):
         disc_arr[dy0:y1, dx0:x1, c_i] = disc_arr[dy0:y1, dx0:x1, c_i] * (1.0 - cov_aa) + cov_patch[..., c_i] * cov_aa
 
-    # 封面細緻亮銀細邊 + 中心精工金屬軸環（全子像素抗鋸齒）
-    cov_rim = np.exp(-((dist - r_cover) ** 2) / 0.75) * 0.55
-    for c_i in range(3):
-        disc_arr[..., c_i] = disc_arr[..., c_i] * (1.0 - cov_rim) + 235.0 * cov_rim
+    # 封面外緣極細暗銀壓邊（低調精細，不再是粗白圈）
+    cov_rim = np.exp(-((dist - r_cover) ** 2) / 0.55) * 0.42
+    for c_i, col_v in enumerate((215.0, 220.0, 232.0)):
+        disc_arr[..., c_i] = disc_arr[..., c_i] * (1.0 - cov_rim) + col_v * cov_rim
 
-    hub_mask = (1.0 - _smoothstep(r_hub - 0.8, r_hub + 0.5, dist)) * hole_aa
-    hub_shimmer = 42.0 + 38.0 * np.cos(theta - 0.78) * 0.5 + 20.0
-    hub_rim = np.exp(-((dist - r_hub) ** 2) / 0.7) * 145.0
-    hole_rim = np.exp(-((dist - (r_hole + 0.6)) ** 2) / 0.65) * 130.0
-    for c_i, tint in enumerate((0.95, 0.98, 1.05)):
-        hub_col = np.clip(hub_shimmer * tint + hub_rim + hole_rim, 0.0, 255.0)
-        disc_arr[..., c_i] = disc_arr[..., c_i] * (1.0 - hub_mask) + hub_col * hub_mask
+    # 中心金屬軸環底色（純暗鈦金屬基底；真實金屬方向性高光放在 sheen_static 保持光源固定不旋轉！）
+    hub_mask = (1.0 - _smoothstep(r_hub - 0.75, r_hub + 0.45, dist)) * hole_aa
+    for c_i, base_v in enumerate((26.0, 28.0, 34.0)):
+        disc_arr[..., c_i] = disc_arr[..., c_i] * (1.0 - hub_mask) + base_v * hub_mask
 
-    disc = Image.fromarray(np.clip(disc_arr, 0.0, 255.0).astype(np.uint8), mode="RGBA")
+    disc = Image.fromarray(np.clip(disc_arr, 0.0, 255.0).astype(np.uint8))
 
-    # 3. 固定不旋轉的絲綢各向異性 45° 高光反光（僅在黑膠溝槽與外框上，柔和高級不生硬）
-    vinyl_ring_mask = _smoothstep(r_cover - 1.0, r_cover + 2.5, dist) * outer_aa
-    # 經典黑膠 X 形對角絲綢光帶（cos^6 柔和聚焦）
-    aniso = np.power(np.maximum(0.0, np.cos(2.0 * (theta - math.pi * 0.25))), 5.0)
-    aniso_sec = np.power(np.maximum(0.0, np.cos(2.0 * (theta + math.pi * 0.22))), 8.0) * 0.35
-    sheen_intensity = (aniso * 68.0 + aniso_sec * 52.0) * vinyl_ring_mask
+    # 3. 固定不旋轉的精品光學層（半透明煙燻玻璃外框 + 雙重絲綢光錐與稜鏡微光 + 固定光源金屬軸環）
+    bezel_aa = 1.0 - _smoothstep(r_bezel - 1.05, r_bezel + 0.35, dist)
+    bezel_ring = bezel_aa * _smoothstep(r_outer - 0.5, r_outer + 0.6, dist)
+    vinyl_ring_mask = _smoothstep(r_cover - 0.5, r_cover + 2.0, dist) * outer_aa
 
-    # 盤面整體微弱玻璃斜光（左上到右下極柔和漸層）
-    glass_glint = np.clip((-dx - dy) / max(1.0, r_outer * 2.2), 0.0, 1.0) * 18.0 * disc_alpha
+    # 主光錐（45° 絲綢高光）＋ 銳利中心亮線 ＋ 次光錐（-40° 柔和回光）
+    ang_main = 2.0 * (theta - math.pi * 0.25)
+    aniso_broad = np.power(np.maximum(0.0, np.cos(ang_main)), 4.0) * 0.42
+    aniso_sharp = np.power(np.maximum(0.0, np.cos(ang_main)), 18.0) * 0.85
+    aniso_sec = np.power(np.maximum(0.0, np.cos(2.0 * (theta + math.pi * 0.22))), 10.0) * 0.34
+    # 在光錐上疊加極細微的音軌紋理調變，讓絲綢光帶真實「咬在」黑膠溝槽上
+    groove_mod = 0.78 + 0.22 * (groove_fine * 0.5 + 0.5) * groove_zone
+    vinyl_spec = (aniso_broad + aniso_sharp + aniso_sec) * vinyl_ring_mask * groove_mod
 
-    # 極細抗鋸齒外環微光（帶一點主題色，寬度僅 ~1.2px 俐落不生硬）
-    rim_ring = np.exp(-((dist - (r_outer - 0.7)) ** 2) / 0.85) * outer_aa
-    ar, ag, ab = accent_rgb
+    # 細膩稜鏡色散（光錐兩側帶極微妙的冷銀藍／暖香檳光澤，像真實黑膠在棚燈下的反光）
+    prism_phase = np.sin(2.0 * (theta - math.pi * 0.25) + 0.35)
+    spec_r = 238.0 + 17.0 * np.clip(prism_phase, -1.0, 1.0)
+    spec_g = 242.0 + 6.0 * np.cos(ang_main)
+    spec_b = 252.0 - 16.0 * np.clip(prism_phase, -1.0, 1.0)
+
+    # 左上角棚燈定向邊緣高光（Directional Rim Catchlight）
+    light_dir = np.clip((-dx * 0.72 - dy * 0.69) / np.maximum(1.0, dist), -1.0, 1.0)
+    top_left_catch = np.power(np.maximum(0.0, light_dir), 2.5)
+    bezel_edge = np.exp(-((dist - (r_bezel - 0.75)) ** 2) / 0.75) * bezel_aa
+    outer_catch = np.exp(-((dist - (r_outer - 0.4)) ** 2) / 0.85) * outer_aa * (0.28 + 0.72 * top_left_catch)
+
+    # 盤面極柔和斜向玻璃微反光（讓封面與黑膠有一層高級壓克力清漆感）
+    glass_glint = np.clip((-dx - dy) / max(1.0, r_outer * 2.4), 0.0, 1.0) * 14.0 * disc_alpha
+
+    # 固定光源的精工拉絲金屬中心軸環（不隨唱片旋轉，反射更真實立體！）
+    hub_fixed_spec = (0.35 + 0.65 * np.power(np.maximum(0.0, np.cos(2.0 * (theta - math.pi * 0.22))), 2.5)) * hub_mask
+    hub_outer_bevel = np.exp(-((dist - r_hub) ** 2) / 0.55) * hole_aa * (0.55 + 0.45 * top_left_catch)
+    hole_inner_bevel = np.exp(-((dist - (r_hole + 0.55)) ** 2) / 0.50) * hole_aa * (0.45 + 0.55 * np.clip(-light_dir, 0.0, 1.0))
+
     sheen_arr = np.zeros((total_size, total_size, 4), dtype=np.float32)
-    sheen_arr[..., 0] = np.clip(245.0 * (1.0 - rim_ring * 0.75) + (ar * 0.7 + 75.0) * (rim_ring * 0.75), 0.0, 255.0)
-    sheen_arr[..., 1] = np.clip(248.0 * (1.0 - rim_ring * 0.75) + (ag * 0.7 + 75.0) * (rim_ring * 0.75), 0.0, 255.0)
-    sheen_arr[..., 2] = np.clip(255.0 * (1.0 - rim_ring * 0.75) + (ab * 0.7 + 75.0) * (rim_ring * 0.75), 0.0, 255.0)
-    sheen_arr[..., 3] = np.clip(sheen_intensity + glass_glint + rim_ring * 155.0, 0.0, 220.0)
-    sheen_clipped = Image.fromarray(sheen_arr.astype(np.uint8), mode="RGBA")
+    # 組合各光學層的權重與色彩
+    a_vinyl = vinyl_spec * 96.0
+    a_bezel_glass = bezel_ring * (34.0 + 38.0 * top_left_catch)
+    a_bezel_rim = bezel_edge * (75.0 + 130.0 * top_left_catch)
+    a_outer_catch = outer_catch * 92.0
+    a_hub = hub_fixed_spec * 135.0 + hub_outer_bevel * 185.0 + hole_inner_bevel * 165.0
+    total_a = np.clip(a_vinyl + glass_glint + a_bezel_glass + a_bezel_rim + a_outer_catch + a_hub, 0.0, 238.0)
+
+    w_sum = np.maximum(1e-3, a_vinyl + glass_glint + a_bezel_glass + a_bezel_rim + a_outer_catch + a_hub)
+    # 主題色僅低調點綴在最外緣玻璃框的高光處（約 30% 混色），整體以精工銀／香檳白為主
+    rim_r = 218.0 * 0.72 + ar * 0.28
+    rim_g = 228.0 * 0.72 + ag * 0.28
+    rim_b = 242.0 * 0.72 + ab * 0.28
+    sheen_arr[..., 0] = (
+        spec_r * a_vinyl + 245.0 * glass_glint + 195.0 * a_bezel_glass + rim_r * a_bezel_rim + 235.0 * a_outer_catch + 228.0 * a_hub
+    ) / w_sum
+    sheen_arr[..., 1] = (
+        spec_g * a_vinyl + 248.0 * glass_glint + 205.0 * a_bezel_glass + rim_g * a_bezel_rim + 240.0 * a_outer_catch + 232.0 * a_hub
+    ) / w_sum
+    sheen_arr[..., 2] = (
+        spec_b * a_vinyl + 255.0 * glass_glint + 222.0 * a_bezel_glass + rim_b * a_bezel_rim + 252.0 * a_outer_catch + 242.0 * a_hub
+    ) / w_sum
+    sheen_arr[..., 3] = total_a
+    sheen_clipped = Image.fromarray(np.clip(sheen_arr, 0.0, 255.0).astype(np.uint8))
 
     return disc, sheen_clipped, shadow
 

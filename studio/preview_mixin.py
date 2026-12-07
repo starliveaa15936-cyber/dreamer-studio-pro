@@ -1143,6 +1143,8 @@ class PreviewMixin:
                     beat_pulse=beat_pulse,
                 )
                 base_rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+                if base_rgba.size != overlay.size:
+                    base_rgba = base_rgba.resize(overlay.size, Image.Resampling.BILINEAR)
                 composed = Image.alpha_composite(base_rgba, overlay).convert("RGB")
             # 若時間遊標進入最後 0.45s / 0.60s，即時預覽真實 CRT 電視關機／中心漩渦坍縮動畫！
             if hasattr(self, "cb_ending_effect"):
