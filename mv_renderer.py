@@ -2103,6 +2103,14 @@ def blend_storyboard_frames(
         return img_a
     if r >= 0.995:
         return img_b
+    if img_b.size != img_a.size:
+        img_b = img_b.resize(img_a.size, getattr(Image, "Resampling", Image).BILINEAR)
+    if img_a.mode != img_b.mode:
+        target_mode = "RGBA" if ("A" in img_a.mode or "A" in img_b.mode) else "RGB"
+        if img_a.mode != target_mode:
+            img_a = img_a.convert(target_mode)
+        if img_b.mode != target_mode:
+            img_b = img_b.convert(target_mode)
     tr_key = normalize_storyboard_transition_key(transition)
     if tr_key == "crossfade":
         return Image.blend(img_a, img_b, r)

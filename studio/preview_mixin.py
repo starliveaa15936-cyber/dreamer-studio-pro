@@ -457,7 +457,11 @@ class PreviewMixin:
                 vp, c_in, c_out, spd = vspec
                 fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd)
                 if fr is not None:
-                    return apply_background_treatment(fr, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
+                    return apply_background_treatment(
+                        fr if fr.mode == "RGBA" else fr.convert("RGBA"),
+                        blur_radius=blur_scaled,
+                        atmosphere_overlay=self.cached_atmo_overlay,
+                    )
             return render_animated_bg_frame(
                 overscan_bg=self.cached_storyboard_treated[idx % len(self.cached_storyboard_treated)],
                 W=PW, H=PH, t=t, motion_style=bg_motion_key,
