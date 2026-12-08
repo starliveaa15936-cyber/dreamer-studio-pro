@@ -562,6 +562,7 @@ class RenderMixin:
             include_short=include_short,
             short_range=(s_t, e_t),
             short_cfg=short_cfg,
+            extra_short_clips=self._get_normalized_extra_shorts() if hasattr(self, "_get_normalized_extra_shorts") else list(getattr(self, "extra_short_clips", None) or ()),
             bg_preview_image=bg_img,
             fast_burn=fast_burn,
         )
@@ -697,7 +698,7 @@ class RenderMixin:
             sub_offset_y=self.sub_offset_y_val,
         )
 
-        short_fast_job = None
+        short_fast_jobs: List[dict] = []
         if self.sw_dual_short.isChecked():
             spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short_fastsub")
             sliced_lines = self._slice_export_lines_for_range(export_lines, spec["start_sec"], spec["end_sec"])
@@ -713,20 +714,53 @@ class RenderMixin:
                 sub_offset_x=spec["sub_offset_x"],
                 sub_offset_y=spec["sub_offset_y"],
             )
-            short_fast_job = {
+            short_fast_jobs.append({
                 "visual_path": spec["visual_path"],
                 "output_path": spec["output_path"],
                 "ass_content": short_ass,
                 "start_sec": spec["start_sec"],
                 "clip_dur": max(1.0, spec["end_sec"] - spec["start_sec"]),
                 "fade_sec": spec["fade_sec"],
-            }
+            })
+            extras = self._get_normalized_extra_shorts() if hasattr(self, "_get_normalized_extra_shorts") else list(getattr(self, "extra_short_clips", None) or ())
+            for idx_ex, ex_item in enumerate(extras, start=2):
+                es = float(ex_item["start"]) if isinstance(ex_item, dict) else float(ex_item[0])
+                ee = float(ex_item["end"]) if isinstance(ex_item, dict) else float(ex_item[1])
+                ex_vp = str(ex_item.get("visual_path") or "").strip() if isinstance(ex_item, dict) else ""
+                eff_vp = ex_vp if (ex_vp and os.path.exists(ex_vp)) else spec["visual_path"]
+                ex_lines = self._slice_export_lines_for_range(export_lines, es, ee)
+                ex_ass = lyrics_aligner.format_ass(
+                    ex_lines,
+                    width=1080,
+                    height=1920,
+                    font_name=self._get_ass_font_name(),
+                    font_size=spec["font_size"],
+                    accent_rgb=c_glow,
+                    enable_glow=self.sw_glow.isChecked(),
+                    subtitle_effect=normalize_subtitle_effect_key(self.cb_sub_effect.currentText()),
+                    sub_offset_x=spec["sub_offset_x"],
+                    sub_offset_y=spec["sub_offset_y"],
+                )
+                tag = f"{int(es // 60):02d}m{int(es % 60):02d}s-{int(ee // 60):02d}m{int(ee % 60):02d}s"
+                short_fast_jobs.append({
+                    "visual_path": eff_vp,
+                    "output_path": os.path.join(out_dir, f"{clean_title}_short_fastsub_{idx_ex:02d}_{tag}.mp4"),
+                    "ass_content": ex_ass,
+                    "start_sec": es,
+                    "clip_dur": max(1.0, ee - es),
+                    "fade_sec": spec["fade_sec"],
+                })
 
         self.cancel_render_event.clear()
         self.is_rendering = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
-        self._set_status("🚀 啟動雙重極速燒錄（整首主片 + 9:16 短影音）..." if short_fast_job else "🚀 啟動 FFmpeg 極速燒錄引擎...", "#F59E0B")
+        if len(short_fast_jobs) > 1:
+            self._set_status(f"🚀 啟動多重極速燒錄（整首主片 + {len(short_fast_jobs)} 支 9:16 短影音）...", "#F59E0B")
+        elif short_fast_jobs:
+            self._set_status("🚀 啟動雙重極速燒錄（整首主片 + 9:16 短影音）...", "#F59E0B")
+        else:
+            self._set_status("🚀 啟動 FFmpeg 極速燒錄引擎...", "#F59E0B")
 
         threading.Thread(
             target=self._run_fast_burn,
@@ -742,7 +776,7 @@ class RenderMixin:
                 self.sw_gpu.isChecked(),
                 self.sl_dim.value(),
                 normalize_bg_motion_key(self.cb_bg_motion.currentText()),
-                short_fast_job,
+                short_fast_jobs if short_fast_jobs else None,
                 self.sw_loudnorm.isChecked(),
                 trim_s,
                 main_clip_dur,
@@ -751,15 +785,18 @@ class RenderMixin:
         ).start()
 
     def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None, enable_loudnorm=False, main_start_sec=0.0, main_clip_dur=None):
-        has_short = short_fast_job is not None
+        if isinstance(short_fast_job, list):
+            short_jobs_list = [j for j in short_fast_job if j]
+        elif isinstance(short_fast_job, dict):
+            short_jobs_list = [short_fast_job]
+        else:
+            short_jobs_list = []
+        has_short = bool(short_jobs_list)
 
         def _on_main(pct, msg):
             mapped = pct * 0.65 if has_short else pct
-            prefix = "[1/2 主片] " if has_short else ""
+            prefix = f"[1/{1 + len(short_jobs_list)} 主片] " if has_short else ""
             self._signals.progress.emit(mapped, f"{prefix}{msg}", "#34D399")
-
-        def _on_short(pct, msg):
-            self._signals.progress.emit(65.0 + pct * 0.35, f"[2/2 9:16短片] {msg}", "#38BDF8")
 
         mixed_temp_wav: Optional[str] = None
         try:
@@ -805,28 +842,37 @@ class RenderMixin:
                 progress_callback=_on_main,
             )
             outputs = [output_path]
-            if short_fast_job:
-                lyrics_aligner.fast_burn_subtitles_ffmpeg(
-                    audio_path=eff_a_path,
-                    visual_path=short_fast_job["visual_path"],
-                    output_path=short_fast_job["output_path"],
-                    ass_content=short_fast_job["ass_content"],
-                    width=1080,
-                    height=1920,
-                    fps=fps,
-                    quality_mode=quality_mode,
-                    use_gpu=use_gpu,
-                    bg_dim_pct=bg_dim,
-                    bg_motion=bg_motion,
-                    start_sec=short_fast_job["start_sec"],
-                    clip_dur=short_fast_job["clip_dur"],
-                    fade_sec=short_fast_job.get("fade_sec", 0.0),
-                    enable_loudnorm=enable_loudnorm,
-                    cancel_event=self.cancel_render_event,
-                    progress_callback=_on_short,
-                )
-                outputs.append(short_fast_job["output_path"])
-            title_ok = "雙重極速直壓完成" if len(outputs) > 1 else "極速直壓完成"
+            if short_jobs_list:
+                n_sh = len(short_jobs_list)
+                span_sh = 35.0 / float(max(1, n_sh))
+                for idx_sh, sj in enumerate(short_jobs_list):
+                    p_base = 65.0 + idx_sh * span_sh
+                    lbl_sh = f"[{idx_sh + 2}/{n_sh + 1} 9:16短片 S{idx_sh + 1}]" if n_sh > 1 else "[2/2 9:16短片]"
+
+                    def _on_short_i(pct, msg, _pb=p_base, _sp=span_sh, _lb=lbl_sh):
+                        self._signals.progress.emit(_pb + pct * (_sp / 100.0), f"{_lb} {msg}", "#38BDF8")
+
+                    lyrics_aligner.fast_burn_subtitles_ffmpeg(
+                        audio_path=eff_a_path,
+                        visual_path=sj["visual_path"],
+                        output_path=sj["output_path"],
+                        ass_content=sj["ass_content"],
+                        width=1080,
+                        height=1920,
+                        fps=fps,
+                        quality_mode=quality_mode,
+                        use_gpu=use_gpu,
+                        bg_dim_pct=bg_dim,
+                        bg_motion=bg_motion,
+                        start_sec=sj["start_sec"],
+                        clip_dur=sj["clip_dur"],
+                        fade_sec=sj.get("fade_sec", 0.0),
+                        enable_loudnorm=enable_loudnorm,
+                        cancel_event=self.cancel_render_event,
+                        progress_callback=_on_short_i,
+                    )
+                    outputs.append(sj["output_path"])
+            title_ok = "多重極速直壓完成" if len(outputs) > 2 else ("雙重極速直壓完成" if len(outputs) > 1 else "極速直壓完成")
             self._signals.renderDone.emit(title_ok, outputs)
         except InterruptedError:
             self._signals.renderCancelled.emit("⏹ 已取消極速壓製")
@@ -851,10 +897,14 @@ class RenderMixin:
         prog_end: float = 100.0,
         is_short_only: bool = False,
     ) -> List[dict]:
-        """建立 1 支主 9:16 切片 ＋ 所有額外排程的多段精華 9:16 切片任務。"""
+        """建立 1 支主 9:16 切片 ＋ 所有額外排程的多段精華 9:16 切片任務（各自支援獨立影片/圖片背景）。"""
         spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
         short_cfg = self._build_short_style_cfg(base_cfg, spec)
-        extras = list(getattr(self, "extra_short_clips", None) or ())
+        extras = (
+            self._get_normalized_extra_shorts()
+            if hasattr(self, "_get_normalized_extra_shorts")
+            else list(getattr(self, "extra_short_clips", None) or ())
+        )
         total_n = 1 + len(extras)
         span = (prog_end - prog_start) / float(max(1, total_n))
         jobs = [
@@ -869,16 +919,31 @@ class RenderMixin:
                 "is_short_only": is_short_only,
             }
         ]
-        for idx, (es, ee, elbl) in enumerate(extras, start=2):
+        for idx, ex_item in enumerate(extras, start=2):
+            if isinstance(ex_item, dict):
+                es = float(ex_item.get("start", 0.0))
+                ee = float(ex_item.get("end", es + 30.0))
+                elbl = str(ex_item.get("label") or f"S{idx}")
+                ex_vp = str(ex_item.get("visual_path") or "").strip()
+            else:
+                es, ee, elbl = float(ex_item[0]), float(ex_item[1]), str(ex_item[2])
+                ex_vp = ""
             p0 = prog_start + span * (idx - 1)
             p1 = prog_start + span * idx
             tag = f"{int(es // 60):02d}m{int(es % 60):02d}s-{int(ee // 60):02d}m{int(ee % 60):02d}s"
             out_p = os.path.join(out_dir, f"{clean_title}_short_{idx:02d}_{tag}.mp4")
+            clip_cfg = dict(short_cfg)
+            if ex_vp and os.path.exists(ex_vp):
+                eff_visual = ex_vp
+                clip_cfg["storyboard_items"] = []
+                clip_cfg["storyboard_paths"] = []
+            else:
+                eff_visual = spec["visual_path"]
             jobs.append({
                 "label": f"📱 9:16 短影音 [{idx}/{total_n} · {elbl}]",
-                "visual_path": spec["visual_path"],
+                "visual_path": eff_visual,
                 "output_path": out_p,
-                "style_cfg": dict(short_cfg),
+                "style_cfg": clip_cfg,
                 "start_sec": float(es),
                 "end_sec": float(ee),
                 "prog_range": (p0, p1),
@@ -911,6 +976,8 @@ class RenderMixin:
             base_cfg, v_path, out_dir, clean_title,
             prog_start=0.0, prog_end=100.0, is_short_only=True,
         )
+        if len(short_jobs) > 1:
+            self._set_status(f"📱 啟動 {len(short_jobs)} 支 9:16 直式短影音切片渲染...", "#38BDF8")
 
         threading.Thread(
             target=self._process_jobs_worker,
@@ -1149,8 +1216,11 @@ class RenderMixin:
                                 s_t, e_t = self._get_short_time_range(self.audio_duration)
                                 extras = list(getattr(self, "extra_short_clips", None) or ())
                                 short_ranges = [(float(s_t), float(e_t))]
-                                if not is_fast_burn:
-                                    short_ranges.extend((float(es), float(ee)) for es, ee, _ in extras)
+                                for ex_item in extras:
+                                    if isinstance(ex_item, dict):
+                                        short_ranges.append((float(ex_item.get("start", 0.0)), float(ex_item.get("end", 0.0))))
+                                    else:
+                                        short_ranges.append((float(ex_item[0]), float(ex_item[1])))
                                 short_mp4s = (
                                     list(outputs)
                                     if is_short_only

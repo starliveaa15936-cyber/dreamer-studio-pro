@@ -284,7 +284,10 @@ class PreviewMixin:
     _SB_VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 
     def _has_dedicated_short_visual(self) -> bool:
-        sv = self.ent_short_visual.text().strip() if hasattr(self, "ent_short_visual") else ""
+        if hasattr(self, "_get_active_short_visual_path"):
+            sv = self._get_active_short_visual_path()
+        else:
+            sv = self.ent_short_visual.text().strip() if hasattr(self, "ent_short_visual") else ""
         return bool(sv and os.path.exists(sv))
 
     def _is_storyboard_preview_active(self, is_short_prev: bool) -> bool:
@@ -564,7 +567,7 @@ class PreviewMixin:
 
         active_vid_path = None
         if is_short_prev:
-            sv = self.ent_short_visual.text().strip()
+            sv = self._get_active_short_visual_path() if hasattr(self, "_get_active_short_visual_path") else self.ent_short_visual.text().strip()
             if sv and os.path.exists(sv) and sv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
                 active_vid_path = sv
         if active_vid_path is None:
@@ -1009,7 +1012,7 @@ class PreviewMixin:
                 blur_scaled = max(0, int(round(blur_val * r_scale)))
                 active_vid_path = None
                 if is_short_prev:
-                    sv = self.ent_short_visual.text().strip()
+                    sv = self._get_active_short_visual_path() if hasattr(self, "_get_active_short_visual_path") else self.ent_short_visual.text().strip()
                     if sv and os.path.exists(sv) and sv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
                         active_vid_path = sv
                 if active_vid_path is None:

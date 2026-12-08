@@ -278,6 +278,7 @@ def run_export_preflight(
     include_short: bool = False,
     short_range: Tuple[float, float] = (0.0, 30.0),
     short_cfg: Optional[Dict] = None,
+    extra_short_clips: Sequence = (),
     bg_preview_image: Optional[Image.Image] = None,
     fast_burn: bool = False,
 ) -> PreflightReport:
@@ -317,6 +318,11 @@ def run_export_preflight(
     ]
     if include_short and short_visual_path:
         optional_files.append((short_visual_path, "9:16 專屬直版素材", "shorts"))
+    if include_short and extra_short_clips:
+        for idx_ex, ex_item in enumerate(extra_short_clips, start=2):
+            ex_vp = str(ex_item.get("visual_path") or "").strip() if isinstance(ex_item, dict) else ""
+            if ex_vp:
+                optional_files.append((ex_vp, f"9:16 切片 S{idx_ex} 專屬背景素材", "shorts"))
 
     for fpath, flabel, ftab in optional_files:
         if fpath and not os.path.exists(fpath):
@@ -486,7 +492,25 @@ def run_export_preflight(
             "quality_mode": sc.get("quality_mode", style_cfg.get("quality_mode", "hq")),
             "ending_effect": sc.get("ending_effect", style_cfg.get("ending_effect", "none")),
         })
-        summaries.append(f"9:16 短片 ({format_duration_zh(s_dur)})")
+        if extra_short_clips:
+            summaries.append(f"9:16 短片 S1 ({format_duration_zh(s_dur)})")
+            for idx_ex, ex_item in enumerate(extra_short_clips, start=2):
+                if isinstance(ex_item, dict):
+                    es = float(ex_item.get("start", 0.0))
+                    ee = float(ex_item.get("end", es + 30.0))
+                else:
+                    es, ee = float(ex_item[0]), float(ex_item[1])
+                ex_dur = max(1.0, ee - es)
+                jobs_meta.append({
+                    "duration": ex_dur,
+                    "fps": int(sc.get("fps", style_cfg.get("fps", 30))),
+                    "aspect_ratio": "9:16",
+                    "quality_mode": sc.get("quality_mode", style_cfg.get("quality_mode", "hq")),
+                    "ending_effect": sc.get("ending_effect", style_cfg.get("ending_effect", "none")),
+                })
+                summaries.append(f"9:16 短片 S{idx_ex} ({format_duration_zh(ex_dur)})")
+        else:
+            summaries.append(f"9:16 短片 ({format_duration_zh(s_dur)})")
 
     t_lo, t_hi, mb_lo, mb_hi = estimate_render_time_and_size(
         jobs_meta,

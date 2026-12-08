@@ -1190,6 +1190,8 @@ class StudioTimelineWidget(QWidget):
     contextRealignClipRequested = pyqtSignal(int)
     contextDeleteClipRequested = pyqtSignal(int)
     shortRangeChanged = pyqtSignal(float, float)
+    extraShortRangeChanged = pyqtSignal(int, float, float)  # extra_idx (0=S2), new_s, new_e
+    shortSlotClicked = pyqtSignal(int)  # 0=S1, 1=S2, ...
     volumeCurveChanged = pyqtSignal(str, list)   # track_key, [[t, db], ...]
     volumeCurveFinished = pyqtSignal(str, list)  # emitted on mouse release / delete
 
@@ -1215,6 +1217,8 @@ class StudioTimelineWidget(QWidget):
         self._beats: List[float] = []
         self._storyboard_cuts: List[Tuple[float, int]] = []
         self._extra_short_ranges: List[Tuple[float, float, str]] = []
+        self._active_short_slot: int = 0
+        self._drag_extra_short_idx: int = -1
 
         # 時間軸縮放與水平捲動（滾輪縮放 1x~8x，方便精準拉長／縮短每一句歌詞！）
         self._zoom: float = 1.0
@@ -1320,7 +1324,8 @@ class StudioTimelineWidget(QWidget):
         supplemented_lines: Optional[Set[int]] = None,
         beats: Optional[List[float]] = None,
         storyboard_cuts: Optional[List[Tuple[float, int]]] = None,
-        extra_short_ranges: Optional[List[Tuple[float, float, str]]] = None,
+        extra_short_ranges: Optional[Sequence] = None,
+        active_short_slot: int = 0,
     ):
         self._duration = max(0.0, float(duration))
         self._cur_time = max(0.0, float(cur_time))
@@ -1335,8 +1340,81 @@ class StudioTimelineWidget(QWidget):
         self._short_end = short_end
         self._beats = list(beats or ())
         self._storyboard_cuts = list(storyboard_cuts or ())
-        self._extra_short_ranges = list(extra_short_ranges or ())
+        norm_extra: List[Tuple[float, float, str]] = []
+        for idx_ex, item in enumerate(extra_short_ranges or (), start=2):
+            if isinstance(item, dict):
+                es = float(item.get("start", 0.0))
+                ee = float(item.get("end", es + 30.0))
+                elbl = str(item.get("label") or f"S{idx_ex}")
+            else:
+                es = float(item[0])
+                ee = float(item[1])
+                elbl = str(item[2]) if len(item) >= 3 else f"S{idx_ex}"
+            norm_extra.append((es, ee, elbl))
+        self._extra_short_ranges = norm_extra
+        self._active_short_slot = max(0, int(active_short_slot))
         self.update()
+
+    @staticmethod
+    def _short_slot_color(slot_idx: int) -> QColor:
+        palette = ("#10B981", "#38BDF8", "#A78BFA", "#F59E0B", "#F472B6")
+        return QColor(palette[slot_idx % len(palette)])
+
+    def _short_handle_y(self, slot_idx: int) -> float:
+        w_top = self._ruler_h + 4
+        return float(w_top + 2 + (slot_idx % 3) * 18)
+
+    def _short_badge_rect(self, slot_idx: int, xs: float) -> QRectF:
+        hy = self._short_handle_y(slot_idx)
+        return QRectF(xs + 6, hy, 56, 15)
+
+    def _hit_short_handle(self, x: float, y: float) -> Optional[Tuple[str, int]]:
+        """偵測滑鼠是否命中任一條 9:16 切片（S1 或 S2+）的左右拉桿。優先比對握把膠囊，再比對整條垂直邊線。"""
+        if self._duration <= 0:
+            return None
+        bands: List[Tuple[int, float, float]] = []
+        if self._show_short_band:
+            bands.append((0, self._short_start, self._short_end))
+        for idx_ex, (es, ee, _) in enumerate(self._extra_short_ranges):
+            bands.append((idx_ex + 1, es, ee))
+        if not bands:
+            return None
+
+        # 1. 優先偵測交錯排列的握把膠囊（避免重疊邊界互相遮擋）
+        for slot_idx, s_t, e_t in bands:
+            hy = self._short_handle_y(slot_idx)
+            if hy - 3 <= y <= hy + 19:
+                xs = self._sec_to_x(s_t)
+                xe = self._sec_to_x(e_t)
+                if abs(x - xs) <= 9:
+                    return ("short_left", -1) if slot_idx == 0 else ("extra_short_left", slot_idx - 1)
+                if abs(x - xe) <= 9:
+                    return ("short_right", -1) if slot_idx == 0 else ("extra_short_right", slot_idx - 1)
+
+        # 2. 次之偵測整條垂直邊線（優先順序：目前選中切片 -> 其他切片）
+        ordered = sorted(bands, key=lambda b: (0 if b[0] == self._active_short_slot else 1, b[0]))
+        for slot_idx, s_t, e_t in ordered:
+            xs = self._sec_to_x(s_t)
+            xe = self._sec_to_x(e_t)
+            if abs(x - xs) <= 8:
+                return ("short_left", -1) if slot_idx == 0 else ("extra_short_left", slot_idx - 1)
+            if abs(x - xe) <= 8:
+                return ("short_right", -1) if slot_idx == 0 else ("extra_short_right", slot_idx - 1)
+        return None
+
+    def _hit_short_badge(self, x: float, y: float) -> int:
+        """偵測是否點擊 S1 / S2... 標籤膠囊，回傳 slot_idx（-1 表示未命中）。"""
+        if self._duration <= 0 or not self._extra_short_ranges:
+            return -1
+        if self._show_short_band:
+            r0 = self._short_badge_rect(0, self._sec_to_x(self._short_start))
+            if r0.contains(x, y):
+                return 0
+        for idx_ex, (es, _ee, _) in enumerate(self._extra_short_ranges):
+            ri = self._short_badge_rect(idx_ex + 1, self._sec_to_x(es))
+            if ri.contains(x, y):
+                return idx_ex + 1
+        return -1
 
     def set_current_time(self, cur_time: float):
         self._cur_time = max(0.0, float(cur_time))
@@ -1636,16 +1714,19 @@ class StudioTimelineWidget(QWidget):
         if x < self._track_x0() - 6:
             return
 
-        # 1. 優先偵測 9:16 切片左右拉桿
-        if self._show_short_band:
-            xs = self._sec_to_x(self._short_start)
-            xe = self._sec_to_x(self._short_end)
-            if abs(x - xs) <= 8:
-                self._drag_mode = "short_left"
-                return
-            if abs(x - xe) <= 8:
-                self._drag_mode = "short_right"
-                return
+        # 1. 優先偵測 9:16 切片（S1 及所有額外切片 S2+）左右拉桿與切換標籤
+        short_hit = self._hit_short_handle(x, y)
+        if short_hit is not None:
+            mode_s, ex_idx = short_hit
+            self._drag_mode = mode_s
+            self._drag_extra_short_idx = ex_idx
+            return
+        badge_slot = self._hit_short_badge(x, y)
+        if badge_slot >= 0:
+            self._active_short_slot = badge_slot
+            self.update()
+            self.shortSlotClicked.emit(badge_slot)
+            return
 
         # 1.5 DAW 音量曲線節點（點擊既有節點拖曳；開啟編輯模式時在波形區點一下新增節點並即時拖曳）
         if self._in_wave_track(x, y):
@@ -1782,6 +1863,21 @@ class StudioTimelineWidget(QWidget):
             self.update()
             self.shortRangeChanged.emit(self._short_start, self._short_end)
             return
+        if self._drag_mode in ("extra_short_left", "extra_short_right"):
+            ex_idx = self._drag_extra_short_idx
+            if 0 <= ex_idx < len(self._extra_short_ranges):
+                es, ee, elbl = self._extra_short_ranges[ex_idx]
+                if self._drag_mode == "extra_short_left":
+                    ns = round(min(ee - 2.0, max(0.0, self._x_to_sec(x))), 1)
+                    self._extra_short_ranges[ex_idx] = (ns, ee, elbl)
+                    self.update()
+                    self.extraShortRangeChanged.emit(ex_idx, ns, ee)
+                else:
+                    ne = round(max(es + 2.0, min(self._duration, self._x_to_sec(x))), 1)
+                    self._extra_short_ranges[ex_idx] = (es, ne, elbl)
+                    self.update()
+                    self.extraShortRangeChanged.emit(ex_idx, es, ne)
+            return
 
         # 懸停游標回饋
         r_minus, r_plus = self._zoom_btn_rects()
@@ -1789,12 +1885,12 @@ class StudioTimelineWidget(QWidget):
             self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             return
 
-        if self._duration > 0 and self._show_short_band:
-            xs = self._sec_to_x(self._short_start)
-            xe = self._sec_to_x(self._short_end)
-            if abs(x - xs) <= 8 or abs(x - xe) <= 8:
-                self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
-                return
+        if self._hit_short_handle(x, y) is not None:
+            self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
+            return
+        if self._hit_short_badge(x, y) >= 0:
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            return
 
         # 音量曲線節點懸停回饋
         new_vol_hover = self._hit_vol_point(x, y) if (self._vol_edit_mode or self._vol_points) else -1
@@ -1862,6 +1958,7 @@ class StudioTimelineWidget(QWidget):
             self.scrubReleased.emit(t)
         else:
             self._drag_mode = None
+            self._drag_extra_short_idx = -1
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -1957,38 +2054,61 @@ class StudioTimelineWidget(QWidget):
             p.setPen(QColor("#475569"))
             p.drawText(QRectF(x0 + 10, w_top, tw - 20, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "請在左上方拖入或選擇音樂檔，即刻展開全曲波形與字幕色塊時間軸...")
 
-        # 2. 9:16 短片綠框高亮區間（畫在底層不遮字）
+        # 2. 9:16 短片綠框高亮區間（S1，畫在底層不遮字）
         if self._duration > 0 and self._show_short_band:
             xs = self._sec_to_x(self._short_start)
             xe = self._sec_to_x(self._short_end)
+            c_s1 = self._short_slot_color(0)
+            is_act_s1 = (self._active_short_slot == 0)
             band_rect = QRectF(xs, w_top, max(6.0, xe - xs), (l_top + l_h - 4) - w_top)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(16, 185, 129, 26)))
+            p.setBrush(QBrush(QColor(c_s1.red(), c_s1.green(), c_s1.blue(), 34 if is_act_s1 else 20)))
             p.drawRoundedRect(band_rect, 5, 5)
-            p.setPen(QPen(QColor("#10B981"), 1.5))
+            p.setPen(QPen(c_s1, 2.0 if is_act_s1 else 1.4))
             p.drawLine(int(xs), int(w_top), int(xs), int(l_top + l_h - 4))
             p.drawLine(int(xe), int(w_top), int(xe), int(l_top + l_h - 4))
-            p.setBrush(QBrush(QColor("#10B981")))
+            hy0 = self._short_handle_y(0)
+            p.setBrush(QBrush(c_s1))
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(QRectF(xs - 4, w_top + 2, 8, 16), 3, 3)
-            p.drawRoundedRect(QRectF(xe - 4, w_top + 2, 8, 16), 3, 3)
+            p.drawRoundedRect(QRectF(xs - 4, hy0, 8, 16), 3, 3)
+            p.drawRoundedRect(QRectF(xe - 4, hy0, 8, 16), 3, 3)
+            if self._extra_short_ranges:
+                r_b0 = self._short_badge_rect(0, xs)
+                p.setBrush(QBrush(QColor(16, 185, 129, 210 if is_act_s1 else 125)))
+                p.drawRoundedRect(r_b0, 4, 4)
+                p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+                p.setPen(QColor("#04120C"))
+                p.drawText(r_b0, Qt.AlignmentFlag.AlignCenter, "S1 · 主")
 
-        # 2.5 多段 Shorts 精華區間（第 2 段以上以青藍半透明框呈現）
+        # 2.5 多支 9:16 切片時間軸（S2 以上：各自獨立分色 + 可拖曳左右拉桿 + 可點擊切換預覽）
         if self._duration > 0 and self._extra_short_ranges:
             p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
-            for idx_ex, (es, ee, elbl) in enumerate(self._extra_short_ranges, start=2):
+            for idx_ex, (es, ee, elbl) in enumerate(self._extra_short_ranges):
+                slot_idx = idx_ex + 1
                 exs = self._sec_to_x(float(es))
                 exe = self._sec_to_x(float(ee))
-                if exe < x0 or exs > x0 + tw:
+                if exe < x0 - 12 or exs > x0 + tw + 12:
                     continue
+                c_ex = self._short_slot_color(slot_idx)
+                is_act = (self._active_short_slot == slot_idx)
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(QColor(56, 189, 248, 24)))
-                p.drawRoundedRect(QRectF(exs, w_top, max(6.0, exe - exs), (l_top + l_h - 4) - w_top), 4, 4)
-                p.setPen(QPen(QColor("#38BDF8"), 1.2, Qt.PenStyle.DashLine))
+                p.setBrush(QBrush(QColor(c_ex.red(), c_ex.green(), c_ex.blue(), 36 if is_act else 22)))
+                p.drawRoundedRect(QRectF(exs, w_top, max(6.0, exe - exs), (l_top + l_h - 4) - w_top), 5, 5)
+                p.setPen(QPen(c_ex, 2.0 if is_act else 1.4))
                 p.drawLine(int(exs), int(w_top), int(exs), int(l_top + l_h - 4))
                 p.drawLine(int(exe), int(w_top), int(exe), int(l_top + l_h - 4))
-                p.setPen(QColor("#38BDF8"))
-                p.drawText(QRectF(exs + 4, w_top + 1, 64, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"S{idx_ex} {elbl[:6]}")
+                hy = self._short_handle_y(slot_idx)
+                p.setBrush(QBrush(c_ex))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawRoundedRect(QRectF(exs - 4, hy, 8, 16), 3, 3)
+                p.drawRoundedRect(QRectF(exe - 4, hy, 8, 16), 3, 3)
+                r_bi = self._short_badge_rect(slot_idx, exs)
+                p.setBrush(QBrush(QColor(c_ex.red(), c_ex.green(), c_ex.blue(), 220 if is_act else 135)))
+                p.drawRoundedRect(r_bi, 4, 4)
+                p.setPen(QColor("#06101C"))
+                short_tag = f"S{slot_idx + 1}"
+                lbl_txt = f"{short_tag} · {elbl[:4]}" if (elbl and elbl != short_tag) else short_tag
+                p.drawText(r_bi, Qt.AlignmentFlag.AlignCenter, lbl_txt)
 
         # 3. 音訊波形渲染（支援放大縮放，僅繪製可視區間）
         play_x = self._sec_to_x(self._cur_time)
@@ -4535,3 +4655,402 @@ class YouTubePublishDialog(QDialog):
         except Exception as exc:
             self.lbl_status.setText(f"❌ 縮圖產生失敗：{exc}")
             self.lbl_status.setStyleSheet("color: #FB7185; font-size: 11px;")
+
+
+class AudioExtendDialog(QDialog):
+    """音訊無縫拼接延長視窗：專為 Suno 結尾突兀截斷設計，可接上延長音檔並支援等功率交叉淡化、裁切與接點試聽。"""
+
+    _doneSig = pyqtSignal(str, float, str)  # (out_path, total_dur, err_msg)
+    _previewReadySig = pyqtSignal(str, float, str)  # (tmp_wav, seek_sec, err_msg)
+
+    def __init__(
+        self,
+        main_audio_path: str,
+        main_duration: float,
+        default_output_dir: str,
+        song_title: str = "",
+        on_preview_wav: Optional[Callable[[str, float], None]] = None,
+        on_stop_preview: Optional[Callable[[], None]] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("🔗 延長音訊（無縫拼接尾奏 / Suno Extend）")
+        self.setMinimumWidth(560)
+        self._main_audio_path = str(main_audio_path or "").strip()
+        self._main_duration = max(0.0, float(main_duration or 0.0))
+        self._ext_duration: float = 0.0
+        self._on_preview_wav = on_preview_wav
+        self._on_stop_preview = on_stop_preview
+        self._preview_tmp_wav: Optional[str] = None
+        self._closed = False
+        self.result_output_path: str = ""
+        self.result_duration: float = 0.0
+
+        self._doneSig.connect(self._on_splice_done)
+        self._previewReadySig.connect(self._on_preview_ready)
+
+        from core.lyrics_ops import clean_filename
+        base_name = clean_filename(song_title.strip() or os.path.splitext(os.path.basename(self._main_audio_path))[0] or "Song")
+        out_dir = default_output_dir if (default_output_dir and os.path.isdir(default_output_dir)) else os.path.dirname(os.path.abspath(self._main_audio_path))
+        default_out = os.path.join(out_dir, f"{base_name}_extended.wav")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QLabel(f"主音訊：{os.path.basename(self._main_audio_path)}（長度 {self._fmt_mmss(self._main_duration)}）")
+        hdr.setStyleSheet("color: #34D399; font-weight: 700; font-size: 12.5px;")
+        lay.addWidget(hdr)
+
+        hint = QLabel("當 Suno 生成歌曲結尾突然中斷時，可再加入一段延長音檔（如 Extend Part 2 或尾奏），以等功率交叉淡化無縫接上並自動套用為目前歌曲。")
+        hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        # 延長音檔選擇
+        l_ext = QLabel("選擇要接在後面的延長音檔 (.mp3 / .wav / .flac / .m4a / .mp4)")
+        l_ext.setObjectName("FieldLabel")
+        lay.addWidget(l_ext)
+
+        ext_row = QHBoxLayout()
+        ext_row.setSpacing(6)
+        self.ent_ext_audio = DropLineEdit()
+        self.ent_ext_audio.setPlaceholderText("拖入或點擊右側選擇延長音檔...")
+        self.ent_ext_audio.fileDropped.connect(self._on_ext_selected)
+        btn_ext_browse = QPushButton("選擇檔案")
+        btn_ext_browse.setProperty("variant", "chip")
+        btn_ext_browse.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_ext_browse.clicked.connect(self._browse_ext_audio)
+        ext_row.addWidget(self.ent_ext_audio, 1)
+        ext_row.addWidget(btn_ext_browse)
+        lay.addLayout(ext_row)
+
+        # 時間微調（選填）
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(7)
+
+        l_mt = QLabel("主音訊截斷點 (選填，留空用到結尾)")
+        l_mt.setObjectName("FieldLabel")
+        self.ent_main_end = QLineEdit("")
+        self.ent_main_end.setPlaceholderText(f"留空 = {self._fmt_mmss(self._main_duration)}（可提前 1~2 秒避開結尾爆音）")
+        self.ent_main_end.textChanged.connect(self._refresh_estimate)
+
+        l_es = QLabel("延長音檔起點 (預設 00:00.0)")
+        l_es.setObjectName("FieldLabel")
+        self.ent_ext_start = QLineEdit("00:00.0")
+        self.ent_ext_start.textChanged.connect(self._refresh_estimate)
+
+        l_ee = QLabel("延長音檔終點 (選填，留空用到結尾)")
+        l_ee.setObjectName("FieldLabel")
+        self.ent_ext_end = QLineEdit("")
+        self.ent_ext_end.setPlaceholderText("留空 = 用到延長音檔結尾")
+        self.ent_ext_end.textChanged.connect(self._refresh_estimate)
+
+        grid.addWidget(l_mt, 0, 0, 1, 2)
+        grid.addWidget(self.ent_main_end, 1, 0, 1, 2)
+        grid.addWidget(l_es, 2, 0)
+        grid.addWidget(l_ee, 2, 1)
+        grid.addWidget(self.ent_ext_start, 3, 0)
+        grid.addWidget(self.ent_ext_end, 3, 1)
+        lay.addLayout(grid)
+
+        # 接點重疊秒數 / 重疊方式 / 結尾淡出 / 音量微調
+        param_grid = QGridLayout()
+        param_grid.setHorizontalSpacing(10)
+        param_grid.setVerticalSpacing(6)
+
+        l_cf = QLabel("接點重疊秒數 (Overlap)")
+        l_cf.setObjectName("FieldLabel")
+        self.sp_crossfade = QDoubleSpinBox()
+        self.sp_crossfade.setRange(0.0, 30.0)
+        self.sp_crossfade.setSingleStep(0.2)
+        self.sp_crossfade.setDecimals(1)
+        self.sp_crossfade.setValue(1.5)
+        self.sp_crossfade.setSuffix(" s")
+        self.sp_crossfade.setToolTip("延長音檔提早幾秒與主音訊尾端重疊（0.0 秒表示直接頭尾相接不重疊，最高 30 秒）")
+        self.sp_crossfade.valueChanged.connect(self._refresh_estimate)
+
+        l_fo = QLabel("最終結尾淡出 (秒)")
+        l_fo.setObjectName("FieldLabel")
+        self.sp_fadeout = QDoubleSpinBox()
+        self.sp_fadeout.setRange(0.0, 8.0)
+        self.sp_fadeout.setSingleStep(0.5)
+        self.sp_fadeout.setDecimals(1)
+        self.sp_fadeout.setValue(2.0)
+        self.sp_fadeout.setSuffix(" s")
+        self.sp_fadeout.setToolTip("整首延長完成後在最後套用平滑淡出，徹底消除突兀截斷感")
+
+        l_gn = QLabel("延長段音量微調 (dB)")
+        l_gn.setObjectName("FieldLabel")
+        self.sp_ext_gain = QDoubleSpinBox()
+        self.sp_ext_gain.setRange(-12.0, 12.0)
+        self.sp_ext_gain.setSingleStep(0.5)
+        self.sp_ext_gain.setDecimals(1)
+        self.sp_ext_gain.setValue(0.0)
+        self.sp_ext_gain.setSuffix(" dB")
+
+        l_om = QLabel("重疊混合方式")
+        l_om.setObjectName("FieldLabel")
+        self.cb_overlap_mode = QComboBox()
+        self.cb_overlap_mode.addItem("等功率交叉淡化（主音訊淡出＋延長段淡入，最順耳）", "crossfade")
+        self.cb_overlap_mode.addItem("直接疊音混合（兩段同時完整播放重疊，不淡入淡出）", "overlay")
+        self.cb_overlap_mode.setToolTip("交叉淡化適合平順過渡；直接疊音混合適合主音訊有殘響尾音、延長段直接準拍切入")
+
+        param_grid.addWidget(l_cf, 0, 0)
+        param_grid.addWidget(l_fo, 0, 1)
+        param_grid.addWidget(l_gn, 0, 2)
+        param_grid.addWidget(self.sp_crossfade, 1, 0)
+        param_grid.addWidget(self.sp_fadeout, 1, 1)
+        param_grid.addWidget(self.sp_ext_gain, 1, 2)
+        param_grid.addWidget(l_om, 2, 0, 1, 3)
+        param_grid.addWidget(self.cb_overlap_mode, 3, 0, 1, 3)
+        lay.addLayout(param_grid)
+
+        # 輸出檔案路徑
+        l_out = QLabel("拼接後另存 WAV 檔案位置（無損 48kHz 立體聲）")
+        l_out.setObjectName("FieldLabel")
+        lay.addWidget(l_out)
+        out_row = QHBoxLayout()
+        out_row.setSpacing(6)
+        self.ent_out_path = QLineEdit(default_out)
+        btn_out_browse = QPushButton("變更位置")
+        btn_out_browse.setProperty("variant", "chip")
+        btn_out_browse.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_out_browse.clicked.connect(self._browse_output_path)
+        out_row.addWidget(self.ent_out_path, 1)
+        out_row.addWidget(btn_out_browse)
+        lay.addLayout(out_row)
+
+        self.lbl_estimate = QLabel("請先選擇要接在後面的延長音檔...")
+        self.lbl_estimate.setStyleSheet("color: #38BDF8; font-weight: 700; font-size: 11.5px;")
+        lay.addWidget(self.lbl_estimate)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_status.setWordWrap(True)
+        lay.addWidget(self.lbl_status)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_preview = QPushButton("🎧 試聽接點 (前後 4 秒)")
+        self.btn_preview.setProperty("variant", "chip")
+        self.btn_preview.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_preview.clicked.connect(self._preview_splice)
+        btn_row.addWidget(self.btn_preview)
+
+        btn_row.addStretch()
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setProperty("variant", "chip")
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_apply = QPushButton("✨ 拼接並套用為目前音樂")
+        self.btn_apply.setProperty("variant", "cyan")
+        self.btn_apply.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_apply.clicked.connect(self._run_splice)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(self.btn_apply)
+        lay.addLayout(btn_row)
+
+    @staticmethod
+    def _fmt_mmss(sec: float) -> str:
+        s = max(0.0, float(sec))
+        return f"{int(s // 60):02d}:{s % 60:04.1f}"
+
+    @staticmethod
+    def _parse_opt_time(txt: str) -> Optional[float]:
+        s = str(txt or "").strip()
+        if not s:
+            return None
+        try:
+            if ":" in s:
+                parts = s.split(":")
+                if len(parts) == 2:
+                    return max(0.0, float(parts[0]) * 60.0 + float(parts[1]))
+                if len(parts) == 3:
+                    return max(0.0, float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2]))
+            return max(0.0, float(s))
+        except Exception:
+            return None
+
+    def _browse_ext_audio(self):
+        from PyQt6.QtWidgets import QFileDialog
+        p, _ = QFileDialog.getOpenFileName(
+            self, "選擇延長音檔", os.path.dirname(self._main_audio_path) or "",
+            "音訊或影片 (*.mp3 *.wav *.flac *.m4a *.mp4 *.ogg)",
+        )
+        if p:
+            self._on_ext_selected(p)
+
+    def _browse_output_path(self):
+        from PyQt6.QtWidgets import QFileDialog
+        p, _ = QFileDialog.getSaveFileName(self, "儲存延長後的音訊檔", self.ent_out_path.text().strip(), "WAV 音訊 (*.wav)")
+        if p:
+            if not p.lower().endswith(".wav"):
+                p += ".wav"
+            self.ent_out_path.setText(p)
+
+    def _on_ext_selected(self, path: str):
+        p = str(path or "").strip()
+        self.ent_ext_audio.setText(p)
+        if p and os.path.isfile(p):
+            try:
+                import lyrics_aligner
+                dur = float(lyrics_aligner._probe_media_duration(p) or 0.0)
+            except Exception:
+                dur = 0.0
+            self._ext_duration = dur
+        else:
+            self._ext_duration = 0.0
+        self._refresh_estimate()
+
+    def _collect_params(self) -> dict:
+        m_end = self._parse_opt_time(self.ent_main_end.text())
+        if m_end is not None and self._main_duration > 0:
+            m_end = min(self._main_duration, max(0.5, m_end))
+        e_start = self._parse_opt_time(self.ent_ext_start.text()) or 0.0
+        e_end = self._parse_opt_time(self.ent_ext_end.text())
+        if e_end is not None and e_end <= e_start + 0.2:
+            e_end = None
+        return {
+            "ext_path": self.ent_ext_audio.text().strip(),
+            "main_trim_end_sec": m_end,
+            "ext_start_sec": e_start,
+            "ext_end_sec": e_end,
+            "crossfade_sec": float(self.sp_crossfade.value()),
+            "overlap_mode": str(self.cb_overlap_mode.currentData() or "crossfade"),
+            "fade_out_sec": float(self.sp_fadeout.value()),
+            "ext_gain_db": float(self.sp_ext_gain.value()),
+            "output_path": self.ent_out_path.text().strip(),
+        }
+
+    def _refresh_estimate(self):
+        ext_p = self.ent_ext_audio.text().strip()
+        if not ext_p or not os.path.isfile(ext_p):
+            self.lbl_estimate.setText("請先選擇要接在後面的延長音檔...")
+            return
+        pr = self._collect_params()
+        m_len = pr["main_trim_end_sec"] if pr["main_trim_end_sec"] is not None else self._main_duration
+        e_full = self._ext_duration
+        e_s = pr["ext_start_sec"]
+        e_e = pr["ext_end_sec"] if pr["ext_end_sec"] is not None else e_full
+        e_len = max(0.0, e_e - e_s) if e_e > 0 else 0.0
+        cf = min(pr["crossfade_sec"], max(0.0, m_len - 0.05), e_len)
+        est = max(0.0, m_len + e_len - cf)
+        self.lbl_estimate.setText(
+            f"延長段：{self._fmt_mmss(e_len)} ｜ 重疊 {cf:.1f}s（接點 {self._fmt_mmss(max(0.0, m_len - cf))}）｜ 預估總長：{self._fmt_mmss(est)}"
+        )
+
+    def _preview_splice(self):
+        pr = self._collect_params()
+        if not pr["ext_path"] or not os.path.isfile(pr["ext_path"]):
+            self.lbl_status.setText("⚠️ 請先選擇有效的延長音檔。")
+            self.lbl_status.setStyleSheet("color: #F59E0B; font-size: 11px;")
+            return
+        if self._on_stop_preview:
+            self._on_stop_preview()
+        self.btn_preview.setEnabled(False)
+        self.lbl_status.setText("⏳ 正在合成接點試聽音檔...")
+        self.lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px;")
+
+        def _work():
+            try:
+                from core.audio_io import extend_audio_with_crossfade
+                tmp_wav = os.path.join(tempfile.gettempdir(), f"dreamer_ext_prev_{os.getpid()}.wav")
+                out_p, _ = extend_audio_with_crossfade(
+                    self._main_audio_path,
+                    pr["ext_path"],
+                    tmp_wav,
+                    main_trim_end_sec=pr["main_trim_end_sec"],
+                    ext_start_sec=pr["ext_start_sec"],
+                    ext_end_sec=pr["ext_end_sec"],
+                    crossfade_sec=pr["crossfade_sec"],
+                    overlap_mode=pr["overlap_mode"],
+                    fade_out_sec=pr["fade_out_sec"],
+                    ext_gain_db=pr["ext_gain_db"],
+                )
+                m_len = pr["main_trim_end_sec"] if pr["main_trim_end_sec"] is not None else self._main_duration
+                seek_t = max(0.0, m_len - pr["crossfade_sec"] - 4.0)
+                if not self._closed:
+                    self._previewReadySig.emit(out_p, seek_t, "")
+            except Exception as exc:
+                if not self._closed:
+                    self._previewReadySig.emit("", 0.0, str(exc))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_preview_ready(self, tmp_wav: str, seek_sec: float, err: str):
+        self.btn_preview.setEnabled(True)
+        if err:
+            self.lbl_status.setText(f"❌ 試聽失敗：{err}")
+            self.lbl_status.setStyleSheet("color: #FB7185; font-size: 11px;")
+            return
+        self._preview_tmp_wav = tmp_wav
+        if self._on_preview_wav:
+            self._on_preview_wav(tmp_wav, seek_sec)
+        self.lbl_status.setText(f"🎧 正在播放接點前後試聽（從 {self._fmt_mmss(seek_sec)} 開始）...")
+        self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
+
+    def _run_splice(self):
+        pr = self._collect_params()
+        if not pr["ext_path"] or not os.path.isfile(pr["ext_path"]):
+            self.lbl_status.setText("⚠️ 請先選擇有效的延長音檔。")
+            self.lbl_status.setStyleSheet("color: #F59E0B; font-size: 11px;")
+            return
+        if not pr["output_path"]:
+            self.lbl_status.setText("⚠️ 請指定輸出檔案路徑。")
+            self.lbl_status.setStyleSheet("color: #F59E0B; font-size: 11px;")
+            return
+        if self._on_stop_preview:
+            self._on_stop_preview()
+        self.btn_apply.setEnabled(False)
+        self.btn_preview.setEnabled(False)
+        self.lbl_status.setText("⏳ 正在進行 48kHz 無損立體聲拼接與交叉淡化...")
+        self.lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px;")
+
+        def _work():
+            try:
+                from core.audio_io import extend_audio_with_crossfade
+                out_p, tot_dur = extend_audio_with_crossfade(
+                    self._main_audio_path,
+                    pr["ext_path"],
+                    pr["output_path"],
+                    main_trim_end_sec=pr["main_trim_end_sec"],
+                    ext_start_sec=pr["ext_start_sec"],
+                    ext_end_sec=pr["ext_end_sec"],
+                    crossfade_sec=pr["crossfade_sec"],
+                    overlap_mode=pr["overlap_mode"],
+                    fade_out_sec=pr["fade_out_sec"],
+                    ext_gain_db=pr["ext_gain_db"],
+                )
+                if not self._closed:
+                    self._doneSig.emit(out_p, tot_dur, "")
+            except Exception as exc:
+                if not self._closed:
+                    self._doneSig.emit("", 0.0, str(exc))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_splice_done(self, out_path: str, total_dur: float, err: str):
+        self.btn_apply.setEnabled(True)
+        self.btn_preview.setEnabled(True)
+        if err:
+            self.lbl_status.setText(f"❌ 音訊拼接失敗：{err}")
+            self.lbl_status.setStyleSheet("color: #FB7185; font-size: 11px;")
+            return
+        self.result_output_path = out_path
+        self.result_duration = total_dur
+        self.accept()
+
+    def done(self, r):
+        self._closed = True
+        if self._on_stop_preview:
+            try:
+                self._on_stop_preview()
+            except Exception:
+                pass
+        if self._preview_tmp_wav and os.path.isfile(self._preview_tmp_wav):
+            try:
+                os.remove(self._preview_tmp_wav)
+            except OSError:
+                pass
+        super().done(r)

@@ -210,6 +210,11 @@ class ProjectMixin:
             "supplemented_lines": sorted(self.supplemented_lines),
             "storyboard_paths": list(self.storyboard_paths),
             "storyboard_items": [dict(it) for it in self.storyboard_items],
+            "extra_short_clips": (
+                [dict(c) for c in self._get_normalized_extra_shorts()]
+                if hasattr(self, "_get_normalized_extra_shorts")
+                else []
+            ),
         }
 
     def open_project_manager_dialog(self):
@@ -369,6 +374,11 @@ class ProjectMixin:
             "short_visual_path": self.ent_short_visual.text().strip(),
             "short_start_str": self.ent_short_start.text().strip(),
             "short_end_str": self.ent_short_end.text().strip(),
+            "extra_short_clips": (
+                [dict(c) for c in self._get_normalized_extra_shorts()]
+                if hasattr(self, "_get_normalized_extra_shorts")
+                else []
+            ),
             "main_trim_start": self.ent_main_trim_start.text().strip() if hasattr(self, "ent_main_trim_start") else "00:00.0",
             "main_trim_end": self.ent_main_trim_end.text().strip() if hasattr(self, "ent_main_trim_end") else "",
             "short_font_size": self.cb_short_fsize.currentText(),
@@ -510,6 +520,17 @@ class ProjectMixin:
                 self.ent_short_start.setText(str(data["short_start_str"]))
             if "short_end_str" in data:
                 self.ent_short_end.setText(str(data["short_end_str"]))
+            if "extra_short_clips" in data and hasattr(self, "_normalize_extra_short_clip"):
+                raw_extras = data.get("extra_short_clips") or []
+                restored_extras = []
+                for idx_ex, item in enumerate(raw_extras[:4], start=2):
+                    norm = self._normalize_extra_short_clip(item, idx_ex)
+                    vp = norm.get("visual_path", "")
+                    if vp and not os.path.exists(vp):
+                        norm["visual_path"] = ""
+                    restored_extras.append(norm)
+                self.extra_short_clips = restored_extras
+                self.active_short_index = 0
             if hasattr(self, "ent_main_trim_start") and "main_trim_start" in data:
                 self.ent_main_trim_start.setText(str(data["main_trim_start"]))
             if hasattr(self, "ent_main_trim_end") and "main_trim_end" in data:
@@ -647,6 +668,8 @@ class ProjectMixin:
             self._sync_audio_mix_ui()
             if hasattr(self, "_apply_audio_mix_to_preview"):
                 self._apply_audio_mix_to_preview()
+        if hasattr(self, "_refresh_multi_shorts_label"):
+            self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
         self._update_res_pill()
 
     def save_last_config(self):
@@ -655,6 +678,7 @@ class ProjectMixin:
         raw_cfg["main_trim_start"] = "00:00.0"
         raw_cfg["main_trim_end"] = ""
         raw_cfg["short_visual_path"] = ""
+        raw_cfg["extra_short_clips"] = []
         raw_cfg["intro_video_path"] = ""
         raw_cfg["outro_video_path"] = ""
         if isinstance(raw_cfg.get("audio_mix"), dict):
@@ -674,6 +698,7 @@ class ProjectMixin:
             data["main_trim_start"] = "00:00.0"
             data["main_trim_end"] = ""
             data["short_visual_path"] = ""
+            data["extra_short_clips"] = []
             data["intro_video_path"] = ""
             data["outro_video_path"] = ""
             if isinstance(data.get("audio_mix"), dict):
@@ -780,6 +805,9 @@ class ProjectMixin:
 
         self.audio_duration = 0.0
         self.preview_time = 0.0
+        self.extra_short_clips = []
+        self.active_short_index = 0
+        self._cached_short_bg_path = ""
         self.cached_audio_data = None
         self.cached_wave_envelope = None
         self.cached_bg_raw = None
@@ -821,6 +849,8 @@ class ProjectMixin:
         self.set_preview_mode("main")
         self._update_timecode(0.0)
         self._refresh_storyboard_info_label()
+        if hasattr(self, "_refresh_multi_shorts_label"):
+            self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
         self._sync_timeline()
         self._refresh_dual_short_ui()
         self.update_live_preview()
@@ -842,6 +872,11 @@ class ProjectMixin:
             "last_rendered_at": self.session_rendered_at,
             "storyboard_paths": list(self.storyboard_paths),
             "storyboard_items": [dict(it) for it in self.storyboard_items],
+            "extra_short_clips": (
+                [dict(c) for c in self._get_normalized_extra_shorts()]
+                if hasattr(self, "_get_normalized_extra_shorts")
+                else []
+            ),
         }
         save_json_atomic(SESSION_FILE, payload, compact=True)
 
@@ -904,8 +939,21 @@ class ProjectMixin:
                     self.cached_storyboard_raws = []
                     self.storyboard_schedule = None
                     self._refresh_storyboard_info_label()
+                if "extra_short_clips" in data and hasattr(self, "_normalize_extra_short_clip"):
+                    raw_ex = data.get("extra_short_clips") or []
+                    restored_ex = []
+                    for idx_ex, item in enumerate(raw_ex[:4], start=2):
+                        norm = self._normalize_extra_short_clip(item, idx_ex)
+                        vp = norm.get("visual_path", "")
+                        if vp and not os.path.exists(vp):
+                            norm["visual_path"] = ""
+                        restored_ex.append(norm)
+                    self.extra_short_clips = restored_ex
+                    self.active_short_index = 0
             finally:
                 self._suppress_ui_events = False
+            if hasattr(self, "_refresh_multi_shorts_label"):
+                self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
             self._sync_timeline()
             self._refresh_dual_short_ui()
             self.update_live_preview()

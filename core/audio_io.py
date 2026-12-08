@@ -170,3 +170,99 @@ def separate_instrumental_demucs(
         timeout_sec=timeout_sec,
     )
     return inst_wav
+
+
+def extend_audio_with_crossfade(
+    main_audio_path: str,
+    ext_audio_path: str,
+    output_path: str,
+    *,
+    main_trim_end_sec: Optional[float] = None,
+    ext_start_sec: float = 0.0,
+    ext_end_sec: Optional[float] = None,
+    crossfade_sec: float = 1.5,
+    overlap_mode: str = "crossfade",
+    fade_out_sec: float = 0.0,
+    ext_gain_db: float = 0.0,
+    sr: int = 48000,
+) -> Tuple[str, float]:
+    """
+    將延長音檔無縫拼接至主音訊結尾（適用 Suno 結尾突兀截斷時補接尾奏／Extend 段落）。
+    支援兩種重疊銜接模式（overlap_mode）：
+      - "crossfade"（預設）：等功率餘弦／正弦交叉淡化，重疊區內主音訊平滑淡出、延長段平滑淡入。
+      - "overlay"：直接疊音混合，重疊區內兩段同時完整播放（僅於邊界加極短 30ms 防爆音微淡入/出），
+        適合主歌尾音尚未散盡、延長段準拍直接疊入的場景。
+    並可選裁切主音訊尾端雜音、指定延長段起終點、微調延長段音量與加上結尾平滑淡出。
+    回傳 (output_wav_path, total_duration_sec)。
+    """
+    import wave
+
+    if not main_audio_path or not os.path.exists(main_audio_path):
+        raise FileNotFoundError(f"找不到主音訊檔案：{main_audio_path}")
+    if not ext_audio_path or not os.path.exists(ext_audio_path):
+        raise FileNotFoundError(f"找不到延長音訊檔案：{ext_audio_path}")
+
+    main_dur_limit = float(main_trim_end_sec) if (main_trim_end_sec is not None and float(main_trim_end_sec) > 0.2) else None
+    main_arr, _ = load_audio_stereo_ffmpeg(main_audio_path, sr=sr, start_sec=0.0, duration=main_dur_limit)
+    if main_arr.shape[0] == 0:
+        raise ValueError("主音訊解碼後長度為 0，無法拼接。")
+
+    ext_s = max(0.0, float(ext_start_sec or 0.0))
+    ext_dur_limit = None
+    if ext_end_sec is not None and float(ext_end_sec) > ext_s + 0.1:
+        ext_dur_limit = float(ext_end_sec) - ext_s
+    ext_arr, _ = load_audio_stereo_ffmpeg(ext_audio_path, sr=sr, start_sec=ext_s, duration=ext_dur_limit)
+    if ext_arr.shape[0] == 0:
+        raise ValueError("延長音檔解碼後長度為 0，請檢查延長起終點設定。")
+
+    gain_db = max(-24.0, min(24.0, float(ext_gain_db or 0.0)))
+    if abs(gain_db) > 0.01:
+        ext_arr = ext_arr * float(10.0 ** (gain_db / 20.0))
+
+    cf_sec = max(0.0, float(crossfade_sec or 0.0))
+    cf_n = int(round(cf_sec * sr))
+    max_cf = max(0, min(main_arr.shape[0] - 1, ext_arr.shape[0]))
+    cf_n = max(0, min(cf_n, max_cf))
+    mode_key = "overlay" if str(overlap_mode or "").strip().lower() == "overlay" else "crossfade"
+
+    if cf_n > 0:
+        if mode_key == "overlay":
+            m_seg = main_arr[-cf_n:].copy()
+            e_seg = ext_arr[:cf_n].copy()
+            ramp_n = min(int(round(0.03 * sr)), cf_n // 4)
+            if ramp_n > 1:
+                r_in = np.linspace(0.0, 1.0, ramp_n, dtype=np.float32)[:, None]
+                r_out = np.linspace(1.0, 0.0, ramp_n, dtype=np.float32)[:, None]
+                e_seg[:ramp_n] *= r_in
+                m_seg[-ramp_n:] *= r_out
+            overlap = m_seg + e_seg
+        else:
+            theta = np.linspace(0.0, np.pi * 0.5, cf_n, dtype=np.float32)[:, None]
+            overlap = main_arr[-cf_n:] * np.cos(theta) + ext_arr[:cf_n] * np.sin(theta)
+        out = np.concatenate([main_arr[:-cf_n], overlap, ext_arr[cf_n:]], axis=0)
+    else:
+        out = np.concatenate([main_arr, ext_arr], axis=0)
+
+    fo_sec = max(0.0, float(fade_out_sec or 0.0))
+    fo_n = min(int(round(fo_sec * sr)), out.shape[0] // 2)
+    if fo_n > 0:
+        curve = (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fo_n, dtype=np.float32))))[:, None]
+        out[-fo_n:] = out[-fo_n:] * curve
+
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    if peak > 0.99:
+        out = np.tanh(out * (0.985 / peak) * 1.15) / float(np.tanh(1.15))
+    out = np.clip(out, -1.0, 1.0)
+    pcm16 = (out * 32767.0).astype("<i2")
+
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with wave.open(output_path, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sr))
+        wf.writeframes(pcm16.tobytes())
+
+    total_dur = float(out.shape[0]) / float(sr)
+    return output_path, total_dur

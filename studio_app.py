@@ -120,6 +120,7 @@ from ui_widgets import (
     STUDIO_QSS,
     WheelGuard,
     install_wheel_guard,
+    AudioExtendDialog,
     BatchQueueDialog,
     CinemaPreviewCanvas,
     ColorSwatchWidget,
@@ -276,7 +277,10 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         # ==================== 狀態與快取 ====================
         self.preview_mode = "main"  # "main" 或 "short"
         self.audio_duration: float = 0.0
-        self.extra_short_clips: List[Tuple[float, float, str]] = []
+        self.extra_short_clips: List[dict] = []  # [{"start": float, "end": float, "label": str, "visual_path": str}, ...]
+        self.active_short_index: int = 0  # 0=S1 主切片, 1=S2 第一支額外切片, ...
+        self._extra_short_rows: List[dict] = []
+        self._cached_short_bg_path: str = ""
         self.local_translate_url: str = "http://localhost:11434/v1"
         self.local_translate_model: str = "qwen2.5:7b"
         self.local_translate_lang: str = "繁體中文（台灣慣用語）"
@@ -474,6 +478,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.timeline.contextRealignClipRequested.connect(self.start_realign_single_line)
         self.timeline.contextDeleteClipRequested.connect(self._delete_lyric_line_by_no)
         self.timeline.shortRangeChanged.connect(self._on_timeline_short_range_dragged)
+        self.timeline.extraShortRangeChanged.connect(self._on_timeline_extra_short_range_dragged)
+        self.timeline.shortSlotClicked.connect(self._on_timeline_short_slot_clicked)
         self.timeline.volumeCurveChanged.connect(self._on_timeline_vol_curve_changed)
         self.timeline.volumeCurveFinished.connect(self._on_timeline_vol_curve_finished)
         tl_lay.addWidget(self.timeline)
@@ -778,6 +784,12 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             self._on_audio_selected,
         )
         self.ent_audio.setMinimumHeight(28)
+        self.btn_extend_audio = QPushButton("🔗 延長")
+        self.btn_extend_audio.setProperty("variant", "chip")
+        self.btn_extend_audio.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_extend_audio.setToolTip("結尾被 Suno 突兀截斷時，可再加入一段音檔無縫拼接延長（支援等功率交叉淡化、裁切與結尾淡出）")
+        self.btn_extend_audio.clicked.connect(self.open_audio_extend_dialog)
+        r_a.addWidget(self.btn_extend_audio)
         g.addWidget(lbl_a, 0, 0)
         g.addLayout(r_a, 0, 1)
 
@@ -1904,6 +1916,32 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         r_lay.addWidget(self.lbl_multi_shorts)
         lay.addWidget(c_rng)
 
+        # 多支 9:16 切片時間軸管理卡片（預設空，需要輸出 2 支以上 9:16 時可新增並各自指定背景與時間軸）
+        c_extra, ex_lay = make_card("多支 9:16 切片時間軸（可各自選背景）", "預設僅輸出 1 支 9:16；有需要輸出 2 支以上時再新增，各自獨立拖曳時間軸與背景")
+        ex_btn_row = QHBoxLayout()
+        ex_btn_row.setSpacing(6)
+        self.btn_add_extra_short = QPushButton("＋ 新增第 2 支 9:16 切片時間軸")
+        self.btn_add_extra_short.setProperty("variant", "cyan")
+        self.btn_add_extra_short.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_add_extra_short.setToolTip("新增獨立 9:16 切片時間軸（最多共 5 支），可直接在底部時間軸拖曳拉桿並指定不同影片或圖片背景")
+        self.btn_add_extra_short.clicked.connect(self._add_new_extra_short_timeline)
+        ex_btn_row.addWidget(self.btn_add_extra_short, 1)
+
+        self.btn_clear_extra_shorts = QPushButton("清空額外切片")
+        self.btn_clear_extra_shorts.setProperty("variant", "chip")
+        self.btn_clear_extra_shorts.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_clear_extra_shorts.clicked.connect(self._clear_multi_shorts)
+        self.btn_clear_extra_shorts.hide()
+        ex_btn_row.addWidget(self.btn_clear_extra_shorts)
+        ex_lay.addLayout(ex_btn_row)
+
+        self.extra_shorts_container = QWidget()
+        self.extra_shorts_layout = QVBoxLayout(self.extra_shorts_container)
+        self.extra_shorts_layout.setContentsMargins(0, 2, 0, 0)
+        self.extra_shorts_layout.setSpacing(8)
+        ex_lay.addWidget(self.extra_shorts_container)
+        lay.addWidget(c_extra)
+
         c_st, st_lay = make_card("9:16 直式專屬排版與安全區", "已內建 Reels / Shorts / TikTok 避開按鈕區排版")
         guide_row = QHBoxLayout()
         guide_row.setSpacing(8)
@@ -2105,6 +2143,14 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         seg_lay.addWidget(self.btn_mon_main)
         seg_lay.addWidget(self.btn_mon_short)
         top_bar.addWidget(seg)
+
+        # 多支 9:16 切片預覽切換器（有新增第 2 支以上時才顯示）
+        self.cb_mon_short_slot = QComboBox()
+        self.cb_mon_short_slot.setToolTip("切換目前預覽的 9:16 切片時間軸與專屬背景")
+        self.cb_mon_short_slot.setFixedWidth(132)
+        self.cb_mon_short_slot.currentIndexChanged.connect(self._on_mon_short_slot_changed)
+        self.cb_mon_short_slot.hide()
+        top_bar.addWidget(self.cb_mon_short_slot)
 
         self.lbl_res_pill = QLabel("1920 × 1080")
         self.lbl_res_pill.setStyleSheet("background-color: #141926; border: 1px solid #232B3E; border-radius: 7px; color: #94A3B8; font-family: Consolas; font-size: 11px; padding: 3px 9px;")
@@ -2694,14 +2740,14 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         c1, c2, _ = get_theme_colors(self.cb_color.currentText())
         self._get_cached_subtitles()
         s_t, e_t = self._get_short_time_range(self.audio_duration)
-        show_short = self.preview_mode == "short" or self.sw_dual_short.isChecked()
+        extra_shorts = list(getattr(self, "extra_short_clips", None) or ())
+        show_short = self.preview_mode == "short" or self.sw_dual_short.isChecked() or bool(extra_shorts)
         sb_cuts = [
             (float(seg_s), int(seg_idx))
             for seg_s, _seg_e, seg_idx in (self.storyboard_schedule or ())
             if float(seg_s) > 0.05
         ]
         beats = list((self.rhythm_data or {}).get("beats") or ())
-        extra_shorts = list(getattr(self, "extra_short_clips", None) or ())
         self.timeline.set_data(
             duration=self.audio_duration,
             cur_time=self.preview_time,
@@ -2717,6 +2763,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             beats=beats,
             storyboard_cuts=sb_cuts,
             extra_short_ranges=extra_shorts,
+            active_short_slot=int(getattr(self, "active_short_index", 0)),
         )
 
     def seek_relative(self, delta: float):
@@ -2797,7 +2844,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
                 self.stop_preview_playback()
                 return
         elif self.preview_mode == "short" and self.sw_short_loop.isChecked():
-            s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+            s_rng, e_rng = self._get_active_short_time_range(self.audio_duration)
             if cur_t >= e_rng - 0.06:
                 self.audio_player.play(s_rng)
                 cur_t = s_rng
@@ -2857,6 +2904,32 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         finally:
             self._suppress_ui_events = False
         self._refresh_dual_short_ui(sync_tl=False)
+
+    def _on_timeline_extra_short_range_dragged(self, extra_idx: int, s_t: float, e_t: float):
+        if not (0 <= extra_idx < len(self.extra_short_clips)):
+            return
+        clip = self._normalize_extra_short_clip(self.extra_short_clips[extra_idx], extra_idx + 2)
+        clip["start"] = round(float(s_t), 1)
+        clip["end"] = round(float(e_t), 1)
+        self.extra_short_clips[extra_idx] = clip
+        if extra_idx < len(self._extra_short_rows):
+            row = self._extra_short_rows[extra_idx]
+            self._suppress_ui_events = True
+            try:
+                row["ent_start"].setText(self._format_mmss_short(clip["start"]))
+                row["ent_end"].setText(self._format_mmss_short(clip["end"]))
+            finally:
+                self._suppress_ui_events = False
+            self._update_extra_short_row_summary(extra_idx)
+        self._refresh_multi_shorts_label(rebuild_cards=False, sync_tl=False)
+
+    def _on_timeline_short_slot_clicked(self, slot_idx: int):
+        self.set_preview_mode("short", short_index=slot_idx)
+
+    def _on_mon_short_slot_changed(self, idx: int):
+        if self._suppress_ui_events or idx < 0:
+            return
+        self.set_preview_mode("short", short_index=idx)
 
     def jump_adjacent_lyric(self, direction: int):
         if not HAS_ALIGNER:
@@ -3552,6 +3625,60 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self._refresh_dual_short_ui()
         self.update_live_preview()
 
+    def open_audio_extend_dialog(self):
+        """開啟音訊無縫拼接延長視窗（適用 Suno 結尾突兀截斷時接上尾奏／延長音檔）。"""
+        main_a = self.ent_audio.text().strip()
+        if not main_a or not os.path.exists(main_a):
+            QMessageBox.information(self, "請先載入主音訊", "請先選擇「音樂本體」後，再使用「🔗 延長」加入延長音檔。")
+            return
+        self.stop_preview_playback()
+        out_dir = self._get_valid_output_dir(create_if_missing=True)
+
+        # 建立獨立試聽播放器，不干擾主工作區波形快取
+        prev_player = AudioPlayer()
+
+        def _preview_wav(wav_path: str, seek_sec: float):
+            try:
+                mono, dur = load_audio_mono_ffmpeg(wav_path, sr=22050)
+                prev_player.set_audio_data(wav_path, mono, 22050, dur)
+                prev_player.play(seek_sec)
+            except Exception:
+                logger.warning("延長音訊試聽播放失敗", exc_info=True)
+
+        def _stop_prev():
+            try:
+                prev_player.stop()
+            except Exception:
+                pass
+
+        dlg = AudioExtendDialog(
+            main_audio_path=main_a,
+            main_duration=float(self.audio_duration),
+            default_output_dir=out_dir,
+            song_title=self.ent_song_title.text().strip(),
+            on_preview_wav=_preview_wav,
+            on_stop_preview=_stop_prev,
+            parent=self,
+        )
+        if dlg.exec() != AudioExtendDialog.DialogCode.Accepted:
+            return
+        out_path = dlg.result_output_path
+        if not out_path or not os.path.exists(out_path):
+            return
+
+        # 套用延長後的音訊，保留原本歌名、歌詞與 9:16 切片設定
+        self.session_rendered = False
+        self.ent_audio.setText(out_path)
+        self.load_audio_cache(out_path)
+        self._sync_timeline()
+        self._refresh_dual_short_ui()
+        self.update_live_preview()
+        self.save_session_state()
+        self._set_status(
+            f"🔗 已無縫延長音訊並套用：{os.path.basename(out_path)}（總長 {self._format_mmss_short(self.audio_duration)}）",
+            "#34D399",
+        )
+
     def _on_visual_selected(self, path: str):
         self._close_preview_video()
         self.ent_visual.setText(path)
@@ -3580,18 +3707,21 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
     def _on_short_visual_selected(self, path: str):
         self._close_preview_video()
         self.ent_short_visual.setText(path)
+        self.active_short_index = 0
         self.load_short_visual_cache(path)
         self.cached_bg_treated_key = None
         self._refresh_dual_short_ui()
-        self.set_preview_mode("short")
+        self.set_preview_mode("short", short_index=0)
         self._set_status(f"📱 已載入直版短影音素材：{os.path.basename(path)}（已切換 9:16 預覽）", "#34D399")
 
     def _clear_short_visual(self):
         self._close_preview_video()
         self.ent_short_visual.clear()
+        self._cached_short_bg_path = ""
         self.cached_short_bg_raw = None
         self.cached_short_bg_size = None
         self.cached_bg_treated_key = None
+        self._ensure_active_short_visual_cache()
         self._refresh_dual_short_ui()
         self.update_live_preview()
 
@@ -4084,9 +4214,11 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
                 raw_img = Image.open(path).convert("RGBA")
             self.cached_short_bg_raw = cover_resize(raw_img, W, H, resample=Image.BILINEAR)
             self.cached_short_bg_size = (W, H)
+            self._cached_short_bg_path = path
         except Exception:
             self.cached_short_bg_raw = None
             self.cached_short_bg_size = None
+            self._cached_short_bg_path = ""
 
     def _close_preview_video(self):
         reader = getattr(self, "_preview_vid_reader", None)
@@ -4345,21 +4477,346 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.ent_short_end.setText(self._format_mmss_short(e_t))
         self._refresh_dual_short_ui()
 
-    def _refresh_multi_shorts_label(self):
+    @staticmethod
+    def _normalize_extra_short_clip(item, default_idx: int = 2) -> dict:
+        if isinstance(item, dict):
+            s = float(item.get("start", 0.0))
+            e = float(item.get("end", s + 30.0))
+            lbl = str(item.get("label") or f"S{default_idx}").strip()
+            vp = str(item.get("visual_path") or "").strip()
+            return {"start": round(max(0.0, s), 1), "end": round(max(s + 2.0, e), 1), "label": lbl, "visual_path": vp}
+        s = float(item[0])
+        e = float(item[1])
+        lbl = str(item[2]).strip() if len(item) >= 3 and item[2] else f"S{default_idx}"
+        vp = str(item[3]).strip() if len(item) >= 4 and item[3] else ""
+        return {"start": round(max(0.0, s), 1), "end": round(max(s + 2.0, e), 1), "label": lbl, "visual_path": vp}
+
+    def _get_normalized_extra_shorts(self) -> List[dict]:
+        raw = list(getattr(self, "extra_short_clips", None) or ())
+        out = [self._normalize_extra_short_clip(it, i) for i, it in enumerate(raw, start=2)]
+        self.extra_short_clips = out
+        return out
+
+    def _get_active_short_visual_path(self) -> str:
+        idx = int(getattr(self, "active_short_index", 0))
+        extras = self._get_normalized_extra_shorts()
+        if 1 <= idx <= len(extras):
+            vp = str(extras[idx - 1].get("visual_path") or "").strip()
+            if vp:
+                return vp
+        return self.ent_short_visual.text().strip() if hasattr(self, "ent_short_visual") else ""
+
+    def _get_active_short_time_range(self, total_dur: float) -> Tuple[float, float]:
+        idx = int(getattr(self, "active_short_index", 0))
+        extras = self._get_normalized_extra_shorts()
+        if 1 <= idx <= len(extras):
+            clip = extras[idx - 1]
+            s_t = max(0.0, float(clip["start"]))
+            e_t = max(s_t + 2.0, float(clip["end"]))
+            if total_dur > 0:
+                s_t = min(s_t, max(0.0, total_dur - 2.0))
+                e_t = min(total_dur, max(s_t + 2.0, e_t))
+            return round(s_t, 1), round(e_t, 1)
+        return self._get_short_time_range(total_dur)
+
+    def _ensure_active_short_visual_cache(self):
+        sv = self._get_active_short_visual_path()
+        if sv == getattr(self, "_cached_short_bg_path", ""):
+            if not sv or self.cached_short_bg_raw is not None:
+                return
+        self._close_preview_video()
+        self.cached_bg_treated_key = None
+        if sv and os.path.exists(sv):
+            self.load_short_visual_cache(sv)
+        else:
+            self.cached_short_bg_raw = None
+            self.cached_short_bg_size = None
+            self._cached_short_bg_path = ""
+
+    def _suggest_next_extra_short_range(self) -> Tuple[float, float]:
+        """自動挑選一段不與現有 9:16 切片完全重疊的預設區間，方便使用者一新增就能拖曳兩條時間軸。"""
+        dur = float(self.audio_duration) if self.audio_duration > 4.0 else 180.0
+        s1, e1 = self._get_short_time_range(dur)
+        occupied = [(s1, e1)]
+        for c in self._get_normalized_extra_shorts():
+            occupied.append((float(c["start"]), float(c["end"])))
+        last_e = max(e for _, e in occupied)
+        clip_len = min(30.0, max(10.0, dur * 0.25))
+        if last_e + 5.0 + 10.0 <= dur:
+            ns = min(dur - 10.0, last_e + 5.0)
+            ne = min(dur, ns + clip_len)
+        else:
+            first_s = min(s for s, _ in occupied)
+            if first_s >= 12.0:
+                ns = max(0.0, first_s - clip_len - 2.0)
+                ne = max(ns + 8.0, first_s - 2.0)
+            else:
+                ns = max(0.0, min(dur - 10.0, s1 + 15.0))
+                ne = min(dur, ns + clip_len)
+        return round(ns, 1), round(max(ns + 2.0, ne), 1)
+
+    def _add_new_extra_short_timeline(self):
+        extras = self._get_normalized_extra_shorts()
+        if len(extras) >= 4:
+            QMessageBox.information(self, "已達上限", "單曲最多額外新增 4 支 9:16 時間軸（含主切片共 5 支）。")
+            return
+        ns, ne = self._suggest_next_extra_short_range()
+        slot_num = len(extras) + 2
+        extras.append({"start": ns, "end": ne, "label": f"S{slot_num}", "visual_path": ""})
+        self.extra_short_clips = extras
+        self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=True)
+        self.set_preview_mode("short", short_index=len(extras))
+        self._set_status(
+            f"📱 已新增第 {slot_num} 支 9:16 切片時間軸（{self._format_mmss_short(ns)}~{self._format_mmss_short(ne)}），可直接拖曳底部時間軸拉桿與指定專屬背景！",
+            "#38BDF8",
+        )
+
+    def _remove_extra_short_timeline(self, extra_idx: int):
+        extras = self._get_normalized_extra_shorts()
+        if not (0 <= extra_idx < len(extras)):
+            return
+        extras.pop(extra_idx)
+        self.extra_short_clips = extras
+        if self.active_short_index > len(extras):
+            self.active_short_index = 0
+        elif self.active_short_index == extra_idx + 1:
+            self.active_short_index = 0
+        self._ensure_active_short_visual_cache()
+        self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=True)
+        if self.preview_mode == "short":
+            self.update_live_preview()
+        self._set_status(f"🗑 已移除該支額外 9:16 切片時間軸（目前共 {len(extras) + 1} 支 9:16）", "#94A3B8")
+
+    def _set_extra_short_boundary(self, extra_idx: int, which: str):
+        extras = self._get_normalized_extra_shorts()
+        if not (0 <= extra_idx < len(extras)):
+            return
+        cur_t = self.audio_player.current_time() if self.audio_player.is_playing else self.preview_time
+        clip = extras[extra_idx]
+        if which == "start":
+            clip["start"] = round(max(0.0, cur_t), 1)
+            if clip["end"] <= clip["start"] + 2.0:
+                max_d = self.audio_duration if self.audio_duration > 2.0 else (clip["start"] + 30.0)
+                clip["end"] = round(min(max_d, clip["start"] + 30.0), 1)
+        else:
+            clip["end"] = round(max(clip["start"] + 2.0, cur_t), 1)
+        self.extra_short_clips[extra_idx] = clip
+        if extra_idx < len(self._extra_short_rows):
+            row = self._extra_short_rows[extra_idx]
+            self._suppress_ui_events = True
+            try:
+                row["ent_start"].setText(self._format_mmss_short(clip["start"]))
+                row["ent_end"].setText(self._format_mmss_short(clip["end"]))
+            finally:
+                self._suppress_ui_events = False
+            self._update_extra_short_row_summary(extra_idx)
+        self._refresh_multi_shorts_label(rebuild_cards=False, sync_tl=True)
+
+    def _on_extra_short_time_text_changed(self, extra_idx: int):
+        if self._suppress_ui_events:
+            return
+        extras = self._get_normalized_extra_shorts()
+        if not (0 <= extra_idx < len(extras)) or extra_idx >= len(self._extra_short_rows):
+            return
+        row = self._extra_short_rows[extra_idx]
+        s_t = max(0.0, float(self._parse_time_str(row["ent_start"].text())))
+        e_t = float(self._parse_time_str(row["ent_end"].text()))
+        if e_t <= s_t + 2.0:
+            e_t = s_t + 2.0
+        if self.audio_duration > 2.0:
+            s_t = min(s_t, max(0.0, self.audio_duration - 2.0))
+            e_t = min(self.audio_duration, max(s_t + 2.0, e_t))
+        extras[extra_idx]["start"] = round(s_t, 1)
+        extras[extra_idx]["end"] = round(e_t, 1)
+        self._update_extra_short_row_summary(extra_idx)
+        self._refresh_multi_shorts_label(rebuild_cards=False, sync_tl=True)
+
+    def _on_extra_short_visual_selected(self, extra_idx: int, path: str):
+        extras = self._get_normalized_extra_shorts()
+        if not (0 <= extra_idx < len(extras)):
+            return
+        extras[extra_idx]["visual_path"] = path.strip()
+        if extra_idx < len(self._extra_short_rows):
+            self._extra_short_rows[extra_idx]["ent_visual"].setText(path.strip())
+        self._refresh_multi_shorts_label(rebuild_cards=False, sync_tl=False)
+        self.set_preview_mode("short", short_index=extra_idx + 1)
+        self._set_status(
+            f"📱 已設定 S{extra_idx + 2} 專屬直版背景：{os.path.basename(path)}（已切換預覽）",
+            "#38BDF8",
+        )
+
+    def _clear_extra_short_visual(self, extra_idx: int):
+        extras = self._get_normalized_extra_shorts()
+        if not (0 <= extra_idx < len(extras)):
+            return
+        extras[extra_idx]["visual_path"] = ""
+        if extra_idx < len(self._extra_short_rows):
+            self._extra_short_rows[extra_idx]["ent_visual"].clear()
+        if self.active_short_index == extra_idx + 1:
+            self._cached_short_bg_path = ""
+            self._ensure_active_short_visual_cache()
+            self.update_live_preview()
+        self._refresh_multi_shorts_label(rebuild_cards=False, sync_tl=False)
+
+    def _update_extra_short_row_summary(self, extra_idx: int):
+        extras = self._get_normalized_extra_shorts()
+        if not (0 <= extra_idx < len(extras)) or extra_idx >= len(self._extra_short_rows):
+            return
+        clip = extras[extra_idx]
+        s_t, e_t = float(clip["start"]), float(clip["end"])
+        dur = max(0.0, e_t - s_t)
+        subs, _ = self._get_cached_subtitles()
+        in_range = sum(1 for (ss, ee, _) in subs if ee > s_t and ss < e_t)
+        self._extra_short_rows[extra_idx]["lbl_summary"].setText(f"{dur:.1f}s · {in_range} 句")
+
+    def _rebuild_extra_short_cards(self):
+        if not hasattr(self, "extra_shorts_layout"):
+            return
+        while self.extra_shorts_layout.count():
+            item = self.extra_shorts_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._extra_short_rows = []
+        extras = self._get_normalized_extra_shorts()
+        palette = ("#38BDF8", "#A78BFA", "#F59E0B", "#F472B6")
+
+        for idx, clip in enumerate(extras):
+            slot_num = idx + 2
+            accent = palette[idx % len(palette)]
+            box = QFrame()
+            box.setStyleSheet(
+                f"QFrame {{ background-color: #131826; border: 1px solid #25304A; border-left: 3px solid {accent}; border-radius: 8px; }}"
+            )
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(9, 8, 9, 8)
+            bl.setSpacing(6)
+
+            hdr = QHBoxLayout()
+            hdr.setSpacing(6)
+            lbl_tag = QLabel(f"S{slot_num} · 9:16 切片 #{slot_num}")
+            lbl_tag.setStyleSheet(f"color: {accent}; font-weight: 800; font-size: 11.5px; border: none; background: transparent;")
+            lbl_sum = QLabel("")
+            lbl_sum.setStyleSheet("color: #94A3B8; font-size: 10.5px; font-family: Consolas; border: none; background: transparent;")
+            btn_prev = QPushButton("👁 預覽")
+            btn_prev.setProperty("variant", "chip")
+            btn_prev.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_prev.clicked.connect(lambda _=False, s_idx=idx + 1: self.set_preview_mode("short", short_index=s_idx))
+            btn_del = QPushButton("✕ 移除")
+            btn_del.setProperty("variant", "chip")
+            btn_del.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_del.clicked.connect(lambda _=False, ex_i=idx: self._remove_extra_short_timeline(ex_i))
+            hdr.addWidget(lbl_tag)
+            hdr.addWidget(lbl_sum)
+            hdr.addStretch()
+            hdr.addWidget(btn_prev)
+            hdr.addWidget(btn_del)
+            bl.addLayout(hdr)
+
+            t_row = QHBoxLayout()
+            t_row.setSpacing(4)
+            l_s = QLabel("起")
+            l_s.setStyleSheet("color: #94A3B8; font-size: 10.5px; border: none; background: transparent;")
+            ent_s = QLineEdit(self._format_mmss_short(clip["start"]))
+            ent_s.setStyleSheet(f"color: {accent}; font-family: Consolas; font-weight: 700;")
+            ent_s.textChanged.connect(lambda _t="", ex_i=idx: self._on_extra_short_time_text_changed(ex_i))
+            btn_cs = QPushButton("設目前")
+            btn_cs.setProperty("variant", "chip")
+            btn_cs.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_cs.clicked.connect(lambda _=False, ex_i=idx: self._set_extra_short_boundary(ex_i, "start"))
+
+            l_e = QLabel("終")
+            l_e.setStyleSheet("color: #94A3B8; font-size: 10.5px; border: none; background: transparent;")
+            ent_e = QLineEdit(self._format_mmss_short(clip["end"]))
+            ent_e.setStyleSheet("color: #F472B6; font-family: Consolas; font-weight: 700;")
+            ent_e.textChanged.connect(lambda _t="", ex_i=idx: self._on_extra_short_time_text_changed(ex_i))
+            btn_ce = QPushButton("設目前")
+            btn_ce.setProperty("variant", "chip")
+            btn_ce.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn_ce.clicked.connect(lambda _=False, ex_i=idx: self._set_extra_short_boundary(ex_i, "end"))
+
+            t_row.addWidget(l_s)
+            t_row.addWidget(ent_s, 1)
+            t_row.addWidget(btn_cs)
+            t_row.addWidget(l_e)
+            t_row.addWidget(ent_e, 1)
+            t_row.addWidget(btn_ce)
+            bl.addLayout(t_row)
+
+            lv = QLabel(f"S{slot_num} 專屬背景影片 / 圖片（留空跟隨第 1 支 9:16 背景）")
+            lv.setStyleSheet("color: #94A3B8; font-size: 10.5px; border: none; background: transparent;")
+            bl.addWidget(lv)
+            r_v, ent_v = self._make_file_row(
+                "拖入或選擇 .mp4 / .jpg / .png（留空沿用主 9:16）",
+                "影片或圖片 (*.mp4 *.mov *.avi *.mkv *.jpg *.png *.jpeg *.webp)",
+                lambda p, ex_i=idx: self._on_extra_short_visual_selected(ex_i, p),
+                clear_cb=lambda ex_i=idx: self._clear_extra_short_visual(ex_i),
+            )
+            if clip.get("visual_path"):
+                ent_v.setText(clip["visual_path"])
+            bl.addLayout(r_v)
+
+            self.extra_shorts_layout.addWidget(box)
+            self._extra_short_rows.append({
+                "box": box,
+                "ent_start": ent_s,
+                "ent_end": ent_e,
+                "ent_visual": ent_v,
+                "lbl_summary": lbl_sum,
+            })
+            self._update_extra_short_row_summary(idx)
+
+    def _sync_mon_short_slot_combo(self):
+        if not hasattr(self, "cb_mon_short_slot"):
+            return
+        extras = self._get_normalized_extra_shorts()
+        if not extras:
+            self.cb_mon_short_slot.hide()
+            return
+        self._suppress_ui_events = True
+        try:
+            self.cb_mon_short_slot.clear()
+            self.cb_mon_short_slot.addItem("S1 · 主 9:16")
+            for idx, clip in enumerate(extras, start=2):
+                has_bg = "🖼" if clip.get("visual_path") else ""
+                self.cb_mon_short_slot.addItem(f"S{idx} · 第 {idx} 支 {has_bg}".strip())
+            act = max(0, min(len(extras), int(getattr(self, "active_short_index", 0))))
+            self.active_short_index = act
+            self.cb_mon_short_slot.setCurrentIndex(act)
+            self.cb_mon_short_slot.show()
+        finally:
+            self._suppress_ui_events = False
+
+    def _refresh_multi_shorts_label(self, rebuild_cards: bool = False, sync_tl: bool = True):
         if not hasattr(self, "lbl_multi_shorts"):
             return
-        clips = list(getattr(self, "extra_short_clips", None) or ())
+        clips = self._get_normalized_extra_shorts()
         if not clips:
             self.lbl_multi_shorts.setText("多段精華：未額外排程（僅輸出上方主切片）")
             self.lbl_multi_shorts.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+            if hasattr(self, "btn_add_extra_short"):
+                self.btn_add_extra_short.setText("＋ 新增第 2 支 9:16 切片時間軸")
+                self.btn_add_extra_short.setEnabled(True)
+            if hasattr(self, "btn_clear_extra_shorts"):
+                self.btn_clear_extra_shorts.hide()
         else:
-            desc = "、".join(
-                f"S{i} {self._format_mmss_short(s)}~{self._format_mmss_short(e)}({lbl})"
-                for i, (s, e, lbl) in enumerate(clips, start=2)
-            )
-            self.lbl_multi_shorts.setText(f"📱 額外排程 {len(clips)} 支（共 {len(clips) + 1} 支 9:16）：{desc}")
+            parts = []
+            for i, c in enumerate(clips, start=2):
+                bg_tag = f"·{os.path.basename(c['visual_path'])[:10]}" if c.get("visual_path") else ""
+                parts.append(f"S{i} {self._format_mmss_short(c['start'])}~{self._format_mmss_short(c['end'])}{bg_tag}")
+            self.lbl_multi_shorts.setText(f"📱 額外排程 {len(clips)} 支（共 {len(clips) + 1} 支 9:16）：" + "、".join(parts))
             self.lbl_multi_shorts.setStyleSheet("color: #38BDF8; font-weight: 700; font-size: 10.5px;")
-        self._sync_timeline()
+            if hasattr(self, "btn_add_extra_short"):
+                next_n = len(clips) + 2
+                self.btn_add_extra_short.setText(f"＋ 新增第 {next_n} 支 9:16 切片時間軸" if len(clips) < 4 else "已達上限（共 5 支 9:16）")
+                self.btn_add_extra_short.setEnabled(len(clips) < 4)
+            if hasattr(self, "btn_clear_extra_shorts"):
+                self.btn_clear_extra_shorts.show()
+        if rebuild_cards:
+            self._rebuild_extra_short_cards()
+        self._sync_mon_short_slot_combo()
+        if sync_tl:
+            self._sync_timeline()
 
     def _auto_detect_multi_shorts(self):
         from core.beat_analyzer import suggest_multi_short_ranges
@@ -4376,25 +4833,34 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             self.ent_short_end.setText(self._format_mmss_short(e1))
         finally:
             self._suppress_ui_events = False
-        self.extra_short_clips = list(ranges[1:])
+        self.extra_short_clips = [
+            {"start": round(float(es), 1), "end": round(float(ee), 1), "label": str(elbl), "visual_path": ""}
+            for es, ee, elbl in ranges[1:]
+        ]
         self._refresh_dual_short_ui(sync_tl=False)
-        self._refresh_multi_shorts_label()
-        self._set_status(f"✨ 已自動排程 {len(ranges)} 支 9:16 精華短片（可直接按「輸出 9:16」批次產出）", "#38BDF8")
+        self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=True)
+        self._set_status(f"✨ 已自動排程 {len(ranges)} 支 9:16 精華短片（可直接拖曳各條時間軸與各自設定背景）", "#38BDF8")
 
     def _add_current_range_to_multi_shorts(self):
         s_t, e_t = self._get_short_time_range(self.audio_duration)
         if e_t <= s_t + 2.0:
             return
-        if len(self.extra_short_clips) >= 4:
+        extras = self._get_normalized_extra_shorts()
+        if len(extras) >= 4:
             QMessageBox.information(self, "已達上限", "單曲最多額外排程 4 支精華短片（含主切片共 5 支）。")
             return
-        idx = len(self.extra_short_clips) + 2
-        self.extra_short_clips.append((s_t, e_t, f"精華{idx}"))
-        self._refresh_multi_shorts_label()
+        idx = len(extras) + 2
+        extras.append({"start": round(float(s_t), 1), "end": round(float(e_t), 1), "label": f"精華{idx}", "visual_path": ""})
+        self.extra_short_clips = extras
+        self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=True)
 
     def _clear_multi_shorts(self):
         self.extra_short_clips = []
-        self._refresh_multi_shorts_label()
+        self.active_short_index = 0
+        self._ensure_active_short_visual_cache()
+        self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=True)
+        if self.preview_mode == "short":
+            self.update_live_preview()
 
     def _export_spotify_canvas_action(self):
         from core.render_engine import export_spotify_canvas
@@ -4456,14 +4922,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         W, H = get_canvas_size(aspect)
         self.lbl_res_pill.setText(f"{W} × {H}")
 
-    def set_preview_mode(self, mode: str):
+    def set_preview_mode(self, mode: str, short_index: Optional[int] = None):
         mode = "short" if mode == "short" else "main"
         self.preview_mode = mode
+        if short_index is not None:
+            extras = self._get_normalized_extra_shorts()
+            self.active_short_index = max(0, min(len(extras), int(short_index)))
         if mode == "short":
-            sv = self.ent_short_visual.text().strip()
-            if sv and os.path.exists(sv):
-                self.load_short_visual_cache(sv)
-            s_t, e_t = self._get_short_time_range(self.audio_duration)
+            self._ensure_active_short_visual_cache()
+            s_t, e_t = self._get_active_short_time_range(self.audio_duration)
             if self.audio_duration > 0 and (self.preview_time < s_t or self.preview_time > e_t):
                 self.preview_time = s_t
                 self._update_timecode(s_t)
@@ -4471,7 +4938,12 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
                     self.audio_player.play(s_t)
             self.btn_mon_main.setProperty("active", "")
             self.btn_mon_short.setProperty("active", "short")
-            self._set_status(f"📱 9:16 短片預覽模式（起點 {self._format_mmss_short(s_t)}，可直接拖曳元件與綠框拉桿）", "#34D399")
+            slot_tag = f"S{self.active_short_index + 1}"
+            self._sync_mon_short_slot_combo()
+            self._set_status(
+                f"📱 9:16 短片預覽模式 [{slot_tag}]（{self._format_mmss_short(s_t)}~{self._format_mmss_short(e_t)}，可直接拖曳元件與時間軸拉桿）",
+                "#34D399" if self.active_short_index == 0 else "#38BDF8",
+            )
         else:
             self.btn_mon_main.setProperty("active", "main")
             self.btn_mon_short.setProperty("active", "")

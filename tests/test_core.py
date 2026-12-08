@@ -4240,5 +4240,206 @@ class TestAudioMixerAndVolumeCurve(unittest.TestCase):
         self.assertGreaterEqual(int(1920 * 0.28) + cy, int(1920 * 0.08))
 
 
+class TestMultiShortsTimelines(unittest.TestCase):
+    """驗證可選新增第 2 支（或多支）9:16 切片時間軸、獨立背景、雙拉桿拖曳、預覽切換與輸出任務。"""
+
+    def test_multi_short_timelines_drag_preview_jobs_preflight_and_session(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QMouseEvent
+        from PyQt6.QtWidgets import QApplication
+        from core import preflight
+        import studio_app
+
+        TestMultiShortsTimelines._qapp = QApplication.instance() or QApplication([])
+        td = tempfile.mkdtemp()
+        win = studio_app.DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            main_bg = os.path.join(td, "main.png")
+            s1_bg = os.path.join(td, "s1_red.png")
+            s2_bg = os.path.join(td, "s2_blue.png")
+            aud_p = os.path.join(td, "song.wav")
+            with open(aud_p, "wb") as f:
+                f.write(b"RIFF")
+            Image.new("RGB", (640, 360), (40, 200, 40)).save(main_bg)
+            Image.new("RGB", (360, 640), (220, 30, 30)).save(s1_bg)
+            Image.new("RGB", (360, 640), (30, 30, 220)).save(s2_bg)
+
+            win.audio_duration = 180.0
+            win.ent_audio.setText(aud_p)
+            win.ent_visual.setText(main_bg)
+            win.ent_short_visual.setText(s1_bg)
+            win.ent_short_start.setText("00:20.0")
+            win.ent_short_end.setText("00:50.0")
+
+            # 預設僅 1 支 9:16
+            self.assertEqual(len(win.extra_short_clips), 0)
+            self.assertTrue(win.cb_mon_short_slot.isHidden())
+
+            # 新增第 2 支 9:16 切片時間軸，並指定專屬背景 s2_bg
+            win._add_new_extra_short_timeline()
+            self.assertEqual(len(win.extra_short_clips), 1)
+            self.assertFalse(win.cb_mon_short_slot.isHidden())
+            self.assertEqual(win.active_short_index, 1)
+            win._on_extra_short_visual_selected(0, s2_bg)
+            self.assertEqual(win._get_active_short_visual_path(), s2_bg)
+            self.assertIsNotNone(win.cached_short_bg_raw)
+            px_s2 = np.asarray(win.cached_short_bg_raw.convert("RGB")).mean(axis=(0, 1))
+            self.assertGreater(px_s2[2], px_s2[0], "S2 預覽背景應為藍色圖")
+
+            # 切回 S1 預覽 -> 立即切回 S1 的紅色圖與 S1 區間
+            win.set_preview_mode("short", short_index=0)
+            self.assertEqual(win._get_active_short_visual_path(), s1_bg)
+            self.assertEqual(win._get_active_short_time_range(180.0), (20.0, 50.0))
+            px_s1 = np.asarray(win.cached_short_bg_raw.convert("RGB")).mean(axis=(0, 1))
+            self.assertGreater(px_s1[0], px_s1[2], "S1 預覽背景應為紅色圖")
+
+            # 驗證底部時間軸可同時拖曳 S1 與 S2 的拉桿
+            tl = win.timeline
+            tl.resize(900, 148)
+            win._sync_timeline()
+
+            # 拖曳 S2 左拉桿往右移
+            s2_orig_s = win.extra_short_clips[0]["start"]
+            x_s2_left = tl._sec_to_x(s2_orig_s)
+            y_s2_handle = tl._short_handle_y(1) + 6.0
+            x_s2_target = tl._sec_to_x(s2_orig_s + 10.0)
+            for etype, pos in (
+                (QMouseEvent.Type.MouseButtonPress, QPointF(x_s2_left, y_s2_handle)),
+                (QMouseEvent.Type.MouseMove, QPointF(x_s2_target, y_s2_handle)),
+                (QMouseEvent.Type.MouseButtonRelease, QPointF(x_s2_target, y_s2_handle)),
+            ):
+                ev = QMouseEvent(etype, pos, pos, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+                QApplication.sendEvent(tl, ev)
+            self.assertGreater(win.extra_short_clips[0]["start"], s2_orig_s + 5.0)
+
+            # 驗證 _build_all_short_jobs 產出 2 支 9:16，且各自使用獨立背景與獨立時間區間
+            base_cfg = win._collect_render_style_cfg()
+            base_cfg["storyboard_items"] = [{"path": main_bg, "start_sec": 0.0}, {"path": s1_bg, "start_sec": 60.0}]
+            jobs = win._build_all_short_jobs(base_cfg, main_bg, td, "DualShorts", is_short_only=True)
+            self.assertEqual(len(jobs), 2)
+            self.assertEqual(jobs[0]["visual_path"], s1_bg)
+            self.assertEqual(jobs[1]["visual_path"], s2_bg)
+            self.assertEqual(jobs[1]["style_cfg"]["storyboard_items"], [])
+            self.assertNotEqual(jobs[0]["output_path"], jobs[1]["output_path"])
+            self.assertAlmostEqual(jobs[1]["start_sec"], win.extra_short_clips[0]["start"], places=1)
+
+            # 驗證 preflight 列出兩支 9:16 且會檢查遺失的 S2 專屬背景
+            rep = preflight.run_export_preflight(
+                audio_path=aud_p, visual_path=main_bg, audio_duration=180.0,
+                subtitles_with_ln=[(25.0, 30.0, "測試句", 1)], unmatched_lines=set(),
+                style_cfg=base_cfg, short_visual_path=s1_bg,
+                include_main=False, include_short=True, short_range=(20.0, 50.0),
+                extra_short_clips=[{"start": 60.0, "end": 90.0, "label": "S2", "visual_path": os.path.join(td, "missing.mp4")}],
+            )
+            self.assertEqual(len(rep.job_summaries), 2)
+            self.assertTrue(any("S2" in i.title for i in rep.issues))
+
+            # 驗證設定匯出／還原 roundtrip 保留多支 9:16 與背景路徑
+            saved_cfg = win._collect_settings_dict()
+            self.assertEqual(len(saved_cfg["extra_short_clips"]), 1)
+            self.assertEqual(saved_cfg["extra_short_clips"][0]["visual_path"], s2_bg)
+            win._clear_multi_shorts()
+            self.assertEqual(len(win.extra_short_clips), 0)
+            win._apply_settings_dict(saved_cfg)
+            self.assertEqual(len(win.extra_short_clips), 1)
+            self.assertEqual(win.extra_short_clips[0]["visual_path"], s2_bg)
+        finally:
+            win.close()
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_extend_audio_with_crossfade_trim_fadeout_and_dialog(self):
+        """驗證音訊無縫拼接延長（裁切主音訊尾端、等功率交叉淡化、結尾淡出與 AudioExtendDialog UI）。"""
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from core.audio_io import extend_audio_with_crossfade, load_audio_stereo_ffmpeg
+        from ui_widgets import AudioExtendDialog
+
+        TestMultiShortsTimelines._qapp = QApplication.instance() or QApplication([])
+        td = tempfile.mkdtemp()
+        try:
+            sr = 22050
+            def _write_tone(p, dur_s, freq):
+                t = np.linspace(0.0, dur_s, int(sr * dur_s), endpoint=False)
+                sig = (np.sin(2.0 * np.pi * freq * t) * 0.6).astype(np.float32)
+                pcm = (np.stack([sig, sig], axis=1) * 32767.0).astype("<i2")
+                with wave.open(p, "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm.tobytes())
+
+            main_wav = os.path.join(td, "main.wav")
+            ext_wav = os.path.join(td, "ext.wav")
+            out_wav = os.path.join(td, "merged_extended.wav")
+            _write_tone(main_wav, 3.0, 440.0)
+            _write_tone(ext_wav, 2.5, 660.0)
+
+            res_path, tot_dur = extend_audio_with_crossfade(
+                main_wav,
+                ext_wav,
+                out_wav,
+                main_trim_end_sec=2.5,
+                ext_start_sec=0.5,
+                ext_end_sec=None,
+                crossfade_sec=1.0,
+                fade_out_sec=0.5,
+                ext_gain_db=-3.0,
+                sr=48000,
+            )
+            self.assertEqual(res_path, out_wav)
+            self.assertTrue(os.path.isfile(out_wav))
+            # 2.5s (main) + 2.0s (ext from 0.5~2.5) - 1.0s (crossfade) = 3.5s
+            self.assertAlmostEqual(tot_dur, 3.5, delta=0.05)
+
+            arr, decoded_dur = load_audio_stereo_ffmpeg(out_wav, sr=48000)
+            self.assertAlmostEqual(decoded_dur, 3.5, delta=0.05)
+            mid_rms = float(np.sqrt(np.mean(arr[48000:96000] ** 2)))
+            tail_rms = float(np.sqrt(np.mean(arr[-2400:] ** 2)))
+            self.assertGreater(mid_rms, 0.2)
+            self.assertLess(tail_rms, mid_rms * 0.15, "結尾淡出應使尾端音量明顯趨近於 0")
+
+            # 驗證直接疊音混合模式 (overlap_mode="overlay")：重疊區保留兩段能量相加
+            out_overlay = os.path.join(td, "merged_overlay.wav")
+            _, ov_dur = extend_audio_with_crossfade(
+                main_wav,
+                ext_wav,
+                out_overlay,
+                main_trim_end_sec=2.5,
+                ext_start_sec=0.5,
+                crossfade_sec=1.2,
+                overlap_mode="overlay",
+                fade_out_sec=0.0,
+                sr=48000,
+            )
+            self.assertAlmostEqual(ov_dur, 3.3, delta=0.05)
+            arr_ov, _ = load_audio_stereo_ffmpeg(out_overlay, sr=48000)
+            solo_rms = float(np.sqrt(np.mean(arr_ov[:24000] ** 2)))
+            # 重疊區位於 1.3s ~ 2.5s，取中央 1.6s ~ 2.1s
+            ov_rms = float(np.sqrt(np.mean(arr_ov[int(1.6 * 48000) : int(2.1 * 48000)] ** 2)))
+            self.assertGreater(ov_rms, solo_rms * 1.15, "直接疊音混合的重疊區應高於單軌音量")
+
+            # 驗證 AudioExtendDialog UI 參數解析與預估長度
+            dlg = AudioExtendDialog(main_wav, 3.0, td, song_title="SunoTest")
+            try:
+                dlg._on_ext_selected(ext_wav)
+                dlg.ent_main_end.setText("00:02.5")
+                dlg.ent_ext_start.setText("00:00.5")
+                dlg.sp_crossfade.setValue(1.0)
+                dlg.sp_fadeout.setValue(0.5)
+                dlg.cb_overlap_mode.setCurrentIndex(1)
+                pr = dlg._collect_params()
+                self.assertAlmostEqual(pr["main_trim_end_sec"], 2.5, places=2)
+                self.assertAlmostEqual(pr["ext_start_sec"], 0.5, places=2)
+                self.assertEqual(pr["overlap_mode"], "overlay")
+                self.assertIn("預估總長", dlg.lbl_estimate.text())
+            finally:
+                dlg.close()
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
