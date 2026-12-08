@@ -118,6 +118,16 @@ def load_audio_16k(media_path: str, sr: int = 16000) -> np.ndarray:
     return load_audio_pcm(media_path, sr=sr, mono=True)
 
 
+def _set_hf_offline_mode(offline: bool) -> None:
+    """同步更新 os.environ 與 huggingface_hub.constants.HF_HUB_OFFLINE，避免快取常數卡死在離線模式。"""
+    os.environ["HF_HUB_OFFLINE"] = "1" if offline else "0"
+    try:
+        import huggingface_hub.constants as _hf_const
+        _hf_const.HF_HUB_OFFLINE = bool(offline)
+    except Exception:
+        pass
+
+
 def separate_vocals_demucs(
     media_path: str,
     progress_callback: Optional[Callable[[float, str], None]] = None,
@@ -147,20 +157,8 @@ def separate_vocals_demucs(
         msg = "從本機離線快取秒載 Demucs 模型..." if cached else "首次下載 Demucs 模型（僅需一次）..."
         progress_callback(9.0, msg)
 
-    prev_offline = os.environ.get("HF_HUB_OFFLINE")
-    try:
-        if cached:
-            os.environ["HF_HUB_OFFLINE"] = "1"
-        demucs_model = load_demucs_model(cache=True)
-    except Exception:
-        if "HF_HUB_OFFLINE" in os.environ:
-            os.environ.pop("HF_HUB_OFFLINE", None)
-        demucs_model = load_demucs_model(cache=True)
-    finally:
-        if prev_offline is None:
-            os.environ.pop("HF_HUB_OFFLINE", None)
-        else:
-            os.environ["HF_HUB_OFFLINE"] = prev_offline
+    # Demucs 走 torch.hub 快取而非 HuggingFace Hub，不設 HF_HUB_OFFLINE=1 以免污染後續 Whisper 線上模型下載
+    demucs_model = load_demucs_model(cache=True)
 
     use_cuda = False
     try:
@@ -1139,6 +1137,9 @@ def _load_alignment_model(
         return _MODEL_CACHE[key]
 
     def _try_load_fw(dev: str, ctype: str, local_only: bool):
+        if not local_only:
+            # 確保線上首次下載 Whisper 模型時不會被先前殘留的 HF_HUB_OFFLINE=1 擋住
+            _set_hf_offline_mode(False)
         m = stable_whisper.load_faster_whisper(
             model_size,
             device=dev,
@@ -1160,7 +1161,7 @@ def _load_alignment_model(
                 _LAST_ALIGN_DEVICE = f"{device} ({compute_type})"
                 return model
             except Exception as exc:
-                if device == "cuda":
+                if device == "cuda" and _is_cuda_runtime_error(exc):
                     _evict_cuda_models()
                     if not _is_vram_oom_error(exc):
                         _CUDA_DISABLED = True
@@ -1173,7 +1174,7 @@ def _load_alignment_model(
                     except Exception:
                         logger.warning("CPU 離線快取載入 (%s) 失敗，將嘗試線上載入", model_size, exc_info=True)
                 else:
-                    logger.warning("本機離線快取載入模型 (%s) 失敗，將嘗試線上載入", model_size, exc_info=True)
+                    logger.warning("本機離線快取載入模型 (%s) 失敗，將嘗試線上載入：%s", model_size, exc)
 
         if progress_callback:
             progress_callback(18.0, f"首次下載 AI 模型 ({model_size} · {dev_badge})（僅需一次，之後離線秒開）...")
@@ -1183,7 +1184,7 @@ def _load_alignment_model(
             _LAST_ALIGN_DEVICE = f"{device} ({compute_type})"
             return model
         except Exception as exc:
-            if device == "cuda":
+            if device == "cuda" and _is_cuda_runtime_error(exc):
                 _evict_cuda_models()
                 if not _is_vram_oom_error(exc):
                     _CUDA_DISABLED = True
