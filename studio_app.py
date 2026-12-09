@@ -3635,7 +3635,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         out_dir = self._get_valid_output_dir(create_if_missing=True)
 
         # 建立獨立試聽播放器，不干擾主工作區波形快取
-        prev_player = AudioPlayer()
+        prev_player = AudioPreviewPlayer()
 
         def _preview_wav(wav_path: str, seek_sec: float):
             try:
@@ -3660,9 +3660,15 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             on_stop_preview=_stop_prev,
             parent=self,
         )
-        if dlg.exec() != AudioExtendDialog.DialogCode.Accepted:
-            return
-        out_path = dlg.result_output_path
+        try:
+            if dlg.exec() != AudioExtendDialog.DialogCode.Accepted:
+                return
+            out_path = dlg.result_output_path
+        finally:
+            try:
+                prev_player.cleanup()
+            except Exception:
+                pass
         if not out_path or not os.path.exists(out_path):
             return
 

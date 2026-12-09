@@ -115,28 +115,52 @@ class RenderMixin:
         for bool_k in (
             "enable_glow", "enable_section_styles", "enable_gpu", "enable_loudnorm",
             "enable_watermark", "enable_cd", "enable_wave", "enable_pb", "enable_subtitles",
-            "enable_short_cta", "enable_vignette", "enable_scrim", "enable_letterbox",
+            "enable_vignette", "enable_scrim", "enable_letterbox",
             "enable_intro_card", "enable_kinetic_chorus", "enable_ending_sfx", "enable_end_black_tail",
         ):
             if bool_k in proj_cfg:
                 cfg[bool_k] = bool(proj_cfg[bool_k])
+        if "short_enable_cta" in proj_cfg or "enable_short_cta" in proj_cfg:
+            cfg["enable_short_cta"] = bool(
+                proj_cfg["short_enable_cta"] if "short_enable_cta" in proj_cfg else proj_cfg["enable_short_cta"]
+            )
         for str_k in ("watermark_path", "ending_sfx_path"):
             if str_k in proj_cfg:
                 cfg[str_k] = str(proj_cfg.get(str_k) or "").strip()
-        for int_k in (
-            "bg_dim", "bg_blur", "watermark_size_pct", "watermark_opacity",
-            "watermark_offset_x", "watermark_offset_y",
-            "cd_offset_x", "cd_offset_y", "wave_offset_y",
-            "pb_offset_x", "pb_offset_y", "sub_offset_x", "sub_offset_y",
-            "short_cta_offset_x", "short_cta_offset_y",
-            "short_cta_sub_offset_x", "short_cta_sub_offset_y",
-            "intro_card_offset_x", "intro_card_offset_y",
+
+        def _pick_int(primary_k: str, fallback_k: str = "") -> Optional[int]:
+            raw_v = proj_cfg[primary_k] if primary_k in proj_cfg else (proj_cfg[fallback_k] if fallback_k and fallback_k in proj_cfg else None)
+            if raw_v is None:
+                return None
+            try:
+                return int(str(raw_v).strip().split()[0])
+            except Exception:
+                return None
+
+        for cfg_k, prim_k, fb_k in (
+            ("bg_dim", "bg_dim", ""),
+            ("bg_blur", "bg_blur", ""),
+            ("watermark_size_pct", "watermark_size_pct", ""),
+            ("watermark_opacity", "watermark_opacity", ""),
+            ("watermark_offset_x", "watermark_offset_x_val", "watermark_offset_x"),
+            ("watermark_offset_y", "watermark_offset_y_val", "watermark_offset_y"),
+            ("cd_offset_x", "cd_offset_x", ""),
+            ("cd_offset_y", "cd_offset_y", ""),
+            ("wave_offset_y", "wave_offset_y", ""),
+            ("pb_offset_x", "pb_offset_x", ""),
+            ("pb_offset_y", "pb_offset_y", ""),
+            ("sub_offset_x", "sub_offset_x", ""),
+            ("sub_offset_y", "sub_offset_y", ""),
+            ("short_cta_offset_x", "short_cta_offset_x_val", "short_cta_offset_x"),
+            ("short_cta_offset_y", "short_cta_offset_y_val", "short_cta_offset_y"),
+            ("short_cta_sub_offset_x", "short_cta_sub_offset_x_val", "short_cta_sub_offset_x"),
+            ("short_cta_sub_offset_y", "short_cta_sub_offset_y_val", "short_cta_sub_offset_y"),
+            ("intro_card_offset_x", "intro_card_offset_x_val", "intro_card_offset_x"),
+            ("intro_card_offset_y", "intro_card_offset_y_val", "intro_card_offset_y"),
         ):
-            if int_k in proj_cfg:
-                try:
-                    cfg[int_k] = int(proj_cfg[int_k])
-                except Exception:
-                    pass
+            val = _pick_int(prim_k, fb_k)
+            if val is not None:
+                cfg[cfg_k] = val
         return cfg
 
     def _enqueue_current_workspace_job(self) -> Optional[dict]:
@@ -208,30 +232,44 @@ class RenderMixin:
             if "short_wave_style" in proj_cfg:
                 raw_sws = str(proj_cfg.get("short_wave_style") or "").strip()
                 spec["wave_style"] = "" if (not raw_sws or raw_sws == "follow" or "跟隨" in raw_sws) else normalize_wave_style_key(raw_sws)
-            for sk, pk in (
-                ("enable_cd", "enable_short_cd"), ("enable_wave", "enable_short_wave"),
-                ("enable_pb", "enable_short_pb"), ("enable_short_cta", "enable_short_cta"),
+            for sk, pk, fb_pk in (
+                ("enable_cd", "short_enable_cd", "enable_short_cd"),
+                ("enable_wave", "short_enable_wave", "enable_short_wave"),
+                ("enable_pb", "short_enable_pb", "enable_short_pb"),
+                ("enable_short_cta", "short_enable_cta", "enable_short_cta"),
             ):
                 if pk in proj_cfg:
                     spec[sk] = bool(proj_cfg[pk])
-            if "enable_short_fade" in proj_cfg:
-                spec["fade_sec"] = 0.8 if bool(proj_cfg["enable_short_fade"]) else 0.0
+                elif fb_pk in proj_cfg:
+                    spec[sk] = bool(proj_cfg[fb_pk])
+            if "short_enable_fade" in proj_cfg or "enable_short_fade" in proj_cfg:
+                fade_on = bool(
+                    proj_cfg["short_enable_fade"] if "short_enable_fade" in proj_cfg else proj_cfg["enable_short_fade"]
+                )
+                spec["fade_sec"] = 0.8 if fade_on else 0.0
             if "short_cta_style" in proj_cfg:
                 spec["short_cta_style"] = normalize_short_cta_style_key(proj_cfg["short_cta_style"])
             if "short_cta_timing" in proj_cfg:
                 spec["short_cta_timing"] = normalize_short_cta_timing_key(proj_cfg["short_cta_timing"])
-            for sk, pk in (
-                ("cd_offset_x", "short_cd_offset_x"), ("cd_offset_y", "short_cd_offset_y"),
-                ("wave_offset_y", "short_wave_offset_y"),
-                ("pb_offset_x", "short_pb_offset_x"), ("pb_offset_y", "short_pb_offset_y"),
-                ("sub_offset_x", "short_sub_offset_x"), ("sub_offset_y", "short_sub_offset_y"),
-                ("short_cta_offset_x", "short_cta_offset_x"), ("short_cta_offset_y", "short_cta_offset_y"),
-                ("short_cta_sub_offset_x", "short_cta_sub_offset_x"), ("short_cta_sub_offset_y", "short_cta_sub_offset_y"),
-                ("intro_card_offset_x", "short_intro_card_offset_x_val"), ("intro_card_offset_y", "short_intro_card_offset_y_val"),
+            for sk, pk, fb_pk in (
+                ("cd_offset_x", "short_cd_offset_x_val", "short_cd_offset_x"),
+                ("cd_offset_y", "short_cd_offset_y_val", "short_cd_offset_y"),
+                ("wave_offset_y", "short_wave_offset_y_val", "short_wave_offset_y"),
+                ("pb_offset_x", "short_pb_offset_x_val", "short_pb_offset_x"),
+                ("pb_offset_y", "short_pb_offset_y_val", "short_pb_offset_y"),
+                ("sub_offset_x", "short_sub_offset_x_val", "short_sub_offset_x"),
+                ("sub_offset_y", "short_sub_offset_y_val", "short_sub_offset_y"),
+                ("short_cta_offset_x", "short_cta_offset_x_val", "short_cta_offset_x"),
+                ("short_cta_offset_y", "short_cta_offset_y_val", "short_cta_offset_y"),
+                ("short_cta_sub_offset_x", "short_cta_sub_offset_x_val", "short_cta_sub_offset_x"),
+                ("short_cta_sub_offset_y", "short_cta_sub_offset_y_val", "short_cta_sub_offset_y"),
+                ("intro_card_offset_x", "short_intro_card_offset_x_val", "short_intro_card_offset_x"),
+                ("intro_card_offset_y", "short_intro_card_offset_y_val", "short_intro_card_offset_y"),
             ):
-                if pk in proj_cfg:
+                raw_v = proj_cfg[pk] if pk in proj_cfg else (proj_cfg[fb_pk] if fb_pk in proj_cfg else None)
+                if raw_v is not None:
                     try:
-                        spec[sk] = int(proj_cfg[pk])
+                        spec[sk] = int(str(raw_v).strip().split()[0])
                     except Exception:
                         pass
             s_str = str(proj_cfg.get("short_start_str") or "").strip()
@@ -244,10 +282,16 @@ class RenderMixin:
                 tag = f"{int(ps//60):02d}m{int(ps%60):02d}s-{int(pe//60):02d}m{int(pe%60):02d}s"
                 spec["output_path"] = os.path.join(out_dir, f"{clean_title}_short_{tag}.mp4")
             short_sc = self._build_short_style_cfg(base_cfg, spec)
-            if "short_watermark_offset_x" in proj_cfg:
-                short_sc["watermark_offset_x"] = int(proj_cfg["short_watermark_offset_x"])
-            if "short_watermark_offset_y" in proj_cfg:
-                short_sc["watermark_offset_y"] = int(proj_cfg["short_watermark_offset_y"])
+            for sc_k, pk, fb_pk in (
+                ("watermark_offset_x", "short_watermark_offset_x_val", "short_watermark_offset_x"),
+                ("watermark_offset_y", "short_watermark_offset_y_val", "short_watermark_offset_y"),
+            ):
+                raw_v = proj_cfg[pk] if pk in proj_cfg else (proj_cfg[fb_pk] if fb_pk in proj_cfg else None)
+                if raw_v is not None:
+                    try:
+                        short_sc[sc_k] = int(str(raw_v).strip().split()[0])
+                    except Exception:
+                        pass
             short_job = {
                 "visual_path": spec["visual_path"],
                 "output_path": self._unique_batch_output_path(spec["output_path"]),
@@ -1146,9 +1190,9 @@ class RenderMixin:
             s_title = self.ent_song_title.text().strip() or "MV_Rendered"
             clean_title = self._clean_filename(s_title)
             is_short_only = (title == "9:16 短片合成完成")
-            # 主片＋9:16 雙重輸出（高畫質或極速直壓）時，9:16 短片也要連動產出直式封面（排除僅多出 _KTV.mp4 的情況）
+            # 主片＋9:16 雙重／多重輸出（高畫質或極速直壓）時，9:16 短片也要連動產出直式封面（排除僅多出 _KTV.mp4 的情況）
             has_short_outputs = any(not str(p).endswith("_KTV.mp4") for p in outputs[1:])
-            is_dual_short = title in ("雙重輸出合成完成", "雙重極速直壓完成") and has_short_outputs
+            is_dual_short = title in ("雙重輸出合成完成", "雙重極速直壓完成", "多重極速直壓完成") and has_short_outputs
             main_aspect = normalize_aspect_key(self.cb_aspect.currentText())
             use_portrait_thumb = is_short_only or (main_aspect == "9:16")
 
@@ -1190,7 +1234,7 @@ class RenderMixin:
                     try:
                         exp_lines = self._build_export_lines()
                         if exp_lines:
-                            is_fast_burn = title in ("極速直壓完成", "雙重極速直壓完成")
+                            is_fast_burn = title in ("極速直壓完成", "雙重極速直壓完成", "多重極速直壓完成")
                             # 主片 SRT
                             if not is_short_only:
                                 main_lines = list(exp_lines)

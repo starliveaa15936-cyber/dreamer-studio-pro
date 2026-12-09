@@ -828,14 +828,18 @@ def fast_burn_subtitles_ffmpeg(
     full_duration = _probe_media_duration(audio_path)
     duration = float(clip_dur) if (clip_dur is not None and clip_dur > 0) else full_duration
 
-    # 寫到純 ASCII 暫存路徑，避免 Windows FFmpeg ass= 濾鏡遇到中文路徑解析錯誤
-    tmp_ass = os.path.join(tempfile.gettempdir(), f"dreamer_sub_{uuid.uuid4().hex[:10]}.ass")
+    # 寫到暫存目錄並以 cwd=tmp_dir 搭配純 ASCII 檔名傳給 FFmpeg ass= 濾鏡，
+    # 徹底避開 Windows 中文使用者名稱、單引號或括號路徑造成的 libass 解析錯誤
+    abs_audio_path = os.path.abspath(audio_path)
+    abs_visual_path = os.path.abspath(visual_path)
+    abs_output_path = os.path.abspath(output_path)
+    tmp_dir = tempfile.gettempdir()
+    tmp_ass_name = f"dreamer_sub_{uuid.uuid4().hex[:10]}.ass"
+    tmp_ass = os.path.join(tmp_dir, tmp_ass_name)
     with open(tmp_ass, "w", encoding="utf-8-sig") as f:
         f.write(ass_content)
 
-    is_bg_video = visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
-    # FFmpeg filtergraph 路徑跳脫：反斜線轉斜線，冒號加反斜線
-    ass_escaped = tmp_ass.replace("\\", "/").replace(":", r"\:")
+    is_bg_video = abs_visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
     if (not is_bg_video) and bg_motion and (not is_bg_motion_static(bg_motion)):
         # 靜態圖極速平滑循環運鏡（使用高速 scale+crop 正弦漂移，速度幾乎與靜圖一樣快！）
         ow = int(round(width * 1.09 / 2)) * 2
@@ -856,7 +860,7 @@ def fast_burn_subtitles_ffmpeg(
     if dim_clamped > 0:
         factor = max(0.2, 1.0 - dim_clamped / 100.0)
         vf_parts.append(f"lutrgb=r='val*{factor:.2f}':g='val*{factor:.2f}':b='val*{factor:.2f}'")
-    vf_parts.append(f"ass='{ass_escaped}'")
+    vf_parts.append(f"ass='{tmp_ass_name}'")
 
     af_chain: List[str] = []
     if clip_dur is not None and clip_dur > 0:
@@ -880,13 +884,13 @@ def fast_burn_subtitles_ffmpeg(
 
     if clip_dur is not None and clip_dur > 0:
         if is_bg_video:
-            input_args = ["-stream_loop", "-1", "-t", f"{clip_dur:.3f}", "-i", visual_path]
+            input_args = ["-stream_loop", "-1", "-t", f"{clip_dur:.3f}", "-i", abs_visual_path]
         else:
-            input_args = ["-loop", "1", "-framerate", str(fps), "-t", f"{clip_dur:.3f}", "-i", visual_path]
-        input_args += ["-i", audio_path]
+            input_args = ["-loop", "1", "-framerate", str(fps), "-t", f"{clip_dur:.3f}", "-i", abs_visual_path]
+        input_args += ["-i", abs_audio_path]
     else:
-        input_args = ["-stream_loop", "-1", "-i", visual_path] if is_bg_video else ["-loop", "1", "-framerate", str(fps), "-i", visual_path]
-        input_args += ["-i", audio_path]
+        input_args = ["-stream_loop", "-1", "-i", abs_visual_path] if is_bg_video else ["-loop", "1", "-framerate", str(fps), "-i", abs_visual_path]
+        input_args += ["-i", abs_audio_path]
 
     def _build_cmd(codec: str) -> List[str]:
         hq = is_high_quality_mode(quality_mode)
@@ -912,7 +916,7 @@ def fast_burn_subtitles_ffmpeg(
             "-b:a", "192k",
             "-shortest",
             "-movflags", "+faststart",
-            output_path,
+            abs_output_path,
         ]
         return cmd
 
@@ -920,6 +924,7 @@ def fast_burn_subtitles_ffmpeg(
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         proc = subprocess.Popen(
             cmd,
+            cwd=tmp_dir,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -988,13 +993,13 @@ def fast_preview_clip_ffmpeg(
     ffmpeg_exe = get_ffmpeg_exe()
     tmp_dir = tempfile.gettempdir()
     uid = uuid.uuid4().hex[:8]
-    tmp_ass = os.path.join(tmp_dir, f"dreamer_prev_{uid}.ass")
+    tmp_ass_name = f"dreamer_prev_{uid}.ass"
+    tmp_ass = os.path.join(tmp_dir, tmp_ass_name)
     tmp_mp4 = os.path.join(tmp_dir, f"dreamer_preview_15s_{uid}.mp4")
 
     with open(tmp_ass, "w", encoding="utf-8-sig") as f:
         f.write(ass_content)
 
-    ass_escaped = tmp_ass.replace("\\", "/").replace(":", r"\:")
     vf_parts = [
         f"scale={width}:{height}:force_original_aspect_ratio=increase",
         f"crop={width}:{height}",
@@ -1004,7 +1009,7 @@ def fast_preview_clip_ffmpeg(
     if dim_clamped > 0:
         factor = max(0.2, 1.0 - dim_clamped / 100.0)
         vf_parts.append(f"lutrgb=r='val*{factor:.2f}':g='val*{factor:.2f}':b='val*{factor:.2f}'")
-    vf_parts.append(f"ass='{ass_escaped}'")
+    vf_parts.append(f"ass='{tmp_ass_name}'")
 
     af_args: List[str] = []
     if fade_sec > 0.05 and clip_dur > fade_sec * 2.0 + 0.4:
@@ -1015,16 +1020,18 @@ def fast_preview_clip_ffmpeg(
 
     vf_chain = ",".join(vf_parts)
 
-    is_bg_video = bool(visual_path) and os.path.exists(visual_path) and visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
-    has_visual = bool(visual_path) and os.path.exists(visual_path)
+    abs_audio_path = os.path.abspath(audio_path)
+    abs_visual_path = os.path.abspath(visual_path) if visual_path else ""
+    is_bg_video = bool(abs_visual_path) and os.path.exists(abs_visual_path) and abs_visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
+    has_visual = bool(abs_visual_path) and os.path.exists(abs_visual_path)
     if is_bg_video:
-        in_args = ["-stream_loop", "-1", "-ss", f"{max(0.0, start_sec):.2f}", "-t", f"{clip_dur:.2f}", "-i", visual_path]
+        in_args = ["-stream_loop", "-1", "-ss", f"{max(0.0, start_sec):.2f}", "-t", f"{clip_dur:.2f}", "-i", abs_visual_path]
     elif has_visual:
-        in_args = ["-loop", "1", "-framerate", "24", "-t", f"{clip_dur:.2f}", "-i", visual_path]
+        in_args = ["-loop", "1", "-framerate", "24", "-t", f"{clip_dur:.2f}", "-i", abs_visual_path]
     else:
         in_args = ["-f", "lavfi", "-i", f"color=c=#0D1120:s={width}x{height}:r=24:d={clip_dur:.2f}"]
 
-    in_args += ["-ss", f"{max(0.0, start_sec):.2f}", "-t", f"{clip_dur:.2f}", "-i", audio_path]
+    in_args += ["-ss", f"{max(0.0, start_sec):.2f}", "-t", f"{clip_dur:.2f}", "-i", abs_audio_path]
 
     cmd = [
         ffmpeg_exe, "-y", "-nostdin",
@@ -1041,6 +1048,7 @@ def fast_preview_clip_ffmpeg(
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     proc = subprocess.Popen(
         cmd,
+        cwd=tmp_dir,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         universal_newlines=True,
@@ -2064,10 +2072,14 @@ def align_lyrics(
         raise
     except Exception as exc:
         if _is_cuda_runtime_error(exc) and not _CUDA_DISABLED:
-            _CUDA_DISABLED = True
-            _MODEL_CACHE.pop((backend, model_size, "cuda"), None)
-            logger.warning("推論期偵測到 CUDA/cuBLAS 錯誤 (%s)，清除 GPU 快取並立即改用 CPU 重試！", exc, exc_info=True)
-            _report(22.0, "⚠️ GPU CUDA 執行庫不可用，自動切換 CPU int8 重新對齊...")
+            _evict_cuda_models()
+            if not _is_vram_oom_error(exc):
+                _CUDA_DISABLED = True
+                logger.warning("推論期偵測到 CUDA/cuBLAS 錯誤 (%s)，清除 GPU 快取並立即改用 CPU 重試！", exc, exc_info=True)
+                _report(22.0, "⚠️ GPU CUDA 執行庫不可用，自動切換 CPU int8 重新對齊...")
+            else:
+                logger.warning("推論期偵測到暫時性 GPU 顯存不足 (%s)，已釋放 VRAM 並暫時切換 CPU 重試（不永久停用 CUDA）！", exc, exc_info=True)
+                _report(22.0, "⚠️ GPU 顯存不足，已釋放 VRAM 並改用 CPU int8 重新對齊...")
             try:
                 model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report, force_cpu=True)
                 result = _run_align_call(model)
@@ -2812,10 +2824,14 @@ def _transcribe_gaps_with_model(
             raise
         except Exception as exc:
             if _is_cuda_runtime_error(exc) and not _CUDA_DISABLED:
-                _CUDA_DISABLED = True
-                _MODEL_CACHE.pop((backend, model_size, "cuda"), None)
-                logger.warning("補漏詞 CUDA 推論失敗 (%s)，自動切換 CPU int8 重試", exc, exc_info=True)
-                _report(pct_now, "⚠️ GPU CUDA 執行庫不可用，自動改用 CPU int8 繼續辨識...")
+                _evict_cuda_models()
+                if not _is_vram_oom_error(exc):
+                    _CUDA_DISABLED = True
+                    logger.warning("補漏詞 CUDA 推論失敗 (%s)，自動切換 CPU int8 重試", exc, exc_info=True)
+                    _report(pct_now, "⚠️ GPU CUDA 執行庫不可用，自動改用 CPU int8 繼續辨識...")
+                else:
+                    logger.warning("補漏詞遭遇暫時性 GPU 顯存不足 (%s)，已釋放 VRAM 並暫時切換 CPU 重試（不永久停用 CUDA）", exc, exc_info=True)
+                    _report(pct_now, "⚠️ GPU 顯存不足，已釋放 VRAM 並改用 CPU int8 繼續辨識...")
                 model = _load_alignment_model(model_size=model_size, backend=backend, progress_callback=_report, force_cpu=True)
                 raw_segs, det_l = _transcribe_slice(model, slice_audio, gs)
             else:

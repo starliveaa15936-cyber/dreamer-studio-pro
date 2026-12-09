@@ -40,6 +40,12 @@ LYRICS_EXTS = (".lrc", ".srt", ".txt")
 
 def _release_gpu_vram() -> None:
     """在 8GB VRAM 環境串行切換階段（對齊 → 翻譯 → 渲染）時主動釋放顯存。"""
+    la_mod = sys.modules.get("lyrics_aligner")
+    if la_mod is not None and hasattr(la_mod, "_evict_cuda_models"):
+        try:
+            la_mod._evict_cuda_models()
+        except Exception:
+            pass
     gc.collect()
     try:
         import torch

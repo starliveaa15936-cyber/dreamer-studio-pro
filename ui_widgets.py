@@ -3975,12 +3975,23 @@ class BatchQueueDialog(QDialog):
         self.pbar.setValue(0)
 
         def _worker():
-            res = self._queue.run_all(
-                self._render_fn,
-                cancel_event=self._cancel_ev,
-                progress_cb=lambda j_i, tot, ov, msg: self._progSig.emit(j_i, ov, msg),
-            )
-            self._doneSig.emit(res)
+            try:
+                res = self._queue.run_all(
+                    self._render_fn,
+                    cancel_event=self._cancel_ev,
+                    progress_cb=lambda j_i, tot, ov, msg: self._progSig.emit(j_i, ov, msg),
+                )
+            except Exception as exc:
+                res = {
+                    "done": 0,
+                    "failed": len(self._queue.jobs),
+                    "cancelled": False,
+                    "error": str(exc),
+                }
+            try:
+                self._doneSig.emit(res)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -4001,7 +4012,9 @@ class BatchQueueDialog(QDialog):
         self.btn_cancel.setEnabled(False)
         self.btn_close.setEnabled(True)
         self._refresh()
-        if res.get("cancelled"):
+        if res.get("error"):
+            self.lbl_status.setText(f"❌ 批次渲染異常中止：{res.get('error')}")
+        elif res.get("cancelled"):
             self.lbl_status.setText(f"⏹ 批次渲染已中止（已完成 {res.get('done', 0)} 首）")
         else:
             self.pbar.setValue(1000)

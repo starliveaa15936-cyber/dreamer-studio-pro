@@ -1,8 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-Dreamer Studio Pro v3.4.2 — PyInstaller 正式打包設定檔 (onedir 模式)。
-自動收集 core/*、PyQt6、moderngl/glcontext、opencc、imageio_ffmpeg、sounddevice、
-faster_whisper、stable_whisper、demucs 與（若有安裝）CUDA 12 執行庫。
+Dreamer Studio Pro v3.5.0 — PyInstaller 正式打包設定檔 (onedir 模式)。
+自動收集 core/*、PyQt6、moderngl/glcontext、opencc、imageio_ffmpeg、sounddevice/_sounddevice_data、
+ctranslate2、faster_whisper、stable_whisper、demucs 與（若有安裝）CUDA 12 執行庫。
 """
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
@@ -21,7 +21,17 @@ hiddenimports = [
     "PIL.ImageFont",
 ]
 
-for pkg in ("opencc", "pypinyin", "glcontext", "moderngl", "imageio_ffmpeg", "nvidia.cublas", "nvidia.cudnn"):
+for pkg in (
+    "opencc",
+    "pypinyin",
+    "glcontext",
+    "moderngl",
+    "imageio_ffmpeg",
+    "_sounddevice_data",
+    "ctranslate2",
+    "nvidia.cublas",
+    "nvidia.cudnn",
+):
     try:
         d, b, h = collect_all(pkg)
         datas += d

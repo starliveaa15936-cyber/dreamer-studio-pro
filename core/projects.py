@@ -73,6 +73,29 @@ class ProjectLibrary:
         items.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
         return items
 
+    def _resolve_project_path(self, project_id: str) -> str:
+        pid = (project_id or "").strip()
+        if (
+            not pid
+            or pid in (".", "..")
+            or ".." in pid
+            or "/" in pid
+            or "\\" in pid
+            or ":" in pid
+            or "\x00" in pid
+            or os.path.basename(pid) != pid
+        ):
+            raise ValueError(f"不合法的專案 ID：{project_id!r}")
+        root_abs = os.path.abspath(self.root_dir)
+        target_abs = os.path.abspath(os.path.join(root_abs, f"{pid}.dsp.json"))
+        try:
+            in_root = os.path.commonpath([root_abs, target_abs]) == root_abs
+        except ValueError:
+            in_root = False
+        if not in_root or os.path.dirname(target_abs) != root_abs:
+            raise ValueError(f"專案路徑超出允許目錄：{project_id!r}")
+        return target_abs
+
     def save_project(
         self,
         name: str,
@@ -81,7 +104,7 @@ class ProjectLibrary:
         project_id: Optional[str] = None,
     ) -> Dict:
         pid = (project_id or "").strip() or _slugify_project_id(name)
-        fp = os.path.join(self.root_dir, f"{pid}.dsp.json")
+        fp = self._resolve_project_path(pid)
         now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         safe_settings = dict(settings_payload or {})
         safe_settings.pop("gemini_api_key", None)
@@ -103,11 +126,11 @@ class ProjectLibrary:
         }
 
     def load_project(self, project_id: str) -> Optional[Dict]:
-        fp = os.path.join(self.root_dir, f"{project_id}.dsp.json")
+        fp = self._resolve_project_path(project_id)
         return load_json_safe(fp)
 
     def delete_project(self, project_id: str) -> bool:
-        fp = os.path.join(self.root_dir, f"{project_id}.dsp.json")
+        fp = self._resolve_project_path(project_id)
         if os.path.isfile(fp):
             try:
                 os.remove(fp)

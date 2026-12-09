@@ -249,20 +249,29 @@ def extend_audio_with_crossfade(
         curve = (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fo_n, dtype=np.float32))))[:, None]
         out[-fo_n:] = out[-fo_n:] * curve
 
-    peak = float(np.max(np.abs(out))) if out.size else 0.0
-    if peak > 0.99:
-        out = np.tanh(out * (0.985 / peak) * 1.15) / float(np.tanh(1.15))
+    from core.audio_mixer import soft_limit
+
+    out = soft_limit(out, threshold=0.94, ceiling=0.99)
     out = np.clip(out, -1.0, 1.0)
     pcm16 = (out * 32767.0).astype("<i2")
 
     out_dir = os.path.dirname(os.path.abspath(output_path))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    with wave.open(output_path, "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(int(sr))
-        wf.writeframes(pcm16.tobytes())
+    tmp_wav = f"{output_path}.tmp_{os.getpid()}.wav"
+    try:
+        with wave.open(tmp_wav, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm16.tobytes())
+        os.replace(tmp_wav, output_path)
+    finally:
+        if os.path.exists(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except OSError:
+                pass
 
     total_dur = float(out.shape[0]) / float(sr)
     return output_path, total_dur

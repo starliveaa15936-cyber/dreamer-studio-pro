@@ -175,7 +175,7 @@ def _call_chat_completion(
     try:
         raw = _send_once(payload)
     except urllib.error.HTTPError as exc:
-        if exc.code == 400 and ("reasoning_effort" in payload or "chat_template_kwargs" in payload):
+        if exc.code in (400, 422) and ("reasoning_effort" in payload or "chat_template_kwargs" in payload):
             # 部分嚴格 OpenAI 相容端點拒絕非標準欄位，移除後重試一次
             fallback_payload = {k: v for k, v in payload.items() if k not in ("reasoning_effort", "chat_template_kwargs")}
             try:
@@ -199,11 +199,18 @@ def _call_chat_completion(
     except Exception as exc:
         raise TranslatorTransportError(f"無法連線至本機 LLM 端點 ({url})：{exc}") from exc
 
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        raise TranslatorTransportError(f"LLM 端點回傳非 JSON 內容：{raw[:160]!r}") from exc
+    if not isinstance(data, dict):
+        raise TranslatorTransportError(f"LLM 端點回傳非物件 JSON：{type(data).__name__}")
     choices = data.get("choices") or []
-    if not choices:
-        raise RuntimeError("LLM 回傳空 choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise TranslatorTransportError("LLM 端點回傳空或無效的 choices")
     msg = choices[0].get("message") or {}
+    if not isinstance(msg, dict):
+        raise TranslatorTransportError("LLM 端點回傳無效的 message 結構")
     return str(msg.get("content") or "").strip()
 
 
@@ -349,10 +356,18 @@ def translate_lyrics_text(
         raise ValueError("請先選擇或輸入本機模型名稱（例如 qwen2.5:7b、gemma3:4b）")
 
     lines = (raw_lyrics or "").splitlines()
+    _srt_time_re = re.compile(r"^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}.*$")
+    _srt_idx_re = re.compile(r"^\s*\d+\s*$")
+    _lrc_meta_re = re.compile(r"^\s*\[(?:ti|ar|al|by|offset|re|ve|length|tool):[^\]]*\]\s*$", re.IGNORECASE)
+    has_srt_times = any(_srt_time_re.match(ln) for ln in lines)
+
     parsed_rows: List[Tuple[str, str, Optional[int]]] = []  # (prefix, orig_text, item_id)
     translatable: List[Dict] = []
 
     for ln in lines:
+        if _srt_time_re.match(ln) or _lrc_meta_re.match(ln) or (has_srt_times and _srt_idx_re.match(ln)):
+            parsed_rows.append((ln, "", None))
+            continue
         prefix, body = split_timestamp_prefix(ln)
         if not body:
             parsed_rows.append((ln, "", None))

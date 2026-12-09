@@ -85,6 +85,7 @@ class _AsyncPreviewVideoReader:
         self._clip = None
         self.duration = 1.0
         self._lock = threading.Lock()
+        self._clip_lock = threading.Lock()
         self._wake = threading.Event()
         self._closed = False
         self._req_t: Optional[float] = float(initial_t) if async_open else None
@@ -100,13 +101,13 @@ class _AsyncPreviewVideoReader:
             self._wake.set()
 
     def _open_clip_sync(self) -> bool:
-        if self._clip is not None:
-            return True
-        if self._closed:
-            return False
-        try:
-            clip = PreviewMixin._open_fast_preview_clip(self.video_path, self._target_w, self._target_h)
-            with self._lock:
+        with self._clip_lock:
+            if self._clip is not None:
+                return True
+            if self._closed:
+                return False
+            try:
+                clip = PreviewMixin._open_fast_preview_clip(self.video_path, self._target_w, self._target_h)
                 if self._closed:
                     try:
                         clip.close()
@@ -115,17 +116,32 @@ class _AsyncPreviewVideoReader:
                     return False
                 self._clip = clip
                 self.duration = max(0.1, float(clip.duration or 1.0))
-            return True
-        except Exception:
-            return False
+                return True
+            except Exception:
+                return False
 
     def _decode_one(self, t_bg: float, PW: int, PH: int) -> Optional[Image.Image]:
-        if self._clip is None and not self._open_clip_sync():
-            return self._last_frame
-        bucket = int(t_bg * 30.0)
-        if bucket == self._last_bucket and self._last_frame is not None and self._last_frame.size == (PW, PH):
-            return self._last_frame
-        arr = self._clip.get_frame(t_bg)
+        with self._clip_lock:
+            if self._closed:
+                return self._last_frame
+            if self._clip is None:
+                try:
+                    clip = PreviewMixin._open_fast_preview_clip(self.video_path, self._target_w, self._target_h)
+                    if self._closed:
+                        try:
+                            clip.close()
+                        except Exception:
+                            pass
+                        return self._last_frame
+                    self._clip = clip
+                    self.duration = max(0.1, float(clip.duration or 1.0))
+                except Exception:
+                    return self._last_frame
+            bucket = int(t_bg * 30.0)
+            with self._lock:
+                if bucket == self._last_bucket and self._last_frame is not None and self._last_frame.size == (PW, PH):
+                    return self._last_frame
+            arr = self._clip.get_frame(t_bg)
         img = cover_resize(Image.fromarray(arr), PW, PH, resample=Image.BILINEAR)
         with self._lock:
             self._last_bucket = bucket
@@ -181,15 +197,16 @@ class _AsyncPreviewVideoReader:
         self._closed = True
         self._wake.set()
         try:
-            self._worker.join(timeout=0.35)
+            self._worker.join(timeout=0.5)
         except Exception:
             pass
-        try:
-            if self._clip is not None:
-                self._clip.close()
-        except Exception:
-            pass
-        self._clip = None
+        with self._clip_lock:
+            try:
+                if self._clip is not None:
+                    self._clip.close()
+            except Exception:
+                pass
+            self._clip = None
 
 
 class PreviewMixin:
@@ -774,7 +791,8 @@ class PreviewMixin:
         if use_pb:
             font_time = self._get_cached_font("arialbd.ttf", max(11, int(round(30 * r_scale))))
             if is_short_prev:
-                s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+                _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                s_rng, e_rng = _rng_fn(self.audio_duration)
                 pb_t_show = max(0.0, t - s_rng)
                 pb_dur_show = max(1.0, e_rng - s_rng)
             else:
@@ -811,7 +829,8 @@ class PreviewMixin:
 
         if hasattr(self, "sw_intro_card") and self.sw_intro_card.isChecked():
             if is_short_prev:
-                s_rng_ic, _ = self._get_short_time_range(self.audio_duration)
+                _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                s_rng_ic, _ = _rng_fn(self.audio_duration)
                 intro_rel_t = max(0.0, t - s_rng_ic)
                 ic_ox = int(getattr(self, "short_intro_card_offset_x_val", 0))
                 ic_oy = int(getattr(self, "short_intro_card_offset_y_val", 0))
@@ -884,7 +903,8 @@ class PreviewMixin:
         # 9:16 直式右側「訂閱／按讚」動態引導（暫停預覽時一律顯示以便拖曳排版；播放時依實際時機平滑滑入）
         if H > W and hasattr(self, "sw_short_cta") and self.sw_short_cta.isChecked():
             if is_short_prev:
-                s_rng, e_rng = self._get_short_time_range(self.audio_duration)
+                _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                s_rng, e_rng = _rng_fn(self.audio_duration)
                 cta_t = max(0.0, t - s_rng)
                 cta_dur = max(1.0, e_rng - s_rng)
             else:
@@ -1155,7 +1175,8 @@ class PreviewMixin:
                 end_fx_dur = get_ending_effect_duration(end_fx_key)
                 if end_fx_dur > 0.0:
                     if is_short_prev:
-                        _, clip_end = self._get_short_time_range(self.audio_duration)
+                        _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                        _, clip_end = _rng_fn(self.audio_duration)
                     else:
                         clip_end = float(self.audio_duration)
                     if clip_end > end_fx_dur and t >= (clip_end - end_fx_dur):

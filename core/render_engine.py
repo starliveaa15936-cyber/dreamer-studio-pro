@@ -1524,6 +1524,8 @@ def concat_intro_outro_videos(
     w_i, h_i, fps_i = int(width), int(height), max(1, int(fps))
     for i, sp in enumerate(segs):
         pinfo = probe_media_info(sp)
+        if not pinfo.get("has_video"):
+            raise RuntimeError(f"片頭／片尾拼接失敗：檔案缺少有效視訊軌（{os.path.basename(sp)}）")
         seg_dur = max(0.2, float(pinfo.get("duration") or 1.0))
         fc_parts.append(
             f"[{i}:v:0]scale={w_i}:{h_i}:force_original_aspect_ratio=decrease,"
@@ -1556,6 +1558,7 @@ def concat_intro_outro_videos(
         tmp_out,
     ])
     creationflags = 0x08000000 if os.name == "nt" else 0
+    keep_tmp = False
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=creationflags)
         if proc.returncode != 0 and use_gpu:
@@ -1565,10 +1568,35 @@ def concat_intro_outro_videos(
             proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=creationflags)
         if proc.returncode != 0 or not os.path.isfile(tmp_out):
             raise RuntimeError(f"片頭／片尾影片拼接失敗 ({v_codec})：{proc.stderr.strip()}")
-        os.replace(tmp_out, output_path)
+        last_replace_err: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                os.replace(tmp_out, output_path)
+                last_replace_err = None
+                break
+            except OSError as exc:
+                last_replace_err = exc
+                time.sleep(0.3 * (attempt + 1))
+        if last_replace_err is not None:
+            # Windows 目標檔被播放器／縮圖鎖定時，改存新檔名保留成品而不刪除耗時算好的檔案
+            stem, ext = os.path.splitext(output_path)
+            fallback_out = f"{stem}_with_intro_outro_{uuid.uuid4().hex[:6]}{ext or '.mp4'}"
+            try:
+                os.replace(tmp_out, fallback_out)
+                logger.warning(
+                    "目標影片 %s 遭鎖定無法覆蓋（%s），已保留拼接成品至：%s",
+                    output_path, last_replace_err, fallback_out,
+                )
+                return fallback_out
+            except OSError:
+                keep_tmp = True
+                logger.warning(
+                    "無法覆蓋 %s，已保留暫存拼接成品：%s", output_path, tmp_out, exc_info=True
+                )
+                return tmp_out
         return output_path
     finally:
-        if os.path.exists(tmp_out):
+        if not keep_tmp and os.path.exists(tmp_out):
             try:
                 os.remove(tmp_out)
             except OSError:
@@ -1713,13 +1741,32 @@ def render_mv_video(
 
         # 預先分析全曲節拍與副歌段落，並規劃圖影混剪分鏡時間表（支援手動指定切點或自動踩副歌／重拍）
         rhythm_data = analyze_audio_rhythm(y_vis, sr=sr_vis, duration=duration)
+
+        def _is_usable_media(path: str) -> bool:
+            if not path or not os.path.exists(path):
+                return False
+            if str(path).lower().endswith(_VIDEO_EXTS):
+                return True
+            try:
+                with Image.open(path) as im:
+                    im.verify()
+                return True
+            except Exception:
+                logger.warning("分鏡規劃略過損毀或無法辨識的圖片素材：%s", path)
+                return False
+
+        # 與 _build_frame_renderer 嚴格對齊上限（storyboard_items 最多 8 段、storyboard_paths 額外最多 6 段）與有效性過濾
         sb_items_cfg = [
             it for it in (style_cfg.get("storyboard_items") or [])
-            if isinstance(it, dict) and it.get("path") and os.path.exists(it["path"])
-        ]
-        # 分鏡時間表一律以「整首歌」規劃：裁切片段（如 9:16 副歌短片）時，再用 storyboard_time_offset
+            if isinstance(it, dict) and _is_usable_media(str(it.get("path") or ""))
+        ][:8]
+        if style_cfg.get("storyboard_items"):
+            style_cfg = dict(style_cfg)
+            style_cfg["storyboard_items"] = sb_items_cfg
+
+        # 分鏡時間表一律以「整首歌」規劃：裁切片段（如 9:16 副歌短片，含從 0.0s 起剪）時，再用 storyboard_time_offset
         # 對齊到片段起點，確保短片裡的換景點與主片同一個歌曲時間（手動切入時間也以整首歌為準）。
-        is_clip = (end_sec is not None or eff_start > 0.0) and s_t > 0.0
+        is_clip = (s_t > 0.0) or (end_sec is not None and e_t < full_dur - 0.5)
         sb_plan_dur = full_dur if is_clip else duration
         sb_rhythm = analyze_audio_rhythm(y_full, sr=sr_vis, duration=full_dur) if is_clip else rhythm_data
         storyboard_time_offset = s_t if is_clip else 0.0
@@ -1730,9 +1777,12 @@ def render_mv_video(
             vis_norm = os.path.normcase(os.path.abspath(visual_path)) if visual_path else ""
             sb_extra = [
                 p for p in (style_cfg.get("storyboard_paths") or [])
-                if p and os.path.exists(p) and os.path.normcase(os.path.abspath(p)) != vis_norm
-            ]
-            total_sb = 1 + len(sb_extra)
+                if p and os.path.normcase(os.path.abspath(p)) != vis_norm and _is_usable_media(p)
+            ][:6]
+            if style_cfg.get("storyboard_paths"):
+                style_cfg = dict(style_cfg)
+                style_cfg["storyboard_paths"] = sb_extra
+            total_sb = (1 if _is_usable_media(visual_path) else 0) + len(sb_extra)
             storyboard_schedule = plan_storyboard_schedule(total_sb, sb_plan_dur, sb_rhythm) if total_sb >= 2 else None
 
         # HDR 背景影片在主程序只轉一次 SDR（平行工作程序直接共用同一個暫存檔），渲染結束後刪除

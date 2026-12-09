@@ -4441,5 +4441,306 @@ class TestMultiShortsTimelines(unittest.TestCase):
             shutil.rmtree(td, ignore_errors=True)
 
 
+class TestJuryAuditCriticalAndHighFixes(unittest.TestCase):
+    """陪審團審查 2 項 Critical + 15 項 High 修復回歸測試。"""
+
+    _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def test_c1_audio_extend_uses_audio_preview_player(self):
+        import ast
+        with open(os.path.join(self._REPO_ROOT, "studio_app.py"), "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        bad_calls = [
+            node.lineno for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and node.id == "AudioPlayer"
+        ]
+        self.assertEqual(bad_calls, [], f"studio_app.py 不應出現未定義的 AudioPlayer：{bad_calls}")
+
+    def test_c2_batch_dialog_recovers_from_worker_exception(self):
+        import time
+        from PyQt6.QtWidgets import QApplication
+        from core.projects import BatchRenderQueue
+        from ui_widgets import BatchQueueDialog
+
+        app = QApplication.instance() or QApplication([])
+        q = BatchRenderQueue()
+        q.jobs.append({"title": "BoomSong", "status": "queued", "output_path": "boom_rendered.mp4"})
+
+        def _exploding_run_all(*args, **kwargs):
+            raise RuntimeError("boom_in_batch")
+
+        q.run_all = _exploding_run_all
+        dlg = BatchQueueDialog(q, render_fn=lambda job, **kw: None)
+        try:
+            dlg._start_batch()
+            deadline = time.time() + 3.0
+            while dlg._running and time.time() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            self.assertFalse(dlg._running, "背景執行緒例外後必須自動解除 _running，不可鎖死視窗")
+            self.assertIn("boom_in_batch", dlg.lbl_status.text())
+        finally:
+            dlg.close()
+
+    def test_h1_async_preview_video_reader_thread_safety(self):
+        import threading
+        import time
+        from unittest import mock
+        from studio.preview_mixin import _AsyncPreviewVideoReader, PreviewMixin
+
+        open_count = 0
+        active_calls = 0
+        overlap_detected = False
+        state_lock = threading.Lock()
+
+        class _DummyClip:
+            duration = 5.0
+            closed = False
+
+            def get_frame(self, t):
+                nonlocal active_calls, overlap_detected
+                with state_lock:
+                    active_calls += 1
+                    if active_calls > 1:
+                        overlap_detected = True
+                time.sleep(0.01)
+                with state_lock:
+                    active_calls -= 1
+                if self.closed:
+                    raise RuntimeError("use-after-close")
+                return np.zeros((32, 32, 3), dtype=np.uint8)
+
+            def close(self):
+                self.closed = True
+
+        def _fake_open(path, tw, th):
+            nonlocal open_count
+            open_count += 1
+            time.sleep(0.02)
+            return _DummyClip()
+
+        with mock.patch.object(PreviewMixin, "_open_fast_preview_clip", side_effect=_fake_open):
+            reader = _AsyncPreviewVideoReader("dummy.mp4", 160, 90, async_open=True, initial_t=0.0)
+            img, _ = reader.get_frame_at_bg_time(0.5, 160, 90, is_playing=False)
+            self.assertIsNotNone(img)
+            reader.close()
+        self.assertEqual(open_count, 1, "不應因競態重複開啟兩份 VideoFileClip")
+        self.assertFalse(overlap_detected, "不應有多執行緒同時進入 clip.get_frame")
+
+    def test_h2_batch_project_settings_serialized_keys(self):
+        from studio.render_mixin import RenderMixin
+
+        mixin = RenderMixin()
+        proj_cfg = {
+            "short_enable_cta": True,
+            "watermark_offset_x_val": 42,
+            "watermark_offset_y_val": -18,
+            "intro_card_offset_x_val": 15,
+            "intro_card_offset_y_val": -25,
+            "cd_offset_x": "-30 (偏左)",
+            "short_cta_offset_x_val": 11,
+            "short_cta_sub_offset_y_val": -9,
+        }
+        out = mixin._style_cfg_from_project_settings(proj_cfg, {"enable_short_cta": False})
+        self.assertTrue(out["enable_short_cta"])
+        self.assertEqual(out["watermark_offset_x"], 42)
+        self.assertEqual(out["watermark_offset_y"], -18)
+        self.assertEqual(out["intro_card_offset_x"], 15)
+        self.assertEqual(out["intro_card_offset_y"], -25)
+        self.assertEqual(out["cd_offset_x"], -30)
+        self.assertEqual(out["short_cta_offset_x"], 11)
+        self.assertEqual(out["short_cta_sub_offset_y"], -9)
+
+    def test_h3_h4_multi_fast_burn_title_and_active_short_preview(self):
+        with open(os.path.join(self._REPO_ROOT, "studio", "render_mixin.py"), "r", encoding="utf-8") as f:
+            rm_src = f.read()
+        self.assertGreaterEqual(rm_src.count('"多重極速直壓完成"'), 3)
+
+        with open(os.path.join(self._REPO_ROOT, "studio", "preview_mixin.py"), "r", encoding="utf-8") as f:
+            pm_src = f.read()
+        self.assertGreaterEqual(pm_src.count("_get_active_short_time_range"), 4)
+
+    def test_h5_extend_audio_overlay_does_not_attenuate_whole_song(self):
+        import wave
+        from core.audio_io import extend_audio_with_crossfade, load_audio_stereo_ffmpeg
+
+        td = tempfile.mkdtemp(prefix="dreamer_h5_")
+        try:
+            sr = 48000
+            t = np.linspace(0.0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+            # 主音訊與延長音訊皆為 0.7 振幅正弦波；重疊疊加會達 1.4 > 0.99，但非重疊區應維持原本 0.7 不被全域衰減
+            tone = (0.7 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+            stereo = np.stack([tone, tone], axis=1)
+            pcm = (stereo * 32767.0).astype("<i2").tobytes()
+            main_wav = os.path.join(td, "main.wav")
+            ext_wav = os.path.join(td, "ext.wav")
+            for p in (main_wav, ext_wav):
+                with wave.open(p, "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm)
+            out_wav = os.path.join(td, "out.wav")
+            extend_audio_with_crossfade(
+                main_wav, ext_wav, out_wav,
+                crossfade_sec=0.8, overlap_mode="overlay", fade_out_sec=0.0, sr=sr,
+            )
+            arr, _ = load_audio_stereo_ffmpeg(out_wav, sr=sr)
+            non_overlap_peak = float(np.max(np.abs(arr[: int(0.5 * sr)])))
+            self.assertAlmostEqual(non_overlap_peak, 0.7, delta=0.03, msg="非重疊區不應因重疊區峰值被全域壓低音量")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_h8_concat_intro_outro_checks_video_and_preserves_on_replace_lock(self):
+        from unittest import mock
+        from core.render_engine import concat_intro_outro_videos
+
+        td = tempfile.mkdtemp(prefix="dreamer_h8_")
+        try:
+            main_mp4 = os.path.join(td, "main.mp4")
+            intro_bad = os.path.join(td, "intro_audio_only.mp3")
+            for p in (main_mp4, intro_bad):
+                with open(p, "wb") as f:
+                    f.write(b"fake")
+
+            with mock.patch("core.render_engine.probe_media_info", side_effect=[
+                {"has_video": False, "has_audio": True, "duration": 2.0},
+                {"has_video": True, "has_audio": True, "duration": 5.0},
+            ]):
+                with self.assertRaises(RuntimeError) as ctx:
+                    concat_intro_outro_videos(
+                        main_mp4, main_mp4, 640, 360, 30, intro_path=intro_bad
+                    )
+                self.assertIn("缺少有效視訊軌", str(ctx.exception))
+
+            # 驗證 os.replace 遇鎖檔時不刪除已算好的拼接檔，改存新檔名回傳
+            real_replace = os.replace
+
+            def _fake_run(cmd, **kw):
+                with open(cmd[-1], "wb") as f:
+                    f.write(b"rendered-concat-bytes")
+                return mock.Mock(returncode=0, stderr="")
+
+            def _locked_replace(src, dst):
+                if os.path.normcase(os.path.abspath(dst)) == os.path.normcase(os.path.abspath(main_mp4)):
+                    raise PermissionError("locked by player")
+                return real_replace(src, dst)
+
+            with mock.patch("core.render_engine.probe_media_info", return_value={"has_video": True, "has_audio": True, "duration": 2.0}), \
+                 mock.patch("core.render_engine.subprocess.run", side_effect=_fake_run), \
+                 mock.patch("core.render_engine.time.sleep", return_value=None), \
+                 mock.patch("core.render_engine.os.replace", side_effect=_locked_replace):
+                res_path = concat_intro_outro_videos(
+                    main_mp4, main_mp4, 640, 360, 30, intro_path=intro_bad, use_gpu=False
+                )
+                self.assertNotEqual(res_path, main_mp4)
+                self.assertTrue(os.path.isfile(res_path), "鎖檔時必須保留拼接成品而非刪除")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_h9_cli_release_gpu_vram_evicts_aligner_cache(self):
+        from unittest import mock
+        import cli
+        import lyrics_aligner
+
+        with mock.patch.object(lyrics_aligner, "_evict_cuda_models") as m_evict:
+            cli._release_gpu_vram()
+            m_evict.assert_called_once()
+
+    def test_h10_h11_local_translator_srt_preservation_and_non_json_transport_error(self):
+        import json
+        from unittest import mock
+        from core.local_translator import (
+            TranslatorTransportError,
+            _call_chat_completion,
+            translate_lyrics_text,
+        )
+
+        # H10: SRT 序號、時間碼與 LRC meta 應原樣保留，只翻台詞本體
+        srt_input = (
+            "[ti:Demo]\n"
+            "1\n"
+            "00:00:01,000 --> 00:00:03,500\n"
+            "Hello world\n"
+            "\n"
+            "2\n"
+            "00:00:04,000 --> 00:00:06,000\n"
+            "Good night\n"
+        )
+        seen_inputs = []
+
+        def _fake_chat(*, base_url, model, system_prompt, user_prompt, api_key=""):
+            seen_inputs.append(user_prompt)
+            return json.dumps([{"id": 1, "text": "你好世界"}, {"id": 2, "text": "晚安"}], ensure_ascii=False)
+
+        out, cnt = translate_lyrics_text(srt_input, model="qwen2.5:7b", bilingual=True, chat_fn=_fake_chat)
+        self.assertEqual(cnt, 2)
+        self.assertIn("00:00:01,000 --> 00:00:03,500\nHello world || 你好世界", out)
+        self.assertIn("00:00:04,000 --> 00:00:06,000\nGood night || 晚安", out)
+        self.assertNotIn("00:00:01,000", seen_inputs[0])
+
+        # H11: HTTP 200 回傳 HTML 或空 choices 應拋 TranslatorTransportError，避免拆批風暴
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(b"<html>502 Bad Gateway</html>")):
+            with self.assertRaises(TranslatorTransportError):
+                _call_chat_completion("http://localhost:11434/v1", "m", "sys", "hi")
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(b'{"choices": []}')):
+            with self.assertRaises(TranslatorTransportError):
+                _call_chat_completion("http://localhost:11434/v1", "m", "sys", "hi")
+
+    def test_h12_h13_aligner_oom_guard_and_cwd_ass_filter(self):
+        import lyrics_aligner
+
+        with open(os.path.join(self._REPO_ROOT, "lyrics_aligner.py"), "r", encoding="utf-8") as f:
+            la_src = f.read()
+        self.assertIn("cwd=tmp_dir", la_src)
+        self.assertIn("ass='{tmp_ass_name}'", la_src)
+        self.assertGreaterEqual(la_src.count("if not _is_vram_oom_error(exc):"), 4)
+        self.assertTrue(lyrics_aligner._is_vram_oom_error(RuntimeError("CUDA out of memory")))
+
+    def test_h14_h15_project_library_path_traversal_and_spec_binaries(self):
+        from core.projects import ProjectLibrary
+
+        td = tempfile.mkdtemp(prefix="dreamer_h14_")
+        try:
+            lib = ProjectLibrary(root_dir=td)
+            for bad_id in ("../escape", "..\\escape", "sub/evil", "sub\\evil", "C:evil", ".."):
+                with self.assertRaises(ValueError):
+                    lib.save_project("Test", {}, {}, project_id=bad_id)
+                with self.assertRaises(ValueError):
+                    lib.load_project(bad_id)
+                with self.assertRaises(ValueError):
+                    lib.delete_project(bad_id)
+            with self.assertRaises(ValueError):
+                lib.load_project("")
+            with self.assertRaises(ValueError):
+                lib.delete_project("")
+            meta = lib.save_project("SafeSong", {"song_title": "Safe"}, {}, project_id="safe_song_1")
+            self.assertEqual(meta["id"], "safe_song_1")
+            self.assertIsNotNone(lib.load_project("safe_song_1"))
+            self.assertTrue(lib.delete_project("safe_song_1"))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+        with open(os.path.join(self._REPO_ROOT, "dreamer_studio.spec"), "r", encoding="utf-8") as f:
+            spec_txt = f.read()
+        self.assertIn('"_sounddevice_data"', spec_txt)
+        self.assertIn('"ctranslate2"', spec_txt)
+        self.assertIn("v3.5.0", spec_txt)
+
+
 if __name__ == "__main__":
     unittest.main()
