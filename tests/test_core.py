@@ -4742,5 +4742,121 @@ class TestJuryAuditCriticalAndHighFixes(unittest.TestCase):
         self.assertIn("v3.5.0", spec_txt)
 
 
+class TestCompilationEngine(unittest.TestCase):
+    """長合輯模式：歌單章節計算、同名 .srt 偏移合併、規格健檢與三種 FFmpeg 合成模式端到端驗證。"""
+
+    def test_title_cleanup_chapters_and_compat_check(self):
+        from core.compilation import (
+            build_compilation_chapters,
+            can_stream_copy,
+            clean_track_title_from_filename,
+            format_chapter_timestamp,
+            format_compilation_chapters_text,
+        )
+
+        self.assertEqual(clean_track_title_from_filename("C:/out/夜曲_MV.mp4"), "夜曲")
+        self.assertEqual(clean_track_title_from_filename("晴天_fastsub_1080p.mp4"), "晴天")
+        self.assertEqual(format_chapter_timestamp(0.0, False), "00:00")
+        self.assertEqual(format_chapter_timestamp(222.0, False), "03:42")
+        self.assertEqual(format_chapter_timestamp(3725.0, True), "1:02:05")
+
+        clips = [
+            {"path": "a.mp4", "title": "第一首", "duration": 200.0, "width": 1920, "height": 1080, "fps": 30.0, "vcodec": "h264", "acodec": "aac", "has_video": True, "has_audio": True},
+            {"path": "b.mp4", "title": "第二首", "duration": 180.0, "width": 1920, "height": 1080, "fps": 30.0, "vcodec": "h264", "acodec": "aac", "has_video": True, "has_audio": True},
+        ]
+        ok, _ = can_stream_copy(clips)
+        self.assertTrue(ok)
+
+        ch_copy, total_copy = build_compilation_chapters(clips, "stream_copy", 0.0)
+        self.assertEqual(ch_copy, [(0.0, "第一首"), (200.0, "第二首")])
+        self.assertAlmostEqual(total_copy, 380.0, places=2)
+
+        ch_xf, total_xf = build_compilation_chapters(clips, "crossfade", 2.0)
+        self.assertEqual(ch_xf, [(0.0, "第一首"), (198.0, "第二首")])
+        self.assertAlmostEqual(total_xf, 378.0, places=2)
+
+        txt = format_compilation_chapters_text(clips, compilation_title="深夜精選", transition_mode="stream_copy")
+        self.assertIn("00:00 01. 第一首", txt)
+        self.assertIn("03:20 02. 第二首", txt)
+
+        # 不同解析度不可直拼
+        clips_mismatch = [clips[0], dict(clips[1], width=1080, height=1920)]
+        ok_m, reason = can_stream_copy(clips_mismatch)
+        self.assertFalse(ok_m)
+        self.assertIn("解析度", reason)
+
+    def test_render_compilation_e2e_stream_copy_fade_crossfade_and_srt_merge(self):
+        import subprocess
+        from imageio_ffmpeg import get_ffmpeg_exe
+        from core.compilation import probe_compilation_clip, render_compilation_video
+
+        td = tempfile.mkdtemp(prefix="dreamer_comp_test_")
+        try:
+            ffmpeg = get_ffmpeg_exe()
+            mv1 = os.path.join(td, "SongAlpha_MV.mp4")
+            mv2 = os.path.join(td, "SongBeta_MV.mp4")
+            for dst, color, freq in ((mv1, "0x1E3A8A", 440), (mv2, "0x065F46", 554)):
+                subprocess.run(
+                    [
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", f"color=c={color}:s=320x180:r=24:d=2.0",
+                        "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000:duration=2.0",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+                        "-shortest", dst,
+                    ],
+                    check=True,
+                )
+            with open(os.path.join(td, "SongAlpha_MV.srt"), "w", encoding="utf-8") as f:
+                f.write("1\n00:00:00,200 --> 00:00:01,500\n第一首歌詞\n")
+            with open(os.path.join(td, "SongBeta_MV.srt"), "w", encoding="utf-8") as f:
+                f.write("1\n00:00:00,300 --> 00:00:01,400\n第二首歌詞\n")
+
+            c1 = probe_compilation_clip(mv1)
+            c2 = probe_compilation_clip(mv2)
+            self.assertEqual(c1["title"], "SongAlpha")
+            self.assertTrue(c1["srt_path"].endswith("SongAlpha_MV.srt"))
+
+            # 1. 極速無損直拼 + 章節 .txt + 合併 .srt
+            out_copy = os.path.join(td, "comp_copy.mp4")
+            r1 = render_compilation_video(
+                [c1, c2], out_copy, compilation_title="雙曲合輯",
+                transition_mode="stream_copy", use_gpu=False,
+            )
+            self.assertTrue(os.path.isfile(r1["output_path"]))
+            self.assertTrue(os.path.isfile(r1["chapters_path"]))
+            self.assertTrue(os.path.isfile(r1["srt_path"]))
+            p1 = probe_compilation_clip(out_copy)
+            self.assertTrue(p1["has_video"] and p1["has_audio"])
+            self.assertGreaterEqual(p1["duration"], 3.5)
+            with open(r1["srt_path"], "r", encoding="utf-8") as f:
+                merged_srt = f.read()
+            self.assertIn("第一首歌詞", merged_srt)
+            self.assertIn("第二首歌詞", merged_srt)
+            self.assertIn("00:00:02,", merged_srt)
+
+            # 2. 平滑淡黑過場
+            out_fade = os.path.join(td, "comp_fade.mp4")
+            r2 = render_compilation_video(
+                [c1, c2], out_fade, compilation_title="淡黑合輯",
+                transition_mode="fade_black", transition_sec=0.6, use_gpu=False,
+            )
+            self.assertTrue(os.path.isfile(r2["output_path"]))
+            self.assertGreaterEqual(probe_compilation_clip(out_fade)["duration"], 3.5)
+
+            # 3. 視音訊交叉淡化
+            out_xf = os.path.join(td, "comp_xfade.mp4")
+            r3 = render_compilation_video(
+                [c1, c2], out_xf, compilation_title="交叉淡化合輯",
+                transition_mode="crossfade", transition_sec=0.5, use_gpu=False,
+            )
+            self.assertTrue(os.path.isfile(r3["output_path"]))
+            p3 = probe_compilation_clip(out_xf)
+            self.assertGreaterEqual(p3["duration"], 3.0)
+            self.assertLessEqual(p3["duration"], 3.9)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

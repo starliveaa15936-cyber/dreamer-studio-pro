@@ -593,7 +593,12 @@ class PreviewMixin:
                 if not (is_short_prev and self.cached_short_bg_raw is not None):
                     active_vid_path = mv
 
-        vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if active_vid_path else None
+        vid_t = t
+        if is_short_prev:
+            _rng_fn_v = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+            _s_rng_v, _ = _rng_fn_v(self.audio_duration)
+            vid_t = max(0.0, t - _s_rng_v)
+        vid_rgba = self._get_preview_video_frame(active_vid_path, vid_t, PW, PH) if active_vid_path else None
         if vid_rgba is not None:
             blur_scaled = max(0, int(round(blur_val * r_scale)))
             return apply_background_treatment(vid_rgba, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
@@ -1042,7 +1047,12 @@ class PreviewMixin:
                             active_vid_path = mv
 
                 sb_active = self._is_storyboard_preview_active(is_short_prev)
-                vid_rgba = self._get_preview_video_frame(active_vid_path, t, PW, PH) if (active_vid_path and not sb_active) else None
+                vid_t = t
+                if is_short_prev:
+                    _rng_fn_v = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                    _s_rng_v, _ = _rng_fn_v(self.audio_duration)
+                    vid_t = max(0.0, t - _s_rng_v)
+                vid_rgba = self._get_preview_video_frame(active_vid_path, vid_t, PW, PH) if (active_vid_path and not sb_active) else None
                 blend_ratio = 0.0
                 z_b = px_b = py_b = None
                 trans_key = normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()) if hasattr(self, "cb_storyboard_transition") else "crossfade"

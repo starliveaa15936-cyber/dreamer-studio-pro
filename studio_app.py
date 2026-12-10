@@ -243,10 +243,10 @@ class _WorkerSignals(QObject):
     workerFinished = pyqtSignal(str)  # "align" or "render"
 
 
-from studio import AlignMixin, PreviewMixin, ProjectMixin, RenderMixin
+from studio import AlignMixin, CompilationMixin, PreviewMixin, ProjectMixin, RenderMixin
 
 
-class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, QMainWindow):
+class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, QMainWindow):
     def __init__(self, prompt_session: Optional[bool] = None):
         super().__init__()
         self.setWindowTitle("Dreamer Studio Pro — AI 音樂歌詞 MV 工作室")
@@ -659,6 +659,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
             ("visual", "視覺與特效"),
             ("layout", "排版與微調"),
             ("shorts", "9:16 短片"),
+            ("compilation", "長合輯"),
         ]
         for idx, (tid, text) in enumerate(tabs_meta):
             btn = QPushButton(text)
@@ -674,6 +675,7 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.tab_stack.addWidget(self._build_tab_visual())
         self.tab_stack.addWidget(self._build_tab_layout())
         self.tab_stack.addWidget(self._build_tab_shorts())
+        self.tab_stack.addWidget(self._build_tab_compilation())
         # 讓左欄檢視器內所有下拉選單自適應卡片欄寬，徹底消除任何欄位撐破橫向捲軸
         for cb in self.tab_stack.findChildren(QComboBox):
             cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -2517,6 +2519,8 @@ class DreamerStudioWindow(ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, Q
         self.btn_convert.setEnabled(not busy)
         self.btn_fast_burn.setEnabled(not busy)
         self.btn_export_short_only.setEnabled(not busy)
+        if hasattr(self, "btn_render_compilation"):
+            self.btn_render_compilation.setEnabled(not busy)
         self.btn_cancel.setEnabled(self.is_rendering or self.is_aligning)
 
     def _on_worker_progress(self, pct: float, msg: str, color: str):
