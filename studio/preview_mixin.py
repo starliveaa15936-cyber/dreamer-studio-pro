@@ -1141,6 +1141,14 @@ class PreviewMixin:
                     rem_prog_t = t
 
                 bpm_val = float(self.rhythm_data.get("bpm", 0.0) or 0.0) if isinstance(self.rhythm_data, dict) else 0.0
+                base_brand_right = self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else ""
+                short_brand_right = self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else ""
+                eff_brand_right = (short_brand_right or base_brand_right) if is_short_prev else base_brand_right
+                eff_brand_logo = (
+                    self.ent_short_brand_logo.text().strip()
+                    if (is_short_prev and hasattr(self, "ent_short_brand_logo"))
+                    else ""
+                )
                 composed = render_remotion_live_preview(
                     bg_image=bg_src,
                     pw=PW,
@@ -1153,7 +1161,8 @@ class PreviewMixin:
                     song_title=self.ent_song_title.text().strip() if hasattr(self, "ent_song_title") else "",
                     poster_subtitle=self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else "",
                     brand_left=self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else "",
-                    brand_right=self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else "",
+                    brand_right=eff_brand_right,
+                    brand_right_logo_path=eff_brand_logo,
                     bpm=bpm_val,
                     subtitles=subtitles,
                     wave_heights=current_heights,
@@ -1168,6 +1177,21 @@ class PreviewMixin:
                 self.last_cta_like_bbox = None
                 self.last_cta_sub_bbox = None
                 self.last_watermark_bbox = None
+                # 即時預覽同步套用片尾收束特效（CRT 電視關機 0.45s / 中心漩渦坍縮 0.60s）
+                if hasattr(self, "cb_ending_effect"):
+                    end_fx_key = normalize_ending_effect_key(self.cb_ending_effect.currentText())
+                    end_fx_dur = get_ending_effect_duration(end_fx_key)
+                    if end_fx_dur > 0.0:
+                        if is_short_prev:
+                            _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                            _, clip_end = _rng_fn(self.audio_duration)
+                        else:
+                            clip_end = float(self.audio_duration)
+                        if clip_end > end_fx_dur and t >= (clip_end - end_fx_dur):
+                            fx_arr = apply_ending_effect_to_frame(
+                                np.array(composed), t=t, effect_start=(clip_end - end_fx_dur), ending_effect=end_fx_key
+                            )
+                            composed = Image.fromarray(fx_arr)
                 self.canvas.set_frame_pil(composed, (W, H), is_short_mode=is_short_prev)
                 self._last_preview_error_sig = None
                 return

@@ -33,6 +33,7 @@ export interface EditorialMVProps {
   posterSubtitle: string;
   brandLeft: string;
   brandRight: string;
+  brandRightLogoFile: string;
   enableSubtitles: boolean;
   subtitles: LyricCue[];
   enableWave: boolean;
@@ -44,6 +45,10 @@ export interface EditorialMVProps {
   subOffsetY: number;
   bgMotion: "breathe" | "cinema_pan" | "static";
   colorGrade: "airy_bloom" | "jp_clean" | "warm_film" | "none";
+  endingEffect: "none" | "crt_off" | "vortex_collapse";
+  endingEffectDurationSec: number;
+  endingSfxFile: string;
+  endBlackTailSec: number;
 }
 
 export const defaultEditorialMVProps: EditorialMVProps = {
@@ -67,6 +72,7 @@ export const defaultEditorialMVProps: EditorialMVProps = {
   posterSubtitle: "",
   brandLeft: "",
   brandRight: "",
+  brandRightLogoFile: "",
   enableSubtitles: true,
   subtitles: [],
   enableWave: true,
@@ -78,4 +84,8 @@ export const defaultEditorialMVProps: EditorialMVProps = {
   subOffsetY: 0,
   bgMotion: "breathe",
   colorGrade: "airy_bloom",
+  endingEffect: "none",
+  endingEffectDurationSec: 0,
+  endingSfxFile: "",
+  endBlackTailSec: 0,
 };

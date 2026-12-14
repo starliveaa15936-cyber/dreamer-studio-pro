@@ -437,6 +437,8 @@ class ProjectMixin:
                 if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
                 else "shippori_mincho"
             ),
+            "short_brand_right": self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else "",
+            "short_brand_logo_path": self.ent_short_brand_logo.text().strip() if hasattr(self, "ent_short_brand_logo") else "",
             "short_enable_pb": self.sw_short_pb.isChecked(),
             "short_enable_fade": self.sw_short_fade.isChecked(),
             "short_loop_preview": self.sw_short_loop.isChecked(),
@@ -647,6 +649,10 @@ class ProjectMixin:
                 self.cb_short_remotion_template.setCurrentIndex(1 if "poster" in str(data["short_remotion_template"]) else 0)
             if hasattr(self, "cb_short_remotion_font") and "short_remotion_font" in data:
                 self.cb_short_remotion_font.setCurrentIndex(1 if "wenkai" in str(data["short_remotion_font"]) else 0)
+            if hasattr(self, "ent_short_brand_right") and "short_brand_right" in data:
+                self.ent_short_brand_right.setText(str(data.get("short_brand_right") or ""))
+            if hasattr(self, "ent_short_brand_logo") and "short_brand_logo_path" in data:
+                self.ent_short_brand_logo.setText(str(data.get("short_brand_logo_path") or ""))
 
             if "bg_dim" in data:
                 self.sl_dim.setValue(int(data["bg_dim"]))

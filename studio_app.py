@@ -531,11 +531,6 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         sub.setObjectName("BrandSub")
         lay.addWidget(sub)
 
-        lay.addSpacing(4)
-        audio_pill = QLabel(f"● {self.audio_player.backend_name}")
-        audio_pill.setObjectName("StatusPill")
-        lay.addWidget(audio_pill)
-
         lay.addStretch()
 
         # 全域復原 / 重做 (Ctrl+Z / Ctrl+Y)
@@ -2247,6 +2242,55 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         srem_grid.addWidget(self.cb_short_remotion_template, 0, 1)
         srem_grid.addWidget(l_srfnt, 1, 0)
         srem_grid.addWidget(self.cb_short_remotion_font, 1, 1)
+
+        l_sr_brand = QLabel("右上角頻道文字")
+        l_sr_brand.setObjectName("FieldLabel")
+        self.ent_short_brand_right = QLineEdit("")
+        self.ent_short_brand_right.setPlaceholderText("輸入頻道名稱（支援 主標||副標，留空沿用主海報）")
+        self.ent_short_brand_right.setToolTip("顯示於 9:16 商業排版右上角；可單獨輸入文字，或搭配下方 Logo 圖片一起顯示")
+        self.ent_short_brand_right.textChanged.connect(
+            lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
+        )
+        srem_grid.addWidget(l_sr_brand, 2, 0)
+        srem_grid.addWidget(self.ent_short_brand_right, 2, 1)
+
+        l_sr_logo = QLabel("右上角 Logo 圖")
+        l_sr_logo.setObjectName("FieldLabel")
+        sr_logo_row = QHBoxLayout()
+        sr_logo_row.setSpacing(6)
+        self.ent_short_brand_logo = QLineEdit("")
+        self.ent_short_brand_logo.setPlaceholderText("可選：上傳透明底 PNG / Logo 圖片")
+        self.ent_short_brand_logo.setToolTip("上傳頻道 Logo 圖片（推薦透明底 PNG），將自動等比縮放顯示於 9:16 商業排版右上角")
+        self.ent_short_brand_logo.textChanged.connect(
+            lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
+        )
+        btn_sr_logo_pick = QPushButton("上傳 Logo")
+        btn_sr_logo_pick.setFixedHeight(28)
+        btn_sr_logo_pick.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+
+        def _pick_short_brand_logo():
+            start_dir = os.path.dirname(self.ent_short_brand_logo.text().strip()) or self.last_dir
+            p, _ = QFileDialog.getOpenFileName(
+                self,
+                "選擇右上角頻道 Logo 圖片",
+                start_dir,
+                "圖片檔案 (*.png *.webp *.jpg *.jpeg *.bmp);;所有檔案 (*.*)",
+            )
+            if p:
+                self.last_dir = os.path.dirname(p)
+                self.ent_short_brand_logo.setText(p)
+
+        btn_sr_logo_pick.clicked.connect(_pick_short_brand_logo)
+        btn_sr_logo_clear = QPushButton("✕")
+        btn_sr_logo_clear.setFixedSize(28, 28)
+        btn_sr_logo_clear.setToolTip("清除右上角 Logo 圖片")
+        btn_sr_logo_clear.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_sr_logo_clear.clicked.connect(lambda: self.ent_short_brand_logo.setText(""))
+        sr_logo_row.addWidget(self.ent_short_brand_logo, 1)
+        sr_logo_row.addWidget(btn_sr_logo_pick)
+        sr_logo_row.addWidget(btn_sr_logo_clear)
+        srem_grid.addWidget(l_sr_logo, 3, 0)
+        srem_grid.addLayout(sr_logo_row, 3, 1)
         st_lay.addLayout(srem_grid)
 
         # 單排底部動作列（移除與舞台頂部重複的「切換 9:16 預覽」按鈕）

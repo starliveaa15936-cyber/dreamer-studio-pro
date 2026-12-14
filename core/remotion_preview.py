@@ -78,6 +78,35 @@ def _load_font_cached(font_path: str, size: int) -> ImageFont.FreeTypeFont | Ima
 
 
 @lru_cache(maxsize=16)
+def _load_brand_logo_cached(logo_path: str, max_w: int, max_h: int, mtime_ns: int) -> Optional[Image.Image]:
+    try:
+        with Image.open(logo_path) as im:
+            rgba = im.convert("RGBA")
+        w, h = rgba.size
+        if w <= 0 or h <= 0:
+            return None
+        ratio = min(max_w / float(w), max_h / float(h), 1.0)
+        nw = max(1, int(round(w * ratio)))
+        nh = max(1, int(round(h * ratio)))
+        if (nw, nh) != (w, h):
+            rgba = rgba.resize((nw, nh), Image.Resampling.LANCZOS)
+        return rgba
+    except Exception:
+        return None
+
+
+def _load_brand_logo_rgba(logo_path: str, max_w: int, max_h: int) -> Optional[Image.Image]:
+    p = str(logo_path or "").strip()
+    if not p or not os.path.isfile(p):
+        return None
+    try:
+        mtime_ns = os.stat(p).st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return _load_brand_logo_cached(p, max(16, int(max_w)), max(16, int(max_h)), mtime_ns)
+
+
+@lru_cache(maxsize=16)
 def _rounded_rect_mask(w: int, h: int, radius: int) -> Image.Image:
     mask = Image.new("L", (w, h), 0)
     d = ImageDraw.Draw(mask)
@@ -607,6 +636,7 @@ def _render_luxury_card_preview(
     serif_path: str,
     sans_path: str,
     progress_t: Optional[float] = None,
+    brand_right_logo_path: str = "",
 ) -> Image.Image:
     scale_k = min(pw / 1080.0, ph / 1920.0) if ph >= pw else (ph / 1080.0) * 0.56
     base = _make_blurred_backdrop(bg_rgb, pw, ph, scale_k)
@@ -646,7 +676,10 @@ def _render_luxury_card_preview(
             (235, 212, 168, 174),
             tracking_px=2.2 * scale_k,
         )
+    right_text_w = 0.0
     if right_main:
+        w_m, _ = _measure_spaced_text(draw, right_main, f_rmain, tracking_px=2.8 * scale_k)
+        right_text_w = max(right_text_w, w_m)
         _draw_spaced_text(
             draw,
             pw - margin_x,
@@ -658,6 +691,8 @@ def _render_luxury_card_preview(
             align="right",
         )
     if right_sub:
+        w_s, _ = _measure_spaced_text(draw, right_sub.upper(), f_rsub, tracking_px=2.2 * scale_k)
+        right_text_w = max(right_text_w, w_s)
         _draw_spaced_text(
             draw,
             pw - margin_x,
@@ -668,6 +703,19 @@ def _render_luxury_card_preview(
             tracking_px=2.2 * scale_k,
             align="right",
         )
+    logo_img = _load_brand_logo_rgba(
+        brand_right_logo_path,
+        max_w=int(round(220 * scale_k)),
+        max_h=int(round(48 * scale_k)),
+    )
+    if logo_img is not None:
+        gap_x = int(round(12 * scale_k)) if right_text_w > 0 else 0
+        lx = int(round(pw - margin_x - right_text_w - gap_x - logo_img.width))
+        block_h = int(round(44 * scale_k)) if (right_main and right_sub) else int(round(30 * scale_k))
+        ly = top_y + max(0, (block_h - logo_img.height) // 2) if right_text_w > 0 else top_y
+        lx = max(margin_x, min(pw - logo_img.width, lx))
+        ly = max(0, min(ph - logo_img.height, ly))
+        overlay.alpha_composite(logo_img, dest=(lx, ly))
 
     # 建築金框
     fx0 = margin_x
@@ -819,6 +867,7 @@ def _render_editorial_poster_preview(
     enable_subtitles: bool,
     enable_wave: bool,
     serif_path: str,
+    brand_right_logo_path: str = "",
 ) -> Image.Image:
     is_portrait = ph > pw
     scale_k = min(pw, ph) / 1080.0
@@ -851,10 +900,12 @@ def _render_editorial_poster_preview(
             draw.text((vx, vy), ch, font=f_bl, fill=(255, 255, 255, 246))
             vy += step_y
 
+    rx = int(round(pw * (0.950 if is_portrait else 0.958)))
+    ry = int(round(ph * (0.054 if is_portrait else 0.062)))
+    br_text_w = 0.0
     if b_right:
         f_br = _load_font_cached(serif_path, max(12, int(round(40 * scale_k))))
-        rx = int(round(pw * (0.950 if is_portrait else 0.958)))
-        ry = int(round(ph * (0.054 if is_portrait else 0.062)))
+        br_text_w, _ = _measure_spaced_text(draw, b_right, f_br, tracking_px=1.6 * scale_k)
         _draw_spaced_text(
             draw,
             rx,
@@ -867,6 +918,18 @@ def _render_editorial_poster_preview(
             shadow_rgba=(38, 22, 42, 85),
             shadow_offset=(0, 2),
         )
+    logo_img = _load_brand_logo_rgba(
+        brand_right_logo_path,
+        max_w=int(round(240 * scale_k)),
+        max_h=int(round(58 * scale_k)),
+    )
+    if logo_img is not None:
+        gap_x = int(round(12 * scale_k)) if br_text_w > 0 else 0
+        lx = int(round(rx - br_text_w - gap_x - logo_img.width))
+        ly = ry + max(0, (int(round(44 * scale_k)) - logo_img.height) // 2) if br_text_w > 0 else ry
+        lx = max(0, min(pw - logo_img.width, lx))
+        ly = max(0, min(ph - logo_img.height, ly))
+        overlay.alpha_composite(logo_img, dest=(lx, ly))
 
     # 中心襯線大標 + 副標
     title_main, title_sub_pipe = _split_pipe(song_title)
@@ -1011,6 +1074,7 @@ def render_remotion_live_preview(
     enable_subtitles: bool = True,
     enable_wave: bool = True,
     progress_t: Optional[float] = None,
+    brand_right_logo_path: str = "",
 ) -> Image.Image:
     """
     即時渲染單幀 Remotion 商業排版預覽圖（RGB PIL.Image）。
@@ -1036,6 +1100,7 @@ def render_remotion_live_preview(
             enable_subtitles=enable_subtitles,
             enable_wave=enable_wave,
             serif_path=serif_path,
+            brand_right_logo_path=brand_right_logo_path,
         )
 
     return _render_luxury_card_preview(
@@ -1056,4 +1121,5 @@ def render_remotion_live_preview(
         serif_path=serif_path,
         sans_path=sans_path,
         progress_t=progress_t,
+        brand_right_logo_path=brand_right_logo_path,
     )

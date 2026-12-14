@@ -5611,6 +5611,75 @@ class TestRemotionCommercialRenderer(unittest.TestCase):
         self.assertEqual(short_sc["remotion_template"], "luxury_card")
         self.assertEqual(short_sc["remotion_font"], "wenkai_tc")
 
+        # 驗證 9:16 與 16:9 Remotion 商業排版模式完整傳遞片尾收束特效（CRT 電視關機 / 漩渦坍縮）與音效／黑屏緩衝
+        props_crt_916 = build_remotion_props(
+            width=1080, height=1920, fps=30, duration_sec=4.0,
+            audio_rel="", audio_start_sec=0.0, media_rel="", media_is_video=False,
+            font_rel="", song_title="測試", full_subtitles=[],
+            style_cfg={"ending_effect": "crt_off", "enable_end_black_tail": True},
+            wave_frames=[],
+            ending_sfx_rel="_job_x/ending_sfx.wav",
+        )
+        self.assertEqual(props_crt_916["endingEffect"], "crt_off")
+        self.assertAlmostEqual(props_crt_916["endingEffectDurationSec"], 0.45, places=2)
+        self.assertEqual(props_crt_916["endingSfxFile"], "_job_x/ending_sfx.wav")
+        self.assertEqual(props_crt_916["endBlackTailSec"], 0.0)
+        self.assertEqual(props_crt_916["durationInFrames"], 120)
+
+        props_vortex_169 = build_remotion_props(
+            width=1920, height=1080, fps=30, duration_sec=4.0,
+            audio_rel="", audio_start_sec=0.0, media_rel="", media_is_video=False,
+            font_rel="", song_title="測試", full_subtitles=[],
+            style_cfg={"ending_effect": "vortex_collapse", "enable_end_black_tail": True},
+            wave_frames=[],
+        )
+        self.assertEqual(props_vortex_169["endingEffect"], "vortex_collapse")
+        self.assertAlmostEqual(props_vortex_169["endingEffectDurationSec"], 0.60, places=2)
+        self.assertAlmostEqual(props_vortex_169["endBlackTailSec"], 2.5, places=2)
+        self.assertEqual(props_vortex_169["durationInFrames"], 195)
+
+        # 驗證 9:16 商業排版右上角頻道文字與 Logo 圖片（props、preset 與即時預覽）
+        props_logo = build_remotion_props(
+            width=1080, height=1920, fps=30, duration_sec=4.0,
+            audio_rel="", audio_start_sec=0.0, media_rel="", media_is_video=False,
+            font_rel="", song_title="測試", full_subtitles=[],
+            style_cfg={"poster_brand_right": "夢想頻道||DREAMER"},
+            wave_frames=[],
+            brand_right_logo_rel="_job_x/brand_right_logo.png",
+        )
+        self.assertEqual(props_logo["brandRight"], "夢想頻道||DREAMER")
+        self.assertEqual(props_logo["brandRightLogoFile"], "_job_x/brand_right_logo.png")
+
+        short_logo_sc = short_style_cfg_from_preset_dict(
+            base_16_9,
+            {
+                "short_use_remotion": True,
+                "short_brand_right": "極光音樂",
+                "short_brand_logo_path": "C:/logo.png",
+            },
+        )
+        self.assertEqual(short_logo_sc["poster_brand_right"], "極光音樂")
+        self.assertEqual(short_logo_sc["brand_right_logo_path"], "C:/logo.png")
+
+        from core.remotion_preview import render_remotion_live_preview
+        with tempfile.TemporaryDirectory() as td_logo:
+            logo_file = os.path.join(td_logo, "ch_logo.png")
+            Image.new("RGBA", (120, 60), (255, 40, 40, 255)).save(logo_file)
+            bg_img = Image.new("RGB", (540, 960), (20, 20, 30))
+            im_no_logo = render_remotion_live_preview(
+                bg_image=bg_img, pw=540, ph=960, t=1.0, total_sec=10.0,
+                template="luxury_card", brand_right="", brand_right_logo_path="",
+            )
+            im_with_logo = render_remotion_live_preview(
+                bg_image=bg_img, pw=540, ph=960, t=1.0, total_sec=10.0,
+                template="luxury_card", brand_right="極光音樂", brand_right_logo_path=logo_file,
+            )
+            top_right_diff = float(np.abs(
+                np.asarray(im_with_logo, dtype=np.float32)[:120, 260:]
+                - np.asarray(im_no_logo, dtype=np.float32)[:120, 260:]
+            ).mean())
+            self.assertGreater(top_right_diff, 1.5)
+
     def test_remotion_wave_still_mp4_and_cleanup(self):
         import math
         import struct

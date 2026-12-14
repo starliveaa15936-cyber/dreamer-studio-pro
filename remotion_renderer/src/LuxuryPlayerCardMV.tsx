@@ -14,6 +14,7 @@ import {
 } from "remotion";
 import { Audio, Video } from "@remotion/media";
 import type { EditorialMVProps, LyricCue, StoryboardClip } from "./types";
+import { EndingEffectStage, computeEndingAudioVolume } from "./EndingEffectStage";
 
 const FONT_SERIF = "DreamerLuxurySerif";
 const FONT_FALLBACK = "DreamerLuxurySerifFallback";
@@ -728,7 +729,7 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
   const sansStack = `'${FONT_SANS}', 'Montserrat', 'Segoe UI', sans-serif`;
 
   const t = frame / fps;
-  const clipSec = Math.max(1, durationInFrames / fps);
+  const clipSec = Math.max(1, durationInFrames / fps - (props.endBlackTailSec || 0));
   const progressRatio = Math.max(0, Math.min(1, t / clipSec));
 
   const marginX = Math.round(width * 0.088);
@@ -766,13 +767,20 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
   const tickLen = Math.round(12 * scaleK);
 
   return (
-    <AbsoluteFill style={{ backgroundColor: "#0E0B14" }}>
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
       <LuxuryFontLoader
         localFontFile={props.localFontFile}
         fallbackFontFile={props.fallbackFontFile}
         sansFontFile={props.sansFontFile}
       />
 
+      <EndingEffectStage
+        endingEffect={props.endingEffect}
+        endingEffectDurationSec={props.endingEffectDurationSec}
+        endingSfxFile={props.endingSfxFile}
+        endBlackTailSec={props.endBlackTailSec}
+      >
+        <AbsoluteFill style={{ backgroundColor: "#0E0B14" }}>
       {/* 1. 環境背景層：全螢幕高斯模糊 blur(28px) + brightness(0.42) + 四角暗角 Vignette */}
       <ArtworkMedia
         mediaFile={props.mediaFile}
@@ -837,36 +845,61 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
         <div
           style={{
             display: "flex",
-            flexDirection: "column",
-            alignItems: "flex-end",
-            gap: `${Math.round(4 * scaleK)}px`,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            gap: `${Math.round(12 * scaleK)}px`,
           }}
         >
-          {rightMain ? (
-            <div
+          {props.brandRightLogoFile ? (
+            <Img
+              src={staticFile(props.brandRightLogoFile)}
               style={{
-                fontFamily: serifStack,
-                fontWeight: 600,
-                fontSize: `${Math.round(24 * scaleK)}px`,
-                letterSpacing: "0.15em",
-                color: "rgba(255, 252, 246, 0.94)",
+                maxHeight: `${Math.round(48 * scaleK)}px`,
+                maxWidth: `${Math.round(220 * scaleK)}px`,
+                width: "auto",
+                height: "auto",
+                objectFit: "contain",
+                filter: "drop-shadow(0 2px 10px rgba(0, 0, 0, 0.42))",
               }}
-            >
-              {rightMain}
-            </div>
+            />
           ) : null}
-          {rightSub ? (
+          {rightMain || rightSub ? (
             <div
               style={{
-                fontFamily: sansStack,
-                fontWeight: 300,
-                fontSize: `${Math.round(12 * scaleK)}px`,
-                letterSpacing: "0.22em",
-                textTransform: "uppercase",
-                color: "rgba(235, 212, 168, 0.72)",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "flex-end",
+                gap: `${Math.round(4 * scaleK)}px`,
               }}
             >
-              {rightSub}
+              {rightMain ? (
+                <div
+                  style={{
+                    fontFamily: serifStack,
+                    fontWeight: 600,
+                    fontSize: `${Math.round(24 * scaleK)}px`,
+                    letterSpacing: "0.15em",
+                    color: "rgba(255, 252, 246, 0.94)",
+                  }}
+                >
+                  {rightMain}
+                </div>
+              ) : null}
+              {rightSub ? (
+                <div
+                  style={{
+                    fontFamily: sansStack,
+                    fontWeight: 300,
+                    fontSize: `${Math.round(12 * scaleK)}px`,
+                    letterSpacing: "0.22em",
+                    textTransform: "uppercase",
+                    color: "rgba(235, 212, 168, 0.72)",
+                  }}
+                >
+                  {rightSub}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1070,11 +1103,23 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
           <div style={{ flex: 1 }} />
         )}
       </div>
+        </AbsoluteFill>
+      </EndingEffectStage>
 
       {props.audioFile ? (
         <Audio
           src={staticFile(props.audioFile)}
           trimBefore={Math.max(0, Math.round((props.audioStartSec || 0) * fps))}
+          volume={(f) =>
+            computeEndingAudioVolume(
+              f,
+              fps,
+              durationInFrames,
+              props.endingEffect || "none",
+              props.endingEffectDurationSec || 0,
+              props.endBlackTailSec || 0
+            )
+          }
         />
       ) : null}
     </AbsoluteFill>

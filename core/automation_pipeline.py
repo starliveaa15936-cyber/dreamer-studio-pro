@@ -210,6 +210,7 @@ def style_cfg_from_preset_dict(raw_doc: Optional[Dict], fallback_cfg: Dict) -> D
         "outro_video_path",
         "poster_brand_left",
         "poster_brand_right",
+        "brand_right_logo_path",
         "poster_subtitle",
         "remotion_template",
         "remotion_font",
@@ -292,6 +293,10 @@ def short_style_cfg_from_preset_dict(base_cfg: Dict, raw_doc: Optional[Dict] = N
         sc["remotion_template"] = str(proj_cfg["short_remotion_template"] or "luxury_card").strip()
     if "short_remotion_font" in proj_cfg:
         sc["remotion_font"] = str(proj_cfg["short_remotion_font"] or "shippori_mincho").strip()
+    if str(proj_cfg.get("short_brand_right") or "").strip():
+        sc["poster_brand_right"] = str(proj_cfg["short_brand_right"]).strip()
+    if "short_brand_logo_path" in proj_cfg:
+        sc["brand_right_logo_path"] = str(proj_cfg.get("short_brand_logo_path") or "").strip()
 
     for cfg_k, prim_k in (
         ("cd_offset_x", "short_cd_offset_x_val"),
@@ -495,6 +500,7 @@ def export_review_project_dsp(
         "use_serif_font",
         "poster_brand_left",
         "poster_brand_right",
+        "brand_right_logo_path",
         "poster_subtitle",
         "bg_dim",
         "bg_blur",

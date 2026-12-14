@@ -451,6 +451,8 @@ class RenderMixin:
                 if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
                 else "shippori_mincho"
             ),
+            "short_brand_right": self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else "",
+            "short_brand_logo_path": self.ent_short_brand_logo.text().strip() if hasattr(self, "ent_short_brand_logo") else "",
         }
 
     def _collect_render_style_cfg(self) -> dict:
@@ -573,10 +575,13 @@ class RenderMixin:
         sc["watermark_offset_y"] = self.short_watermark_offset_y_val
         sc["intro_card_offset_x"] = spec.get("intro_card_offset_x", self.short_intro_card_offset_x_val)
         sc["intro_card_offset_y"] = spec.get("intro_card_offset_y", self.short_intro_card_offset_y_val)
-        # 9:16 短片 Remotion 開關、模板與字體完全獨立於 16:9 主片
+        # 9:16 短片 Remotion 開關、模板、字體與右上角頻道 Logo 完全獨立於 16:9 主片
         sc["use_remotion_renderer"] = bool(spec.get("short_use_remotion", False))
         sc["remotion_template"] = str(spec.get("short_remotion_template", "luxury_card") or "luxury_card")
         sc["remotion_font"] = str(spec.get("short_remotion_font", "shippori_mincho") or "shippori_mincho")
+        if str(spec.get("short_brand_right") or "").strip():
+            sc["poster_brand_right"] = str(spec.get("short_brand_right") or "").strip()
+        sc["brand_right_logo_path"] = str(spec.get("short_brand_logo_path") or "").strip()
         sc["intro_video_path"] = ""
         sc["outro_video_path"] = ""
         if spec.get("has_dedicated_visual"):
@@ -1627,6 +1632,12 @@ class RenderMixin:
                 "wenkai_tc"
                 if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
                 else "shippori_mincho"
+            )
+            short_br = self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else ""
+            if short_br:
+                style_cfg["poster_brand_right"] = short_br
+            style_cfg["brand_right_logo_path"] = (
+                self.ent_short_brand_logo.text().strip() if hasattr(self, "ent_short_brand_logo") else ""
             )
         else:
             ar = normalize_aspect_key(style_cfg.get("aspect_ratio", "9:16"))

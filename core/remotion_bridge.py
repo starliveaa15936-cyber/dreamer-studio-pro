@@ -25,7 +25,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from core.audio_io import load_audio_mono_ffmpeg
-from mv_renderer import PeakHoldTracker, compute_log_spectrum, resolve_serif_font_path
+from core.config import normalize_ending_effect_key
+from core.ending_sfx import synthesize_ending_sfx_wav
+from mv_renderer import PeakHoldTracker, compute_log_spectrum, get_ending_effect_duration, resolve_serif_font_path
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 _PROGRESS_RE = re.compile(r"(\d{1,3})\s*%")
@@ -334,11 +336,21 @@ def build_remotion_props(
     storyboard_clips: Optional[List[Dict[str, Any]]] = None,
     fallback_font_rel: str = "",
     sans_font_rel: str = "",
+    ending_sfx_rel: str = "",
+    brand_right_logo_rel: str = "",
 ) -> Dict[str, Any]:
-    """組裝傳入 Remotion `EditorialPosterMV` 的完整 props 字典。"""
+    """組裝傳入 Remotion `EditorialPosterMV` / `LuxuryPlayerCardMV` 的完整 props 字典。"""
     fps_i = max(1, int(fps))
-    dur_frames = max(1, int(math.ceil(max(0.5, float(duration_sec)) * fps_i)))
     cfg = style_cfg or {}
+    ending_fx_key = normalize_ending_effect_key(cfg.get("ending_effect", "none"))
+    ending_fx_dur = get_ending_effect_duration(ending_fx_key)
+    end_black_tail = (
+        2.5
+        if (ending_fx_key != "none" and int(width) >= int(height) and bool(cfg.get("enable_end_black_tail", False)))
+        else 0.0
+    )
+    total_render_sec = max(0.5, float(duration_sec)) + end_black_tail
+    dur_frames = max(1, int(math.ceil(total_render_sec * fps_i)))
     tx, ty, wy, sy = _normalize_remotion_offsets(cfg, int(height))
 
     return {
@@ -362,6 +374,7 @@ def build_remotion_props(
         "posterSubtitle": str(cfg.get("poster_subtitle", "") or "").strip(),
         "brandLeft": str(cfg.get("poster_brand_left", "") or "").strip(),
         "brandRight": str(cfg.get("poster_brand_right", "") or "").strip(),
+        "brandRightLogoFile": brand_right_logo_rel,
         "enableSubtitles": bool(cfg.get("enable_subtitles", False)),
         "subtitles": _normalize_cues_for_remotion(full_subtitles, audio_start_sec, duration_sec),
         "enableWave": bool(cfg.get("enable_wave", True)),
@@ -373,6 +386,10 @@ def build_remotion_props(
         "subOffsetY": sy,
         "bgMotion": _map_bg_motion(cfg),
         "colorGrade": _map_color_grade(cfg),
+        "endingEffect": ending_fx_key,
+        "endingEffectDurationSec": round(float(ending_fx_dur), 3),
+        "endingSfxFile": ending_sfx_rel,
+        "endBlackTailSec": round(float(end_black_tail), 3),
     }
 
 
@@ -484,6 +501,33 @@ def render_mv_with_remotion(
             _stage_file(audio_path, public_job_dir / audio_name)
             audio_rel = f"{job_id}/{audio_name}"
 
+        # 3.5 暫存或合成片尾收束音效（CRT 關機 0.45s / 中心漩渦坍縮 0.60s）
+        ending_sfx_rel = ""
+        ending_fx_key = normalize_ending_effect_key(cfg.get("ending_effect", "none"))
+        if still_frame is None and ending_fx_key != "none" and bool(cfg.get("enable_ending_sfx", True)):
+            user_sfx = str(cfg.get("ending_sfx_path") or "").strip()
+            if user_sfx and os.path.isfile(user_sfx):
+                sfx_ext = Path(user_sfx).suffix.lower() or ".wav"
+                sfx_name = f"ending_sfx{sfx_ext}"
+                _stage_file(user_sfx, public_job_dir / sfx_name)
+                ending_sfx_rel = f"{job_id}/{sfx_name}"
+            else:
+                sfx_dst = public_job_dir / "ending_sfx.wav"
+                try:
+                    synthesize_ending_sfx_wav(ending_fx_key, str(sfx_dst))
+                    ending_sfx_rel = f"{job_id}/ending_sfx.wav"
+                except Exception:
+                    ending_sfx_rel = ""
+
+        # 3.6 暫存右上角頻道 Logo 圖片（支援透明底 PNG / WebP / JPG）
+        brand_right_logo_rel = ""
+        logo_src = str(cfg.get("brand_right_logo_path") or "").strip()
+        if logo_src and os.path.isfile(logo_src):
+            l_ext = Path(logo_src).suffix.lower() or ".png"
+            logo_name = f"brand_right_logo{l_ext}"
+            _stage_file(logo_src, public_job_dir / logo_name)
+            brand_right_logo_rel = f"{job_id}/{logo_name}"
+
         # 4. 暫存主字體（ShipporiMincho-Bold / LXGWWenKaiTC-Bold）與繁中備援粗宋體（NotoSerifTC-VF.ttf）
         font_rel = ""
         fallback_font_rel = ""
@@ -526,6 +570,8 @@ def render_mv_with_remotion(
             storyboard_clips=storyboard_clips,
             fallback_font_rel=fallback_font_rel,
             sans_font_rel=sans_font_rel,
+            ending_sfx_rel=ending_sfx_rel,
+            brand_right_logo_rel=brand_right_logo_rel,
         )
 
         with tempfile.NamedTemporaryFile(

@@ -13,6 +13,7 @@ import {
 } from "remotion";
 import { Audio, Video } from "@remotion/media";
 import type { EditorialMVProps, LyricCue, StoryboardClip } from "./types";
+import { EndingEffectStage, computeEndingAudioVolume } from "./EndingEffectStage";
 
 const FONT_FAMILY_NAME = "DreamerEditorialSerif";
 const FALLBACK_FONT_NAME = "DreamerEditorialSerifFallback";
@@ -346,9 +347,10 @@ const OpticalHalationLayer: React.FC<{
 const EditorialCorners: React.FC<{
   brandLeft: string;
   brandRight: string;
+  brandRightLogoFile?: string;
   isPortrait: boolean;
   scaleK: number;
-}> = ({ brandLeft, brandRight, isPortrait, scaleK }) => {
+}> = ({ brandLeft, brandRight, brandRightLogoFile = "", isPortrait, scaleK }) => {
   const serifStack = `'${FONT_FAMILY_NAME}', '${FALLBACK_FONT_NAME}', 'Shippori Mincho', 'Noto Serif TC', serif`;
   const latinSerif = `'${FONT_FAMILY_NAME}', 'Georgia', '${FALLBACK_FONT_NAME}', serif`;
 
@@ -378,21 +380,46 @@ const EditorialCorners: React.FC<{
         </div>
       ) : null}
 
-      {brandRight.trim() ? (
+      {brandRightLogoFile || brandRight.trim() ? (
         <div
           style={{
             position: "absolute",
             right: isPortrait ? "5.0%" : "4.2%",
             top: isPortrait ? "5.4%" : "6.2%",
-            fontFamily: latinSerif,
-            fontWeight: 700,
-            fontSize: `${Math.round(40 * scaleK)}px`,
-            letterSpacing: "0.04em",
-            color: "rgba(255, 255, 255, 0.96)",
-            textShadow: softHalo,
+            display: "flex",
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            gap: `${Math.round(12 * scaleK)}px`,
           }}
         >
-          {brandRight.trim()}
+          {brandRightLogoFile ? (
+            <Img
+              src={staticFile(brandRightLogoFile)}
+              style={{
+                maxHeight: `${Math.round(58 * scaleK)}px`,
+                maxWidth: `${Math.round(240 * scaleK)}px`,
+                width: "auto",
+                height: "auto",
+                objectFit: "contain",
+                filter: "drop-shadow(0 2px 12px rgba(38, 22, 42, 0.35))",
+              }}
+            />
+          ) : null}
+          {brandRight.trim() ? (
+            <div
+              style={{
+                fontFamily: latinSerif,
+                fontWeight: 700,
+                fontSize: `${Math.round(40 * scaleK)}px`,
+                letterSpacing: "0.04em",
+                color: "rgba(255, 255, 255, 0.96)",
+                textShadow: softHalo,
+              }}
+            >
+              {brandRight.trim()}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </AbsoluteFill>
@@ -721,17 +748,24 @@ const AirySubtitleLayer: React.FC<{
 };
 
 export const EditorialPosterMV: React.FC<EditorialMVProps> = (props) => {
-  const { width, height, fps } = useVideoConfig();
+  const { width, height, fps, durationInFrames } = useVideoConfig();
   const isPortrait = height > width;
   const scaleK = Math.min(width, height) / 1080;
 
   return (
-    <AbsoluteFill style={{ backgroundColor: "#121420" }}>
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
       <LocalFontLoader
         localFontFile={props.localFontFile}
         fallbackFontFile={props.fallbackFontFile}
       />
 
+      <EndingEffectStage
+        endingEffect={props.endingEffect}
+        endingEffectDurationSec={props.endingEffectDurationSec}
+        endingSfxFile={props.endingSfxFile}
+        endBlackTailSec={props.endBlackTailSec}
+      >
+        <AbsoluteFill style={{ backgroundColor: "#121420" }}>
       <AnimatedBackdrop
         mediaFile={props.mediaFile}
         mediaIsVideo={props.mediaIsVideo}
@@ -754,6 +788,7 @@ export const EditorialPosterMV: React.FC<EditorialMVProps> = (props) => {
       <EditorialCorners
         brandLeft={props.brandLeft}
         brandRight={props.brandRight}
+        brandRightLogoFile={props.brandRightLogoFile}
         isPortrait={isPortrait}
         scaleK={scaleK}
       />
@@ -785,11 +820,23 @@ export const EditorialPosterMV: React.FC<EditorialMVProps> = (props) => {
           offsetY={props.subOffsetY}
         />
       ) : null}
+        </AbsoluteFill>
+      </EndingEffectStage>
 
       {props.audioFile ? (
         <Audio
           src={staticFile(props.audioFile)}
           trimBefore={Math.max(0, Math.round((props.audioStartSec || 0) * fps))}
+          volume={(f) =>
+            computeEndingAudioVolume(
+              f,
+              fps,
+              durationInFrames,
+              props.endingEffect || "none",
+              props.endingEffectDurationSec || 0,
+              props.endBlackTailSec || 0
+            )
+          }
         />
       ) : null}
     </AbsoluteFill>
