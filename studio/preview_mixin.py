@@ -23,6 +23,7 @@ except Exception:
 from mv_renderer import (
     CD_SIZE_MAP,
     apply_background_treatment,
+    apply_cpu_color_grade,
     apply_ending_effect_to_frame,
     blend_storyboard_frames,
     build_atmosphere_overlay,
@@ -33,6 +34,7 @@ from mv_renderer import (
     draw_beat_particles_on_overlay,
     draw_cd_on_overlay,
     draw_cinema_letterbox_on_overlay,
+    draw_editorial_poster_on_overlay,
     draw_intro_title_card_on_overlay,
     draw_progress_bar_on_overlay,
     draw_short_cta_on_overlay,
@@ -49,6 +51,7 @@ from mv_renderer import (
     render_animated_bg_frame,
 )
 from core.beat_analyzer import sample_rhythm_at, sample_storyboard_blend, sample_storyboard_blend_ex
+from core.remotion_preview import render_remotion_live_preview
 from core.config import (
     is_bg_motion_static,
     normalize_aspect_key,
@@ -215,12 +218,12 @@ class PreviewMixin:
     def _build_word_timing_map(self, cache_list) -> Dict:
         return build_word_timing_map(cache_list)
 
-    def _get_cached_font(self, font_path: str, size: int):
+    def _get_cached_font(self, font_path: str, size: int, prefer_serif: bool = False):
         size = max(10, int(size))
-        key = (font_path or "", size)
+        key = (font_path or "", size, bool(prefer_serif))
         f = self._font_cache.get(key)
         if f is None:
-            f = load_font(font_path, size)
+            f = load_font(font_path, size, prefer_serif=bool(prefer_serif))
             if len(self._font_cache) > 64:
                 self._font_cache.clear()
             self._font_cache[key] = f
@@ -764,6 +767,7 @@ class PreviewMixin:
                     wave_cy=wave_cy,
                     wave_bot_y=wave_bot_y,
                     peaks=current_peaks,
+                    wave_width_pct=self.sl_wave_width.value() if hasattr(self, "sl_wave_width") else 86,
                 )
             if w_key == "circular_cd":
                 self.last_wave_bbox = None
@@ -821,9 +825,10 @@ class PreviewMixin:
         f_sz_txt = self.cb_short_fsize.currentText() if is_short_prev else self.cb_font_size.currentText()
         f_size_full = parse_font_size_int(f_sz_txt, 50)
         f_size_s = max(13, int(round(f_size_full * r_scale)))
-        font_main = self._get_cached_font(self.ent_font.text().strip(), f_size_s)
-        font_sub = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.62))))
-        font_prev = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.72))))
+        prefer_serif = hasattr(self, "sw_serif_font") and self.sw_serif_font.isChecked()
+        font_main = self._get_cached_font(self.ent_font.text().strip(), f_size_s, prefer_serif=prefer_serif)
+        font_sub = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.62))), prefer_serif=prefer_serif)
+        font_prev = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(f_size_s * 0.72))), prefer_serif=prefer_serif)
         bd_key = normalize_sub_backdrop_key(
             self.cb_short_backdrop.currentText() if is_short_prev else self.cb_sub_backdrop.currentText()
         )
@@ -832,7 +837,45 @@ class PreviewMixin:
         # 播放中、或已有字幕且時間已離開 0 秒起點時，100% 依真實時間軸顯示（零幽靈字幕！）
         show_sub_fallback = (not self.audio_player.is_playing) and (not subtitles or t < 0.05)
 
-        if hasattr(self, "sw_intro_card") and self.sw_intro_card.isChecked():
+        poster_on = hasattr(self, "sw_poster_overlay") and self.sw_poster_overlay.isChecked()
+        if poster_on:
+            if is_short_prev:
+                _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                s_rng_ic, _ = _rng_fn(self.audio_duration)
+                intro_rel_t = max(0.0, t - s_rng_ic)
+                ic_ox = int(getattr(self, "short_intro_card_offset_x_val", 0))
+                ic_oy = int(getattr(self, "short_intro_card_offset_y_val", 0))
+            else:
+                intro_rel_t = t
+                ic_ox = int(getattr(self, "intro_card_offset_x_val", 0))
+                ic_oy = int(getattr(self, "intro_card_offset_y_val", 0))
+
+            is_playing_now = bool(self.audio_player.is_playing)
+            is_dragging_ic = getattr(self, "dragging_target", None) == "intro_card"
+            live_full = (not is_playing_now) or is_dragging_ic
+            p_scale = (min(W, H) / 1080.0) * r_scale
+            f_pt = self._get_cached_font(self.ent_font.text().strip(), max(13, int(round(62 * p_scale))), prefer_serif=True)
+            f_ps = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(25 * p_scale))), prefer_serif=True)
+            f_pb = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(32 * p_scale))), prefer_serif=True)
+            ic_bbox_s = draw_editorial_poster_on_overlay(
+                overlay=overlay,
+                W=PW,
+                H=PH,
+                t=intro_rel_t,
+                song_title=self.ent_song_title.text().strip(),
+                poster_subtitle=self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else "",
+                brand_left=self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else "",
+                brand_right=self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else "",
+                font_title=f_pt,
+                font_sub=f_ps,
+                font_brand=f_pb,
+                glow_rgb=c_glow,
+                offset_x=int(round(ic_ox * r_scale)),
+                offset_y=int(round(ic_oy * r_scale)),
+                is_live_preview=live_full,
+            )
+            self.last_intro_card_bbox = tuple(int(round(v / r_scale)) for v in ic_bbox_s) if ic_bbox_s else None
+        elif hasattr(self, "sw_intro_card") and self.sw_intro_card.isChecked():
             if is_short_prev:
                 _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
                 s_rng_ic, _ = _rng_fn(self.audio_duration)
@@ -964,6 +1007,60 @@ class PreviewMixin:
         else:
             self.last_watermark_bbox = None
 
+    def _is_remotion_live_preview_active(self, is_short_prev: bool) -> bool:
+        if is_short_prev:
+            return bool(hasattr(self, "sw_short_remotion") and self.sw_short_remotion.isChecked())
+        return bool(hasattr(self, "sw_remotion_renderer") and self.sw_remotion_renderer.isChecked())
+
+    def _get_remotion_preview_bg_image(
+        self,
+        is_short_prev: bool,
+        t: float,
+        PW: int,
+        PH: int,
+        r_scale: float,
+        bass_energy: float,
+        beat_pulse: float,
+        is_chorus: bool,
+    ) -> Image.Image:
+        sb_active = self._is_storyboard_preview_active(is_short_prev)
+        if sb_active:
+            sb_img = self._render_preview_storyboard_cpu(
+                t, PW, PH, r_scale, 0, bass_energy, beat_pulse=beat_pulse, is_chorus=is_chorus
+            )
+            if sb_img is not None:
+                return sb_img
+
+        active_vid_path = None
+        if is_short_prev:
+            sv = self._get_active_short_visual_path() if hasattr(self, "_get_active_short_visual_path") else self.ent_short_visual.text().strip()
+            if sv and os.path.exists(sv) and sv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                active_vid_path = sv
+        if active_vid_path is None:
+            mv = self.ent_visual.text().strip()
+            if mv and os.path.exists(mv) and mv.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                if not (is_short_prev and self.cached_short_bg_raw is not None):
+                    active_vid_path = mv
+
+        if active_vid_path:
+            vid_t = t
+            if is_short_prev:
+                _rng_fn_v = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                _s_rng_v, _ = _rng_fn_v(self.audio_duration)
+                vid_t = max(0.0, t - _s_rng_v)
+            vid_rgba = self._get_preview_video_frame(active_vid_path, vid_t, PW, PH)
+            if vid_rgba is not None:
+                return vid_rgba
+
+        if is_short_prev and self.cached_short_bg_raw is not None:
+            return self.cached_short_bg_raw
+        if self.cached_bg_raw is not None:
+            return self.cached_bg_raw
+        if self.cached_default_bg is None or self.cached_default_bg_size != (PW, PH):
+            self.cached_default_bg = create_default_studio_backdrop(PW, PH)
+            self.cached_default_bg_size = (PW, PH)
+        return self.cached_default_bg
+
     def update_live_preview(self):
         try:
             (
@@ -1003,6 +1100,77 @@ class PreviewMixin:
                 current_heights = np.clip(current_heights * (1.16 + 0.06 * beat_pulse), 0.0, 100.0)
                 current_peaks = np.clip(current_peaks * 1.12, 0.0, 102.0)
             bass_energy = float(np.mean(current_heights[:9]))
+
+            # Remotion 商業排版即時預覽管線（9:16 與 16:9 皆支援 30fps 直接於主畫布呈現）
+            if self._is_remotion_live_preview_active(is_short_prev):
+                bg_src = self._get_remotion_preview_bg_image(
+                    is_short_prev, t, PW, PH, r_scale, bass_energy, beat_pulse, is_chorus
+                )
+                subtitles, _ = self._get_cached_subtitles()
+                if is_short_prev:
+                    tpl_key = (
+                        "editorial_poster"
+                        if (hasattr(self, "cb_short_remotion_template") and self.cb_short_remotion_template.currentIndex() == 1)
+                        else "luxury_card"
+                    )
+                    fnt_key = (
+                        "wenkai_tc"
+                        if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
+                        else "shippori_mincho"
+                    )
+                    enable_sub = True
+                    enable_wav = bool(use_wave)
+                    _rng_fn_rem = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
+                    _s_rem, _e_rem = _rng_fn_rem(self.audio_duration)
+                    rem_total_sec = max(1.0, float(_e_rem - _s_rem))
+                    rem_prog_t = max(0.0, min(rem_total_sec, t - float(_s_rem)))
+                else:
+                    tpl_key = (
+                        "editorial_poster"
+                        if (hasattr(self, "cb_remotion_template") and self.cb_remotion_template.currentIndex() == 1)
+                        else "luxury_card"
+                    )
+                    fnt_key = (
+                        "wenkai_tc"
+                        if (hasattr(self, "cb_remotion_font") and self.cb_remotion_font.currentIndex() == 1)
+                        else "shippori_mincho"
+                    )
+                    enable_sub = bool(self.sw_subtitles.isChecked()) if hasattr(self, "sw_subtitles") else True
+                    enable_wav = bool(use_wave)
+                    rem_total_sec = max(1.0, float(self.audio_duration or 180.0))
+                    rem_prog_t = t
+
+                bpm_val = float(self.rhythm_data.get("bpm", 0.0) or 0.0) if isinstance(self.rhythm_data, dict) else 0.0
+                composed = render_remotion_live_preview(
+                    bg_image=bg_src,
+                    pw=PW,
+                    ph=PH,
+                    t=t,
+                    total_sec=rem_total_sec,
+                    progress_t=rem_prog_t,
+                    template=tpl_key,
+                    font_choice=fnt_key,
+                    song_title=self.ent_song_title.text().strip() if hasattr(self, "ent_song_title") else "",
+                    poster_subtitle=self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else "",
+                    brand_left=self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else "",
+                    brand_right=self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else "",
+                    bpm=bpm_val,
+                    subtitles=subtitles,
+                    wave_heights=current_heights,
+                    enable_subtitles=enable_sub,
+                    enable_wave=enable_wav,
+                )
+                self.last_cd_bbox = None
+                self.last_pb_bbox = None
+                self.last_sub_bbox = None
+                self.last_wave_bbox = None
+                self.last_intro_card_bbox = None
+                self.last_cta_like_bbox = None
+                self.last_cta_sub_bbox = None
+                self.last_watermark_bbox = None
+                self.canvas.set_frame_pil(composed, (W, H), is_short_mode=is_short_prev)
+                self._last_preview_error_sig = None
+                return
 
             p_key = normalize_particle_style_key(self.cb_particle_style.currentText()) if hasattr(self, "cb_particle_style") else "none"
             bg_motion_key = normalize_bg_motion_key(self.cb_bg_motion.currentText())
@@ -1175,6 +1343,10 @@ class PreviewMixin:
                     is_chorus=is_chorus,
                     beat_pulse=beat_pulse,
                 )
+                grade_txt = self.cb_color_grade.currentText() if hasattr(self, "cb_color_grade") else "none"
+                if grade_txt and grade_txt != "none" and "原色" not in grade_txt:
+                    graded_rgb = apply_cpu_color_grade(np.asarray(img.convert("RGB"), dtype=np.uint8), grade_txt)
+                    img = Image.fromarray(graded_rgb)
                 base_rgba = img if img.mode == "RGBA" else img.convert("RGBA")
                 if base_rgba.size != overlay.size:
                     base_rgba = base_rgba.resize(overlay.size, Image.Resampling.BILINEAR)

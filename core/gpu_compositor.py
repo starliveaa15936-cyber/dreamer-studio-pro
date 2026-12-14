@@ -32,6 +32,7 @@ _TRANS_MODE_MAP = {
     "flash_white": 1,
     "zoom_cut": 2,
     "slide_pan": 3,
+    "prism_flash": 4,
 }
 
 _PARTICLE_MODE_MAP = {
@@ -49,6 +50,7 @@ _WAVE_MODE_MAP = {
     "classic_horizontal": 3,
     "circular_cd": 4,
     "silk_dual": 5,
+    "minimal_line": 6,
 }
 
 _VERT_SRC = """
@@ -98,6 +100,7 @@ uniform int u_wave_n;
 uniform float u_wave_h[96];
 uniform float u_wave_p[96];
 uniform float u_wave_cy;
+uniform float u_wave_width;
 uniform float u_wave_bot_y;
 uniform vec2 u_cd_center;
 uniform float u_cd_rad;
@@ -323,6 +326,45 @@ vec3 apply_gpu_waveform(vec3 col, vec2 px) {
         col += u_c1 * g1 + u_c2 * g2;
         col = mix(col, mix(u_c1, vec3(1.0), 0.45), line1 * 0.95);
         col = mix(col, mix(u_c2, vec3(1.0), 0.40), line2 * 0.90);
+    } else if (u_wave_mode == 6) {
+        // minimal_line: 日系極細紡錘白絲線（支援 40%~100% 自訂寬度 u_wave_width）
+        float w_frac = clamp(u_wave_width, 0.35, 1.0);
+        float min_margin = u_res.x * (1.0 - w_frac) * 0.5;
+        float min_span = max(1.0, u_res.x - min_margin * 2.0);
+        if (px.x < min_margin - 4.0 * sc || px.x > u_res.x - min_margin + 4.0 * sc) return col;
+        float rel_x = clamp((px.x - min_margin) / min_span, 0.0, 1.0);
+        float dist_c = abs(rel_x - 0.5) * 2.0;
+        float taper_spread = clamp(0.38 + (w_frac - 0.40) * 0.72, 0.38, 0.84);
+        float taper = exp(-pow(dist_c / taper_spread, 2.8));
+        float dy = abs(px.y - u_wave_cy);
+
+        // 1.5px 橫向發光基準細絲線
+        float base_line = smoothstep(1.6 * sc, 0.25 * sc, dy) * (0.35 + 0.55 * (1.0 - pow(dist_c, 4.0)));
+        float base_glow = exp(-dy / max(1.2, 3.2 * sc)) * 0.22;
+        vec3 line_tint = mix(vec3(1.0), u_c1, 0.18);
+        col += line_tint * base_glow;
+        col = mix(col, vec3(1.0), base_line * 0.88);
+
+        // 對稱極細針絲（隨寬度動態加密）
+        if (taper > 0.015) {
+            float n_fil = max(60.0, floor(78.0 * w_frac + 0.5));
+            float f_pos = rel_x * n_fil;
+            float nearest_i = clamp(floor(f_pos + 0.5), 0.0, n_fil);
+            float dx_fil = abs(f_pos - nearest_i) * (min_span / n_fil);
+            float fil_dist_c = abs(nearest_i / n_fil - 0.5) * 2.0;
+            float fil_taper = exp(-pow(fil_dist_c / taper_spread, 2.8));
+            float h_norm = clamp(sample_wave_smooth(min(1.0, fil_dist_c * 1.35)) / 100.0, 0.0, 1.0);
+            float max_hh = min(u_res.x, u_res.y) * 0.052;
+            float hh = h_norm * max_hh * fil_taper;
+            if (hh > 0.8 * sc) {
+                float dy_fil = max(0.0, dy - hh);
+                float d_fil = length(vec2(dx_fil, dy_fil));
+                float fil_core = smoothstep(1.45 * sc, 0.2 * sc, d_fil);
+                float fil_glow = exp(-d_fil / max(1.4, 4.2 * sc)) * 0.26 * fil_taper;
+                col += mix(u_cglow, vec3(1.0), 0.65) * fil_glow;
+                col = mix(col, vec3(1.0), fil_core * 0.86);
+            }
+        }
     }
     return clamp(col, 0.0, 1.0);
 }
@@ -357,13 +399,22 @@ void main() {
         } else {
             col = sample_b(vec2(sx - 1.0, v_uv.y));
         }
+    } else if (u_trans_mode == 4) {
+        // prism_flash: 日系稜鏡色差閃白切鏡
+        float fl = pow(sin(3.14159265 * r), 1.45);
+        vec2 ab = vec2(0.024 * fl, 0.005 * fl);
+        vec3 ca = vec3(sample_a(v_uv + ab).r, sample_a(v_uv).g, sample_a(v_uv - ab).b);
+        vec3 cb = vec3(sample_b(v_uv + ab).r, sample_b(v_uv).g, sample_b(v_uv - ab).b);
+        vec3 base_c = mix(ca, cb, r);
+        vec3 prism_tint = vec3(1.0, 0.95 + 0.05 * sin(v_uv.x * 6.28318), 0.97 + 0.03 * cos(v_uv.y * 6.28318));
+        col = mix(base_c, prism_tint, min(0.90, fl * 0.88));
     } else {
         col = mix(sample_a(v_uv), sample_b(v_uv), r);
     }
 
     col *= u_dim_factor;
 
-    // 零耗時單 Pass 電影調色濾鏡 (1=cyber_cool, 2=warm_film, 3=jp_clean, 4=dark_cinema)
+    // 零耗時單 Pass 電影調色濾鏡 (1=cyber_cool, 2=warm_film, 3=jp_clean, 4=dark_cinema, 5=airy_bloom)
     if (u_color_grade == 1) {
         col = clamp((col - 0.5) * 1.12 + 0.5, 0.0, 1.0);
         col *= vec3(0.88, 1.02, 1.14);
@@ -376,6 +427,12 @@ void main() {
     } else if (u_color_grade == 4) {
         col = clamp((col - 0.48) * 1.24 + 0.44, 0.0, 1.0);
         col *= vec3(0.95, 0.98, 1.04);
+    } else if (u_color_grade == 5) {
+        // airy_bloom: 日系空氣柔焦溢光（暗部柔和粉調提亮＋高光柔霧溢光）
+        float luma = dot(col, vec3(0.299, 0.587, 0.114));
+        col = clamp(col * 0.96 + vec3(0.032, 0.030, 0.036), 0.0, 1.0);
+        float hi = smoothstep(0.56, 0.96, luma);
+        col = clamp(col + vec3(1.0, 0.96, 0.97) * (hi * 0.12), 0.0, 1.0);
     }
 
     if (u_vignette > 0.5) {
@@ -411,6 +468,7 @@ _COLOR_GRADE_MAP = {
     "warm_film": 2,
     "jp_clean": 3,
     "dark_cinema": 4,
+    "airy_bloom": 5,
 }
 
 
@@ -582,6 +640,7 @@ class GpuFrameCompositor:
         wave_peaks: Optional[Sequence[float]] = None,
         wave_cy: float = 0.0,
         wave_bot_y: float = 0.0,
+        wave_width_pct: float = 86.0,
         cd_center: Tuple[float, float] = (0.0, 0.0),
         cd_rad: float = 100.0,
         color_primary: Tuple[int, int, int] = (56, 189, 248),
@@ -657,6 +716,8 @@ class GpuFrameCompositor:
             self.prog["u_wave_h"].value = h_pad
             self.prog["u_wave_p"].value = p_pad
             self.prog["u_wave_cy"].value = float(wave_cy)
+            if "u_wave_width" in self.prog:
+                self.prog["u_wave_width"].value = max(0.35, min(1.0, float(wave_width_pct) / 100.0))
             self.prog["u_wave_bot_y"].value = float(wave_bot_y)
             self.prog["u_cd_center"].value = (float(cd_center[0]), float(cd_center[1]))
             self.prog["u_cd_rad"].value = float(max(20.0, cd_rad))

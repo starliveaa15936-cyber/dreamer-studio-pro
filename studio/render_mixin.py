@@ -3,11 +3,14 @@ from datetime import datetime
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import List, Optional, Tuple
 
 from PIL import ImageFont
-from PyQt6.QtWidgets import QFileDialog, QMessageBox
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QPixmap
+from PyQt6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout
 
 try:
     import lyrics_aligner
@@ -116,7 +119,8 @@ class RenderMixin:
             "enable_glow", "enable_section_styles", "enable_gpu", "enable_loudnorm",
             "enable_watermark", "enable_cd", "enable_wave", "enable_pb", "enable_subtitles",
             "enable_vignette", "enable_scrim", "enable_letterbox",
-            "enable_intro_card", "enable_kinetic_chorus", "enable_ending_sfx", "enable_end_black_tail",
+            "enable_intro_card", "enable_poster_overlay", "use_serif_font",
+            "enable_kinetic_chorus", "enable_ending_sfx", "enable_end_black_tail",
         ):
             if bool_k in proj_cfg:
                 cfg[bool_k] = bool(proj_cfg[bool_k])
@@ -124,7 +128,7 @@ class RenderMixin:
             cfg["enable_short_cta"] = bool(
                 proj_cfg["short_enable_cta"] if "short_enable_cta" in proj_cfg else proj_cfg["enable_short_cta"]
             )
-        for str_k in ("watermark_path", "ending_sfx_path"):
+        for str_k in ("watermark_path", "ending_sfx_path", "poster_brand_left", "poster_brand_right", "poster_subtitle"):
             if str_k in proj_cfg:
                 cfg[str_k] = str(proj_cfg.get(str_k) or "").strip()
 
@@ -436,6 +440,17 @@ class RenderMixin:
             "wave_offset_y": self.short_wave_offset_y_val,
             "intro_card_offset_x": self.short_intro_card_offset_x_val,
             "intro_card_offset_y": self.short_intro_card_offset_y_val,
+            "short_use_remotion": self.sw_short_remotion.isChecked() if hasattr(self, "sw_short_remotion") else False,
+            "short_remotion_template": (
+                "editorial_poster"
+                if (hasattr(self, "cb_short_remotion_template") and self.cb_short_remotion_template.currentIndex() == 1)
+                else "luxury_card"
+            ),
+            "short_remotion_font": (
+                "wenkai_tc"
+                if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
+                else "shippori_mincho"
+            ),
         }
 
     def _collect_render_style_cfg(self) -> dict:
@@ -464,6 +479,7 @@ class RenderMixin:
             "enable_cd": self.sw_cd.isChecked(),
             "cd_diameter": CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200),
             "enable_wave": self.sw_wave.isChecked(),
+            "wave_width_pct": self.sl_wave_width.value() if hasattr(self, "sl_wave_width") else 86,
             "enable_pb": self.sw_pb.isChecked(),
             "enable_subtitles": self.sw_subtitles.isChecked() if hasattr(self, "sw_subtitles") else True,
             "enable_short_cta": self.sw_short_cta.isChecked(),
@@ -486,6 +502,24 @@ class RenderMixin:
             "enable_scrim": self.sw_scrim.isChecked(),
             "enable_letterbox": self.sw_letterbox.isChecked(),
             "enable_intro_card": self.sw_intro_card.isChecked(),
+            "enable_poster_overlay": self.sw_poster_overlay.isChecked() if hasattr(self, "sw_poster_overlay") else False,
+            "use_serif_font": self.sw_serif_font.isChecked() if hasattr(self, "sw_serif_font") else False,
+            "use_remotion_renderer": self.sw_remotion_renderer.isChecked() if hasattr(self, "sw_remotion_renderer") else False,
+            "remotion_template": (
+                "editorial_poster"
+                if (hasattr(self, "cb_remotion_template") and self.cb_remotion_template.currentIndex() == 1)
+                else "luxury_card"
+            ),
+            "remotion_font": (
+                "wenkai_tc"
+                if (hasattr(self, "cb_remotion_font") and self.cb_remotion_font.currentIndex() == 1)
+                else "shippori_mincho"
+            ),
+            "bpm": int(round(float((getattr(self, "rhythm_data", None) or {}).get("bpm") or 0))),
+            "total_duration_sec": float(getattr(self, "audio_duration", 0.0) or 0.0),
+            "poster_brand_left": self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else "",
+            "poster_brand_right": self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else "",
+            "poster_subtitle": self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else "",
             "enable_kinetic_chorus": self.sw_kinetic_chorus.isChecked(),
             "ending_effect": normalize_ending_effect_key(self.cb_ending_effect.currentText()),
             "enable_ending_sfx": self.sw_ending_sfx.isChecked(),
@@ -539,6 +573,10 @@ class RenderMixin:
         sc["watermark_offset_y"] = self.short_watermark_offset_y_val
         sc["intro_card_offset_x"] = spec.get("intro_card_offset_x", self.short_intro_card_offset_x_val)
         sc["intro_card_offset_y"] = spec.get("intro_card_offset_y", self.short_intro_card_offset_y_val)
+        # 9:16 短片 Remotion 開關、模板與字體完全獨立於 16:9 主片
+        sc["use_remotion_renderer"] = bool(spec.get("short_use_remotion", False))
+        sc["remotion_template"] = str(spec.get("short_remotion_template", "luxury_card") or "luxury_card")
+        sc["remotion_font"] = str(spec.get("short_remotion_font", "shippori_mincho") or "shippori_mincho")
         sc["intro_video_path"] = ""
         sc["outro_video_path"] = ""
         if spec.get("has_dedicated_visual"):
@@ -1553,6 +1591,139 @@ class RenderMixin:
         self._set_status(title, "#F43F5E")
         QMessageBox.critical(self, title, f"{title}：{err}")
 
+    def _start_remotion_still_preview(self, force_short: bool = False):
+        """背景以 Remotion 商業排版引擎算出一張高解析 PNG 預覽圖並以視窗顯示（支援 9:16 獨立設定）。"""
+        from core.remotion_bridge import is_remotion_available, render_mv_with_remotion
+
+        if not is_remotion_available():
+            QMessageBox.warning(
+                self,
+                "Remotion 尚未就緒",
+                "找不到本機 Remotion 環境，請確認已安裝 Node.js 並在 remotion_renderer/ 執行 npm install。",
+            )
+            return
+
+        if getattr(self, "_remotion_preview_busy", False):
+            return
+        self._remotion_preview_busy = True
+        for bname in ("btn_remotion_preview", "btn_short_remotion_preview"):
+            if hasattr(self, bname):
+                getattr(self, bname).setEnabled(False)
+                getattr(self, bname).setText("⏳ 試算中...")
+        self._set_status("✨ 正在以 Remotion 商業引擎算圖預覽（約 3~5 秒）...", "#A855F7")
+
+        use_short = bool(force_short)
+        style_cfg = self._collect_render_style_cfg()
+        if use_short:
+            style_cfg["aspect_ratio"] = "9:16"
+            style_cfg["width"], style_cfg["height"] = 1080, 1920
+            style_cfg["enable_subtitles"] = True
+            style_cfg["remotion_template"] = (
+                "editorial_poster"
+                if (hasattr(self, "cb_short_remotion_template") and self.cb_short_remotion_template.currentIndex() == 1)
+                else "luxury_card"
+            )
+            style_cfg["remotion_font"] = (
+                "wenkai_tc"
+                if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
+                else "shippori_mincho"
+            )
+        else:
+            ar = normalize_aspect_key(style_cfg.get("aspect_ratio", "9:16"))
+            if ar == "9:16":
+                style_cfg["width"], style_cfg["height"] = 1080, 1920
+            else:
+                style_cfg["width"], style_cfg["height"] = 1920, 1080
+        style_cfg["enable_poster_overlay"] = True
+
+        audio_path = self.ent_audio.text().strip() if hasattr(self, "ent_audio") else ""
+        main_vis = self.ent_visual.text().strip() if hasattr(self, "ent_visual") else ""
+        short_vis = self.ent_short_visual.text().strip() if hasattr(self, "ent_short_visual") else ""
+        visual_path = short_vis if (use_short and short_vis and os.path.isfile(short_vis)) else main_vis
+        song_title = self.ent_song_title.text().strip() if hasattr(self, "ent_song_title") else ""
+        lyrics_txt = self.txt_lyrics.toPlainText() if hasattr(self, "txt_lyrics") else ""
+        subtitles = parse_lyrics_with_cache(lyrics_txt, list(getattr(self, "aligned_lines_cache", []) or []))
+
+        if use_short:
+            s_t, e_t = self._get_short_time_range(self.audio_duration)
+            start_s = float(s_t)
+            end_s = max(start_s + 4.0, float(e_t))
+            cur_t = float(getattr(self, "preview_time", start_s + 1.5) or (start_s + 1.5))
+            rel_t = max(0.5, min(end_s - start_s - 0.5, cur_t - start_s))
+        else:
+            start_s = 0.0
+            cur_t = float(getattr(self, "preview_time", 2.0) or 2.0)
+            end_s = max(4.0, cur_t + 2.0)
+            rel_t = cur_t
+
+        fps = int(style_cfg.get("fps", 30) or 30)
+        still_frame = max(0, int(round(rel_t * fps)))
+
+        out_png = os.path.join(tempfile.gettempdir(), f"dreamer_remotion_preview_{os.getpid()}.png")
+
+        def _worker():
+            try:
+                render_mv_with_remotion(
+                    audio_path=audio_path if audio_path and os.path.isfile(audio_path) else None,
+                    visual_path=visual_path if visual_path and os.path.isfile(visual_path) else None,
+                    song_title=song_title,
+                    full_subtitles=subtitles,
+                    style_cfg=style_cfg,
+                    output_path=out_png,
+                    start_sec=start_s,
+                    end_sec=end_s,
+                    still_frame=still_frame,
+                )
+                self._signals.remotionPreviewDone.emit(out_png)
+            except Exception as exc:
+                self._signals.remotionPreviewError.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_remotion_preview_done(self, png_path: str):
+        self._remotion_preview_busy = False
+        if hasattr(self, "btn_remotion_preview"):
+            self.btn_remotion_preview.setEnabled(True)
+            self.btn_remotion_preview.setText("📸 單幀試看")
+        if hasattr(self, "btn_short_remotion_preview"):
+            self.btn_short_remotion_preview.setEnabled(True)
+            self.btn_short_remotion_preview.setText("📸 9:16 單幀試看")
+        self._set_status("✅ Remotion 商業排版單幀預覽已就緒", "#34D399")
+        try:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("✨ Remotion 商業海報單幀實拍預覽")
+            dlg.resize(560, 860)
+            v = QVBoxLayout(dlg)
+            lbl = QLabel()
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pix = QPixmap(png_path)
+            if not pix.isNull():
+                lbl.setPixmap(pix.scaled(520, 780, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            v.addWidget(lbl, 1)
+            btn_row = QHBoxLayout()
+            btn_open = QPushButton("📂 以系統檢視器開原圖")
+            btn_open.clicked.connect(lambda: os.startfile(png_path) if os.name == "nt" else None)
+            btn_close = QPushButton("關閉")
+            btn_close.clicked.connect(dlg.accept)
+            btn_row.addStretch()
+            btn_row.addWidget(btn_open)
+            btn_row.addWidget(btn_close)
+            v.addLayout(btn_row)
+            dlg.exec()
+        except Exception as exc:
+            QMessageBox.information(self, "Remotion 單幀預覽完成", f"預覽圖已儲存至：\n{png_path}\n（{exc}）")
+
+    def _on_remotion_preview_error(self, err: str):
+        self._remotion_preview_busy = False
+        if hasattr(self, "btn_remotion_preview"):
+            self.btn_remotion_preview.setEnabled(True)
+            self.btn_remotion_preview.setText("📸 單幀試看")
+        if hasattr(self, "btn_short_remotion_preview"):
+            self.btn_short_remotion_preview.setEnabled(True)
+            self.btn_short_remotion_preview.setText("📸 9:16 單幀試看")
+        self._set_status("⚠️ Remotion 單幀預覽失敗", "#F43F5E")
+        QMessageBox.warning(self, "Remotion 單幀預覽失敗", err)
+
     def _render_single_mv(
         self,
         audio_path,
@@ -1567,6 +1738,37 @@ class RenderMixin:
         stage_label="高畫質 MV",
         prog_range=(0.0, 100.0),
     ):
+        if style_cfg and style_cfg.get("use_remotion_renderer"):
+            from core.remotion_bridge import is_remotion_available, render_mv_with_remotion
+
+            if is_remotion_available():
+                rem_cfg = dict(style_cfg)
+                ar = normalize_aspect_key(rem_cfg.get("aspect_ratio", "16:9"))
+                if ar == "9:16":
+                    rem_cfg.setdefault("width", 1080)
+                    rem_cfg.setdefault("height", 1920)
+                else:
+                    rem_cfg.setdefault("width", 1920)
+                    rem_cfg.setdefault("height", 1080)
+                p0, p1 = prog_range
+
+                def _rem_prog(msg: str, pct: int):
+                    mapped = p0 + (p1 - p0) * (max(0, min(100, int(pct))) / 100.0)
+                    self._signals.progress.emit(mapped, f"[{stage_label}] {msg}", "#A855F7")
+
+                return render_mv_with_remotion(
+                    audio_path=audio_path,
+                    visual_path=visual_path,
+                    song_title=song_title,
+                    full_subtitles=full_subtitles,
+                    style_cfg=rem_cfg,
+                    output_path=output_path,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    progress_callback=_rem_prog,
+                    cancel_event=self.cancel_render_event,
+                )
+
         return render_mv_video(
             audio_path=audio_path,
             visual_path=visual_path,

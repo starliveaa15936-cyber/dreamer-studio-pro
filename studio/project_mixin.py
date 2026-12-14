@@ -74,6 +74,12 @@ class ProjectMixin:
                 "wm_path": self.ent_watermark.text(),
                 "wm_size": self.sl_wm_size.value(),
                 "wm_opacity": self.sl_wm_opacity.value(),
+                "enable_poster": self.sw_poster_overlay.isChecked() if hasattr(self, "sw_poster_overlay") else False,
+                "use_serif": self.sw_serif_font.isChecked() if hasattr(self, "sw_serif_font") else False,
+                "use_remotion": self.sw_remotion_renderer.isChecked() if hasattr(self, "sw_remotion_renderer") else False,
+                "poster_left": self.ent_poster_brand_left.text() if hasattr(self, "ent_poster_brand_left") else "",
+                "poster_right": self.ent_poster_brand_right.text() if hasattr(self, "ent_poster_brand_right") else "",
+                "poster_sub": self.ent_poster_subtitle.text() if hasattr(self, "ent_poster_subtitle") else "",
             },
         }
 
@@ -151,6 +157,18 @@ class ProjectMixin:
             if "wm_opacity" in st:
                 self.sl_wm_opacity.setValue(int(st["wm_opacity"]))
                 self.lbl_wm_opacity_val.setText(f"{self.sl_wm_opacity.value()}%")
+            if hasattr(self, "sw_poster_overlay") and "enable_poster" in st:
+                self.sw_poster_overlay.setChecked(bool(st["enable_poster"]))
+            if hasattr(self, "sw_serif_font") and "use_serif" in st:
+                self.sw_serif_font.setChecked(bool(st["use_serif"]))
+            if hasattr(self, "sw_remotion_renderer") and "use_remotion" in st:
+                self.sw_remotion_renderer.setChecked(bool(st["use_remotion"]))
+            if hasattr(self, "ent_poster_brand_left") and "poster_left" in st:
+                self.ent_poster_brand_left.setText(str(st["poster_left"] or ""))
+            if hasattr(self, "ent_poster_brand_right") and "poster_right" in st:
+                self.ent_poster_brand_right.setText(str(st["poster_right"] or ""))
+            if hasattr(self, "ent_poster_subtitle") and "poster_sub" in st:
+                self.ent_poster_subtitle.setText(str(st["poster_sub"] or ""))
             self._watermark_preview_cache_key = None
         finally:
             self._suppress_ui_events = False
@@ -338,6 +356,22 @@ class ProjectMixin:
             "enable_scrim": self.sw_scrim.isChecked(),
             "enable_letterbox": self.sw_letterbox.isChecked(),
             "enable_intro_card": self.sw_intro_card.isChecked(),
+            "enable_poster_overlay": self.sw_poster_overlay.isChecked() if hasattr(self, "sw_poster_overlay") else False,
+            "use_serif_font": self.sw_serif_font.isChecked() if hasattr(self, "sw_serif_font") else False,
+            "use_remotion_renderer": self.sw_remotion_renderer.isChecked() if hasattr(self, "sw_remotion_renderer") else False,
+            "remotion_template": (
+                "editorial_poster"
+                if (hasattr(self, "cb_remotion_template") and self.cb_remotion_template.currentIndex() == 1)
+                else "luxury_card"
+            ),
+            "remotion_font": (
+                "wenkai_tc"
+                if (hasattr(self, "cb_remotion_font") and self.cb_remotion_font.currentIndex() == 1)
+                else "shippori_mincho"
+            ),
+            "poster_brand_left": self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else "",
+            "poster_brand_right": self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else "",
+            "poster_subtitle": self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else "",
             "enable_kinetic_chorus": self.sw_kinetic_chorus.isChecked(),
             "enable_section_styles": self.sw_section_styles.isChecked() if hasattr(self, "sw_section_styles") else False,
             "ending_effect": self.cb_ending_effect.currentText(),
@@ -348,6 +382,7 @@ class ProjectMixin:
             "cd_offset_x": self.cb_cd_x.currentText(),
             "cd_offset_y": self.cb_cd_y.currentText(),
             "wave_offset_y": self.cb_wave_y.currentText(),
+            "wave_width_pct": self.sl_wave_width.value() if hasattr(self, "sl_wave_width") else 86,
             "pb_offset_x": self.cb_pb_x.currentText(),
             "pb_offset_y": self.cb_pb_y.currentText(),
             "sub_offset_x": self.cb_sub_x.currentText(),
@@ -391,6 +426,17 @@ class ProjectMixin:
             "preset_keep_layout": self.sw_preset_keep_layout.isChecked(),
             "short_enable_cd": self.sw_short_cd.isChecked(),
             "short_enable_wave": self.sw_short_wave.isChecked(),
+            "short_use_remotion": self.sw_short_remotion.isChecked() if hasattr(self, "sw_short_remotion") else False,
+            "short_remotion_template": (
+                "editorial_poster"
+                if (hasattr(self, "cb_short_remotion_template") and self.cb_short_remotion_template.currentIndex() == 1)
+                else "luxury_card"
+            ),
+            "short_remotion_font": (
+                "wenkai_tc"
+                if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
+                else "shippori_mincho"
+            ),
             "short_enable_pb": self.sw_short_pb.isChecked(),
             "short_enable_fade": self.sw_short_fade.isChecked(),
             "short_loop_preview": self.sw_short_loop.isChecked(),
@@ -544,6 +590,13 @@ class ProjectMixin:
             if "local_translate_bilingual" in data:
                 self.local_translate_bilingual = bool(data["local_translate_bilingual"])
 
+            if hasattr(self, "ent_poster_brand_left") and "poster_brand_left" in data:
+                self.ent_poster_brand_left.setText(str(data.get("poster_brand_left") or ""))
+            if hasattr(self, "ent_poster_brand_right") and "poster_brand_right" in data:
+                self.ent_poster_brand_right.setText(str(data.get("poster_brand_right") or ""))
+            if hasattr(self, "ent_poster_subtitle") and "poster_subtitle" in data:
+                self.ent_poster_subtitle.setText(str(data.get("poster_subtitle") or ""))
+
             for sw, key in [
                 (self.sw_glow, "enable_glow"),
                 (self.sw_gpu, "enable_gpu"),
@@ -578,11 +631,32 @@ class ProjectMixin:
             ]:
                 if key in data:
                     sw.setChecked(bool(data[key]))
+            if hasattr(self, "sw_poster_overlay") and "enable_poster_overlay" in data:
+                self.sw_poster_overlay.setChecked(bool(data["enable_poster_overlay"]))
+            if hasattr(self, "sw_serif_font") and "use_serif_font" in data:
+                self.sw_serif_font.setChecked(bool(data["use_serif_font"]))
+            if hasattr(self, "sw_remotion_renderer") and "use_remotion_renderer" in data:
+                self.sw_remotion_renderer.setChecked(bool(data["use_remotion_renderer"]))
+            if hasattr(self, "cb_remotion_template") and "remotion_template" in data:
+                self.cb_remotion_template.setCurrentIndex(1 if "poster" in str(data["remotion_template"]) else 0)
+            if hasattr(self, "cb_remotion_font") and "remotion_font" in data:
+                self.cb_remotion_font.setCurrentIndex(1 if "wenkai" in str(data["remotion_font"]) else 0)
+            if hasattr(self, "sw_short_remotion") and "short_use_remotion" in data:
+                self.sw_short_remotion.setChecked(bool(data["short_use_remotion"]))
+            if hasattr(self, "cb_short_remotion_template") and "short_remotion_template" in data:
+                self.cb_short_remotion_template.setCurrentIndex(1 if "poster" in str(data["short_remotion_template"]) else 0)
+            if hasattr(self, "cb_short_remotion_font") and "short_remotion_font" in data:
+                self.cb_short_remotion_font.setCurrentIndex(1 if "wenkai" in str(data["short_remotion_font"]) else 0)
 
             if "bg_dim" in data:
                 self.sl_dim.setValue(int(data["bg_dim"]))
             if "bg_blur" in data:
                 self.sl_blur.setValue(int(data["bg_blur"]))
+            if hasattr(self, "sl_wave_width") and "wave_width_pct" in data:
+                v_ww = max(40, min(100, int(data["wave_width_pct"])))
+                self.sl_wave_width.setValue(v_ww)
+                if hasattr(self, "lbl_wave_width_val"):
+                    self.lbl_wave_width_val.setText(f"{v_ww}%")
 
             for cb, key in [
                 (self.cb_cd_x, "cd_offset_x"),

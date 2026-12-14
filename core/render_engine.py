@@ -83,6 +83,7 @@ from mv_renderer import (
     PeakHoldTracker,
     SubtitleLayerCache,
     apply_background_treatment,
+    apply_cpu_color_grade,
     apply_ending_effect_to_frame,
     blend_storyboard_frames,
     build_atmosphere_overlay,
@@ -94,6 +95,7 @@ from mv_renderer import (
     draw_beat_particles_on_overlay,
     draw_cd_on_overlay,
     draw_cinema_letterbox_on_overlay,
+    draw_editorial_poster_on_overlay,
     draw_intro_title_card_on_overlay,
     draw_progress_bar_on_overlay,
     draw_short_cta_on_overlay,
@@ -105,6 +107,7 @@ from mv_renderer import (
     get_ending_effect_duration,
     get_theme_colors,
     load_font,
+    load_serif_font,
     prepare_animated_bg_base,
     prepare_watermark_asset,
     render_animated_bg_frame,
@@ -747,12 +750,23 @@ def _build_frame_renderer(
     num_bars = 84 if W >= H else 60
     f_size = int(style_cfg.get("font_size", 50))
     custom_font = style_cfg.get("custom_font", "")
-    font_main = load_font(custom_font, f_size)
-    font_sub = load_font(custom_font, max(22, int(f_size * 0.62)))
-    font_prev = load_font(custom_font, max(22, int(f_size * 0.72)))
-    font_title = load_font(custom_font, 26)
+    prefer_serif = bool(style_cfg.get("use_serif_font", False))
+    font_main = load_font(custom_font, f_size, prefer_serif=prefer_serif)
+    font_sub = load_font(custom_font, max(22, int(f_size * 0.62)), prefer_serif=prefer_serif)
+    font_prev = load_font(custom_font, max(22, int(f_size * 0.72)), prefer_serif=prefer_serif)
+    font_title = load_font(custom_font, 26, prefer_serif=prefer_serif)
     font_cta = load_font(custom_font, 28)
     font_time = load_font("arialbd.ttf", 30)
+
+    enable_poster_overlay = bool(style_cfg.get("enable_poster_overlay", False))
+    poster_brand_left = str(style_cfg.get("poster_brand_left") or "").strip()
+    poster_brand_right = str(style_cfg.get("poster_brand_right") or "").strip()
+    poster_subtitle = str(style_cfg.get("poster_subtitle") or "").strip()
+    scale_poster = min(W, H) / 1080.0
+    font_poster_title = load_serif_font(custom_font, max(24, int(round(62 * scale_poster)))) if enable_poster_overlay else None
+    font_poster_sub = load_serif_font(custom_font, max(14, int(round(25 * scale_poster)))) if enable_poster_overlay else None
+    font_poster_brand = load_serif_font(custom_font, max(15, int(round(32 * scale_poster)))) if enable_poster_overlay else None
+    color_grade_key = str(style_cfg.get("color_grade") or "none")
 
     render_sub_cache = SubtitleLayerCache(max_items=48)
     peak_tracker = PeakHoldTracker(num_bars)
@@ -903,6 +917,7 @@ def _build_frame_renderer(
                 cd_center_x=cd_x + cd_diam // 2, cd_center_y=cd_y + cd_diam // 2,
                 cd_diameter=cd_diam, enable_cd=enable_cd,
                 wave_cy=wave_cy, wave_bot_y=wave_bot_y, peaks=current_peaks,
+                wave_width_pct=int(style_cfg.get("wave_width_pct", 86) or 86),
             )
         if enable_cd and cd_assets:
             draw_cd_on_overlay(
@@ -914,7 +929,25 @@ def _build_frame_renderer(
                 overlay=overlay, pb_x1=pb_x1, pb_y=pb_y, pb_w=pb_w, t=t_audio,
                 duration=duration, color_label=color_label, font_time=font_time,
             )
-        if enable_intro_card and t_audio <= 4.3:
+        if enable_poster_overlay:
+            draw_editorial_poster_on_overlay(
+                overlay=overlay,
+                W=W,
+                H=H,
+                t=t_audio,
+                song_title=display_title,
+                poster_subtitle=poster_subtitle,
+                brand_left=poster_brand_left,
+                brand_right=poster_brand_right,
+                font_title=font_poster_title,
+                font_sub=font_poster_sub,
+                font_brand=font_poster_brand,
+                glow_rgb=c_glow,
+                offset_x=int(style_cfg.get("intro_card_offset_x", 0) or 0),
+                offset_y=int(style_cfg.get("intro_card_offset_y", 0) or 0),
+                is_live_preview=False,
+            )
+        elif enable_intro_card and t_audio <= 4.3:
             draw_intro_title_card_on_overlay(
                 overlay=overlay, W=W, H=H, t=t_audio, song_title=display_title,
                 font_title=font_main, font_sub=font_sub, accent_rgb=c_primary, glow_rgb=c_glow,
@@ -1006,6 +1039,7 @@ def _build_frame_renderer(
                 wave_peaks=(current_peaks if eff_gpu_wave != "none" else None),
                 wave_cy=wave_cy,
                 wave_bot_y=wave_bot_y,
+                wave_width_pct=float(style_cfg.get("wave_width_pct", 86) or 86),
                 cd_center=(cd_x + cd_diam * 0.5, cd_y + cd_diam * 0.5),
                 cd_rad=cd_diam * 0.5,
                 color_primary=c_primary,
@@ -1019,6 +1053,8 @@ def _build_frame_renderer(
                 ),
             )
         else:
+            if color_grade_key and color_grade_key != "none":
+                img = Image.fromarray(apply_cpu_color_grade(np.asarray(img, dtype=np.uint8), color_grade_key))
             # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
             img.paste(overlay, (0, 0), overlay)
             frame_rgb = np.array(img)

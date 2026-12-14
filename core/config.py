@@ -37,6 +37,7 @@ class WaveStyleKey(str, Enum):
     CIRCULAR_CD = "circular_cd"
     BOTTOM_SPECTRUM = "bottom_spectrum"
     CLASSIC_HORIZONTAL = "classic_horizontal"
+    MINIMAL_LINE = "minimal_line"
 
 
 class BgMotionKey(str, Enum):
@@ -66,6 +67,7 @@ WAVE_STYLE_KEY_TO_LABEL: Dict[str, str] = {
     WaveStyleKey.CIRCULAR_CD.value: "圍繞 CD 環形聲浪",
     WaveStyleKey.BOTTOM_SPECTRUM.value: "底部頻譜柱形圖",
     WaveStyleKey.CLASSIC_HORIZONTAL.value: "經典水平聲浪",
+    WaveStyleKey.MINIMAL_LINE.value: "極細紡錘白絲線",
 }
 
 COLOR_KEY_TO_LABEL: Dict[str, str] = {
@@ -102,10 +104,12 @@ COLOR_GRADE_KEY_TO_LABEL: Dict[str, str] = {
     "warm_film": "🎞️ 暖金膠片",
     "jp_clean": "🌸 日系清透",
     "dark_cinema": "🎬 暗黑電影",
+    "airy_bloom": "✨ 日系空氣柔焦 (Halation)",
 }
 
 SUB_BACKDROP_KEY_TO_LABEL: Dict[str, str] = {
     "none": "無底框 (純淨柔光)",
+    "airy_glow": "✨ 日系無邊柔光 (無黑框)",
     "frosted_pill": "微霧膠囊底框",
     "cinema_bar": "電影漸層底條",
 }
@@ -172,6 +176,7 @@ PARTICLE_STYLE_KEY_TO_LABEL: Dict[str, str] = {
 STORYBOARD_TRANSITION_KEY_TO_LABEL: Dict[str, str] = {
     "crossfade": "柔和淡入淡出",
     "flash_white": "⚡ 閃白卡點切鏡",
+    "prism_flash": "🌈 稜鏡色差閃白",
     "zoom_cut": "🔍 動感縮放轉場",
     "slide_pan": "🎞️ 橫移推鏡轉場",
 }

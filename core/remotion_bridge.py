@@ -1,0 +1,622 @@
+"""
+Dreamer Studio Pro — Remotion 商業海報級渲染引擎橋接模組（Pure Python，零 PyQt6 依賴）。
+
+負責：
+1. 偵測本機 Node.js 與 `remotion_renderer/` 是否就緒
+2. 以既有 FFmpeg + FFT 對數頻譜引擎預先計算逐幀 48 頻段波形資料（保證音畫完全同步）
+3. 將背景素材、音訊、本機襯線字體安全暫存至 `remotion_renderer/public/_job_<id>/`（同磁碟優先 hardlink，零額外耗時）
+4. 呼叫 `npx remotion render` 或 `npx remotion still` 產出商業級 MP4 / 靜態海報 PNG，並支援即時進度回報與中止清理
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from core.audio_io import load_audio_mono_ffmpeg
+from mv_renderer import PeakHoldTracker, compute_log_spectrum, resolve_serif_font_path
+
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+_PROGRESS_RE = re.compile(r"(\d{1,3})\s*%")
+
+
+def get_remotion_project_dir() -> Path:
+    """回傳專案內建的 `remotion_renderer/` 目錄路徑。"""
+    return Path(__file__).resolve().parent.parent / "remotion_renderer"
+
+
+def _find_npx_executable() -> Optional[str]:
+    if os.name == "nt":
+        return shutil.which("npx.cmd") or shutil.which("npx")
+    return shutil.which("npx")
+
+
+def is_remotion_available(project_dir: Optional[Path] = None) -> bool:
+    """檢查本機是否具備執行 Remotion 商業渲染所需的 Node/npx 與已安裝套件。"""
+    proj = Path(project_dir) if project_dir else get_remotion_project_dir()
+    if not _find_npx_executable():
+        return False
+    if not (proj / "src" / "index.ts").is_file():
+        return False
+    if not (proj / "node_modules" / "@remotion" / "cli").exists():
+        return False
+    return True
+
+
+def _stage_file(src_path: str, dst_path: Path) -> None:
+    """將素材安全放入暫存工作目錄（同磁碟優先 os.link，失敗自動退回 shutil.copy2）。"""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src_path, dst_path)
+    except OSError:
+        shutil.copy2(src_path, dst_path)
+
+
+def build_remotion_wave_frames(
+    audio_path: str,
+    fps: int = 30,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    num_bands: int = 48,
+    sr: int = 22050,
+    wave_scale: float = 1.0,
+) -> Tuple[List[List[float]], float]:
+    """
+    以 Dreamer Studio 聽覺對數 FFT 引擎預先計算逐幀 0.0~1.0 正規化頻譜陣列。
+    回傳 `(wave_frames, duration_sec)`。
+    """
+    fps_i = max(1, int(fps))
+    start_f = max(0.0, float(start_sec or 0.0))
+    req_dur: Optional[float] = None
+    if end_sec is not None and float(end_sec) > start_f:
+        req_dur = float(end_sec) - start_f
+
+    mono, actual_dur = load_audio_mono_ffmpeg(
+        audio_path,
+        sr=sr,
+        start_sec=start_f if start_f > 0.0 else None,
+        duration=req_dur,
+    )
+    dur_sec = max(0.5, actual_dur if actual_dur > 0.0 else (req_dur or 3.0))
+    total_frames = max(1, int(math.ceil(dur_sec * fps_i)))
+
+    if len(mono) < 256:
+        return ([[0.0] * num_bands for _ in range(total_frames)], dur_sec)
+
+    win_len = 2048
+    tracker = PeakHoldTracker(num_bands)
+    wave_frames: List[List[float]] = []
+
+    for f_idx in range(total_frames):
+        center = int((f_idx / float(fps_i)) * sr)
+        lo = max(0, center - win_len // 2)
+        hi = lo + win_len
+        if hi > len(mono):
+            hi = len(mono)
+            lo = max(0, hi - win_len)
+        chunk = mono[lo:hi]
+        if len(chunk) < 256:
+            heights = np.zeros(num_bands, dtype=np.float32)
+        else:
+            raw = compute_log_spectrum(chunk, sr=sr, num_bars=num_bands, scale=wave_scale)
+            heights, _ = tracker.update(raw, gravity=0.85)
+        norm = np.clip(heights / 100.0, 0.0, 1.0)
+        wave_frames.append([round(float(v), 3) for v in norm])
+
+    return wave_frames, dur_sec
+
+
+def _map_bg_motion(style_cfg: Dict[str, Any]) -> str:
+    raw = str(style_cfg.get("bg_motion", "breathe") or "breathe").strip().lower()
+    if raw in ("static", "none", "off"):
+        return "static"
+    if raw in ("cinema_pan", "pan", "kenburns", "drift"):
+        return "cinema_pan"
+    return "breathe"
+
+
+def _resolve_remotion_composition_id(style_cfg: Dict[str, Any]) -> str:
+    raw = str((style_cfg or {}).get("remotion_template", "luxury_card") or "luxury_card").strip().lower()
+    if "poster" in raw or "全螢幕" in raw or "海報" in raw:
+        return "EditorialPosterMV"
+    return "LuxuryPlayerCardMV"
+
+
+def _resolve_remotion_primary_font(style_cfg: Dict[str, Any]) -> str:
+    """依使用者選擇回傳 Remotion 主字體：日系商業明朝 (ShipporiMincho-Bold) 或古風書法文楷 (LXGWWenKaiTC-Bold)。"""
+    cfg = style_cfg or {}
+    custom = str(cfg.get("custom_font", "") or "").strip()
+    if custom and os.path.isfile(custom):
+        return custom
+    choice = str(cfg.get("remotion_font", "shippori_mincho") or "shippori_mincho").strip().lower()
+    bundled_dir = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+    if "wenkai" in choice or "文楷" in choice or "書法" in choice or "古風" in choice:
+        wk = bundled_dir / "LXGWWenKaiTC-Bold.ttf"
+        if wk.is_file():
+            return str(wk)
+    return resolve_serif_font_path()
+
+
+def _map_color_grade(style_cfg: Dict[str, Any]) -> str:
+    raw = str(style_cfg.get("color_grade", "airy_bloom") or "airy_bloom").strip().lower()
+    if raw in ("airy_bloom", "jp_clean", "warm_film", "none"):
+        return raw
+    return "airy_bloom"
+
+
+def _map_transition_style(style_cfg: Dict[str, Any]) -> str:
+    raw = str(style_cfg.get("storyboard_transition", "prism_flash") or "prism_flash").strip().lower()
+    if "none" in raw or "硬切" in raw:
+        return "none"
+    if "prism" in raw or "稜鏡" in raw or "閃白" in raw:
+        return "prism_flash"
+    return "crossfade"
+
+
+def _map_particle_style(style_cfg: Dict[str, Any]) -> str:
+    raw = str(style_cfg.get("particle_style", "bokeh") or "").strip().lower()
+    if raw in ("none", "off", "無", "無粒子"):
+        return "none"
+    if "petal" in raw or "櫻花" in raw:
+        return "petals"
+    if "snow" in raw or "雪" in raw:
+        return "snow"
+    if "bokeh" in raw or "光斑" in raw:
+        return "bokeh"
+    return "bokeh" if style_cfg.get("enable_poster_overlay") else "none"
+
+
+def _normalize_remotion_offsets(style_cfg: Dict[str, Any], height: int) -> Tuple[int, int, int, int]:
+    """
+    對齊 GUI 拖曳偏移與 Remotion 版面基準：
+    - 標題位置支援 title_offset_x/y，未指定時自動沿用 GUI 畫布拖曳的 intro_card_offset_x/y
+    - Python 版「🌸 日系空氣感海報」預設會把 wave_offset_y 設為 +580、sub_offset_y 設為 +210；
+      因 Remotion 原生即定錨在 73.5% 與 80.5%，自動扣除舊版基準值並限制於安全視窗內，避免飛出畫面。
+    """
+    cfg = style_cfg or {}
+    tx = int(cfg.get("title_offset_x", cfg.get("intro_card_offset_x", 0)) or 0)
+    ty = int(cfg.get("title_offset_y", cfg.get("intro_card_offset_y", 0)) or 0)
+    wy = int(cfg.get("wave_offset_y", 0) or 0)
+    sy = int(cfg.get("sub_offset_y", 0) or 0)
+
+    if cfg.get("enable_poster_overlay"):
+        if wy >= 520:
+            wy -= 580
+        elif wy >= 360:
+            wy -= 440
+        if sy >= 150:
+            sy -= 210
+
+    max_shift = max(160, int(height * 0.28))
+    tx = max(-max_shift, min(max_shift, tx))
+    ty = max(-max_shift, min(max_shift, ty))
+    wy = max(-max_shift, min(max_shift, wy))
+    sy = max(-max_shift, min(max_shift, sy))
+    return tx, ty, wy, sy
+
+
+def _stage_storyboard_clips(
+    style_cfg: Dict[str, Any],
+    public_job_dir: Path,
+    job_id: str,
+    start_sec: float,
+    duration_sec: float,
+) -> List[Dict[str, Any]]:
+    """將 Studio 分鏡腳本（storyboard_items / storyboard_paths）暫存並換算為相對剪輯區間的 Remotion clips。"""
+    raw_items = style_cfg.get("storyboard_items") or []
+    raw_paths = style_cfg.get("storyboard_paths") or []
+    entries: List[Tuple[str, Optional[float]]] = []
+
+    if isinstance(raw_items, list) and raw_items:
+        for it in raw_items:
+            if isinstance(it, dict):
+                p = str(it.get("path") or "").strip()
+                t_val = it.get("start_sec")
+                if p and os.path.isfile(p):
+                    entries.append((p, float(t_val) if t_val is not None else None))
+    elif isinstance(raw_paths, list) and len(raw_paths) >= 2:
+        for p in raw_paths:
+            ps = str(p or "").strip()
+            if ps and os.path.isfile(ps):
+                entries.append((ps, None))
+
+    if len(entries) < 2:
+        return []
+
+    n = len(entries)
+    s0 = max(0.0, float(start_sec or 0.0))
+    total_dur = max(0.5, float(duration_sec))
+    has_explicit_times = any(t is not None for _, t in entries)
+
+    clips: List[Dict[str, Any]] = []
+    if has_explicit_times:
+        # 依時間點排序，切分出落在 [s0, s0 + total_dur] 內的片段
+        timed = [(p, float(t) if t is not None else 0.0) for p, t in entries]
+        timed.sort(key=lambda x: x[1])
+        win_end = s0 + total_dur
+        for idx, (p, st_abs) in enumerate(timed):
+            ed_abs = timed[idx + 1][1] if idx + 1 < len(timed) else win_end
+            if ed_abs <= s0 or st_abs >= win_end:
+                continue
+            rel_s = max(0.0, st_abs - s0)
+            rel_e = min(total_dur, max(rel_s + 0.4, ed_abs - s0))
+            ext = Path(p).suffix.lower() or ".png"
+            fname = f"clip_{idx:02d}{ext}"
+            _stage_file(p, public_job_dir / fname)
+            clips.append(
+                {
+                    "file": f"{job_id}/{fname}",
+                    "isVideo": ext in VIDEO_EXTS,
+                    "startSec": round(rel_s, 3),
+                    "durationSec": round(rel_e - rel_s, 3),
+                }
+            )
+    else:
+        seg = total_dur / float(n)
+        for idx, (p, _) in enumerate(entries):
+            ext = Path(p).suffix.lower() or ".png"
+            fname = f"clip_{idx:02d}{ext}"
+            _stage_file(p, public_job_dir / fname)
+            clips.append(
+                {
+                    "file": f"{job_id}/{fname}",
+                    "isVideo": ext in VIDEO_EXTS,
+                    "startSec": round(idx * seg, 3),
+                    "durationSec": round(seg, 3),
+                }
+            )
+    return clips
+
+
+def _normalize_cues_for_remotion(
+    full_subtitles: Optional[List[Tuple[Any, ...]]],
+    start_sec: float,
+    duration_sec: float,
+) -> List[Dict[str, Any]]:
+    """將 Dreamer Studio 字幕 tuple 清單轉成相對於剪輯起點的 Remotion LyricCue JSON。"""
+    cues: List[Dict[str, Any]] = []
+    if not full_subtitles:
+        return cues
+    s0 = max(0.0, float(start_sec or 0.0))
+    end_limit = float(duration_sec) + 0.25
+
+    for item in full_subtitles:
+        if not item or len(item) < 3:
+            continue
+        try:
+            st = float(item[0]) - s0
+            ed = float(item[1]) - s0
+        except (TypeError, ValueError):
+            continue
+        text = str(item[2] or "").strip()
+        sub = str(item[3] or "").strip() if len(item) >= 4 else ""
+        if not text:
+            continue
+        if ed <= 0.0 or st >= end_limit:
+            continue
+        cues.append(
+            {
+                "start": round(max(0.0, st), 3),
+                "end": round(min(end_limit, max(st + 0.2, ed)), 3),
+                "text": text,
+                "sub": sub,
+            }
+        )
+    return cues
+
+
+def build_remotion_props(
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    duration_sec: float,
+    audio_rel: str,
+    audio_start_sec: float,
+    media_rel: str,
+    media_is_video: bool,
+    font_rel: str,
+    song_title: str,
+    full_subtitles: Optional[List[Tuple[Any, ...]]],
+    style_cfg: Dict[str, Any],
+    wave_frames: List[List[float]],
+    storyboard_clips: Optional[List[Dict[str, Any]]] = None,
+    fallback_font_rel: str = "",
+    sans_font_rel: str = "",
+) -> Dict[str, Any]:
+    """組裝傳入 Remotion `EditorialPosterMV` 的完整 props 字典。"""
+    fps_i = max(1, int(fps))
+    dur_frames = max(1, int(math.ceil(max(0.5, float(duration_sec)) * fps_i)))
+    cfg = style_cfg or {}
+    tx, ty, wy, sy = _normalize_remotion_offsets(cfg, int(height))
+
+    return {
+        "width": int(width),
+        "height": int(height),
+        "fps": fps_i,
+        "durationInFrames": dur_frames,
+        "audioFile": audio_rel,
+        "audioStartSec": round(max(0.0, float(audio_start_sec or 0.0)), 3),
+        "totalDurationSec": round(max(float(duration_sec), float(cfg.get("total_duration_sec", duration_sec) or duration_sec)), 3),
+        "bpm": int(round(float(cfg.get("bpm", 0) or 0))),
+        "mediaFile": media_rel,
+        "mediaIsVideo": bool(media_is_video),
+        "storyboardClips": list(storyboard_clips or []),
+        "transitionStyle": _map_transition_style(cfg),
+        "particleStyle": _map_particle_style(cfg),
+        "localFontFile": font_rel,
+        "fallbackFontFile": fallback_font_rel,
+        "sansFontFile": sans_font_rel,
+        "songTitle": str(song_title or "").strip(),
+        "posterSubtitle": str(cfg.get("poster_subtitle", "") or "").strip(),
+        "brandLeft": str(cfg.get("poster_brand_left", "") or "").strip(),
+        "brandRight": str(cfg.get("poster_brand_right", "") or "").strip(),
+        "enableSubtitles": bool(cfg.get("enable_subtitles", False)),
+        "subtitles": _normalize_cues_for_remotion(full_subtitles, audio_start_sec, duration_sec),
+        "enableWave": bool(cfg.get("enable_wave", True)),
+        "waveFrames": wave_frames,
+        "titleOffsetX": tx,
+        "titleOffsetY": ty,
+        "waveOffsetY": wy,
+        "waveWidthPct": max(35, min(100, int(cfg.get("wave_width_pct", 86) or 86))),
+        "subOffsetY": sy,
+        "bgMotion": _map_bg_motion(cfg),
+        "colorGrade": _map_color_grade(cfg),
+    }
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=0x08000000,
+                timeout=10,
+            )
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def render_mv_with_remotion(
+    *,
+    audio_path: Optional[str],
+    visual_path: Optional[str],
+    song_title: str,
+    full_subtitles: Optional[List[Tuple[Any, ...]]],
+    style_cfg: Dict[str, Any],
+    output_path: str,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    progress_callback: Optional[Callable[[str, int], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    still_frame: Optional[int] = None,
+    project_dir: Optional[Path] = None,
+    crf: int = 18,
+) -> str:
+    """
+    透過 Remotion 商業排版引擎渲染完整 MP4 影片或指定幀靜態 PNG 海報。
+
+    - 當 `still_frame` 為整數時呼叫 `npx remotion still` 產出 PNG（供快速視覺預覽與自檢）
+    - 當 `still_frame` 為 None 時呼叫 `npx remotion render` 產出 H.264 MP4
+    """
+    proj = Path(project_dir) if project_dir else get_remotion_project_dir()
+    npx_exe = _find_npx_executable()
+    if not npx_exe or not is_remotion_available(proj):
+        raise RuntimeError(
+            "Remotion 商業渲染環境尚未就緒（請確認已安裝 Node.js 並在 remotion_renderer/ 執行 npm install）。"
+        )
+
+    out_abs = Path(output_path).resolve()
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    cfg = dict(style_cfg or {})
+    width = int(cfg.get("width", 1080) or 1080)
+    height = int(cfg.get("height", 1920) or 1920)
+    fps = int(cfg.get("fps", 30) or 30)
+    wave_scale = float(cfg.get("wave_scale", 1.0) or 1.0)
+
+    if progress_callback:
+        progress_callback("✨ Remotion 準備素材與音訊頻譜...", 5)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("使用者已取消 Remotion 渲染。")
+
+    # 1. 計算逐幀音浪頻譜（若無音訊則使用指定或預設長度）
+    if audio_path and os.path.isfile(audio_path):
+        wave_frames, duration_sec = build_remotion_wave_frames(
+            audio_path,
+            fps=fps,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            num_bands=48,
+            wave_scale=wave_scale,
+        )
+    else:
+        duration_sec = max(1.0, float((end_sec or 6.0) - float(start_sec or 0.0)))
+        wave_frames = []
+
+    if progress_callback:
+        progress_callback("✨ Remotion 暫存字體與視覺素材...", 12)
+
+    job_id = f"_job_{uuid.uuid4().hex[:10]}"
+    public_job_dir = proj / "public" / job_id
+    props_tmp_path: Optional[Path] = None
+
+    try:
+        public_job_dir.mkdir(parents=True, exist_ok=True)
+
+        # 2. 暫存背景圖/影片與多分鏡腳本素材
+        media_rel = ""
+        media_is_video = False
+        storyboard_clips = _stage_storyboard_clips(
+            cfg, public_job_dir, job_id, start_sec=start_sec, duration_sec=duration_sec
+        )
+        if not storyboard_clips and visual_path and os.path.isfile(visual_path):
+            ext = Path(visual_path).suffix.lower() or ".png"
+            media_is_video = ext in VIDEO_EXTS
+            media_name = f"backdrop{ext}"
+            _stage_file(visual_path, public_job_dir / media_name)
+            media_rel = f"{job_id}/{media_name}"
+
+        # 3. 暫存音訊（still 模式不需要解碼音訊，跳過以提速）
+        audio_rel = ""
+        if still_frame is None and audio_path and os.path.isfile(audio_path):
+            a_ext = Path(audio_path).suffix.lower() or ".mp3"
+            audio_name = f"audio{a_ext}"
+            _stage_file(audio_path, public_job_dir / audio_name)
+            audio_rel = f"{job_id}/{audio_name}"
+
+        # 4. 暫存主字體（ShipporiMincho-Bold / LXGWWenKaiTC-Bold）與繁中備援粗宋體（NotoSerifTC-VF.ttf）
+        font_rel = ""
+        fallback_font_rel = ""
+        font_path = _resolve_remotion_primary_font(cfg)
+        if font_path and os.path.isfile(font_path):
+            f_ext = Path(font_path).suffix.lower() or ".ttf"
+            font_name = f"serif_font{f_ext}"
+            _stage_file(font_path, public_job_dir / font_name)
+            font_rel = f"{job_id}/{font_name}"
+
+        win_noto = os.path.join(os.environ.get("WINDIR") or "C:\\Windows", "Fonts", "NotoSerifTC-VF.ttf")
+        if os.path.isfile(win_noto) and os.path.abspath(win_noto) != os.path.abspath(font_path or ""):
+            _stage_file(win_noto, public_job_dir / "serif_fallback.ttf")
+            fallback_font_rel = f"{job_id}/serif_fallback.ttf"
+
+        sans_font_rel = ""
+        bundled_fonts = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+        for sf_name in ("Montserrat-Light.ttf", "Montserrat-Regular.ttf"):
+            sf_cand = bundled_fonts / sf_name
+            if sf_cand.is_file():
+                _stage_file(str(sf_cand), public_job_dir / "sans_ui.ttf")
+                sans_font_rel = f"{job_id}/sans_ui.ttf"
+                break
+
+        comp_id = _resolve_remotion_composition_id(cfg)
+        props = build_remotion_props(
+            width=width,
+            height=height,
+            fps=fps,
+            duration_sec=duration_sec,
+            audio_rel=audio_rel,
+            audio_start_sec=start_sec,
+            media_rel=media_rel,
+            media_is_video=media_is_video,
+            font_rel=font_rel,
+            song_title=song_title,
+            full_subtitles=full_subtitles,
+            style_cfg=cfg,
+            wave_frames=wave_frames,
+            storyboard_clips=storyboard_clips,
+            fallback_font_rel=fallback_font_rel,
+            sans_font_rel=sans_font_rel,
+        )
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".json",
+            prefix="remotion_props_",
+            encoding="utf-8",
+            delete=False,
+        ) as tf:
+            json.dump(props, tf, ensure_ascii=False)
+            props_tmp_path = Path(tf.name)
+
+        if still_frame is not None:
+            safe_frame = max(0, min(props["durationInFrames"] - 1, int(still_frame)))
+            cmd = [
+                npx_exe,
+                "remotion",
+                "still",
+                comp_id,
+                str(out_abs),
+                f"--props={props_tmp_path}",
+                f"--frame={safe_frame}",
+            ]
+        else:
+            cmd = [
+                npx_exe,
+                "remotion",
+                "render",
+                comp_id,
+                str(out_abs),
+                f"--props={props_tmp_path}",
+                "--codec=h264",
+                f"--crf={int(crf)}",
+                "--pixel-format=yuv420p",
+            ]
+
+        if progress_callback:
+            label = "✨ Remotion 渲染商業海報靜態幀..." if still_frame is not None else "✨ Remotion 啟動商業海報影片渲染..."
+            progress_callback(label, 18)
+
+        creationflags = 0x08000000 if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(proj),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creationflags,
+        )
+
+        tail_logs: List[str] = []
+        last_pct = 18
+
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if line:
+                tail_logs.append(line)
+                if len(tail_logs) > 40:
+                    tail_logs.pop(0)
+
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process_tree(proc)
+                raise InterruptedError("使用者已取消 Remotion 渲染。")
+
+            m = _PROGRESS_RE.search(line)
+            if m and progress_callback:
+                pct = min(100, max(0, int(m.group(1))))
+                mapped = 18 + int(pct * 0.80)
+                if mapped > last_pct:
+                    last_pct = mapped
+                    progress_callback(f"✨ Remotion 商業排版渲染中 ({pct}%)...", mapped)
+
+        ret = proc.wait()
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("使用者已取消 Remotion 渲染。")
+
+        if ret != 0 or not out_abs.is_file():
+            err_tail = "\n".join(tail_logs[-12:])
+            raise RuntimeError(f"Remotion 渲染失敗（exit={ret}）：\n{err_tail}")
+
+        if progress_callback:
+            progress_callback("✅ Remotion 商業排版渲染完成！", 100)
+
+        return str(out_abs)
+    finally:
+        if props_tmp_path is not None:
+            try:
+                props_tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        shutil.rmtree(public_job_dir, ignore_errors=True)

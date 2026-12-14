@@ -1,0 +1,22 @@
+{
+  "name": "dreamer-studio-remotion-renderer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Commercial-grade HTML5/CSS3/SVG Editorial Poster MV Renderer for Dreamer Studio Pro",
+  "scripts": {
+    "studio": "remotion studio",
+    "render": "remotion render",
+    "still": "remotion still"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.290",
+    "@remotion/media": "^4.0.290",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "remotion": "^4.0.290"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "typescript": "^5.8.0"
+  }
+}

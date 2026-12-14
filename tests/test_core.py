@@ -4858,5 +4858,842 @@ class TestCompilationEngine(unittest.TestCase):
             shutil.rmtree(td, ignore_errors=True)
 
 
+class TestAutomatedProductionPipeline(unittest.TestCase):
+    """驗證方案 B：純本機無頭自動化產線（GUI 模板相容、自動配色、掃漏詞/無詞聽寫、品管攔截 .dsp.json 分流、斷點續跑帳本、合輯組裝與待審 YouTube 文案包）。"""
+
+    @staticmethod
+    def _write_test_wav(path: str, duration_sec: float = 1.6, freq: float = 330.0, sr: int = 22050) -> str:
+        n = max(1, int(round(duration_sec * sr)))
+        t_arr = np.linspace(0.0, duration_sec, n, endpoint=False)
+        pcm = (np.sin(2.0 * np.pi * freq * t_arr) * 14000.0).astype(np.int16)
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        return path
+
+    def test_preset_normalization_and_auto_theme_matching(self):
+        from core.automation_pipeline import (
+            apply_auto_theme_to_style_cfg,
+            short_style_cfg_from_preset_dict,
+            style_cfg_from_preset_dict,
+        )
+        import cli as dreamer_cli
+
+        base = dreamer_cli.build_default_style_cfg()
+        gui_preset = {
+            "schema_version": 2,
+            "wave_color": "烈陽璀璨金",
+            "wave_style": "底部頻譜柱形圖",
+            "font_size": "60 px",
+            "custom_font_path": "C:/Fonts/NotoSansTC.otf",
+            "cd_size_label": "大唱片 (260px)",
+            "cd_offset_x": "+120 px",
+            "cd_offset_y": "-30 px",
+            "watermark_offset_x_val": -45,
+            "watermark_offset_y_val": 25,
+            "output_fps": "60fps (超順)",
+            "enable_loudnorm": True,
+            "short_font_size": "44 px",
+            "short_enable_cta": True,
+            "short_watermark_offset_x_val": 18,
+            "short_watermark_offset_y_val": -22,
+            "gemini_api_key": "SHOULD_NEVER_LEAK",
+        }
+        # 同時相容直接存的 preset.json 與包在 {"settings": ...} 內的 .dsp.json
+        cfg = style_cfg_from_preset_dict({"settings": gui_preset}, base)
+        self.assertNotIn("gemini_api_key", cfg)
+        self.assertEqual(cfg["wave_color"], "solar_gold")
+        self.assertEqual(cfg["wave_style"], "bottom_spectrum")
+        self.assertEqual(cfg["font_size"], 60)
+        self.assertEqual(cfg["custom_font"], "C:/Fonts/NotoSansTC.otf")
+        self.assertEqual(cfg["cd_diameter"], 260)
+        self.assertEqual(cfg["cd_offset_x"], 120)
+        self.assertEqual(cfg["cd_offset_y"], -30)
+        self.assertEqual(cfg["watermark_offset_x"], -45)
+        self.assertEqual(cfg["watermark_offset_y"], 25)
+        self.assertEqual(cfg["fps"], 60)
+        self.assertTrue(cfg["enable_loudnorm"])
+
+        sh_cfg = short_style_cfg_from_preset_dict(cfg, {"settings": gui_preset})
+        self.assertEqual(sh_cfg["aspect_ratio"], "9:16")
+        self.assertEqual(sh_cfg["font_size"], 44)
+        self.assertTrue(sh_cfg["enable_short_cta"])
+        self.assertEqual(sh_cfg["watermark_offset_x"], 18)
+        self.assertEqual(sh_cfg["watermark_offset_y"], -22)
+
+        with tempfile.TemporaryDirectory() as td:
+            warm_img = os.path.join(td, "warm.png")
+            Image.new("RGB", (320, 180), (245, 125, 20)).save(warm_img)
+            auto_cfg, info = apply_auto_theme_to_style_cfg(base, warm_img)
+            self.assertIn("theme_key", info)
+            self.assertEqual(auto_cfg["wave_color"], info["theme_key"])
+            self.assertNotEqual(auto_cfg["wave_color"], "cyber_blue_pink")
+
+    def test_align_detect_missing_and_empty_lyrics_full_transcription(self):
+        import cli as dreamer_cli
+        import lyrics_aligner
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_p = self._write_test_wav(os.path.join(td, "NoLyricsSong.wav"), duration_sec=1.5)
+            bg_p = os.path.join(td, "bg.png")
+            Image.new("RGB", (640, 360), (20, 35, 65)).save(bg_p)
+            out_mp4 = os.path.join(td, "out", "NoLyricsSong_MV.mp4")
+
+            called_kwargs = {}
+
+            def _fake_align(**kwargs):
+                called_kwargs.update(kwargs)
+                return {
+                    "lines": [
+                        {
+                            "start": 0.15,
+                            "end": 1.25,
+                            "text": "自動聽寫出的第一句歌詞",
+                            "words": [{"word": "自動", "start": 0.15, "end": 0.6}],
+                            "unmatched": False,
+                            "supplemented": True,
+                        }
+                    ],
+                    "unmatched_indices": [],
+                    "supplemented_indices": [1],
+                }
+
+            with unittest.mock.patch.object(lyrics_aligner, "align_lyrics", side_effect=_fake_align):
+                res = dreamer_cli.render_single_song_pipeline(
+                    audio_path=wav_p,
+                    visual_path=bg_p,
+                    output_mp4=out_mp4,
+                    lyrics_path=None,
+                    align=True,
+                    detect_missing=True,
+                    make_srt=True,
+                    make_yt_kit=True,
+                    style_cfg=dreamer_cli.build_default_style_cfg(fps=12, quality_mode="fast"),
+                    enable_parallel=False,
+                    quiet=True,
+                )
+
+            self.assertTrue(called_kwargs.get("detect_missing"), "無歌詞檔時應強制啟用 detect_missing 全曲聽寫")
+            self.assertEqual(res["status"], "ok")
+            self.assertTrue(os.path.isfile(res["main_mp4"]))
+            self.assertTrue(os.path.isfile(res["srt"]))
+            self.assertTrue(os.path.isfile(res["aligned_lrc"]))
+            with open(res["srt"], "r", encoding="utf-8") as f:
+                self.assertIn("自動聽寫出的第一句歌詞", f.read())
+
+    def test_auto_qc_intercepts_bad_alignment_and_exports_gui_compatible_dsp_project(self):
+        import cli as dreamer_cli
+        import lyrics_aligner
+        from core.config import load_json_safe
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_p = self._write_test_wav(os.path.join(td, "MessyVocal.wav"), duration_sec=3.0)
+            bg_p = os.path.join(td, "bg.png")
+            Image.new("RGB", (640, 360), (30, 30, 50)).save(bg_p)
+            lrc_p = os.path.join(td, "MessyVocal.txt")
+            with open(lrc_p, "w", encoding="utf-8") as f:
+                f.write("第一句正常\n第二句沒對上\n第三句也沒對上\n第四句還是沒對上\n")
+            out_mp4 = os.path.join(td, "out", "MessyVocal_MV.mp4")
+
+            def _fake_bad_align(**_kwargs):
+                return {
+                    "lines": [
+                        {"start": 0.1, "end": 0.6, "text": "第一句正常", "words": [], "unmatched": False, "supplemented": False},
+                        {"start": 0.7, "end": 0.9, "text": "第二句沒對上", "words": [], "unmatched": True, "supplemented": False},
+                        {"start": 1.0, "end": 1.2, "text": "第三句也沒對上", "words": [], "unmatched": True, "supplemented": False},
+                        {"start": 1.3, "end": 1.5, "text": "第四句還是沒對上", "words": [], "unmatched": True, "supplemented": False},
+                    ],
+                    "unmatched_indices": [2, 3, 4],
+                    "supplemented_indices": [],
+                }
+
+            with (
+                unittest.mock.patch.object(lyrics_aligner, "align_lyrics", side_effect=_fake_bad_align),
+                unittest.mock.patch.object(dreamer_cli, "render_mv_video") as mock_render,
+            ):
+                res = dreamer_cli.render_single_song_pipeline(
+                    audio_path=wav_p,
+                    visual_path=bg_p,
+                    output_mp4=out_mp4,
+                    lyrics_path=lrc_p,
+                    align=True,
+                    enable_qc=True,
+                    max_unmatched=2,
+                    review_dir=os.path.join(td, "out", "needs_review"),
+                    quiet=True,
+                )
+
+            mock_render.assert_not_called()
+            self.assertEqual(res["status"], "needs_review")
+            self.assertIsNone(res["main_mp4"])
+            self.assertTrue(os.path.isfile(res["review_dsp_path"]))
+            self.assertTrue(os.path.isfile(res["qc_report_path"]))
+
+            dsp_doc = load_json_safe(res["review_dsp_path"])
+            self.assertEqual(dsp_doc["schema_version"], 1)
+            self.assertNotIn("gemini_api_key", dsp_doc.get("settings", {}))
+            sess = dsp_doc["session"]
+            self.assertEqual(sess["song_title"], "MessyVocal")
+            self.assertEqual(sess["unmatched_lines"], [2, 3, 4])
+            self.assertEqual(len(sess["aligned_lines_cache"]), 4)
+            self.assertIn("第二句沒對上", sess["lyrics_text"])
+
+    def test_single_song_writes_local_review_youtube_kit_without_network(self):
+        import cli as dreamer_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_p = self._write_test_wav(os.path.join(td, "Starlight.wav"), duration_sec=1.5)
+            bg_p = os.path.join(td, "Starlight.png")
+            Image.new("RGB", (640, 360), (25, 45, 85)).save(bg_p)
+            lrc_p = os.path.join(td, "Starlight.lrc")
+            with open(lrc_p, "w", encoding="utf-8") as f:
+                f.write("[00:00.10] 夜空最亮的星辰\n[00:00.80] 照亮遠方的歸途\n")
+            out_mp4 = os.path.join(td, "out", "Starlight_MV.mp4")
+
+            res = dreamer_cli.render_single_song_pipeline(
+                audio_path=wav_p,
+                visual_path=bg_p,
+                output_mp4=out_mp4,
+                lyrics_path=lrc_p,
+                make_srt=True,
+                make_thumb=True,
+                make_yt_kit=True,
+                style_cfg=dreamer_cli.build_default_style_cfg(fps=12, quality_mode="fast"),
+                enable_parallel=False,
+                quiet=True,
+            )
+
+            self.assertEqual(res["status"], "ok")
+            self.assertTrue(os.path.isfile(res["youtube_kit_txt"]))
+            self.assertTrue(os.path.isfile(res["youtube_kit_json"]))
+            with open(res["youtube_kit_txt"], "r", encoding="utf-8") as f:
+                kit_txt = f.read()
+            self.assertIn("Starlight", kit_txt)
+            self.assertIn("00:00", kit_txt)
+            self.assertIn("夜空最亮的星辰", kit_txt)
+            self.assertNotIn("[00:00.10]", kit_txt)
+
+    def test_batch_idempotent_manifest_skips_completed_and_reruns_on_change(self):
+        import json
+        import cli as dreamer_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = os.path.join(td, "inbox")
+            out_dir = os.path.join(td, "out")
+            os.makedirs(in_dir, exist_ok=True)
+
+            # SongA：正常通過 QC 並渲染
+            self._write_test_wav(os.path.join(in_dir, "01_SongA.wav"), duration_sec=1.4)
+            Image.new("RGB", (640, 360), (30, 50, 90)).save(os.path.join(in_dir, "01_SongA.png"))
+            with open(os.path.join(in_dir, "01_SongA.lrc"), "w", encoding="utf-8") as f:
+                f.write("[00:00.10] 第一首歌順利過關\n")
+
+            # SongB：時間戳超出音訊總長許多 -> 觸發 QC 攔截進入 needs_review/
+            self._write_test_wav(os.path.join(in_dir, "02_SongB.wav"), duration_sec=1.4)
+            Image.new("RGB", (640, 360), (60, 30, 50)).save(os.path.join(in_dir, "02_SongB.png"))
+            song_b_lrc = os.path.join(in_dir, "02_SongB.lrc")
+            with open(song_b_lrc, "w", encoding="utf-8") as f:
+                f.write("[02:30.00] 這句嚴重超出音訊長度\n")
+
+            rc1 = dreamer_cli.main([
+                "batch",
+                "--input-dir", in_dir,
+                "--output-dir", out_dir,
+                "--fast",
+                "--fps", "12",
+                "--no-parallel",
+                "--srt",
+                "--yt-kit",
+                "--json",
+            ])
+            # 有 1 首進入 needs_review，回傳非 0 或於 manifest 標註 needs_review
+            manifest_p = os.path.join(out_dir, "batch_manifest.json")
+            self.assertTrue(os.path.isfile(manifest_p))
+            with open(manifest_p, "r", encoding="utf-8") as f:
+                m1 = json.load(f)
+            self.assertEqual(m1["items"]["01_SongA"]["status"], "ok")
+            self.assertEqual(m1["items"]["02_SongB"]["status"], "needs_review")
+            self.assertNotEqual(rc1, 0)
+
+            song_a_mp4 = os.path.join(out_dir, "01_SongA_MV.mp4")
+            self.assertTrue(os.path.isfile(song_a_mp4))
+            self.assertFalse(os.path.isfile(os.path.join(out_dir, "02_SongB_MV.mp4")))
+            self.assertTrue(os.path.isdir(os.path.join(out_dir, "needs_review")))
+
+            # 修正 SongB 的歌詞時間戳後重跑 batch -> SongA 應秒跳過不重算，SongB 自動補算過關！
+            mtime_a_before = os.path.getmtime(song_a_mp4)
+            with open(song_b_lrc, "w", encoding="utf-8") as f:
+                f.write("[00:00.15] 修正後的第二首歌順利過關\n")
+
+            rc2 = dreamer_cli.main([
+                "batch",
+                "--input-dir", in_dir,
+                "--output-dir", out_dir,
+                "--fast",
+                "--fps", "12",
+                "--no-parallel",
+                "--srt",
+                "--yt-kit",
+                "--json",
+            ])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(os.path.getmtime(song_a_mp4), mtime_a_before, "已完成的 SongA 應由帳本快取跳過不重算")
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "02_SongB_MV.mp4")))
+
+    def test_cli_compile_and_batch_auto_compile_excludes_shorts_and_writes_kit(self):
+        import cli as dreamer_cli
+        from core.compilation import probe_compilation_clip
+
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = os.path.join(td, "album_in")
+            out_dir = os.path.join(td, "album_out")
+            os.makedirs(in_dir, exist_ok=True)
+
+            for idx, name in enumerate(("01_Dawn", "02_Midnight"), start=1):
+                self._write_test_wav(os.path.join(in_dir, f"{name}.wav"), duration_sec=1.5, freq=300.0 + idx * 60)
+                Image.new("RGB", (640, 360), (20 * idx, 40, 80)).save(os.path.join(in_dir, f"{name}.png"))
+                with open(os.path.join(in_dir, f"{name}.lrc"), "w", encoding="utf-8") as f:
+                    f.write(f"[00:00.10] 第{idx}首合輯測試歌詞\n")
+
+            rc = dreamer_cli.main([
+                "batch",
+                "--input-dir", in_dir,
+                "--output-dir", out_dir,
+                "--fast",
+                "--fps", "12",
+                "--no-parallel",
+                "--short",
+                "--srt",
+                "--thumb",
+                "--yt-kit",
+                "--auto-compile",
+                "--compile-title", "深夜精選合輯",
+                "--json",
+            ])
+            self.assertEqual(rc, 0)
+
+            comp_mp4 = os.path.join(out_dir, "深夜精選合輯.mp4")
+            comp_srt = os.path.join(out_dir, "深夜精選合輯.srt")
+            comp_ch = os.path.join(out_dir, "深夜精選合輯_chapters.txt")
+            comp_thumb = os.path.join(out_dir, "深夜精選合輯_thumb.jpg")
+            comp_kit_txt = os.path.join(out_dir, "深夜精選合輯_youtube_kit.txt")
+            comp_kit_json = os.path.join(out_dir, "深夜精選合輯_youtube_kit.json")
+
+            for p in (comp_mp4, comp_srt, comp_ch, comp_thumb, comp_kit_txt, comp_kit_json):
+                self.assertTrue(os.path.isfile(p), f"缺少合輯產出檔案：{p}")
+
+            probed = probe_compilation_clip(comp_mp4)
+            self.assertTrue(probed["has_video"] and probed["has_audio"])
+            self.assertGreaterEqual(probed["duration"], 2.5)
+            # 確保 9:16 Shorts 沒有被誤混進 16:9 合輯（2 首各 1.5s ≈ 3.0s，若混入 2 支 Shorts 會超過 5s）
+            self.assertLessEqual(probed["duration"], 3.8)
+
+            with open(comp_kit_txt, "r", encoding="utf-8") as f:
+                ck_txt = f.read()
+            self.assertIn("深夜精選合輯", ck_txt)
+            self.assertIn("00:00", ck_txt)
+            self.assertIn("01_Dawn", ck_txt)
+            self.assertIn("02_Midnight", ck_txt)
+
+            # 獨立測試 `cli.py compile --input-dir` 自動排除 *_shorts.mp4 與既有合輯檔
+            standalone_comp = os.path.join(td, "Standalone_Comp.mp4")
+            rc_c = dreamer_cli.main([
+                "compile",
+                "--input-dir", out_dir,
+                "--out", standalone_comp,
+                "--title", "獨立指令合輯",
+                "--thumb",
+                "--yt-kit",
+                "--json",
+            ])
+            self.assertEqual(rc_c, 0)
+            self.assertTrue(os.path.isfile(standalone_comp))
+            self.assertTrue(os.path.isfile(os.path.join(td, "Standalone_Comp_youtube_kit.txt")))
+            p_sc = probe_compilation_clip(standalone_comp)
+            self.assertLessEqual(p_sc["duration"], 3.8, "compile --input-dir 應只挑單曲主片 *_MV.mp4，不可把既有合輯或 Shorts 疊進去")
+
+
+class TestJapaneseAiryPosterStyle(unittest.TestCase):
+    """驗證日系空氣感海報視覺引擎：明朝襯線字匹配、無黑邊柔光字、極細紡錘白絲線音浪(CPU/GPU)、柔焦溢光與稜鏡閃白轉場、雜誌四角與常駐雙語歌名排版。"""
+
+    def test_serif_font_resolver_and_airy_glow_no_dark_stroke(self):
+        from mv_renderer import _render_styled_text_patch, load_serif_font, resolve_serif_font_path
+
+        serif_p = resolve_serif_font_path()
+        self.assertTrue(isinstance(serif_p, str))
+        f_serif = load_serif_font("", 48)
+        self.assertIsNotNone(f_serif)
+
+        # 驗證 airy_soft_glow=True 時完全不畫深黑描邊或黑陰影（所有非透明像素亮度均為高明度白／柔光，無暗黑像素）
+        patch, _, _, _ = _render_styled_text_patch(
+            ["星夜序曲"],
+            f_serif,
+            text_rgb=(255, 255, 255),
+            glow_rgb=(255, 245, 248),
+            enable_glow=True,
+            stroke_width=0,
+            airy_soft_glow=True,
+        )
+        arr = np.asarray(patch, dtype=np.uint8)
+        visible = arr[:, :, 3] > 25
+        self.assertTrue(np.any(visible))
+        min_luma = float(arr[visible][:, :3].mean(axis=1).min())
+        self.assertGreater(min_luma, 180.0, f"無邊柔光字不應出現深黑描邊或黑陰影像素，實測最低亮度={min_luma}")
+
+    def test_minimal_tapered_line_waveform_cpu_and_gpu_parity(self):
+        from mv_renderer import draw_waveform_on_overlay
+        from core.config import normalize_wave_style_key
+        from core.gpu_compositor import create_gpu_compositor
+
+        self.assertEqual(normalize_wave_style_key("極細紡錘白絲線"), "minimal_line")
+        self.assertEqual(normalize_wave_style_key("minimal_line"), "minimal_line")
+
+        W, H = 540, 960
+        heights = np.full(60, 78.0, dtype=np.float32)
+        peaks = np.full(60, 84.0, dtype=np.float32)
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        wave_cy = int(H * 0.76)
+        draw_waveform_on_overlay(
+            overlay=ov, W=W, H=H, heights=heights,
+            wave_style="minimal_line", color_label="pure_white",
+            cd_center_x=270, cd_center_y=200, cd_diameter=160, enable_cd=False,
+            wave_cy=wave_cy, wave_bot_y=int(H * 0.85), peaks=peaks,
+        )
+        arr = np.asarray(ov, dtype=np.uint8)
+        alpha = arr[:, :, 3]
+        # 中央 x=50% 上下應有明顯對稱振幅，而靠近左右端點 (x=13%) 必須收尖成極細平線（距 wave_cy > 8px 處應為全透明）
+        center_col_active = int(np.count_nonzero(alpha[wave_cy - 30 : wave_cy + 30, W // 2] > 15))
+        edge_far_active = int(np.count_nonzero(alpha[wave_cy - 30 : wave_cy - 8, int(W * 0.13)] > 15))
+        self.assertGreater(center_col_active, 10, "紡錘絲線音浪中央應有上下對稱跳動振幅")
+        self.assertEqual(edge_far_active, 0, "紡錘絲線音浪左右兩端應平滑收尖為細平線，不應有高柱")
+
+        gpu = create_gpu_compositor(W, H)
+        if gpu is not None:
+            try:
+                bg = Image.new("RGB", (W, H), (35, 45, 65))
+                gpu.set_background_image(bg, key="bg_min_line", slot="a")
+                empty_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+                gpu_frame = gpu.compose_frame(
+                    empty_ov, wave_style="minimal_line",
+                    wave_heights=heights, wave_peaks=peaks,
+                    wave_cy=wave_cy, wave_bot_y=int(H * 0.85),
+                    bg_dim_pct=0, enable_vignette=False, enable_scrim=False,
+                    color_primary=(255, 255, 255), color_secondary=(240, 245, 255), color_glow=(255, 255, 255),
+                )
+                cpu_comp = bg.copy()
+                cpu_comp.paste(ov, (0, 0), ov)
+                cpu_frame = np.asarray(cpu_comp, dtype=np.uint8)
+                mad = float(np.mean(np.abs(gpu_frame.astype(np.float32) - cpu_frame.astype(np.float32))))
+                self.assertLess(mad, 6.0, f"CPU 與 GPU 極細紡錘絲線音浪視覺差異過大: MAD={mad:.2f}")
+                # GPU 在 wave_cy 中央同樣要有明顯亮白絲線提亮
+                self.assertGreater(float(gpu_frame[wave_cy, W // 2].mean()), 150.0)
+            finally:
+                gpu.release()
+
+    def test_airy_bloom_color_grade_and_prism_flash_transition(self):
+        from PIL import ImageDraw
+        from mv_renderer import apply_cpu_color_grade, blend_storyboard_frames
+        from core.config import normalize_color_grade_key, normalize_storyboard_transition_key
+        from core.gpu_compositor import create_gpu_compositor
+
+        self.assertEqual(normalize_color_grade_key("✨ 日系空氣柔焦 (Halation)"), "airy_bloom")
+        self.assertEqual(normalize_storyboard_transition_key("🌈 稜鏡色差閃白"), "prism_flash")
+
+        # 1. CPU 空氣柔焦溢光：暗部柔和提亮、高光邊緣產生柔和溢光
+        src = np.zeros((120, 120, 3), dtype=np.uint8)
+        src[:, :] = (30, 35, 45)
+        src[40:80, 40:80] = (245, 235, 230)
+        graded = apply_cpu_color_grade(src, "airy_bloom")
+        self.assertEqual(graded.shape, src.shape)
+        # 暗部應比原本 (30) 柔和提亮，且高光方塊外圍 (37, 60) 因柔焦 Halation 應明顯亮於遠處角落 (5, 5)
+        self.assertGreater(float(graded[5, 5].mean()), float(src[5, 5].mean()))
+        self.assertGreater(float(graded[37, 60].mean()), float(graded[5, 5].mean()) + 4.0)
+
+        # 2. CPU 稜鏡色差閃白轉場：峰值 (r=0.5) 時具備高亮度閃白與紅藍通道色差偏移
+        img_a = Image.new("RGB", (160, 160), (20, 40, 80))
+        ImageDraw.Draw(img_a).rectangle([70, 20, 90, 140], fill=(250, 60, 60))
+        img_b = Image.new("RGB", (160, 160), (80, 50, 30))
+        mid = np.asarray(blend_storyboard_frames(img_a, img_b, 0.5, transition="prism_flash"), dtype=np.uint8)
+        self.assertGreater(float(mid.mean()), 175.0, "稜鏡閃白轉場中點應有明亮炫光過場")
+        # 紅藍通道不應完全相同（色差稜鏡效果）
+        self.assertGreater(float(np.mean(np.abs(mid[:, :, 0].astype(np.float32) - mid[:, :, 2].astype(np.float32)))), 1.5)
+
+        # 3. GPU Shader 同步支援 airy_bloom 與 prism_flash
+        gpu = create_gpu_compositor(160, 160)
+        if gpu is not None:
+            try:
+                gpu.set_background_image(img_a, key="pa", slot="a")
+                gpu.set_background_image(img_b, key="pb", slot="b")
+                ov = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+                g_mid = gpu.compose_frame(
+                    ov, blend_ratio=0.5, transition="prism_flash",
+                    color_grade="airy_bloom", bg_dim_pct=0, enable_vignette=False, enable_scrim=False,
+                )
+                self.assertGreater(float(g_mid.mean()), 175.0)
+            finally:
+                gpu.release()
+
+    def test_editorial_poster_overlay_corners_and_persistent_title(self):
+        from mv_renderer import draw_editorial_poster_on_overlay, load_serif_font
+
+        W, H = 540, 960
+        f_title = load_serif_font("", 34)
+        f_sub = load_serif_font("", 16)
+        f_brand = load_serif_font("", 18)
+
+        # t=12.0s（遠超過舊版 4.2s 標題卡時間）仍須全程常駐顯示左上直排、右上橫排與中下方雙語歌名！
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        bbox = draw_editorial_poster_on_overlay(
+            overlay=ov,
+            W=W,
+            H=H,
+            t=12.0,
+            song_title="星夜序曲",
+            poster_subtitle="Starlight Overture",
+            brand_left="測試頻道",
+            brand_right="Demo Channel",
+            font_title=f_title,
+            font_sub=f_sub,
+            font_brand=f_brand,
+            glow_rgb=(255, 245, 248),
+        )
+        self.assertIsNotNone(bbox)
+        arr = np.asarray(ov, dtype=np.uint8)
+        alpha = arr[:, :, 3]
+        # 左上直排區 (x: 0..25%, y: 5..45%) 應有文字像素
+        self.assertGreater(int(np.count_nonzero(alpha[int(H * 0.05) : int(H * 0.45), : int(W * 0.25)] > 20)), 40)
+        # 右上橫排區 (x: 45..100%, y: 4..16%) 應有文字像素
+        self.assertGreater(int(np.count_nonzero(alpha[int(H * 0.04) : int(H * 0.16), int(W * 0.45) :] > 20)), 40)
+        # 中下方主副標區 (y: 56..74%) 應有文字像素
+        self.assertGreater(int(np.count_nonzero(alpha[int(H * 0.56) : int(H * 0.74), :] > 20)), 80)
+        # 底部 18% (y: 84..100%) 必須完全淨空，絕不遮擋 YouTube Shorts 原生介面
+        self.assertEqual(int(np.count_nonzero(alpha[int(H * 0.84) :, :] > 10)), 0)
+
+    def test_editorial_poster_builtin_preset_gui_and_cli_roundtrip(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from studio_app import DreamerStudioWindow
+        from mv_renderer import BUILT_IN_PRESETS
+        from core.automation_pipeline import style_cfg_from_preset_dict
+        import cli as dreamer_cli
+
+        self.assertIn("🌸 日系空氣感海報", BUILT_IN_PRESETS)
+        _ = QApplication.instance() or QApplication([])
+        win = DreamerStudioWindow(prompt_session=False)
+        win.save_last_config = lambda: None
+        win.save_session_state = lambda: None
+        try:
+            win.sw_preset_keep_layout.setChecked(False)
+            win.apply_builtin_preset("🌸 日系空氣感海報", force_full=True)
+            win.ent_poster_brand_left.setText("測試頻道")
+            win.ent_poster_brand_right.setText("Demo Channel")
+            win.ent_poster_subtitle.setText("Starlight Overture")
+
+            self.assertTrue(win.sw_poster_overlay.isChecked())
+            self.assertTrue(win.sw_serif_font.isChecked())
+            self.assertEqual(win.sl_dim.value(), 0)
+            self.assertFalse(win.sw_cd.isChecked())
+            self.assertFalse(win.sw_pb.isChecked())
+            self.assertFalse(win.sw_vignette.isChecked())
+            self.assertFalse(win.sw_scrim.isChecked())
+
+            saved_settings = win._collect_settings_dict()
+            cli_cfg = style_cfg_from_preset_dict(saved_settings, dreamer_cli.build_default_style_cfg())
+            self.assertTrue(cli_cfg["enable_poster_overlay"])
+            self.assertTrue(cli_cfg["use_serif_font"])
+            self.assertEqual(cli_cfg["poster_brand_left"], "測試頻道")
+            self.assertEqual(cli_cfg["poster_brand_right"], "Demo Channel")
+            self.assertEqual(cli_cfg["poster_subtitle"], "Starlight Overture")
+            self.assertEqual(cli_cfg["wave_style"], "minimal_line")
+            self.assertEqual(cli_cfg["sub_backdrop"], "airy_glow")
+            self.assertEqual(cli_cfg["color_grade"], "airy_bloom")
+            self.assertEqual(cli_cfg["storyboard_transition"], "prism_flash")
+            self.assertEqual(cli_cfg["bg_dim"], 0)
+        finally:
+            win.close()
+
+    def test_end_to_end_916_editorial_poster_mv_render(self):
+        import cli as dreamer_cli
+        from core.compilation import probe_compilation_clip
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_p = TestAutomatedProductionPipeline._write_test_wav(os.path.join(td, "WindIsKind.wav"), duration_sec=1.5)
+            bg_p = os.path.join(td, "anime_portrait.png")
+            # 模擬明亮粉彩動漫人物底圖
+            Image.new("RGB", (540, 960), (225, 195, 205)).save(bg_p)
+            out_mp4 = os.path.join(td, "WindIsKind_Shorts.mp4")
+
+            cfg = dreamer_cli.build_default_style_cfg(
+                aspect_ratio="9:16",
+                fps=12,
+                quality_mode="fast",
+                color_theme="pure_white",
+                wave_style="minimal_line",
+                enable_subtitles=False,
+            )
+            cfg.update({
+                "bg_dim": 0,
+                "enable_vignette": False,
+                "enable_scrim": False,
+                "enable_cd": False,
+                "enable_pb": False,
+                "enable_intro_card": False,
+                "enable_poster_overlay": True,
+                "use_serif_font": True,
+                "poster_brand_left": "測試頻道",
+                "poster_brand_right": "Demo Channel",
+                "poster_subtitle": "Starlight Overture",
+                "color_grade": "airy_bloom",
+                "wave_offset_y": 580,
+            })
+
+            res = dreamer_cli.render_single_song_pipeline(
+                audio_path=wav_p,
+                visual_path=bg_p,
+                output_mp4=out_mp4,
+                song_title="星夜序曲",
+                style_cfg=cfg,
+                enable_parallel=False,
+                quiet=True,
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertTrue(os.path.isfile(out_mp4))
+            p_info = probe_compilation_clip(out_mp4)
+            self.assertTrue(p_info["has_video"] and p_info["has_audio"])
+            self.assertEqual((p_info["width"], p_info["height"]), (1080, 1920))
+
+
+class TestRemotionCommercialRenderer(unittest.TestCase):
+    """驗證 Remotion 商業海報渲染橋接模組、CLI --renderer 整合與 \\u2009 豆腐字回歸修正。"""
+
+    def test_editorial_title_no_thin_space_tofu(self):
+        from PIL import Image
+        from mv_renderer import (
+            _space_editorial_title,
+            draw_editorial_poster_on_overlay,
+            draw_subtitle_on_overlay,
+            load_serif_font,
+            resolve_serif_font_path,
+        )
+
+        out = _space_editorial_title("星海序曲")
+        self.assertEqual(out, "星海序曲")
+        self.assertNotIn("\u2009", out)
+        self.assertNotIn("\u200a", out)
+
+        sf = resolve_serif_font_path()
+        self.assertTrue(sf.lower().endswith("shipporimincho-bold.ttf"), f"Expected bundled ShipporiMincho-Bold.ttf, got {sf}")
+
+        # 驗證 9:16 歌名與歌詞預設絕不重疊（保留充足音浪安全間距）
+        ov = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+        t_box = draw_editorial_poster_on_overlay(
+            overlay=ov, W=1080, H=1920, t=2.0,
+            song_title="星海序曲", poster_subtitle="Starlight Overture",
+            brand_left="測試頻道", brand_right="Demo Channel",
+            font_title=load_serif_font("", 76), font_sub=load_serif_font("", 30),
+            font_brand=load_serif_font("", 40), glow_rgb=(255, 255, 255),
+            is_live_preview=True,
+        )
+        s_box = draw_subtitle_on_overlay(
+            overlay=ov, W=1080, H=1920, t=2.0,
+            subtitles=[(0.5, 3.8, "微光映照夜空")],
+            word_timing_map={},
+            font_main=load_serif_font("", 42), font_sub=load_serif_font("", 28),
+            font_preview=load_serif_font("", 30), subtitle_effect="soft_fade",
+            enable_glow=True, accent_rgb=(255, 255, 255),
+            sub_offset_x=0, sub_offset_y=0, sub_backdrop="airy_glow",
+        )
+        self.assertIsNotNone(t_box)
+        self.assertIsNotNone(s_box)
+        self.assertGreater(s_box[1] - t_box[3], 200)
+
+    def test_remotion_props_and_cli_renderer_flags(self):
+        import cli as dreamer_cli
+        from core.automation_pipeline import style_cfg_from_preset_dict
+        from core.remotion_bridge import build_remotion_props, is_remotion_available
+
+        self.assertTrue(is_remotion_available())
+
+        props = build_remotion_props(
+            width=1080,
+            height=1920,
+            fps=30,
+            duration_sec=4.0,
+            audio_rel="_job_x/audio.wav",
+            audio_start_sec=10.0,
+            media_rel="_job_x/backdrop.png",
+            media_is_video=False,
+            font_rel="_job_x/serif.ttf",
+            song_title="星海序曲",
+            full_subtitles=[(9.0, 9.8, "略過"), (10.5, 13.0, "微光映照夜空", "Starlight over the night sky")],
+            style_cfg={
+                "enable_poster_overlay": True,
+                "poster_brand_left": "測試頻道",
+                "poster_brand_right": "Demo Channel",
+                "poster_subtitle": "Starlight Overture",
+                "enable_wave": True,
+                "enable_subtitles": True,
+                "intro_card_offset_x": 12,
+                "intro_card_offset_y": -18,
+                "wave_offset_y": 580,
+                "sub_offset_y": 210,
+                "particle_style": "bokeh",
+                "storyboard_transition": "prism_flash",
+                "bg_motion": "breathe",
+                "color_grade": "airy_bloom",
+            },
+            wave_frames=[[0.2, 0.5]],
+        )
+        self.assertEqual(props["songTitle"], "星海序曲")
+        self.assertEqual(props["durationInFrames"], 120)
+        self.assertEqual(len(props["subtitles"]), 1)
+        self.assertAlmostEqual(props["subtitles"][0]["start"], 0.5, places=2)
+        self.assertEqual(props["subtitles"][0]["text"], "微光映照夜空")
+        self.assertEqual(props["titleOffsetX"], 12)
+        self.assertEqual(props["titleOffsetY"], -18)
+        self.assertEqual(props["waveOffsetY"], 0)
+        self.assertEqual(props["subOffsetY"], 0)
+        self.assertEqual(props["particleStyle"], "bokeh")
+        self.assertEqual(props["transitionStyle"], "prism_flash")
+
+        merged = style_cfg_from_preset_dict({"use_remotion_renderer": True}, {"use_remotion_renderer": False})
+        self.assertTrue(merged["use_remotion_renderer"])
+
+        parser = dreamer_cli.build_arg_parser()
+        args_rem = parser.parse_args(["render", "--audio", "a.wav", "--out", "o.mp4", "--renderer", "remotion"])
+        cfg_rem, _ = dreamer_cli._build_cli_style_cfg(args_rem)
+        self.assertTrue(cfg_rem.get("use_remotion_renderer"))
+
+        args_py = parser.parse_args(["render", "--audio", "a.wav", "--out", "o.mp4", "--renderer", "python"])
+        cfg_py, _ = dreamer_cli._build_cli_style_cfg(args_py)
+        self.assertFalse(cfg_py.get("use_remotion_renderer"))
+
+        from core.remotion_bridge import _resolve_remotion_composition_id, _resolve_remotion_primary_font
+        self.assertEqual(_resolve_remotion_composition_id({"remotion_template": "luxury_card"}), "LuxuryPlayerCardMV")
+        self.assertEqual(_resolve_remotion_composition_id({"remotion_template": "editorial_poster"}), "EditorialPosterMV")
+        self.assertTrue(_resolve_remotion_primary_font({"remotion_font": "wenkai_tc"}).lower().endswith("lxgwwenkaitc-bold.ttf"))
+        self.assertTrue(_resolve_remotion_primary_font({"remotion_font": "shippori_mincho"}).lower().endswith("shipporimincho-bold.ttf"))
+
+        # 驗證自訂紡錘白絲線寬度 (40%~100%) 實際改變繪製橫向跨度並正確傳入 Remotion props
+        import numpy as np
+        from PIL import Image
+        from mv_renderer import draw_waveform_on_overlay
+
+        ov_short = Image.new("RGBA", (600, 300), (0, 0, 0, 0))
+        ov_wide = Image.new("RGBA", (600, 300), (0, 0, 0, 0))
+        bars = np.full(48, 65.0, dtype=np.float32)
+        draw_waveform_on_overlay(ov_short, 600, 300, bars, "minimal_line", "pure_white", 300, 150, 120, False, 150, 260, wave_width_pct=45)
+        draw_waveform_on_overlay(ov_wide, 600, 300, bars, "minimal_line", "pure_white", 300, 150, 120, False, 150, 260, wave_width_pct=96)
+        xs_short = np.where(np.asarray(ov_short)[:, :, 3].max(axis=0) > 20)[0]
+        xs_wide = np.where(np.asarray(ov_wide)[:, :, 3].max(axis=0) > 20)[0]
+        self.assertGreater(int(xs_wide[-1] - xs_wide[0]), int(xs_short[-1] - xs_short[0]) + 220)
+
+        props_w = build_remotion_props(
+            width=1080, height=1920, fps=30, duration_sec=3.0,
+            audio_rel="", audio_start_sec=0.0, media_rel="", media_is_video=False,
+            font_rel="", song_title="測試", full_subtitles=[],
+            style_cfg={"wave_width_pct": 95}, wave_frames=[],
+        )
+        self.assertEqual(props_w["waveWidthPct"], 95)
+
+        # 驗證 9:16 短片 Remotion 設定完全獨立於 16:9 主片
+        from core.automation_pipeline import short_style_cfg_from_preset_dict
+
+        base_16_9 = {"use_remotion_renderer": False, "remotion_template": "editorial_poster", "remotion_font": "shippori_mincho"}
+        short_sc = short_style_cfg_from_preset_dict(
+            base_16_9,
+            {"short_use_remotion": True, "short_remotion_template": "luxury_card", "short_remotion_font": "wenkai_tc"},
+        )
+        self.assertFalse(base_16_9["use_remotion_renderer"])
+        self.assertTrue(short_sc["use_remotion_renderer"])
+        self.assertEqual(short_sc["remotion_template"], "luxury_card")
+        self.assertEqual(short_sc["remotion_font"], "wenkai_tc")
+
+    def test_remotion_wave_still_mp4_and_cleanup(self):
+        import math
+        import struct
+        import wave
+        from pathlib import Path
+        from PIL import Image
+        from core.compilation import probe_compilation_clip
+        from core.remotion_bridge import (
+            build_remotion_wave_frames,
+            get_remotion_project_dir,
+            render_mv_with_remotion,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_p = os.path.join(td, "tone.wav")
+            sr = 22050
+            dur = 1.5
+            with wave.open(wav_p, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                buf = bytearray()
+                for i in range(int(sr * dur)):
+                    t = i / sr
+                    s = int(18000 * math.sin(2 * math.pi * 440 * t))
+                    buf += struct.pack("<h", s)
+                wf.writeframes(bytes(buf))
+
+            bg_p = os.path.join(td, "bg.png")
+            Image.new("RGB", (540, 960), (72, 64, 98)).save(bg_p)
+
+            frames, dur_est = build_remotion_wave_frames(wav_p, fps=24, num_bands=48)
+            self.assertGreaterEqual(len(frames), 30)
+            self.assertEqual(len(frames[0]), 48)
+            self.assertGreater(dur_est, 1.0)
+            self.assertTrue(all(0.0 <= v <= 1.0 for v in frames[len(frames) // 2]))
+
+            style = {
+                "width": 540,
+                "height": 960,
+                "fps": 24,
+                "poster_brand_left": "測試頻道",
+                "poster_brand_right": "Demo Channel",
+                "poster_subtitle": "Starlight Overture",
+                "enable_wave": True,
+                "enable_subtitles": False,
+                "bg_motion": "breathe",
+                "color_grade": "airy_bloom",
+            }
+
+            out_png = os.path.join(td, "starlight_still.png")
+            render_mv_with_remotion(
+                audio_path=wav_p,
+                visual_path=bg_p,
+                song_title="星海序曲",
+                full_subtitles=[],
+                style_cfg=style,
+                output_path=out_png,
+                still_frame=12,
+            )
+            self.assertTrue(os.path.isfile(out_png))
+            with Image.open(out_png) as im:
+                self.assertEqual(im.size, (540, 960))
+
+            out_mp4 = os.path.join(td, "starlight_short.mp4")
+            render_mv_with_remotion(
+                audio_path=wav_p,
+                visual_path=bg_p,
+                song_title="星海序曲",
+                full_subtitles=[],
+                style_cfg=style,
+                output_path=out_mp4,
+            )
+            self.assertTrue(os.path.isfile(out_mp4))
+            info = probe_compilation_clip(out_mp4)
+            self.assertTrue(info["has_video"] and info["has_audio"])
+            self.assertEqual((info["width"], info["height"]), (540, 960))
+
+            # 確認 public/_job_* 暫存資料夾已被徹底清理
+            pub_dir = Path(get_remotion_project_dir()) / "public"
+            leftover = list(pub_dir.glob("_job_*")) if pub_dir.exists() else []
+            self.assertEqual(leftover, [])
+
+
 if __name__ == "__main__":
     unittest.main()

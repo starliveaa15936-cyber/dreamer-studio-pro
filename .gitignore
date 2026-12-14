@@ -30,3 +30,11 @@ dreamer.log.*
 *.lrc
 *.ass
 *TEMP_MPY*
+
+# Local knowledge graph cache & outputs
+graphify-out/
+
+# Remotion renderer dependencies & per-job temp assets
+remotion_renderer/node_modules/
+remotion_renderer/public/_job_*/
+remotion_renderer/out/

@@ -74,19 +74,22 @@
 
 ---
 
-## 無頭自動化 CLI（免開視窗、批次無人值守產線）
+## 無頭自動化 CLI（免開視窗、批次無人值守產線、品管分流與合輯組裝）
 
-可直接透過 `cli.py` 在背景命令列單曲渲染、本機免費翻譯或掃描整個資料夾批次出片（支援 `--json` 輸出供外部腳本與 AI Agent 串接）：
+可直接透過 `cli.py`（或雙擊 `自動批次出片_DreamerStudio.bat`）在背景執行單曲渲染、本機免費翻譯、資料夾級批次出片與長片合輯組裝。全程 100% 本機執行、**絕不自動上傳 YouTube**，僅於本機產出待人工審核的 `_youtube_kit.txt` 標題／時間軸章節／資訊欄文案與縮圖供手動核對上架（支援 `--json` 輸出供外部腳本串接）：
 
 ```powershell
-# 1. 單曲無頭渲染（16:9 主片 + 9:16 副歌短片 + SRT + 封面縮圖）
-.venv\Scripts\python.exe cli.py render --audio song.mp3 --bg cover.jpg --lyrics song.lrc --out out.mp4 --short --srt --thumb
+# 1. 單曲無頭渲染（套用 GUI 頻道模板 + 背景自動取色 + 16:9 主片 + 9:16 副歌短片 + SRT + 縮圖 + 待審上架文案包）
+.venv\Scripts\python.exe cli.py render --audio song.mp3 --bg cover.jpg --lyrics song.lrc --preset my_preset.json --auto-theme --out out.mp4 --short --srt --thumb --yt-kit
 
 # 2. 本機免費防跑版雙語翻譯（直連 Ollama / LM Studio）
 .venv\Scripts\python.exe cli.py translate --input song.lrc --output song_bi.lrc --model qwen2.5:7b
 
-# 3. 資料夾級無人值守批次產線（自動配對同名音訊＋歌詞＋背景，8GB VRAM 安全串行）
-.venv\Scripts\python.exe cli.py batch --input-dir D:\Songs --output-dir D:\MV_Out --align --short --srt --thumb
+# 3. 資料夾級無人值守滿血產線（支援斷點續跑帳本、無詞全曲聽寫/掃漏詞、紅字過多自動轉存 needs_review/*.dsp.json、完成後自動組裝長合輯）
+.venv\Scripts\python.exe cli.py batch --input-dir D:\Songs --output-dir D:\MV_Out --align --detect-missing --auto-theme --short --srt --thumb --yt-kit --register-review --auto-compile --compile-title "精選歌單合輯"
+
+# 4. 獨立將資料夾內多支單曲主片組裝為長片歌單合輯（自動排除 *_shorts.mp4，產出合輯 MP4 + 合併總 SRT + 精準章節時間軸文案包）
+.venv\Scripts\python.exe cli.py compile --input-dir D:\MV_Out --out D:\MV_Out\深夜作業用歌單.mp4 --title "深夜作業用歌單" --thumb --yt-kit
 ```
 
 ---

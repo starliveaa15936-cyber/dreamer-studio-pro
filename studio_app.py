@@ -240,6 +240,8 @@ class _WorkerSignals(QObject):
     renderDone = pyqtSignal(str, list)  # title, outputs
     renderError = pyqtSignal(str, str)  # title, err
     renderCancelled = pyqtSignal(str)
+    remotionPreviewDone = pyqtSignal(str)
+    remotionPreviewError = pyqtSignal(str)
     workerFinished = pyqtSignal(str)  # "align" or "render"
 
 
@@ -1354,7 +1356,26 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         g1.addWidget(l4, 2, 1)
         g1.addWidget(self.cb_cd_size, 3, 1)
 
+        ww_row = QHBoxLayout()
+        ww_row.setSpacing(8)
+        lb_ww = QLabel("聲浪寬度（白絲線長度）")
+        lb_ww.setObjectName("FieldLabel")
+        self.sl_wave_width = QSlider(Qt.Orientation.Horizontal)
+        self.sl_wave_width.setRange(40, 100)
+        self.sl_wave_width.setValue(86)
+        self.sl_wave_width.setToolTip("調整極細紡錘白絲線的橫向長度與中間律動區寬度（40% ~ 100%）")
+        self.lbl_wave_width_val = QLabel("86%")
+        self.lbl_wave_width_val.setFixedWidth(36)
+        self.lbl_wave_width_val.setStyleSheet("color: #CBD5E1; font-size: 11px;")
+        self.sl_wave_width.valueChanged.connect(
+            lambda v: (self.lbl_wave_width_val.setText(f"{v}%"), self.update_live_preview())
+        )
+        ww_row.addWidget(lb_ww)
+        ww_row.addWidget(self.sl_wave_width, 1)
+        ww_row.addWidget(self.lbl_wave_width_val)
+
         th_lay.addLayout(g1)
+        th_lay.addLayout(ww_row)
         lay.addWidget(c_th)
 
         # 3. 字幕動畫與字體美術
@@ -1425,7 +1446,94 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             clear_cb=self._clear_custom_font,
         )
         sub_lay.addLayout(r_f)
+
+        serif_row = QHBoxLayout()
+        serif_row.setSpacing(8)
+        self.sw_serif_font = ToggleSwitch("明朝／宋體襯線字風（未選字體檔時自動配對思源宋體／明朝體）", accent="#F472B6")
+        self.sw_serif_font.setChecked(False)
+        self.sw_serif_font.setToolTip("開啟後，若未手動指定字體檔，自動套用系統內建思源宋體／游明朝等日系襯線字體")
+        self.sw_serif_font.toggled.connect(lambda: [self.preview_sub_cache.clear(), self.update_live_preview()])
+        serif_row.addWidget(self.sw_serif_font)
+        serif_row.addStretch()
+        sub_lay.addLayout(serif_row)
         lay.addWidget(c_sub)
+
+        # 3.5 日系雜誌海報常駐排版（左上直排品牌名＋右上橫排外文名＋中下方全程常駐雙語歌名）
+        c_poster, p_lay, _p_body, _p_btn = self._make_collapsible_card("🌸 雜誌海報常駐排版（日系專輯／Shorts 風）", expanded=True)
+        p_top = QHBoxLayout()
+        p_top.setSpacing(10)
+        self.sw_poster_overlay = ToggleSwitch("啟用海報常駐歌名＆四角品牌字", accent="#F472B6")
+        self.sw_poster_overlay.setChecked(False)
+        self.sw_poster_overlay.setToolTip("開啟後以全程常駐的無黑邊柔光雙語歌名與左上直排／右上橫排品牌字取代 4 秒標題卡（畫布可直接拖曳歌名位置）")
+        self.sw_poster_overlay.toggled.connect(lambda: self.update_live_preview())
+        p_top.addWidget(self.sw_poster_overlay)
+        p_top.addStretch()
+        p_lay.addLayout(p_top)
+
+        p_rem = QHBoxLayout()
+        p_rem.setSpacing(10)
+        self.sw_remotion_renderer = ToggleSwitch("✨ 使用 Remotion 商業排版引擎渲染（精品襯線字＋SVG 絲線音浪）", accent="#A855F7")
+        self.sw_remotion_renderer.setChecked(False)
+        self.sw_remotion_renderer.setToolTip("開啟後主預覽畫布即刻切換為 Remotion 商業排版即時顯示，輸出時由本機 Remotion (Chromium/SVG/CSS3) 算圖")
+        self.sw_remotion_renderer.toggled.connect(lambda _=False: self.update_live_preview())
+        p_rem.addWidget(self.sw_remotion_renderer)
+        p_rem.addStretch()
+        p_lay.addLayout(p_rem)
+
+        p_rem_opts = QGridLayout()
+        p_rem_opts.setHorizontalSpacing(8)
+        p_rem_opts.setVerticalSpacing(6)
+        lb_rtpl = QLabel("Remotion 模板")
+        lb_rtpl.setObjectName("FieldLabel")
+        self.cb_remotion_template = QComboBox()
+        self.cb_remotion_template.addItems([
+            "✨ 奢華金框播放卡（動態字舞台＋滾動歌詞）",
+            "🌸 全螢幕日系海報",
+        ])
+        self.cb_remotion_template.currentIndexChanged.connect(lambda _=0: self.update_live_preview())
+        lb_rfnt = QLabel("藝術字體風格")
+        lb_rfnt.setObjectName("FieldLabel")
+        self.cb_remotion_font = QComboBox()
+        self.cb_remotion_font.addItems([
+            "日系商業明朝 (Shippori Mincho)",
+            "古風書法文楷 (霞鶩文楷)",
+        ])
+        self.cb_remotion_font.currentIndexChanged.connect(lambda _=0: self.update_live_preview())
+        p_rem_opts.addWidget(lb_rtpl, 0, 0)
+        p_rem_opts.addWidget(self.cb_remotion_template, 0, 1)
+        p_rem_opts.addWidget(lb_rfnt, 1, 0)
+        p_rem_opts.addWidget(self.cb_remotion_font, 1, 1)
+        p_lay.addLayout(p_rem_opts)
+
+        p_grid = QGridLayout()
+        p_grid.setHorizontalSpacing(8)
+        p_grid.setVerticalSpacing(6)
+        lb_pl = QLabel("左上直排品牌")
+        lb_pl.setObjectName("FieldLabel")
+        self.ent_poster_brand_left = QLineEdit("")
+        self.ent_poster_brand_left.setPlaceholderText("留空不顯示")
+        self.ent_poster_brand_left.textChanged.connect(lambda: self.update_live_preview())
+
+        lb_pr = QLabel("右上橫排外文")
+        lb_pr.setObjectName("FieldLabel")
+        self.ent_poster_brand_right = QLineEdit("")
+        self.ent_poster_brand_right.setPlaceholderText("留空不顯示")
+        self.ent_poster_brand_right.textChanged.connect(lambda: self.update_live_preview())
+
+        lb_ps = QLabel("歌名下方副標")
+        lb_ps.setObjectName("FieldLabel")
+        self.ent_poster_subtitle = QLineEdit("")
+        self.ent_poster_subtitle.setPlaceholderText("選填（或於歌名加 || 分隔）")
+        self.ent_poster_subtitle.textChanged.connect(lambda: self.update_live_preview())
+
+        p_grid.addWidget(lb_pl, 0, 0)
+        p_grid.addWidget(self.ent_poster_brand_left, 0, 1)
+        p_grid.addWidget(lb_pr, 1, 0)
+        p_grid.addWidget(self.ent_poster_brand_right, 1, 1)
+        p_grid.addWidget(lb_ps, 2, 0)
+        p_grid.addWidget(self.ent_poster_subtitle, 2, 1)
+        p_lay.addLayout(p_grid)
+        lay.addWidget(c_poster)
 
         # 4. 電影感背景氛圍與靜態圖動態循環
         c_atmo, a_lay = make_card("背景電影氛圍 & 動態循環")
@@ -2094,6 +2202,53 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.sl_short_intro_y.valueChanged.connect(self._on_short_intro_slider_changed)
         st_lay.addWidget(self.sl_short_intro_y)
 
+        # 9:16 獨立 Remotion 商業排版設定（完全獨立於 16:9 主片，開啟即於主畫布 30fps 即時預覽）
+        srem_top = QHBoxLayout()
+        srem_top.setSpacing(8)
+        self.sw_short_remotion = ToggleSwitch("✨ 9:16 獨立使用 Remotion 商業排版（不影響 16:9 主片）", accent="#A855F7")
+        self.sw_short_remotion.setChecked(False)
+        self.sw_short_remotion.setToolTip("開啟後直接於 9:16 主預覽畫布即時顯示（16:9 圓角封面＋動態字舞台＋滾動歌詞），不影響 16:9 主片")
+
+        def _on_short_remotion_toggled(checked: bool):
+            if checked and not getattr(self, "_suppress_ui_events", False) and self.preview_mode != "short":
+                self.set_preview_mode("short")
+            else:
+                self.update_live_preview()
+
+        self.sw_short_remotion.toggled.connect(_on_short_remotion_toggled)
+        srem_top.addWidget(self.sw_short_remotion)
+        srem_top.addStretch()
+        st_lay.addLayout(srem_top)
+
+        srem_grid = QGridLayout()
+        srem_grid.setHorizontalSpacing(8)
+        srem_grid.setVerticalSpacing(6)
+        l_srtpl = QLabel("9:16 專屬模板")
+        l_srtpl.setObjectName("FieldLabel")
+        self.cb_short_remotion_template = QComboBox()
+        self.cb_short_remotion_template.addItems([
+            "✨ 奢華金框播放卡（16:9 圓角卡＋動態字舞台＋滾動歌詞）",
+            "🌸 全螢幕日系海報",
+        ])
+        self.cb_short_remotion_template.currentIndexChanged.connect(
+            lambda _=0: self.update_live_preview() if self.preview_mode == "short" else None
+        )
+        l_srfnt = QLabel("9:16 藝術字體")
+        l_srfnt.setObjectName("FieldLabel")
+        self.cb_short_remotion_font = QComboBox()
+        self.cb_short_remotion_font.addItems([
+            "日系商業明朝 (Shippori Mincho)",
+            "古風書法文楷 (霞鶩文楷)",
+        ])
+        self.cb_short_remotion_font.currentIndexChanged.connect(
+            lambda _=0: self.update_live_preview() if self.preview_mode == "short" else None
+        )
+        srem_grid.addWidget(l_srtpl, 0, 0)
+        srem_grid.addWidget(self.cb_short_remotion_template, 0, 1)
+        srem_grid.addWidget(l_srfnt, 1, 0)
+        srem_grid.addWidget(self.cb_short_remotion_font, 1, 1)
+        st_lay.addLayout(srem_grid)
+
         # 單排底部動作列（移除與舞台頂部重複的「切換 9:16 預覽」按鈕）
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
@@ -2498,6 +2653,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self._signals.renderDone.connect(self._on_render_done)
         self._signals.renderError.connect(self._on_render_error)
         self._signals.renderCancelled.connect(self._on_render_cancelled)
+        self._signals.remotionPreviewDone.connect(self._on_remotion_preview_done)
+        self._signals.remotionPreviewError.connect(self._on_remotion_preview_error)
         self._signals.workerFinished.connect(self._on_worker_finished)
 
     def _set_status(self, text: str, color: str = "#CBD5E1"):
@@ -4309,6 +4466,12 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             self.cb_color.setCurrentText(cfg["wave_color"])
             self.cb_sub_effect.setCurrentText(cfg["subtitle_effect"])
             self.cb_sub_backdrop.setCurrentText(cfg["sub_backdrop"])
+            if "short_sub_backdrop" in cfg and hasattr(self, "cb_short_backdrop") and self.cb_short_backdrop.findText(cfg["short_sub_backdrop"]) >= 0:
+                self.cb_short_backdrop.setCurrentText(cfg["short_sub_backdrop"])
+            if "color_grade" in cfg and hasattr(self, "cb_color_grade") and self.cb_color_grade.findText(cfg["color_grade"]) >= 0:
+                self.cb_color_grade.setCurrentText(cfg["color_grade"])
+            if "storyboard_transition" in cfg and hasattr(self, "cb_storyboard_transition") and self.cb_storyboard_transition.findText(cfg["storyboard_transition"]) >= 0:
+                self.cb_storyboard_transition.setCurrentText(cfg["storyboard_transition"])
             if "bg_motion" in cfg and self.cb_bg_motion.findText(cfg["bg_motion"]) >= 0:
                 self.cb_bg_motion.setCurrentText(cfg["bg_motion"])
             self.sw_glow.setChecked(bool(cfg.get("enable_glow", True)))
@@ -4318,6 +4481,18 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             self.sw_scrim.setChecked(bool(cfg.get("enable_scrim", True)))
             self.sw_letterbox.setChecked(bool(cfg.get("enable_letterbox", False)))
             self.sw_intro_card.setChecked(bool(cfg.get("enable_intro_card", True)))
+            if hasattr(self, "sw_poster_overlay"):
+                self.sw_poster_overlay.setChecked(bool(cfg.get("enable_poster_overlay", False)))
+            if hasattr(self, "sw_serif_font"):
+                self.sw_serif_font.setChecked(bool(cfg.get("use_serif_font", False)))
+            if hasattr(self, "sw_remotion_renderer"):
+                self.sw_remotion_renderer.setChecked(bool(cfg.get("use_remotion_renderer", False)))
+            if hasattr(self, "cb_remotion_template") and "remotion_template" in cfg:
+                tpl_k = str(cfg.get("remotion_template") or "")
+                self.cb_remotion_template.setCurrentIndex(1 if "poster" in tpl_k else 0)
+            if hasattr(self, "cb_remotion_font") and "remotion_font" in cfg:
+                fnt_k = str(cfg.get("remotion_font") or "")
+                self.cb_remotion_font.setCurrentIndex(1 if "wenkai" in fnt_k else 0)
             self.sw_kinetic_chorus.setChecked(bool(cfg.get("enable_kinetic_chorus", True)))
 
             # 僅在「未鎖定排版」或強制重設時，才覆蓋比例、聲浪樣式、字級、元件開關與座標偏移
@@ -4338,10 +4513,23 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                 self.sw_cd.setChecked(bool(cfg.get("enable_cd", True)))
                 self.sw_wave.setChecked(bool(cfg.get("enable_wave", True)))
                 self.sw_pb.setChecked(bool(cfg.get("enable_pb", True)))
-                self.cd_offset_x_val = self.cd_offset_y_val = 0
-                self.sub_offset_x_val = self.sub_offset_y_val = 0
-                self.pb_offset_x_val = self.pb_offset_y_val = 0
-                self.wave_offset_y_val = 0
+                if "short_enable_cd" in cfg and hasattr(self, "sw_short_cd"):
+                    self.sw_short_cd.setChecked(bool(cfg["short_enable_cd"]))
+                if "short_enable_wave" in cfg and hasattr(self, "sw_short_wave"):
+                    self.sw_short_wave.setChecked(bool(cfg["short_enable_wave"]))
+                if "short_enable_pb" in cfg and hasattr(self, "sw_short_pb"):
+                    self.sw_short_pb.setChecked(bool(cfg["short_enable_pb"]))
+                self.cd_offset_x_val = parse_offset_px(str(cfg.get("cd_offset_x", "0")))
+                self.cd_offset_y_val = parse_offset_px(str(cfg.get("cd_offset_y", "0")))
+                self.sub_offset_x_val = parse_offset_px(str(cfg.get("sub_offset_x", "0")))
+                self.sub_offset_y_val = parse_offset_px(str(cfg.get("sub_offset_y", "0")))
+                self.pb_offset_x_val = parse_offset_px(str(cfg.get("pb_offset_x", "0")))
+                self.pb_offset_y_val = parse_offset_px(str(cfg.get("pb_offset_y", "0")))
+                self.wave_offset_y_val = parse_offset_px(str(cfg.get("wave_offset_y", "0")))
+                if "short_wave_offset_y_val" in cfg:
+                    self.short_wave_offset_y_val = int(cfg["short_wave_offset_y_val"])
+                if "short_sub_offset_y_val" in cfg:
+                    self.short_sub_offset_y_val = int(cfg["short_sub_offset_y_val"])
         finally:
             self._suppress_ui_events = False
         if not keep_layout:
@@ -5055,7 +5243,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         label = ""
         color = "#22D3EE"
         if target == "intro_card" and self.last_intro_card_bbox:
-            bbox, label, color = self.last_intro_card_bbox, "開場歌名標題卡（拖曳調整）", "#FBBF24"
+            ic_lbl = "海報常駐歌名（拖曳調整）" if (hasattr(self, "sw_poster_overlay") and self.sw_poster_overlay.isChecked()) else "開場歌名標題卡（拖曳調整）"
+            bbox, label, color = self.last_intro_card_bbox, ic_lbl, "#FBBF24"
         elif target == "sub" and self.last_sub_bbox:
             bbox, label, color = self.last_sub_bbox, "字幕（拖曳調整）", "#38BDF8"
         elif target == "cd" and self.last_cd_bbox:

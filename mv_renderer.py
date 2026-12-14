@@ -74,6 +74,7 @@ WAVE_STYLES = [
     "圍繞 CD 環形聲浪",
     "底部頻譜柱形圖",
     "經典水平聲浪",
+    "極細紡錘白絲線",
 ]
 
 SUBTITLE_EFFECTS = [
@@ -87,6 +88,7 @@ SUBTITLE_EFFECTS = [
 
 SUBTITLE_BACKDROPS = [
     "無底框 (純淨柔光)",
+    "✨ 日系無邊柔光 (無黑框)",
     "微霧膠囊底框",
     "電影漸層底條",
 ]
@@ -128,6 +130,7 @@ PARTICLE_STYLES = [
 STORYBOARD_TRANSITIONS = [
     "柔和淡入淡出",
     "⚡ 閃白卡點切鏡",
+    "🌈 稜鏡色差閃白",
     "🔍 動感縮放轉場",
     "🎞️ 橫移推鏡轉場",
 ]
@@ -323,6 +326,88 @@ BUILT_IN_PRESETS: Dict[str, Dict] = {
         "pb_offset_y": "0 (預設)",
         "sub_offset_x": "0 (預設)",
         "sub_offset_y": "0 (預設)",
+    },
+    "🌸 日系空氣感海報": {
+        "aspect_ratio": "9:16 直式 (1080x1920)",
+        "wave_style": "極細紡錘白絲線",
+        "wave_color": "純淨亮白",
+        "font_size": "44 (精巧)",
+        "subtitle_effect": "柔光淡入淡出 (整句)",
+        "sub_backdrop": "✨ 日系無邊柔光 (無黑框)",
+        "short_sub_backdrop": "✨ 日系無邊柔光 (無黑框)",
+        "color_grade": "✨ 日系空氣柔焦 (Halation)",
+        "storyboard_transition": "🌈 稜鏡色差閃白",
+        "enable_glow": True,
+        "enable_cd": False,
+        "short_enable_cd": False,
+        "cd_size_label": "精巧 (160px)",
+        "enable_wave": True,
+        "short_enable_wave": True,
+        "enable_pb": False,
+        "short_enable_pb": False,
+        "bg_dim": 0,
+        "bg_blur": 0,
+        "bg_motion": "呼吸微縮放 (推薦)",
+        "enable_scrim": False,
+        "enable_vignette": False,
+        "enable_letterbox": False,
+        "enable_intro_card": False,
+        "enable_poster_overlay": True,
+        "use_serif_font": True,
+        "use_remotion_renderer": True,
+        "remotion_template": "editorial_poster",
+        "remotion_font": "shippori_mincho",
+        "enable_kinetic_chorus": False,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "+440px",
+        "short_wave_offset_y_val": 440,
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+        "short_sub_offset_y_val": 0,
+    },
+    "✨ 奢華金框播放卡": {
+        "aspect_ratio": "9:16 直式 (1080x1920)",
+        "wave_style": "極細紡錘白絲線",
+        "wave_color": "純淨亮白",
+        "font_size": "44 (精巧)",
+        "subtitle_effect": "柔光淡入淡出 (整句)",
+        "sub_backdrop": "✨ 日系無邊柔光 (無黑框)",
+        "short_sub_backdrop": "✨ 日系無邊柔光 (無黑框)",
+        "color_grade": "✨ 日系空氣柔焦 (Halation)",
+        "storyboard_transition": "🌈 稜鏡色差閃白",
+        "enable_glow": True,
+        "enable_cd": False,
+        "short_enable_cd": False,
+        "cd_size_label": "精巧 (160px)",
+        "enable_wave": True,
+        "short_enable_wave": True,
+        "enable_pb": False,
+        "short_enable_pb": False,
+        "bg_dim": 0,
+        "bg_blur": 0,
+        "bg_motion": "呼吸微縮放 (推薦)",
+        "enable_scrim": False,
+        "enable_vignette": False,
+        "enable_letterbox": False,
+        "enable_intro_card": False,
+        "enable_poster_overlay": True,
+        "use_serif_font": True,
+        "use_remotion_renderer": True,
+        "remotion_template": "luxury_card",
+        "remotion_font": "shippori_mincho",
+        "enable_kinetic_chorus": False,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "+440px",
+        "short_wave_offset_y_val": 440,
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+        "short_sub_offset_y_val": 0,
     },
 }
 
@@ -670,10 +755,93 @@ def render_animated_bg_frame(
     return out
 
 
-def load_font(font_path: str, size: int) -> ImageFont.FreeTypeFont:
+_RESOLVED_SERIF_FONT_PATH: Optional[str] = None
+
+
+def resolve_serif_font_path() -> str:
+    """自動尋找專案內建或系統安裝的商業級日系明朝／宋體（優先 Shippori Mincho Bold，絕不退回細瘦新細明體）。"""
+    global _RESOLVED_SERIF_FONT_PATH
+    if _RESOLVED_SERIF_FONT_PATH is not None:
+        return _RESOLVED_SERIF_FONT_PATH
+
+    # 1. 優先採用專案內建的商業級開源日系明朝體（Shippori Mincho Bold，與日系動漫海報字體一致）
+    bundled_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
+    for fn in (
+        "ShipporiMincho-Bold.ttf",
+        "ShipporiMincho-SemiBold.ttf",
+        "LXGWWenKaiTC-Bold.ttf",
+        "NotoSerifTC-Bold.ttf",
+    ):
+        cand = os.path.join(bundled_dir, fn)
+        if os.path.isfile(cand):
+            _RESOLVED_SERIF_FONT_PATH = cand
+            return cand
+
+    font_dirs = []
+    win_dir = os.environ.get("WINDIR") or "C:\\Windows"
+    font_dirs.append(os.path.join(win_dir, "Fonts"))
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    if local_app:
+        font_dirs.append(os.path.join(local_app, "Microsoft", "Windows", "Fonts"))
+
+    preferred_names = (
+        "ShipporiMincho-Bold.ttf",
+        "NotoSerifTC-VF.ttf",
+        "NotoSerifCJKtc-Bold.otf",
+        "NotoSerifCJKtc-SemiBold.otf",
+        "NotoSerifCJKtc-Medium.otf",
+        "NotoSerifCJKjp-Bold.otf",
+        "NotoSerifCJKjp-Medium.otf",
+        "SourceHanSerifTC-Bold.otf",
+        "SourceHanSerifTC-SemiBold.otf",
+        "NotoSerifHK-VF.ttf",
+        "yumindb.ttf",
+        "yumin.ttf",
+        "BIZ-UDMinchoM.ttc",
+        "msmincho.ttc",
+        "mingliu.ttc",
+        "kaiu.ttf",
+        "georgia.ttf",
+    )
+    for fn in preferred_names:
+        for d in font_dirs:
+            cand = os.path.join(d, fn)
+            if os.path.isfile(cand):
+                _RESOLVED_SERIF_FONT_PATH = cand
+                return cand
+
+    _RESOLVED_SERIF_FONT_PATH = ""
+    return ""
+
+
+def _apply_variable_font_weight(font_obj: ImageFont.FreeTypeFont, weight: int = 680) -> ImageFont.FreeTypeFont:
+    """若為 Variable Font（如 NotoSerifTC-VF.ttf 預設 ExtraLight=200），自動調整至粗明朝字重避免像新細明體。"""
+    try:
+        axes = font_obj.get_variation_axes()
+        if axes:
+            vals = []
+            for ax in axes:
+                lo = int(ax.get("minimum", 200))
+                hi = int(ax.get("maximum", 900))
+                name = str(ax.get("name", b"")).lower()
+                if "weight" in name or "wght" in name:
+                    vals.append(max(lo, min(hi, int(weight))))
+                else:
+                    vals.append(int(ax.get("default", lo)))
+            font_obj.set_variation_by_axes(vals)
+    except Exception:
+        pass
+    return font_obj
+
+
+def load_font(font_path: str, size: int, prefer_serif: bool = False) -> ImageFont.FreeTypeFont:
     candidates = []
     if font_path and os.path.exists(font_path):
         candidates.append(font_path)
+    if prefer_serif:
+        sf = resolve_serif_font_path()
+        if sf:
+            candidates.append(sf)
     candidates.extend([
         "C:\\Windows\\Fonts\\msjhbd.ttc",
         "C:\\Windows\\Fonts\\msjh.ttc",
@@ -683,10 +851,55 @@ def load_font(font_path: str, size: int) -> ImageFont.FreeTypeFont:
     ])
     for fp in candidates:
         try:
-            return ImageFont.truetype(fp, size)
+            f = ImageFont.truetype(fp, size)
+            if prefer_serif:
+                _apply_variable_font_weight(f, 680)
+            return f
         except Exception:
             continue
     return ImageFont.load_default()
+
+
+def load_serif_font(font_path: str, size: int) -> ImageFont.FreeTypeFont:
+    """優先載入自訂字體或系統明朝／宋體襯線字，供日系空氣感海報與無邊柔光字幕使用。"""
+    return load_font(font_path, size, prefer_serif=True)
+
+
+def apply_cpu_color_grade(frame_rgb: np.ndarray, grade_label_or_key: str) -> np.ndarray:
+    """CPU 備援管線之電影調色與日系空氣柔焦溢光（與 GPU Fragment Shader u_color_grade 對齊）。"""
+    from core.config import normalize_color_grade_key
+
+    gkey = normalize_color_grade_key(grade_label_or_key)
+    if gkey == "none" or frame_rgb is None:
+        return frame_rgb
+    arr = frame_rgb.astype(np.float32) / 255.0
+    if gkey == "cyber_cool":
+        arr = np.clip((arr - 0.5) * 1.12 + 0.5, 0.0, 1.0)
+        arr *= np.array([0.88, 1.02, 1.14], dtype=np.float32)
+    elif gkey == "warm_film":
+        arr = np.array([0.06, 0.04, 0.02], dtype=np.float32) * 0.06 + arr * 0.94
+        arr *= np.array([1.10, 1.02, 0.88], dtype=np.float32)
+    elif gkey == "jp_clean":
+        arr = np.clip(arr * 1.08 + np.array([0.03, 0.04, 0.05], dtype=np.float32), 0.0, 1.0)
+        luma = arr[:, :, 0:1] * 0.299 + arr[:, :, 1:2] * 0.587 + arr[:, :, 2:3] * 0.114
+        arr = luma * 0.12 + arr * 0.88
+    elif gkey == "dark_cinema":
+        arr = np.clip((arr - 0.48) * 1.24 + 0.44, 0.0, 1.0)
+        arr *= np.array([0.95, 0.98, 1.04], dtype=np.float32)
+    elif gkey == "airy_bloom":
+        # 暗部柔和粉霧提亮 ＋ 真實高斯高光溢光（Soft Halation Bloom）
+        arr = np.clip(arr * 0.96 + np.array([0.032, 0.030, 0.036], dtype=np.float32), 0.0, 1.0)
+        luma = arr[:, :, 0] * 0.299 + arr[:, :, 1] * 0.587 + arr[:, :, 2] * 0.114
+        hi_mask = np.clip((luma - 0.56) / 0.40, 0.0, 1.0)
+        hi_u8 = (hi_mask * 255.0).astype(np.uint8)
+        if np.any(hi_u8 > 4):
+            rad = max(3.0, min(arr.shape[0], arr.shape[1]) * 0.035)
+            blurred_hi = np.asarray(
+                Image.fromarray(hi_u8).filter(ImageFilter.GaussianBlur(radius=rad)),
+                dtype=np.float32,
+            ) / 255.0
+            arr = arr + blurred_hi[:, :, None] * np.array([0.16, 0.15, 0.155], dtype=np.float32)
+    return np.clip(arr * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
 
 def build_vinyl_cd_assets(
@@ -1063,6 +1276,7 @@ def draw_waveform_on_overlay(
     wave_cy: int,
     wave_bot_y: int,
     peaks: Optional[np.ndarray] = None,
+    wave_width_pct: int = 86,
 ) -> None:
     """
     旗艦級霓虹發光音浪渲染引擎（1080p 正式輸出與低解析度預覽自動等比縮放，絕不頂格裁切）：
@@ -1103,8 +1317,12 @@ def draw_waveform_on_overlay(
         gb0 = glow_canvas.getbbox()
         if gb0 is None:
             return
-        blur_tight = max(1.4, 2.7 * scale_k)
-        blur_wide = max(3.2, 7.2 * scale_k)
+        if wave_key == "minimal_line":
+            blur_tight = max(0.9, 1.4 * scale_k)
+            blur_wide = max(1.6, 2.8 * scale_k)
+        else:
+            blur_tight = max(1.4, 2.7 * scale_k)
+            blur_wide = max(3.2, 7.2 * scale_k)
         pad = int(math.ceil(blur_wide * 2.6)) + 2
         cx0 = max(0, gb0[0] - pad)
         cy0 = max(0, gb0[1] - pad)
@@ -1373,6 +1591,57 @@ def draw_waveform_on_overlay(
                 draw.ellipse((cx_bar - dot_r, wave_cy - pk_h - dot_gap - dot_r, cx_bar + dot_r, wave_cy - pk_h - dot_gap + dot_r), fill=(255, 255, 255, 240))
                 draw.ellipse((cx_bar - dot_r, wave_cy + pk_h + dot_gap - dot_r, cx_bar + dot_r, wave_cy + pk_h + dot_gap + dot_r), fill=(rgb[0], rgb[1], rgb[2], 210))
 
+    elif wave_key == "minimal_line":
+        # 日系極細紡錘白絲線（支援 40%~100% 自訂長度，與 GPU Shader u_wave_mode==6 嚴格幾何對齊）
+        w_frac = max(0.35, min(1.0, float(wave_width_pct) / 100.0))
+        margin = int(round(W * (1.0 - w_frac) * 0.5))
+        span_w = max(1.0, float(W - 2 * margin))
+        taper_spread = max(0.38, min(0.84, 0.38 + (w_frac - 0.40) * 0.72))
+        line_tint = _lerp_rgb((255, 255, 255), c1, 0.18)
+        base_lw = max(1, int(round(1.6 * scale_k)))
+        gdraw.line(
+            [(int(margin * sx), int(wave_cy * sy)), (int((W - margin) * sx), int(wave_cy * sy))],
+            fill=(line_tint[0], line_tint[1], line_tint[2], 120),
+            width=max(1, int(round(2.0 * sx))),
+        )
+        draw.line(
+            [(margin, wave_cy), (W - margin, wave_cy)],
+            fill=(255, 255, 255, 212),
+            width=base_lw,
+        )
+        n_fil = max(60, int(round(78 * w_frac)))
+        max_hh = min(W, H) * 0.052
+        raw_h_norm = np.clip(np.asarray(heights, dtype=np.float32) / 100.0, 0.0, 1.0)
+        fil_lw = max(1, int(round(1.5 * scale_k)))
+        glow_rgb_mix = _lerp_rgb(glow_c, (255, 255, 255), 0.65)
+        for fi in range(n_fil + 1):
+            rel_x = fi / float(n_fil)
+            dist_c = abs(rel_x - 0.5) * 2.0
+            taper = math.exp(-((dist_c / taper_spread) ** 2.8))
+            if taper <= 0.015:
+                continue
+            s_pos = min(1.0, dist_c * 1.35) * max(1, num_bars - 1)
+            i0 = int(math.floor(s_pos))
+            i1 = min(num_bars - 1, i0 + 1)
+            fr = s_pos - i0
+            h_norm = float(raw_h_norm[i0] * (1.0 - fr) + raw_h_norm[i1] * fr)
+            hh = int(round(h_norm * max_hh * taper))
+            if hh <= 0:
+                continue
+            x_px = int(round(margin + rel_x * span_w))
+            g_alpha = int(round(145 * taper))
+            if g_alpha > 8:
+                gdraw.line(
+                    [(int(x_px * sx), int((wave_cy - hh) * sy)), (int(x_px * sx), int((wave_cy + hh) * sy))],
+                    fill=(glow_rgb_mix[0], glow_rgb_mix[1], glow_rgb_mix[2], g_alpha),
+                    width=max(1, int(round(2.0 * sx))),
+                )
+            draw.line(
+                [(x_px, wave_cy - hh), (x_px, wave_cy + hh)],
+                fill=(255, 255, 255, 222),
+                width=fil_lw,
+            )
+
     else:
         # 經典水平聲浪（升級為高密度精細玻璃霓虹指針 + 亮白等離子核心）
         margin = max(24, int(W * 0.045))
@@ -1612,23 +1881,28 @@ def _render_styled_text_patch(
     enable_glow: bool,
     stroke_width: int = 2,
     line_spacing: int = 12,
+    airy_soft_glow: bool = False,
 ) -> Tuple[Image.Image, int, int, List[Tuple[int, int, int, int]]]:
     """
-    繪製帶細緻深色描邊 + 真實高斯模糊柔光陰影的文字圖層。
-    回傳 (rgba_patch, pad_x, pad_y, line_rects)，其中 line_rects 供多行卡拉OK精準逐行掃光使用。
+    繪製文字圖層：
+      - 一般模式：帶細緻深色描邊 + 真實高斯模糊柔光陰影。
+      - airy_soft_glow=True（日系無邊柔光模式）：0 黑描邊、0 黑陰影，改以雙層高明度暖白柔焦光暈襯底，
+        疊在淺色毛衣／天空背景上依然通透乾淨不發黑。
     """
+    eff_stroke = 0 if airy_soft_glow else stroke_width
     dummy = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
     ddraw = ImageDraw.Draw(dummy)
-    line_boxes = [ddraw.textbbox((0, 0), ln, font=font, stroke_width=stroke_width) for ln in lines]
+    line_boxes = [ddraw.textbbox((0, 0), ln, font=font, stroke_width=eff_stroke) for ln in lines]
     widths = [b[2] - b[0] for b in line_boxes]
     heights = [b[3] - b[1] for b in line_boxes]
     max_w = max(widths) if widths else 10
     total_h = sum(heights) + line_spacing * max(0, len(lines) - 1)
 
-    pad = 24 if enable_glow else 10
+    pad = 26 if (enable_glow or airy_soft_glow) else 10
     pw = max_w + pad * 2
     ph = total_h + pad * 2
-    patch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+    bg_init = (255, 255, 255, 0) if airy_soft_glow else (0, 0, 0, 0)
+    patch = Image.new("RGBA", (pw, ph), bg_init)
 
     line_rects: List[Tuple[int, int, int, int]] = []
     cy = pad
@@ -1637,7 +1911,38 @@ def _render_styled_text_patch(
         line_rects.append((lx, cy, lx + w, cy + h))
         cy += h + line_spacing
 
-    if enable_glow:
+    if airy_soft_glow:
+        halo_rgb = _lerp_rgb((255, 255, 255), glow_rgb, 0.22)
+        # 關鍵：透明底必須填滿亮白 (halo_rgb, 0)，避免 Pillow GaussianBlur 對未預乘 RGBA 將 (0,0,0) 黑底混入半透明光暈造成灰黑髒邊！
+        wide_layer = Image.new("RGBA", (pw, ph), (halo_rgb[0], halo_rgb[1], halo_rgb[2], 0))
+        tight_layer = Image.new("RGBA", (pw, ph), (255, 255, 255, 0))
+        wdraw = ImageDraw.Draw(wide_layer)
+        tdraw_g = ImageDraw.Draw(tight_layer)
+        cy = pad
+        for ln, w, h, b in zip(lines, widths, heights, line_boxes):
+            cx = (pw - w) // 2 - b[0]
+            wdraw.text(
+                (cx, cy - b[1]),
+                ln,
+                font=font,
+                fill=(halo_rgb[0], halo_rgb[1], halo_rgb[2], 170),
+                stroke_width=3,
+                stroke_fill=(halo_rgb[0], halo_rgb[1], halo_rgb[2], 145),
+            )
+            tdraw_g.text(
+                (cx, cy - b[1]),
+                ln,
+                font=font,
+                fill=(255, 255, 255, 210),
+                stroke_width=1,
+                stroke_fill=(255, 255, 255, 180),
+            )
+            cy += h + line_spacing
+        wide_layer = wide_layer.filter(ImageFilter.GaussianBlur(radius=9.5))
+        tight_layer = tight_layer.filter(ImageFilter.GaussianBlur(radius=3.2))
+        patch = Image.alpha_composite(patch, wide_layer)
+        patch = Image.alpha_composite(patch, tight_layer)
+    elif enable_glow:
         glow_layer = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
         gdraw = ImageDraw.Draw(glow_layer)
         cy = pad
@@ -1648,7 +1953,7 @@ def _render_styled_text_patch(
                 ln,
                 font=font,
                 fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 220),
-                stroke_width=stroke_width + 2,
+                stroke_width=eff_stroke + 2,
                 stroke_fill=(glow_rgb[0], glow_rgb[1], glow_rgb[2], 195),
             )
             cy += h + line_spacing
@@ -1659,14 +1964,15 @@ def _render_styled_text_patch(
     cy = pad
     for ln, w, h, b in zip(lines, widths, heights, line_boxes):
         cx = (pw - w) // 2 - b[0]
-        tdraw.text((cx + 2, cy - b[1] + 2), ln, font=font, fill=(0, 0, 0, 165))
+        if not airy_soft_glow:
+            tdraw.text((cx + 2, cy - b[1] + 2), ln, font=font, fill=(0, 0, 0, 165))
         tdraw.text(
             (cx, cy - b[1]),
             ln,
             font=font,
             fill=(text_rgb[0], text_rgb[1], text_rgb[2], 255),
-            stroke_width=stroke_width,
-            stroke_fill=(10, 12, 24, 235),
+            stroke_width=eff_stroke,
+            stroke_fill=(10, 12, 24, 235) if eff_stroke > 0 else None,
         )
         cy += h + line_spacing
 
@@ -1730,6 +2036,184 @@ def draw_cinema_letterbox_on_overlay(
     rim = (accent_rgb[0], accent_rgb[1], accent_rgb[2], 65)
     draw.line([(0, bar_h), (W, bar_h)], fill=rim, width=1)
     draw.line([(0, H - bar_h), (W, H - bar_h)], fill=rim, width=1)
+
+
+def _space_editorial_title(txt: str) -> str:
+    """清理海報標題前後空白（絕不插入 \u2009 等中文字型缺字 Unicode 空格，避免 Pillow 印出 ☒ 豆腐框）。"""
+    return (txt or "").strip()
+
+
+def draw_editorial_poster_on_overlay(
+    overlay: Image.Image,
+    W: int,
+    H: int,
+    t: float,
+    song_title: str,
+    poster_subtitle: str = "",
+    brand_left: str = "",
+    brand_right: str = "",
+    font_title: Optional[ImageFont.ImageFont] = None,
+    font_sub: Optional[ImageFont.ImageFont] = None,
+    font_brand: Optional[ImageFont.ImageFont] = None,
+    glow_rgb: Tuple[int, int, int] = (255, 245, 248),
+    offset_x: int = 0,
+    offset_y: int = 0,
+    is_live_preview: bool = False,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    日系雜誌海報常駐排版層（Editorial Poster Overlay）：
+      1. 左上角直排（縦書き）中文／日文創作者品牌字（0s 起常駐、無黑邊純白柔光）
+      2. 右上角橫排外文品牌字（0s 起常駐、無黑邊純白柔光）
+      3. 中下方黃金視覺點（9:16 預設 y≈64%，避開底部 18% Shorts 原生 UI）全程常駐「主歌名＋外文副標」（前 1.8s 柔和淡入）
+    回傳主歌名區塊外框 (x1, y1, x2, y2) 供畫布滑鼠即時拖曳。
+    """
+    scale_k = min(W, H) / 1080.0
+    if font_title is None:
+        font_title = load_serif_font("", max(22, int(round(62 * scale_k))))
+    if font_sub is None:
+        font_sub = load_serif_font("", max(13, int(round(25 * scale_k))))
+    if font_brand is None:
+        font_brand = load_serif_font("", max(14, int(round(32 * scale_k))))
+
+    # 1. 左上直排品牌字（縦書き tategaki）
+    b_left = (brand_left or "").strip()
+    if b_left:
+        chars = [ch for ch in b_left if not ch.isspace()]
+        if chars:
+            b_sz = max(12, int(getattr(font_brand, "size", 24)))
+            step_y = max(14, int(round(b_sz * 1.28)))
+            pad = max(14, int(round(22 * scale_k)))
+            vw = b_sz + pad * 2
+            vh = step_y * len(chars) + pad * 2
+            halo_c = _lerp_rgb((255, 255, 255), glow_rgb, 0.22)
+            v_glow = Image.new("RGBA", (vw, vh), (halo_c[0], halo_c[1], halo_c[2], 0))
+            v_core = Image.new("RGBA", (vw, vh), (255, 255, 255, 0))
+            vg_draw = ImageDraw.Draw(v_glow)
+            vc_draw = ImageDraw.Draw(v_core)
+            for idx_c, ch in enumerate(chars):
+                disp_ch = "｜" if ch in ("ー", "—", "－", "-", "~", "～") else ch
+                bb = vc_draw.textbbox((0, 0), disp_ch, font=font_brand)
+                cw, ch_h = bb[2] - bb[0], bb[3] - bb[1]
+                cx = (vw - cw) // 2 - bb[0]
+                cy_c = pad + idx_c * step_y + (b_sz - ch_h) // 2 - bb[1]
+                vg_draw.text(
+                    (cx, cy_c),
+                    disp_ch,
+                    font=font_brand,
+                    fill=(halo_c[0], halo_c[1], halo_c[2], 190),
+                    stroke_width=2,
+                    stroke_fill=(halo_c[0], halo_c[1], halo_c[2], 160),
+                )
+                vc_draw.text((cx, cy_c), disp_ch, font=font_brand, fill=(255, 255, 255, 246))
+            v_glow = v_glow.filter(ImageFilter.GaussianBlur(radius=max(2.4, 5.8 * scale_k)))
+            v_merged = Image.alpha_composite(v_glow, v_core)
+            lx = max(6, int(round(W * (0.095 if H > W else 0.055))) - vw // 2)
+            ly = max(6, int(round(H * 0.075)) - pad // 2)
+            _safe_alpha_paste(overlay, v_merged, lx, ly)
+
+    # 2. 右上橫排外文／副品牌字
+    b_right = (brand_right or "").strip()
+    if b_right:
+        rp, rpx, rpy, _ = _render_styled_text_patch(
+            [b_right],
+            font_brand,
+            text_rgb=(255, 255, 255),
+            glow_rgb=glow_rgb,
+            enable_glow=True,
+            stroke_width=0,
+            airy_soft_glow=True,
+        )
+        rx = max(8, int(round(W * (0.945 if H > W else 0.955))) - (rp.width - rpx))
+        ry = max(6, int(round(H * 0.068)) - rpy)
+        _safe_alpha_paste(overlay, _apply_alpha_scale(rp, 0.94), rx, ry)
+
+    # 3. 中下方全程常駐主歌名 ＋ 外文副標（前 1.8s 柔和淡入，之後常駐至片尾）
+    raw_t = (song_title or "").strip()
+    sub_t = (poster_subtitle or "").strip()
+    if "||" in raw_t:
+        p_a, p_b = split_bilingual(raw_t)
+        raw_t = p_a.strip()
+        if not sub_t:
+            sub_t = p_b.strip()
+
+    if not raw_t:
+        return None
+
+    if is_live_preview:
+        alpha = 1.0
+    else:
+        u_in = max(0.0, min(1.0, (float(t) - 0.05) / 1.75))
+        alpha = 1.0 - (1.0 - u_in) ** 3
+        if alpha <= 0.015:
+            return None
+
+    draw_tmp = ImageDraw.Draw(overlay)
+    max_w = int(W * (0.84 if H > W else 0.76))
+    spaced_main = _space_editorial_title(raw_t)
+    main_lines = wrap_text_lines(draw_tmp, spaced_main, font_title, max_w)[:2]
+    if not main_lines:
+        return None
+
+    mp, mpx, mpy, _ = _render_styled_text_patch(
+        main_lines,
+        font_title,
+        text_rgb=(255, 255, 255),
+        glow_rgb=glow_rgb,
+        enable_glow=True,
+        stroke_width=0,
+        line_spacing=max(6, int(round(10 * scale_k))),
+        airy_soft_glow=True,
+    )
+    if alpha < 0.999:
+        mp = _apply_alpha_scale(mp, alpha)
+
+    sp = None
+    spx = spy = 0
+    if sub_t:
+        sub_lines = wrap_text_lines(draw_tmp, sub_t, font_sub, max_w)[:2]
+        if sub_lines:
+            sp_raw, spx, spy, _ = _render_styled_text_patch(
+                sub_lines,
+                font_sub,
+                text_rgb=(255, 255, 255),
+                glow_rgb=glow_rgb,
+                enable_glow=True,
+                stroke_width=0,
+                line_spacing=max(4, int(round(6 * scale_k))),
+                airy_soft_glow=True,
+            )
+            sp = _apply_alpha_scale(sp_raw, alpha * 0.94)
+
+    base_cx = W // 2 + int(offset_x)
+    base_cy = int(round(H * (0.585 if H > W else 0.63))) + int(offset_y)
+    # 保護底部 Shorts 原生 UI 安全區（預設不超過 82% 高度，若使用者刻意大幅往下拖仍保底不超出畫面）
+    main_h = mp.height - mpy * 2
+    sub_h = (sp.height - spy * 2 + max(6, int(round(12 * scale_k)))) if sp is not None else 0
+    total_block_h = main_h + sub_h
+    min_top = max(16, int(H * 0.08))
+    max_top = max(min_top, H - total_block_h - max(24, int(H * (0.18 if (H > W and offset_y == 0) else 0.06))))
+    top_y = max(min_top, min(max_top, base_cy - total_block_h // 2))
+
+    mx = int(base_cx - mp.width // 2)
+    my = int(top_y - mpy)
+    _safe_alpha_paste(overlay, mp, mx, my)
+
+    x1 = mx + mpx
+    y1 = my + mpy
+    x2 = mx + mp.width - mpx
+    y2 = my + mp.height - mpy
+
+    if sp is not None:
+        gap = max(6, int(round(11 * scale_k)))
+        sx_p = int(base_cx - sp.width // 2)
+        sy_p = int(y2 + gap - spy)
+        _safe_alpha_paste(overlay, sp, sx_p, sy_p)
+        x1 = min(x1, sx_p + spx)
+        x2 = max(x2, sx_p + sp.width - spx)
+        y2 = max(y2, sy_p + sp.height - spy)
+
+    pad_box = max(6, int(round(10 * scale_k)))
+    return (max(0, x1 - pad_box), max(0, y1 - pad_box), min(W, x2 + pad_box), min(H, y2 + pad_box))
 
 
 def draw_intro_title_card_on_overlay(
@@ -2187,6 +2671,28 @@ def blend_storyboard_frames(
             white = Image.new(base.mode, (W, H), (255, 255, 255, 255) if base.mode == "RGBA" else (255, 255, 255))
             return Image.blend(base, white, min(0.88, flash))
         return base
+
+    if tr_key == "prism_flash":
+        # 日系稜鏡色差閃白切鏡（RGB 通道色散偏移 ＋ 柔粉青白炫光過場，與 GPU Shader u_trans_mode==4 對齊）
+        fl = math.sin(math.pi * r) ** 1.45
+        arr_a = np.asarray(img_a.convert("RGB"), dtype=np.float32)
+        arr_b = np.asarray(img_b.convert("RGB"), dtype=np.float32)
+        base_arr = arr_a * (1.0 - r) + arr_b * r
+        dx = max(2, int(round(W * 0.024 * fl)))
+        disp = np.empty_like(base_arr)
+        disp[:, :, 0] = np.roll(base_arr[:, :, 0], dx, axis=1)
+        disp[:, :, 1] = base_arr[:, :, 1]
+        disp[:, :, 2] = np.roll(base_arr[:, :, 2], -dx, axis=1)
+        fl_w = min(0.90, fl * 0.88)
+        x_u = np.linspace(0.0, 2.0 * math.pi, W, dtype=np.float32)[None, :]
+        y_u = np.linspace(0.0, 2.0 * math.pi, H, dtype=np.float32)[:, None]
+        prism = np.empty((H, W, 3), dtype=np.float32)
+        prism[:, :, 0] = 255.0
+        prism[:, :, 1] = (0.95 + 0.05 * np.sin(x_u)) * 255.0
+        prism[:, :, 2] = (0.97 + 0.03 * np.cos(y_u)) * 255.0
+        mixed = np.clip(disp * (1.0 - fl_w) + prism * fl_w, 0.0, 255.0).astype(np.uint8)
+        out_img = Image.fromarray(mixed)
+        return out_img.convert(img_a.mode) if img_a.mode != "RGB" else out_img
 
     if tr_key == "zoom_cut":
         # 前半段快速放大 A，後半段由放大回彈定格到 B
@@ -2673,11 +3179,13 @@ def _draw_apple_music_scroll_subtitles(
         if not is_cur:
             wrapped = wrapped[:1]
 
-        ckey = ("apple_line", tuple(wrapped), int(getattr(use_font, "size", 32)), rgb_txt, glow_rgb if glow_on else None, glow_on, blur_r)
+        ckey = ("apple_line", tuple(wrapped), int(getattr(use_font, "size", 32)), rgb_txt, glow_rgb if glow_on else None, glow_on, blur_r, bd_key == "airy_glow")
         cached = cache.get(ckey) if cache else None
         if cached is None:
+            is_airy = (bd_key == "airy_glow")
             p_raw, px, py, _ = _render_styled_text_patch(
-                wrapped, use_font, rgb_txt, glow_rgb if glow_on else (14, 18, 32), glow_on, stroke_width=2 if is_cur else 1
+                wrapped, use_font, rgb_txt, glow_rgb if (glow_on or is_airy) else (14, 18, 32),
+                glow_on or is_airy, stroke_width=0 if is_airy else (2 if is_cur else 1), airy_soft_glow=is_airy,
             )
             if blur_r > 0.1:
                 p_raw = p_raw.filter(ImageFilter.GaussianBlur(radius=blur_r))
@@ -2851,7 +3359,7 @@ def draw_subtitle_on_overlay(
     if eff_key == "apple_scroll":
         if H > W:
             max_text_w = int(W * 0.80)
-            base_y = int(H * 0.61)
+            base_y = int(H * (0.805 if bd_key == "airy_glow" else 0.61))
         elif H == W:
             max_text_w = int(W * 0.82)
             base_y = int(H * 0.76)
@@ -2911,7 +3419,7 @@ def draw_subtitle_on_overlay(
     # 9:16 直式留出左右安全邊距（避開 Reels/Shorts/TikTok 右側按讚列）；16:9 避開中央聲浪、左下進度條與右下黑膠
     if H > W:
         max_text_w = int(W * 0.78)
-        base_y = int(H * 0.61)
+        base_y = int(H * (0.805 if bd_key == "airy_glow" else 0.61))
     elif H == W:
         max_text_w = int(W * 0.82)
         base_y = int(H * 0.76)
@@ -2932,19 +3440,28 @@ def draw_subtitle_on_overlay(
     glow_rgb = glow_rgb_override if glow_rgb_override else (accent_rgb if accent_rgb != (255, 255, 255) else (129, 140, 248))
     ai_words = word_timing_map.get((round(float(sub_start), 2), raw_text.strip())) if word_timing_map else None
 
+    is_airy_bd = (bd_key == "airy_glow")
+    eff_stroke = 0 if is_airy_bd else 2
+
     # 1. 建構主歌詞圖層（支援單行與多行卡拉OK逐字掃光！）
     if eff_key == "karaoke_sweep":
-        base_key = ("kara_base", tuple(wrapped_main), getattr(font_main, "size", 42), enable_glow)
-        lit_key = ("kara_lit", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow)
+        base_key = ("kara_base", tuple(wrapped_main), getattr(font_main, "size", 42), enable_glow, is_airy_bd)
+        lit_key = ("kara_lit", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow, is_airy_bd)
         base_item = cache.get(base_key) if cache else None
         lit_item = cache.get(lit_key) if cache else None
         if base_item is None:
-            bp, bpx, bpy, b_rects = _render_styled_text_patch(wrapped_main, font_main, (188, 194, 214), (25, 30, 50), False, stroke_width=2)
+            bp, bpx, bpy, b_rects = _render_styled_text_patch(
+                wrapped_main, font_main, (235, 238, 248) if is_airy_bd else (188, 194, 214),
+                glow_rgb if is_airy_bd else (25, 30, 50), is_airy_bd, stroke_width=eff_stroke, airy_soft_glow=is_airy_bd,
+            )
             base_item = (_apply_alpha_scale(bp, 0.56), bpx, bpy, b_rects)
             if cache:
                 cache.put(base_key, base_item)
         if lit_item is None:
-            lit_item = _render_styled_text_patch(wrapped_main, font_main, (255, 255, 255), glow_rgb, enable_glow, stroke_width=2)
+            lit_item = _render_styled_text_patch(
+                wrapped_main, font_main, (255, 255, 255), glow_rgb, enable_glow or is_airy_bd,
+                stroke_width=eff_stroke, airy_soft_glow=is_airy_bd,
+            )
             if cache:
                 cache.put(lit_key, lit_item)
 
@@ -3065,10 +3582,13 @@ def draw_subtitle_on_overlay(
         main_patch = _apply_alpha_scale(patch_raw, fade_alpha)
 
     else:
-        m_key = ("main", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow)
+        m_key = ("main", tuple(wrapped_main), getattr(font_main, "size", 42), glow_rgb, enable_glow, is_airy_bd)
         cached = cache.get(m_key) if cache else None
         if cached is None:
-            cached = _render_styled_text_patch(wrapped_main, font_main, (255, 255, 255), glow_rgb, enable_glow, stroke_width=2)
+            cached = _render_styled_text_patch(
+                wrapped_main, font_main, (255, 255, 255), glow_rgb, enable_glow or is_airy_bd,
+                stroke_width=eff_stroke, airy_soft_glow=is_airy_bd,
+            )
             if cache:
                 cache.put(m_key, cached)
         patch_raw, pad_x, pad_y, _ = cached
@@ -3088,11 +3608,14 @@ def draw_subtitle_on_overlay(
             elif bi_key == "mint_cyan" or "薄荷" in bi_key:
                 sub_rgb = (165, 243, 252)
             else:
-                sub_rgb = (224, 232, 255)
-            s_key = ("sub", tuple(wrapped_sub), getattr(font_sub, "size", 28), sub_rgb)
+                sub_rgb = (245, 248, 255) if is_airy_bd else (224, 232, 255)
+            s_key = ("sub", tuple(wrapped_sub), getattr(font_sub, "size", 28), sub_rgb, is_airy_bd)
             scached = cache.get(s_key) if cache else None
             if scached is None:
-                scached = _render_styled_text_patch(wrapped_sub, font_sub, sub_rgb, (20, 24, 48), False, stroke_width=2)
+                scached = _render_styled_text_patch(
+                    wrapped_sub, font_sub, sub_rgb, glow_rgb if is_airy_bd else (20, 24, 48),
+                    is_airy_bd, stroke_width=eff_stroke, airy_soft_glow=is_airy_bd,
+                )
                 if cache:
                     cache.put(s_key, scached)
             sp_raw, spx, spy, _ = scached

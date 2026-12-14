@@ -1,33 +1,54 @@
 # -*- coding: utf-8 -*-
 """
-Dreamer Studio Pro — 無頭命令列自動化入口（100% 免費離線，零 PyQt6 依賴）。
+Dreamer Studio Pro — 無頭命令列自動化入口（100% 免費離線，零 PyQt6 依賴，絕不自動上傳 YouTube）。
 
-支援三種自動化子命令：
-  1. render    ：單曲高畫質 GPU MV 渲染（選配 9:16 自動副歌短片、1280×720 縮圖、.srt 字幕）
+支援四種自動化子命令：
+  1. render    ：單曲高畫質 GPU MV 渲染（支援 GUI 模板、自動配色、掃漏詞、品管分流、多段 9:16 短片、縮圖、SRT、待審上架文案包）
   2. translate ：直連本機免費 Ollama / LM Studio 執行防跑版雙語／單語歌詞翻譯
-  3. batch     ：資料夾級無人值守全自動產線（自動配對音訊＋歌詞＋背景，串行對齊→翻譯→雙輸出，8GB VRAM 安全）
+  3. batch     ：資料夾級無人值守全自動產線（斷點續跑帳本、品管攔截匯出 .dsp.json 待審專案、自動組裝長合輯）
+  4. compile   ：將多支單曲 MV 合成長片歌單合輯（極速直拼／淡黑／交叉淡化＋合併總 SRT＋精準章節時間軸＋待審上架文案包）
 
 使用範例：
-  .venv\\Scripts\\python.exe cli.py render --audio song.mp3 --bg cover.jpg --lyrics song.lrc --out out.mp4 --short --srt --thumb
+  .venv\\Scripts\\python.exe cli.py render --audio song.mp3 --bg cover.jpg --lyrics song.lrc --out out.mp4 --short --srt --thumb --yt-kit
   .venv\\Scripts\\python.exe cli.py translate --input song.lrc --output song_bi.lrc --model qwen2.5:7b
-  .venv\\Scripts\\python.exe cli.py batch --input-dir D:\\Songs --output-dir D:\\MV_Out --align --short --srt --thumb
+  .venv\\Scripts\\python.exe cli.py batch --input-dir D:\\Songs --output-dir D:\\MV_Out --align --detect-missing --short --srt --thumb --yt-kit --auto-compile
+  .venv\\Scripts\\python.exe cli.py compile --input-dir D:\\MV_Out --out D:\\MV_Out\\精選歌單合輯.mp4 --title "深夜作業用歌單" --thumb --yt-kit
 """
 
 import argparse
 import gc
 import json
 import os
-import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+import sys
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from core.audio_io import load_audio_mono_ffmpeg
-from core.beat_analyzer import analyze_audio_rhythm, suggest_short_chorus_range
-from core.config import load_json_safe, normalize_color_key
+from core.automation_pipeline import (
+    apply_auto_theme_to_style_cfg,
+    can_skip_cached_job,
+    compile_mv_collection,
+    compute_job_fingerprint,
+    discover_compilation_clips,
+    evaluate_headless_qc,
+    export_review_project_dsp,
+    load_batch_manifest,
+    save_batch_manifest,
+    short_style_cfg_from_preset_dict,
+    style_cfg_from_preset_dict,
+    unwrap_preset_settings,
+    write_song_youtube_kit_files,
+)
+from core.beat_analyzer import (
+    analyze_audio_rhythm,
+    suggest_multi_short_ranges,
+    suggest_short_chorus_range,
+)
+from core.config import load_json_safe, normalize_color_key, normalize_particle_style_key, normalize_wave_style_key
 from core.local_translator import translate_lyrics_text
 from core.logging_utils import get_logger, setup_logging
 from core.lyrics_ops import clean_filename, parse_lyrics_with_cache, slice_subtitles_and_words
-from core.render_engine import render_mv_video
+from core.render_engine import probe_media_info, render_mv_video
 from core.thumbnail import generate_youtube_thumbnail
 from lyrics_aligner import format_srt
 
@@ -49,6 +70,7 @@ def _release_gpu_vram() -> None:
     gc.collect()
     try:
         import torch
+
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     except Exception:
@@ -67,16 +89,17 @@ def build_default_style_cfg(
     enable_loudnorm: bool = False,
     enable_subtitles: bool = True,
     preset_path: str = "",
+    explicit_overrides: Optional[Dict] = None,
 ) -> Dict:
-    """建立無頭渲染用的完整預設樣式設定，並可疊加工作室匯出的風格預設 JSON。"""
+    """建立無頭渲染用的完整預設樣式設定，並正規化疊加工作室匯出的風格預設 JSON 或 .dsp.json。"""
     cfg: Dict = {
         "aspect_ratio": aspect_ratio,
         "fps": int(fps),
         "quality_mode": quality_mode,
         "enable_gpu": bool(enable_gpu),
         "wave_color": normalize_color_key(color_theme),
-        "wave_style": wave_style,
-        "particle_style": particle_style,
+        "wave_style": normalize_wave_style_key(wave_style),
+        "particle_style": normalize_particle_style_key(particle_style),
         "bg_motion": "breathe",
         "bg_dim": 25,
         "bg_blur": 0,
@@ -110,12 +133,76 @@ def build_default_style_cfg(
     if preset_path and os.path.isfile(preset_path):
         loaded = load_json_safe(preset_path)
         if isinstance(loaded, dict):
-            cfg.update(loaded)
-            cfg["aspect_ratio"] = aspect_ratio
-            cfg["fps"] = int(fps)
-            cfg["quality_mode"] = quality_mode
-            cfg["enable_gpu"] = bool(enable_gpu)
+            cfg = style_cfg_from_preset_dict(loaded, cfg)
+            if explicit_overrides:
+                cfg.update(explicit_overrides)
+            else:
+                cfg["enable_gpu"] = bool(enable_gpu)
     return cfg
+
+
+def _build_cli_style_cfg(args: argparse.Namespace) -> Tuple[Dict, Optional[Dict]]:
+    """從 CLI 參數組裝 style_cfg；若有載入 --preset，僅覆寫使用者明確指定的旗標，不洗掉模板原有配色與幀率。"""
+    preset_doc: Optional[Dict] = None
+    if getattr(args, "preset", "") and os.path.isfile(args.preset):
+        loaded = load_json_safe(args.preset)
+        if isinstance(loaded, dict):
+            preset_doc = loaded
+
+    overrides: Dict = {}
+    if getattr(args, "aspect", None) is not None:
+        overrides["aspect_ratio"] = args.aspect
+    if getattr(args, "fps", None) is not None:
+        overrides["fps"] = int(args.fps)
+    if getattr(args, "fast", False):
+        overrides["quality_mode"] = "fast"
+    if getattr(args, "cpu", False):
+        overrides["enable_gpu"] = False
+    if getattr(args, "loudnorm", False):
+        overrides["enable_loudnorm"] = True
+    if getattr(args, "no_loudnorm", False):
+        overrides["enable_loudnorm"] = False
+    if getattr(args, "no_subtitles", False):
+        overrides["enable_subtitles"] = False
+    if getattr(args, "theme", None) is not None:
+        overrides["wave_color"] = normalize_color_key(args.theme)
+    if getattr(args, "wave", None) is not None:
+        overrides["wave_style"] = normalize_wave_style_key(args.wave)
+    if getattr(args, "particles", None) is not None:
+        overrides["particle_style"] = normalize_particle_style_key(args.particles)
+    renderer_choice = str(getattr(args, "renderer", "auto") or "auto").strip().lower()
+    if renderer_choice == "remotion":
+        overrides["use_remotion_renderer"] = True
+    elif renderer_choice == "python":
+        overrides["use_remotion_renderer"] = False
+    if getattr(args, "remotion_template", None):
+        overrides["remotion_template"] = args.remotion_template
+    if getattr(args, "remotion_font", None):
+        overrides["remotion_font"] = args.remotion_font
+
+    cfg = build_default_style_cfg(
+        aspect_ratio=args.aspect or "16:9",
+        fps=int(args.fps if args.fps is not None else 30),
+        quality_mode="fast" if args.fast else "hq",
+        color_theme=args.theme or "cyber_blue_pink",
+        wave_style=args.wave or "symmetric_neon",
+        particle_style=args.particles or "none",
+        enable_gpu=not args.cpu,
+        enable_loudnorm=bool(getattr(args, "loudnorm", False) and not args.no_loudnorm),
+        enable_subtitles=not args.no_subtitles,
+        preset_path=args.preset or "",
+        explicit_overrides=overrides if preset_doc else None,
+    )
+    if renderer_choice == "remotion":
+        cfg["use_remotion_renderer"] = True
+    elif renderer_choice == "python":
+        cfg["use_remotion_renderer"] = False
+    if getattr(args, "remotion_template", None):
+        cfg["remotion_template"] = args.remotion_template
+    if getattr(args, "remotion_font", None):
+        cfg["remotion_font"] = args.remotion_font
+    cfg["renderer_mode"] = renderer_choice
+    return cfg, preset_doc
 
 
 def write_srt_file(subtitles: List[Tuple[float, float, str]], out_path: str) -> str:
@@ -147,30 +234,48 @@ def render_single_song_pipeline(
     cd_cover_path: str = "",
     song_title: str = "",
     align: bool = False,
+    detect_missing: bool = False,
+    vocal_separation: bool = False,
     whisper_model: str = "large-v3-turbo",
     translate_model: str = "",
     translate_base_url: str = "http://localhost:11434/v1",
     translate_lang: str = "繁體中文（台灣慣用語）",
     translate_bilingual: bool = True,
+    auto_theme: bool = False,
+    preset_doc: Optional[Dict] = None,
     make_short: bool = False,
+    shorts_count: int = 1,
     make_srt: bool = False,
     make_thumb: bool = False,
+    make_yt_kit: bool = False,
+    yt_kit_model: str = "",
+    yt_kit_base_url: str = "http://localhost:11434/v1",
+    enable_qc: bool = True,
+    max_unmatched: int = 2,
+    review_dir: str = "",
+    register_review_in_library: bool = False,
     style_cfg: Optional[Dict] = None,
     enable_parallel: bool = True,
     quiet: bool = False,
 ) -> Dict:
-    """無頭單曲全流程管線（串行執行各階段，8GB VRAM 安全）。"""
+    """無頭單曲全流程管線（串行執行各階段，含渲染前自動品管閘門與 .dsp.json 待審分流，8GB VRAM 安全）。"""
     audio_p = Path(audio_path).resolve()
     if not audio_p.is_file():
         raise FileNotFoundError(f"找不到音訊檔：{audio_p}")
     title = song_title.strip() or audio_p.stem
     raw_lyrics = _read_lyrics_file(lyrics_path)
+    lyrics_expected = bool(raw_lyrics.strip() or align)
     aligned_cache: List[Dict] = []
+    unmatched_indices: List[int] = []
+    supplemented_indices: List[int] = []
+    did_align_or_translate = False
 
-    # 階段 1：選配 AI 對齊（跑完立即釋放 VRAM）
+    # 階段 1：選配 AI 對齊＆掃漏詞（若無歌詞檔且開啟 --align，自動進入全曲 AI 人聲聽寫模式；跑完立即釋放 VRAM）
     if align:
+        eff_detect_missing = bool(detect_missing or not raw_lyrics.strip())
         if not quiet:
-            print(f"[align] 正在對齊歌詞：{title} (model={whisper_model})", flush=True)
+            mode_note = "全曲聽寫" if not raw_lyrics.strip() else ("對齊+掃漏詞" if eff_detect_missing else "強制對齊")
+            print(f"[align] 正在執行 AI {mode_note}：{title} (model={whisper_model})", flush=True)
         import lyrics_aligner
 
         res = lyrics_aligner.align_lyrics(
@@ -178,10 +283,15 @@ def render_single_song_pipeline(
             raw_lyrics=raw_lyrics,
             model_size=whisper_model,
             language="auto",
+            vocal_separation=bool(vocal_separation),
+            detect_missing=eff_detect_missing,
         )
         aligned_lines = list(res.get("lines") or [])
+        unmatched_indices = [int(x) for x in (res.get("unmatched_indices") or []) if int(x) > 0]
+        supplemented_indices = [int(x) for x in (res.get("supplemented_indices") or []) if int(x) > 0]
         if aligned_lines:
             raw_lyrics = lyrics_aligner.format_for_app(aligned_lines)
+            did_align_or_translate = True
         aligned_cache = aligned_lines
         _release_gpu_vram()
 
@@ -197,103 +307,268 @@ def render_single_song_pipeline(
             model=translate_model,
             song_title=title,
         )
+        did_align_or_translate = True
         if not quiet:
             print(f"[translate] 完成 {tr_cnt} 句翻譯（時間軸 100% 保留）", flush=True)
 
-    # 解析時間軸字幕
+    # 解析時間軸字幕與音訊時長
     subtitles = parse_lyrics_with_cache(raw_lyrics, aligned_cache) if raw_lyrics.strip() else []
     cfg = dict(style_cfg or build_default_style_cfg())
+    theme_info: Dict = {}
+    if auto_theme and visual_path and os.path.isfile(visual_path):
+        cfg, theme_info = apply_auto_theme_to_style_cfg(cfg, visual_path)
+        if not quiet and theme_info.get("theme_label"):
+            print(f"[theme] 依背景自動配對主題色：{theme_info['theme_label']} ({theme_info.get('theme_key')})", flush=True)
     cfg["aligned_lines_cache"] = aligned_cache
+
+    short_ranges: List[Tuple[float, float, str]] = []
+    short_cfg = short_style_cfg_from_preset_dict(cfg, preset_doc)
+    if make_short:
+        y_mono, dur_sec = load_audio_mono_ffmpeg(str(audio_p), sr=22050)
+        rhythm = analyze_audio_rhythm(y_mono, sr=22050, duration=dur_sec)
+        n_shorts = max(1, int(shorts_count or 1))
+        if n_shorts == 1:
+            s0, s1 = suggest_short_chorus_range(rhythm, duration=dur_sec)
+            short_ranges = [(s0, s1, "副歌精華")]
+        else:
+            short_ranges = suggest_multi_short_ranges(rhythm, duration=dur_sec, count=n_shorts)
+    else:
+        dur_sec = float(probe_media_info(str(audio_p)).get("duration") or 0.0)
 
     out_mp4_p = Path(output_mp4).resolve()
     out_mp4_p.parent.mkdir(parents=True, exist_ok=True)
-    outputs: Dict[str, Optional[str]] = {
+    outputs: Dict[str, object] = {
+        "status": "ok",
         "title": title,
+        "duration": round(float(dur_sec), 2),
         "main_mp4": None,
         "short_mp4": None,
+        "short_mp4s": [],
         "srt": None,
+        "aligned_lrc": None,
         "thumbnail": None,
         "short_thumbnail": None,
+        "youtube_kit_txt": None,
+        "youtube_kit_json": None,
+        "review_dsp_path": None,
+        "qc_report_path": None,
+        "qc": None,
     }
+
+    # 階段 2.5：渲染前自動品管閘門（未過關自動匯出 .dsp.json 進 needs_review/，不浪費算力渲染錯軸廢片）
+    if enable_qc:
+        primary_short_range = (short_ranges[0][0], short_ranges[0][1]) if short_ranges else (0.0, min(30.0, dur_sec))
+        qc_res = evaluate_headless_qc(
+            audio_path=str(audio_p),
+            visual_path=visual_path,
+            audio_duration=dur_sec,
+            raw_lyrics=raw_lyrics,
+            subtitles=subtitles,
+            unmatched_indices=unmatched_indices,
+            style_cfg=cfg,
+            lyrics_expected=lyrics_expected and bool(cfg.get("enable_subtitles", True) or make_srt),
+            include_short=make_short,
+            short_range=primary_short_range,
+            short_cfg=short_cfg,
+            max_unmatched=max_unmatched,
+        )
+        outputs["qc"] = qc_res
+        if not qc_res["passed"]:
+            eff_review_dir = review_dir.strip() if review_dir else str(out_mp4_p.parent / "needs_review")
+            dsp_p, rep_p = export_review_project_dsp(
+                review_dir=eff_review_dir,
+                song_title=title,
+                audio_path=str(audio_p),
+                visual_path=visual_path,
+                cd_cover_path=cd_cover_path,
+                lyrics_text=raw_lyrics,
+                aligned_lines_cache=aligned_cache,
+                unmatched_indices=unmatched_indices,
+                supplemented_indices=supplemented_indices,
+                style_cfg=cfg,
+                raw_preset_doc=preset_doc,
+                qc_result=qc_res,
+                register_in_library=register_review_in_library,
+            )
+            outputs["status"] = "needs_review"
+            outputs["review_dsp_path"] = dsp_p
+            outputs["qc_report_path"] = rep_p
+            if not quiet:
+                print(f"⚠️ [QC 攔截] 《{title}》未通過自動品管，已轉存待審專案：{dsp_p}", flush=True)
+                for r_line in qc_res.get("blocking_reasons") or []:
+                    print(f"   - {r_line}", flush=True)
+            _release_gpu_vram()
+            return outputs
+
+    # 保存對齊／翻譯後的時間戳歌詞檔，方便後續留存或人工微調
+    if did_align_or_translate and raw_lyrics.strip():
+        lrc_saved_p = out_mp4_p.with_suffix(".lrc")
+        lrc_saved_p.write_text(raw_lyrics, encoding="utf-8")
+        outputs["aligned_lrc"] = str(lrc_saved_p)
 
     def _prog(pct: float, msg: str, _color: str = ""):
         if not quiet and int(pct) % 20 == 0:
             print(f"  [{pct:5.1f}%] {msg}", flush=True)
 
-    # 階段 3：渲染 16:9 主片
+    resolved_vis = str(Path(visual_path).resolve()) if visual_path and os.path.exists(visual_path) else ""
+    resolved_cd = str(Path(cd_cover_path).resolve()) if cd_cover_path and os.path.exists(cd_cover_path) else ""
+
+    # 階段 3：渲染 16:9 主片（若啟用 Remotion 商業排版引擎則改走 Remotion）
+    def _should_use_remotion(target_cfg: Dict) -> bool:
+        if not target_cfg.get("use_remotion_renderer"):
+            return False
+        from core.remotion_bridge import is_remotion_available
+
+        if is_remotion_available():
+            return True
+        if str(target_cfg.get("renderer_mode", "auto")) == "remotion":
+            raise RuntimeError("已指定 --renderer remotion，但本機 Remotion 環境尚未就緒（請檢查 remotion_renderer/node_modules）。")
+        if not quiet:
+            print("[remotion] 本機 Remotion 尚未就緒，自動退回 Python 引擎渲染。", flush=True)
+        return False
+
+    def _with_remotion_dims(target_cfg: Dict) -> Dict:
+        c = dict(target_cfg)
+        ar = normalize_aspect_key(c.get("aspect_ratio", "16:9"))
+        if ar == "9:16":
+            c.setdefault("width", 1080)
+            c.setdefault("height", 1920)
+        else:
+            c.setdefault("width", 1920)
+            c.setdefault("height", 1080)
+        return c
+
     if not quiet:
         print(f"[render] 開始渲染主片：{out_mp4_p.name}", flush=True)
-    render_mv_video(
-        audio_path=str(audio_p),
-        visual_path=str(Path(visual_path).resolve()) if visual_path and os.path.exists(visual_path) else "",
-        cd_cover_path=str(Path(cd_cover_path).resolve()) if cd_cover_path and os.path.exists(cd_cover_path) else "",
-        song_title=title,
-        full_subtitles=subtitles,
-        style_cfg=cfg,
-        output_path=str(out_mp4_p),
-        progress_callback=_prog,
-        enable_parallel=enable_parallel,
-    )
-    outputs["main_mp4"] = str(out_mp4_p)
+    if _should_use_remotion(cfg):
+        from core.remotion_bridge import render_mv_with_remotion
 
-    # 階段 4：選配 9:16 自動副歌短片
-    if make_short:
-        y_mono, dur_sec = load_audio_mono_ffmpeg(str(audio_p), sr=22050)
-        rhythm = analyze_audio_rhythm(y_mono, sr=22050, duration=dur_sec)
-        s0, s1 = suggest_short_chorus_range(rhythm, duration=dur_sec)
-        short_cfg = dict(cfg)
-        short_cfg["aspect_ratio"] = "9:16"
-        short_cfg["enable_subtitles"] = True
-        short_cfg["font_size"] = min(int(cfg.get("font_size", 52)), 48)
-        short_out = out_mp4_p.with_name(f"{out_mp4_p.stem}_shorts.mp4")
-        if not quiet:
-            print(f"[short] 渲染 9:16 副歌短片 ({s0:.1f}s - {s1:.1f}s)：{short_out.name}", flush=True)
-        render_mv_video(
+        render_mv_with_remotion(
             audio_path=str(audio_p),
-            visual_path=str(Path(visual_path).resolve()) if visual_path and os.path.exists(visual_path) else "",
-            cd_cover_path=str(Path(cd_cover_path).resolve()) if cd_cover_path and os.path.exists(cd_cover_path) else "",
+            visual_path=resolved_vis,
             song_title=title,
             full_subtitles=subtitles,
-            style_cfg=short_cfg,
-            output_path=str(short_out),
-            start_sec=s0,
-            end_sec=s1,
-            stage_label="9:16 短片",
-            progress_callback=_prog,
-            enable_parallel=False,
+            style_cfg=_with_remotion_dims(cfg),
+            output_path=str(out_mp4_p),
+            progress_callback=lambda msg, pct: _prog(float(pct), msg),
         )
-        outputs["short_mp4"] = str(short_out)
+    else:
+        render_mv_video(
+            audio_path=str(audio_p),
+            visual_path=resolved_vis,
+            cd_cover_path=resolved_cd,
+            song_title=title,
+            full_subtitles=subtitles,
+            style_cfg=cfg,
+            output_path=str(out_mp4_p),
+            progress_callback=_prog,
+            enable_parallel=enable_parallel,
+        )
+    outputs["main_mp4"] = str(out_mp4_p)
+
+    # 階段 4：選配 9:16 自動副歌短片（支援單支或多支不重疊精華段）
+    preset_settings = unwrap_preset_settings(preset_doc)
+    preset_short_vis = str(preset_settings.get("short_visual_path") or "").strip()
+    resolved_short_vis = (
+        str(Path(preset_short_vis).resolve())
+        if preset_short_vis and os.path.exists(preset_short_vis)
+        else resolved_vis
+    )
+
+    short_mp4_list: List[str] = []
+    if make_short and short_ranges:
+        for idx_s, (s0, s1, _s_lbl) in enumerate(short_ranges, start=1):
+            suffix_name = f"{out_mp4_p.stem}_shorts.mp4" if idx_s == 1 else f"{out_mp4_p.stem}_shorts_{idx_s}.mp4"
+            short_out = out_mp4_p.with_name(suffix_name)
+            if not quiet:
+                print(f"[short #{idx_s}] 渲染 9:16 副歌短片 ({s0:.1f}s - {s1:.1f}s)：{short_out.name}", flush=True)
+            if _should_use_remotion(short_cfg):
+                from core.remotion_bridge import render_mv_with_remotion
+
+                render_mv_with_remotion(
+                    audio_path=str(audio_p),
+                    visual_path=resolved_short_vis,
+                    song_title=title,
+                    full_subtitles=subtitles,
+                    style_cfg=_with_remotion_dims(short_cfg),
+                    output_path=str(short_out),
+                    start_sec=s0,
+                    end_sec=s1,
+                    progress_callback=lambda msg, pct: _prog(float(pct), msg),
+                )
+            else:
+                render_mv_video(
+                    audio_path=str(audio_p),
+                    visual_path=resolved_short_vis,
+                    cd_cover_path=resolved_cd,
+                    song_title=title,
+                    full_subtitles=subtitles,
+                    style_cfg=short_cfg,
+                    output_path=str(short_out),
+                    start_sec=s0,
+                    end_sec=s1,
+                    stage_label=f"9:16 短片 #{idx_s}",
+                    progress_callback=_prog,
+                    enable_parallel=False,
+                )
+            short_mp4_list.append(str(short_out))
+        outputs["short_mp4"] = short_mp4_list[0]
+        outputs["short_mp4s"] = short_mp4_list
 
     # 階段 5：選配 .srt 與 1280×720 YouTube 縮圖
     if make_srt and subtitles:
         srt_out = out_mp4_p.with_suffix(".srt")
         outputs["srt"] = write_srt_file(subtitles, str(srt_out))
-        if outputs.get("short_mp4"):
+        for idx_s, sh_mp4 in enumerate(short_mp4_list):
+            s0, s1, _ = short_ranges[idx_s]
             short_subs, _ = slice_subtitles_and_words(subtitles, {}, s0, s1)
             if short_subs:
-                short_srt_out = Path(outputs["short_mp4"]).with_suffix(".srt")
-                outputs["short_srt"] = write_srt_file(short_subs, str(short_srt_out))
+                short_srt_out = Path(sh_mp4).with_suffix(".srt")
+                sh_srt_written = write_srt_file(short_subs, str(short_srt_out))
+                if idx_s == 0:
+                    outputs["short_srt"] = sh_srt_written
 
     if make_thumb:
-        thumb_src = str(Path(visual_path).resolve()) if visual_path and os.path.exists(visual_path) else ""
         thumb_out = out_mp4_p.with_name(f"{out_mp4_p.stem}_thumb.jpg")
         outputs["thumbnail"] = generate_youtube_thumbnail(
-            visual_path=thumb_src,
+            visual_path=resolved_vis,
             output_path=str(thumb_out),
             song_title=title,
-            color_key=cfg.get("wave_color", "cyber_blue_pink"),
+            color_key=str(cfg.get("wave_color", "cyber_blue_pink")),
         )
-        # 有輸出 9:16 副歌短片時，同步產出 720×1280 直式 Shorts 封面
         if outputs.get("short_mp4"):
             short_thumb_out = out_mp4_p.with_name(f"{out_mp4_p.stem}_shorts_cover.jpg")
             outputs["short_thumbnail"] = generate_youtube_thumbnail(
-                visual_path=thumb_src,
+                visual_path=resolved_short_vis,
                 output_path=str(short_thumb_out),
                 song_title=title,
-                color_key=cfg.get("wave_color", "cyber_blue_pink"),
+                color_key=str(cfg.get("wave_color", "cyber_blue_pink")),
                 width=720,
                 height=1280,
             )
+
+    # 階段 6：選配本機待人工審核 YouTube 上架文案包（純檔案輸出，絕不自動連網上傳 YT）
+    if make_yt_kit:
+        primary_sr = (short_ranges[0][0], short_ranges[0][1]) if short_ranges else None
+        checklist = {
+            "16:9 主影片 (MP4)": str(outputs.get("main_mp4") or ""),
+            "主片 CC 字幕 (.srt)": str(outputs.get("srt") or ""),
+            "1280x720 橫式縮圖 (.jpg)": str(outputs.get("thumbnail") or ""),
+            "9:16 Shorts 短片 (MP4)": ", ".join(short_mp4_list) if short_mp4_list else "",
+            "720x1280 直式封面 (.jpg)": str(outputs.get("short_thumbnail") or ""),
+        }
+        kit_txt, kit_json, _ = write_song_youtube_kit_files(
+            base_output_mp4=str(out_mp4_p),
+            song_title=title,
+            lyrics_text=raw_lyrics,
+            duration=dur_sec,
+            short_range=primary_sr,
+            llm_model=yt_kit_model,
+            llm_base_url=yt_kit_base_url,
+            files_checklist=checklist,
+        )
+        outputs["youtube_kit_txt"] = kit_txt
+        outputs["youtube_kit_json"] = kit_json
 
     _release_gpu_vram()
     return outputs
@@ -334,18 +609,7 @@ def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
-    cfg = build_default_style_cfg(
-        aspect_ratio=args.aspect,
-        fps=args.fps,
-        quality_mode="fast" if args.fast else "hq",
-        color_theme=args.theme,
-        wave_style=args.wave,
-        particle_style=args.particles,
-        enable_gpu=not args.cpu,
-        enable_loudnorm=bool(getattr(args, "loudnorm", False) and not args.no_loudnorm),
-        enable_subtitles=not args.no_subtitles,
-        preset_path=args.preset or "",
-    )
+    cfg, preset_doc = _build_cli_style_cfg(args)
     res = render_single_song_pipeline(
         audio_path=args.audio,
         visual_path=args.bg or "",
@@ -354,14 +618,26 @@ def _cmd_render(args: argparse.Namespace) -> int:
         cd_cover_path=args.cd or "",
         song_title=args.title or "",
         align=args.align,
+        detect_missing=args.detect_missing,
+        vocal_separation=args.vocal_sep,
         whisper_model=args.whisper_model,
         translate_model=args.translate_model or "",
         translate_base_url=args.translate_url,
         translate_lang=args.translate_lang,
         translate_bilingual=not args.monolingual,
+        auto_theme=args.auto_theme,
+        preset_doc=preset_doc,
         make_short=args.short,
+        shorts_count=args.shorts_count,
         make_srt=args.srt,
         make_thumb=args.thumb,
+        make_yt_kit=args.yt_kit,
+        yt_kit_model=args.yt_kit_model or "",
+        yt_kit_base_url=args.translate_url,
+        enable_qc=not args.skip_qc,
+        max_unmatched=args.max_unmatched,
+        review_dir=args.review_dir or "",
+        register_review_in_library=args.register_review,
         style_cfg=cfg,
         enable_parallel=not args.no_parallel,
         quiet=args.json,
@@ -369,8 +645,11 @@ def _cmd_render(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        print(f"✅ 完成：{res['main_mp4']}")
-    return 0
+        if res.get("status") == "needs_review":
+            print(f"⚠️ 品管攔截（已輸出待審專案）：{res.get('review_dsp_path')}", file=sys.stderr)
+        else:
+            print(f"✅ 完成：{res['main_mp4']}")
+    return 0 if res.get("status") == "ok" else 2
 
 
 def _cmd_translate(args: argparse.Namespace) -> int:
@@ -403,84 +682,236 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg = build_default_style_cfg(
-        aspect_ratio=args.aspect,
-        fps=args.fps,
-        quality_mode="fast" if args.fast else "hq",
-        color_theme=args.theme,
-        wave_style=args.wave,
-        particle_style=args.particles,
-        enable_gpu=not args.cpu,
-        enable_loudnorm=bool(getattr(args, "loudnorm", False) and not args.no_loudnorm),
-        enable_subtitles=not args.no_subtitles,
-        preset_path=args.preset or "",
-    )
-    results = []
+    cfg, preset_doc = _build_cli_style_cfg(args)
+    manifest_path = str(out_dir / "batch_manifest.json")
+    manifest = load_batch_manifest(manifest_path)
+
+    style_sig_dict = {k: v for k, v in cfg.items() if k != "aligned_lines_cache"}
+    opts_sig = {
+        "align": bool(args.align),
+        "detect_missing": bool(args.detect_missing),
+        "vocal_sep": bool(args.vocal_sep),
+        "whisper_model": str(args.whisper_model),
+        "translate_model": str(args.translate_model or ""),
+        "translate_lang": str(args.translate_lang),
+        "bilingual": not bool(args.monolingual),
+        "auto_theme": bool(args.auto_theme),
+        "short": bool(args.short),
+        "shorts_count": int(args.shorts_count),
+        "style": style_sig_dict,
+    }
+
+    results: List[Dict] = []
+    green_clip_paths: List[str] = []
+
     for idx, job in enumerate(jobs, start=1):
+        title = job["title"]
         if not args.json:
-            print(f"\n=== [{idx}/{len(jobs)}] {job['title']} ===", flush=True)
-        out_mp4 = out_dir / f"{clean_filename(job['title'])}_MV.mp4"
+            print(f"\n=== [{idx}/{len(jobs)}] {title} ===", flush=True)
+
+        fp = compute_job_fingerprint(
+            audio_path=job["audio"],
+            lyrics_path=job["lyrics"] or "",
+            visual_path=job["visual"] or "",
+            options_signature=opts_sig,
+        )
+        prev_entry = manifest["items"].get(title)
+        if not args.force and can_skip_cached_job(
+            prev_entry,
+            expected_fingerprint=fp,
+            require_short=bool(args.short),
+            require_srt=bool(args.srt and job.get("lyrics")),
+            require_thumb=bool(args.thumb),
+            require_yt_kit=bool(args.yt_kit),
+        ):
+            if not args.json:
+                print(f"⏭ 已完成且素材未異動，由斷點帳本秒跳過：{prev_entry.get('main_mp4')}", flush=True)
+            cached_res = {**prev_entry, "status": "skipped_cached"}
+            results.append(cached_res)
+            if prev_entry.get("main_mp4"):
+                green_clip_paths.append(str(prev_entry["main_mp4"]))
+            continue
+
+        out_mp4 = out_dir / f"{clean_filename(title)}_MV.mp4"
         try:
             res = render_single_song_pipeline(
                 audio_path=job["audio"],
                 visual_path=job["visual"],
                 output_mp4=str(out_mp4),
                 lyrics_path=job["lyrics"] or None,
-                song_title=job["title"],
+                song_title=title,
                 align=args.align,
+                detect_missing=args.detect_missing,
+                vocal_separation=args.vocal_sep,
                 whisper_model=args.whisper_model,
                 translate_model=args.translate_model or "",
                 translate_base_url=args.translate_url,
                 translate_lang=args.translate_lang,
                 translate_bilingual=not args.monolingual,
+                auto_theme=args.auto_theme,
+                preset_doc=preset_doc,
                 make_short=args.short,
+                shorts_count=args.shorts_count,
                 make_srt=args.srt,
                 make_thumb=args.thumb,
+                make_yt_kit=args.yt_kit,
+                yt_kit_model=args.yt_kit_model or "",
+                yt_kit_base_url=args.translate_url,
+                enable_qc=not args.skip_qc,
+                max_unmatched=args.max_unmatched,
+                review_dir=args.review_dir or str(out_dir / "needs_review"),
+                register_review_in_library=args.register_review,
                 style_cfg=cfg,
                 enable_parallel=not args.no_parallel,
                 quiet=args.json,
             )
-            results.append({"status": "ok", **res})
+            entry_to_save = {**res, "fingerprint": fp}
+            manifest["items"][title] = entry_to_save
+            save_batch_manifest(manifest_path, manifest)
+            results.append(res)
+            if res.get("status") == "ok" and res.get("main_mp4"):
+                green_clip_paths.append(str(res["main_mp4"]))
         except Exception as exc:
-            logger.exception("批次任務失敗：%s", job["title"])
-            results.append({"status": "error", "title": job["title"], "error": str(exc)})
+            logger.exception("批次任務失敗：%s", title)
+            err_entry = {"status": "error", "title": title, "error": str(exc), "fingerprint": fp}
+            manifest["items"][title] = err_entry
+            save_batch_manifest(manifest_path, manifest)
+            results.append(err_entry)
             if not args.json:
-                print(f"❌ 失敗 ({job['title']})：{exc}", file=sys.stderr)
+                print(f"❌ 失敗 ({title})：{exc}", file=sys.stderr)
+
+    compilation_res: Optional[Dict] = None
+    if args.auto_compile and len(green_clip_paths) >= max(1, int(args.compile_min_tracks)):
+        comp_title = (args.compile_title or f"{Path(args.input_dir).resolve().name}_精選合輯").strip()
+        comp_out_p = out_dir / f"{clean_filename(comp_title)}.mp4"
+        if not args.json:
+            print(f"\n🎬 [auto-compile] 正在組裝 {len(green_clip_paths)} 首綠燈單曲為長合輯：{comp_out_p.name}", flush=True)
+        try:
+            compilation_res = compile_mv_collection(
+                clip_paths=green_clip_paths,
+                output_mp4=str(comp_out_p),
+                compilation_title=comp_title,
+                transition_mode=args.compile_transition,
+                transition_sec=args.compile_transition_sec,
+                enable_loudnorm=bool(getattr(args, "loudnorm", False) and not args.no_loudnorm),
+                use_gpu=not args.cpu,
+                make_thumb=args.thumb,
+                color_key=str(cfg.get("wave_color", "cyber_blue_pink")),
+                make_yt_kit=True,
+                quiet=args.json,
+            )
+            if str(comp_out_p) not in manifest["compilations"]:
+                manifest["compilations"].append(str(comp_out_p))
+                save_batch_manifest(manifest_path, manifest)
+        except Exception as exc:
+            logger.exception("自動組裝合輯失敗")
+            compilation_res = {"status": "error", "error": str(exc)}
+            if not args.json:
+                print(f"❌ 合輯組裝失敗：{exc}", file=sys.stderr)
+
+    ok_like = ("ok", "skipped_cached")
+    all_passed = all(r.get("status") in ok_like for r in results) and (
+        compilation_res is None or compilation_res.get("status") != "error"
+    )
 
     if args.json:
-        print(json.dumps({"total": len(jobs), "results": results}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    "total": len(jobs),
+                    "manifest_path": manifest_path,
+                    "results": results,
+                    "compilation": compilation_res,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
-        ok_cnt = sum(1 for r in results if r["status"] == "ok")
-        print(f"\n🏁 批次產線結束：成功 {ok_cnt}/{len(jobs)}")
-    return 0 if all(r["status"] == "ok" for r in results) else 1
+        ok_cnt = sum(1 for r in results if r.get("status") in ok_like)
+        rev_cnt = sum(1 for r in results if r.get("status") == "needs_review")
+        err_cnt = sum(1 for r in results if r.get("status") == "error")
+        print(f"\n🏁 批次產線結束：完成 {ok_cnt}/{len(jobs)}（待審分流 {rev_cnt} 首、錯誤 {err_cnt} 首）")
+        if compilation_res and compilation_res.get("output_path"):
+            print(f"🎬 合輯已產出：{compilation_res['output_path']}")
+    return 0 if all_passed else 1
+
+
+def _cmd_compile(args: argparse.Namespace) -> int:
+    out_p = Path(args.out).resolve()
+    clip_paths: List[str] = []
+    if args.inputs:
+        clip_paths.extend(str(Path(p).resolve()) for p in args.inputs)
+    if args.input_dir:
+        discovered = discover_compilation_clips(args.input_dir, exclude_paths=[str(out_p)])
+        for dp in discovered:
+            if dp not in clip_paths:
+                clip_paths.append(dp)
+    if not clip_paths:
+        raise ValueError("請透過 --inputs 或 --input-dir 指定至少 1 支要合成合輯的 MV 檔案。")
+
+    res = compile_mv_collection(
+        clip_paths=clip_paths,
+        output_mp4=str(out_p),
+        compilation_title=args.title or out_p.stem,
+        transition_mode=args.transition,
+        transition_sec=args.transition_sec,
+        enable_loudnorm=args.loudnorm,
+        use_gpu=not args.cpu,
+        make_thumb=args.thumb,
+        cover_visual_path=args.cover or "",
+        color_key=normalize_color_key(args.theme),
+        make_yt_kit=not args.no_yt_kit,
+        quiet=args.json,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"✅ 長合輯組裝完成（共 {res['track_count']} 首）：{res['output_path']}")
+        if res.get("youtube_kit_txt"):
+            print(f"📝 待審核 YouTube 文案與章節：{res['youtube_kit_txt']}")
+    return 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="dreamer-cli", description="Dreamer Studio Pro 無頭免費自動化 CLI")
+    p = argparse.ArgumentParser(prog="dreamer-cli", description="Dreamer Studio Pro 無頭免費自動化 CLI（純本機出片與文案，不自動上傳 YT）")
     sub = p.add_subparsers(dest="command", required=True)
 
     def _add_render_opts(sp: argparse.ArgumentParser):
-        sp.add_argument("--aspect", default="16:9", choices=["16:9", "9:16"], help="主片畫面比例")
-        sp.add_argument("--fps", type=int, default=30, help="輸出幀率（預設 30）")
+        sp.add_argument("--aspect", default=None, choices=["16:9", "9:16"], help="主片畫面比例（預設 16:9，或沿用 --preset）")
+        sp.add_argument("--fps", type=int, default=None, help="輸出幀率（預設 30，或沿用 --preset）")
         sp.add_argument("--fast", action="store_true", help="極速品質模式")
         sp.add_argument("--cpu", action="store_true", help="強制停用 GPU 加速")
         sp.add_argument("--no-parallel", action="store_true", help="停用多核心分段平行渲染")
-        sp.add_argument("--loudnorm", action="store_true", help="啟用 -14 LUFS 全曲固定線性增益響度標準化（預設關閉）")
-        sp.add_argument("--no-loudnorm", action="store_true", help="停用 -14 LUFS 響度標準化（預設已停用）")
+        sp.add_argument("--loudnorm", action="store_true", help="啟用 -14 LUFS 全曲固定線性增益響度標準化")
+        sp.add_argument("--no-loudnorm", action="store_true", help="強制停用 -14 LUFS 響度標準化")
         sp.add_argument("--no-subtitles", action="store_true", help="主片不燒錄歌詞（僅留純淨畫面，仍可搭配 --srt 輸出 YouTube CC 字幕）")
-        sp.add_argument("--theme", default="cyber_blue_pink", help="主題配色 key")
-        sp.add_argument("--wave", default="symmetric_neon", help="聲浪樣式 key")
-        sp.add_argument("--particles", default="none", help="節拍粒子樣式 (none/snow/embers/petals/bokeh)")
-        sp.add_argument("--preset", default="", help="工作室匯出的風格預設 JSON 路徑")
-        sp.add_argument("--align", action="store_true", help="渲染前執行本機 Whisper AI 對齊")
+        sp.add_argument("--theme", default=None, help="主題配色 key（留空沿用 --preset 或預設 cyber_blue_pink）")
+        sp.add_argument("--auto-theme", action="store_true", help="依每首歌的背景圖／影片首幀自動取色配對最協調的主題色")
+        sp.add_argument("--wave", default=None, help="聲浪樣式 key")
+        sp.add_argument("--particles", default=None, help="節拍粒子樣式 (none/snow/embers/petals/bokeh)")
+        sp.add_argument("--preset", default="", help="工作室匯出的風格預設 JSON 或 .dsp.json 模板路徑")
+        sp.add_argument("--renderer", default="auto", choices=["auto", "python", "remotion"], help="渲染引擎：auto（依預設決定）/ python（原生 GPU/CPU）/ remotion（商業海報排版引擎）")
+        sp.add_argument("--remotion-template", default="", choices=["", "luxury_card", "editorial_poster"], help="Remotion 模板：luxury_card（奢華金框播放卡＋動態字舞台）/ editorial_poster（全螢幕日系海報）")
+        sp.add_argument("--remotion-font", default="", choices=["", "shippori_mincho", "wenkai_tc"], help="Remotion 藝術字體：shippori_mincho（商業明朝）/ wenkai_tc（古風霞鶩文楷）")
+        sp.add_argument("--align", action="store_true", help="渲染前執行本機 Whisper AI 對齊（若無歌詞檔則自動全曲 AI 聽寫）")
+        sp.add_argument("--detect-missing", action="store_true", help="AI 對齊時共用模型自動掃描空白區段補齊漏唱人聲")
+        sp.add_argument("--vocal-sep", action="store_true", help="AI 對齊前先以 Demucs 分離純人聲（適合重編曲／強混響歌曲）")
         sp.add_argument("--whisper-model", default="large-v3-turbo", help="Whisper 模型大小")
         sp.add_argument("--translate-model", default="", help="本機 Ollama/LM Studio 翻譯模型名稱（留空不翻譯）")
-        sp.add_argument("--translate-url", default="http://localhost:11434/v1", help="本機翻譯端點 URL")
+        sp.add_argument("--translate-url", default="http://localhost:11434/v1", help="本機翻譯／文案 LLM 端點 URL")
         sp.add_argument("--translate-lang", default="繁體中文（台灣慣用語）", help="目標翻譯語言")
         sp.add_argument("--monolingual", action="store_true", help="僅輸出譯文（預設雙語對照）")
         sp.add_argument("--short", action="store_true", help="同時輸出 9:16 自動副歌短片")
+        sp.add_argument("--shorts-count", type=int, default=1, help="搭配 --short 時，每首歌自動挑選幾段不重疊的 9:16 精華短片（預設 1，可設 2~3）")
         sp.add_argument("--srt", action="store_true", help="同時輸出 .srt 字幕檔")
         sp.add_argument("--thumb", action="store_true", help="同時輸出 1280x720 YouTube 封面縮圖（搭配 --short 時另產 720x1280 Shorts 直式封面）")
+        sp.add_argument("--yt-kit", action="store_true", help="於本機同步產出待人工審核的 YouTube 上架文案包 (_youtube_kit.txt / .json，不自動上傳)")
+        sp.add_argument("--yt-kit-model", default="", help="選配本機 Ollama/LM Studio 模型強化標題與簡介文案（留空走零延遲離線規則模板）")
+        sp.add_argument("--skip-qc", action="store_true", help="略過渲染前自動品管閘門（預設開啟品管攔截以防算出錯軸廢片）")
+        sp.add_argument("--max-unmatched", type=int, default=2, help="自動品管允許的最大未匹配紅字行數（預設 2，超過即轉存 needs_review/*.dsp.json）")
+        sp.add_argument("--review-dir", default="", help="未通過品管之 .dsp.json 待審專案存放資料夾（預設 <輸出目錄>/needs_review）")
+        sp.add_argument("--register-review", action="store_true", help="將未通過品管的待審專案同步註冊進 GUI「📁 專案庫」以便一鍵開啟微調")
         sp.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果（便於外部腳本或 Agent 串接）")
 
     p_r = sub.add_parser("render", help="單曲無頭 MV 渲染")
@@ -505,20 +936,53 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_t.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
     p_t.set_defaults(func=_cmd_translate)
 
-    p_b = sub.add_parser("batch", help="資料夾級無人值守全自動產線")
+    p_b = sub.add_parser("batch", help="資料夾級無人值守全自動產線（支援斷點續跑帳本、待審分流與自動合輯）")
     p_b.add_argument("--input-dir", required=True, help="待處理歌曲資料夾（自動同名配對音訊＋歌詞＋背景）")
     p_b.add_argument("--output-dir", required=True, help="輸出資料夾")
     p_b.add_argument("--default-bg", default="", help="找不到同名背景時的預設背景圖／影片")
+    p_b.add_argument("--force", action="store_true", help="忽略 batch_manifest.json 斷點續跑快取，強制全部重新渲染")
+    p_b.add_argument("--auto-compile", action="store_true", help="批次單曲完成後，自動將所有綠燈主片組裝成一支長片歌單合輯＋總 SRT＋章節文案包")
+    p_b.add_argument("--compile-title", default="", help="搭配 --auto-compile 時的合輯名稱（預設使用輸入資料夾名稱）")
+    p_b.add_argument(
+        "--compile-transition",
+        default="stream_copy",
+        choices=["stream_copy", "fade_black", "crossfade"],
+        help="自動合輯轉場模式（預設 stream_copy 極速無損直拼）",
+    )
+    p_b.add_argument("--compile-transition-sec", type=float, default=1.0, help="合輯淡黑／交叉淡化秒數（預設 1.0）")
+    p_b.add_argument("--compile-min-tracks", type=int, default=2, help="觸發自動合輯的最低綠燈單曲數（預設 2）")
     _add_render_opts(p_b)
     p_b.set_defaults(func=_cmd_batch)
+
+    p_c = sub.add_parser("compile", help="將多支已完成單曲 MV 組裝為長片歌單合輯（含合併 SRT、章節與待審 YouTube 文案包）")
+    p_c.add_argument("--inputs", nargs="*", default=[], help="指定多支 MV 檔案路徑（依序串接）")
+    p_c.add_argument("--input-dir", default="", help="或指定資料夾自動挑選單曲主片（自動排除 *_shorts.mp4 與既有合輯）")
+    p_c.add_argument("--out", required=True, help="輸出合輯 MP4 路徑")
+    p_c.add_argument("--title", default="", help="合輯標題（預設使用輸出檔名）")
+    p_c.add_argument(
+        "--transition",
+        default="stream_copy",
+        choices=["stream_copy", "fade_black", "crossfade"],
+        help="過場模式：stream_copy（極速無損直拼）/ fade_black（淡黑）/ crossfade（視音訊交叉淡化）",
+    )
+    p_c.add_argument("--transition-sec", type=float, default=1.0, help="淡黑或交叉淡化秒數（預設 1.0）")
+    p_c.add_argument("--loudnorm", action="store_true", help="啟用 -14 LUFS 跨曲響度統一")
+    p_c.add_argument("--cpu", action="store_true", help="停用 NVENC 硬體編碼加速")
+    p_c.add_argument("--thumb", action="store_true", help="同時產出 1280x720 合輯 YouTube 封面縮圖")
+    p_c.add_argument("--cover", default="", help="自訂合輯封面底圖路徑（未指定時自動取首曲縮圖或首幀）")
+    p_c.add_argument("--theme", default="cyber_blue_pink", help="合輯縮圖主題色 key")
+    p_c.add_argument("--yt-kit", action="store_true", default=True, help="產出合輯待審核 YouTube 文案與章節包（預設開啟）")
+    p_c.add_argument("--no-yt-kit", action="store_true", help="不產出合輯 YouTube 文案包")
+    p_c.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
+    p_c.set_defaults(func=_cmd_compile)
 
     return p
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     setup_logging()
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(list(argv) if argv is not None else None)
     return int(args.func(args))
 
 
