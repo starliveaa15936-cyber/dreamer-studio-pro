@@ -5,7 +5,13 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from core.remotion_preview import render_remotion_live_preview
+from core.remotion_preview import (
+    _load_font_cached,
+    _load_font_cmap,
+    _pick_font_for_char,
+    _resolve_remotion_preview_fonts,
+    render_remotion_live_preview,
+)
 
 
 class TestRemotionLivePreview(unittest.TestCase):
@@ -89,6 +95,88 @@ class TestRemotionLivePreview(unittest.TestCase):
             render_remotion_live_preview(bg, 432, 768, 1.0 + i * 0.1, 180.0, subtitles=subs, wave_heights=heights)
         avg_ms = (time.perf_counter() - t0) * 100.0
         self.assertLess(avg_ms, 80.0, f"Single preview frame too slow: {avg_ms:.1f} ms")
+
+    def test_shippori_mincho_missing_tc_char_falls_back_cleanly(self):
+        """ShipporiMincho 缺少「矽」(U+77FD) 等繁中字時，必須自動切換至具備該字元的繁中備援字體。"""
+        serif_path, _ = _resolve_remotion_preview_fonts("shippori_mincho")
+        f_primary = _load_font_cached(serif_path, 28)
+        f_xi = _pick_font_for_char("矽", f_primary)
+        f_ji = _pick_font_for_char("基", f_primary)
+        # 「基」在主字體中，「矽」應自動切到包含 U+77FD 的備援字體
+        self.assertEqual(getattr(f_ji, "path", ""), getattr(f_primary, "path", ""))
+        fb_path = getattr(f_xi, "path", "")
+        self.assertNotEqual(fb_path, getattr(f_primary, "path", ""))
+        fb_cmap = _load_font_cmap(fb_path)
+        self.assertIsNotNone(fb_cmap)
+        self.assertIn(ord("矽"), fb_cmap)
+
+        # 實際渲染右上角「矽基千音」確認完整無錯
+        bg = self._sample_bg()
+        out = render_remotion_live_preview(
+            bg_image=bg,
+            pw=432,
+            ph=768,
+            t=1.0,
+            total_sec=120.0,
+            template="luxury_card",
+            font_choice="shippori_mincho",
+            song_title="矽基千音",
+            brand_right="矽基千音",
+        )
+        self.assertEqual(out.size, (432, 768))
+
+    def test_async_video_reader_keep_aspect_preserves_16_9_in_portrait_preview(self):
+        """9:16 商業排版預覽上傳 16:9 影片時，keep_aspect=True 應保留 16:9 完整畫面不被先裁成 9:16。"""
+        from studio.preview_mixin import _AsyncPreviewVideoReader
+
+        # 建立 16:9 測試影格：左側純紅、中央純綠、右側純藍
+        frame_arr = np.zeros((720, 1280, 3), dtype=np.uint8)
+        frame_arr[:, :320, 0] = 240
+        frame_arr[:, 320:960, 1] = 240
+        frame_arr[:, 960:, 2] = 240
+
+        class _DummyClip:
+            duration = 10.0
+
+            def get_frame(self, t):
+                return frame_arr
+
+            def close(self):
+                pass
+
+        reader = _AsyncPreviewVideoReader.__new__(_AsyncPreviewVideoReader)
+        import threading
+
+        reader.video_path = "__dummy_16_9__.mp4"
+        reader._async_open = False
+        reader._target_w = 389
+        reader._target_h = 691
+        reader._clip = _DummyClip()
+        reader.duration = 10.0
+        reader._lock = threading.Lock()
+        reader._clip_lock = threading.Lock()
+        reader._wake = threading.Event()
+        reader._closed = False
+        reader._req_t = None
+        reader._req_size = (389, 691)
+        reader._req_keep_aspect = False
+        reader._last_bucket = -1
+        reader._last_frame = None
+        reader._last_key = None
+        reader._last_keep_aspect = False
+
+        # keep_aspect=True：應保留 16:9 比例，左右紅藍區塊都在畫面內
+        img_full, _ = reader.get_frame(1.0, 389, 691, is_playing=False, keep_aspect=True)
+        self.assertIsNotNone(img_full)
+        self.assertGreater(img_full.width, img_full.height)
+        self.assertAlmostEqual(img_full.width / img_full.height, 16.0 / 9.0, places=2)
+        arr_full = np.asarray(img_full)
+        self.assertGreater(int(arr_full[arr_full.shape[0] // 2, 10, 0]), 200)
+        self.assertGreater(int(arr_full[arr_full.shape[0] // 2, -10, 2]), 200)
+
+        # keep_aspect=False：一般預覽維持 cover_resize 裁切為 (389, 691)
+        img_crop, _ = reader.get_frame(1.0, 389, 691, is_playing=False, keep_aspect=False)
+        self.assertEqual(img_crop.size, (389, 691))
 
 
 if __name__ == "__main__":

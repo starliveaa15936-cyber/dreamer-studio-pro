@@ -905,7 +905,7 @@ class CinemaPreviewCanvas(QWidget):
         self._pixmap: Optional[QPixmap] = None
         self._img_rect = QRect()
         self._is_short_mode = False
-        self._show_yt_guide = True
+        self._show_yt_guide = False
         self._short_platform = "youtube"  # "youtube" | "tiktok" | "reels"
         self._hover_rect_canvas: Optional[Tuple[int, int, int, int]] = None
         self._hover_label: str = ""

@@ -2057,7 +2057,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.cb_short_platform.currentTextChanged.connect(lambda t: self.canvas.set_short_platform(t))
         self.sw_short_yt_guide = ToggleSwitch("顯示參考框", accent="#38BDF8")
         self.sw_short_yt_guide.setToolTip("於 9:16 預覽畫布顯示半透明平台介面按鈕安全區（僅預覽參考，絕不輸出到影片）")
-        self.sw_short_yt_guide.setChecked(True)
+        self.sw_short_yt_guide.setChecked(False)
         self.sw_short_yt_guide.toggled.connect(lambda checked: self.canvas.set_yt_shorts_guide(checked) if hasattr(self, "canvas") else None)
         guide_row.addWidget(lp_lbl)
         guide_row.addWidget(self.cb_short_platform, 1)
@@ -2243,6 +2243,17 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         srem_grid.addWidget(l_srfnt, 1, 0)
         srem_grid.addWidget(self.cb_short_remotion_font, 1, 1)
 
+        l_sr_bleft = QLabel("左上角自訂標籤")
+        l_sr_bleft.setObjectName("FieldLabel")
+        self.ent_short_brand_left = QLineEdit("")
+        self.ent_short_brand_left.setPlaceholderText("例如：國風搖滾 || 140 BPM（留空自動顯示 BPM）")
+        self.ent_short_brand_left.setToolTip("顯示於 9:16 商業排版左上角呼吸燈旁；可自訂曲風、BPM（支援 主標||副標）")
+        self.ent_short_brand_left.textChanged.connect(
+            lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
+        )
+        srem_grid.addWidget(l_sr_bleft, 2, 0)
+        srem_grid.addWidget(self.ent_short_brand_left, 2, 1)
+
         l_sr_brand = QLabel("右上角頻道文字")
         l_sr_brand.setObjectName("FieldLabel")
         self.ent_short_brand_right = QLineEdit("")
@@ -2251,8 +2262,19 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.ent_short_brand_right.textChanged.connect(
             lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
         )
-        srem_grid.addWidget(l_sr_brand, 2, 0)
-        srem_grid.addWidget(self.ent_short_brand_right, 2, 1)
+        srem_grid.addWidget(l_sr_brand, 3, 0)
+        srem_grid.addWidget(self.ent_short_brand_right, 3, 1)
+
+        l_sr_sub = QLabel("歌名下方副標")
+        l_sr_sub.setObjectName("FieldLabel")
+        self.ent_short_subtitle = QLineEdit("")
+        self.ent_short_subtitle.setPlaceholderText("選填（留空自動顯示：頻道名 • 曲風標籤）")
+        self.ent_short_subtitle.setToolTip("顯示於 9:16 商業排版歌名正下方的小字副標，例如：矽基千音  •  GUOFENG ELECTRONIC")
+        self.ent_short_subtitle.textChanged.connect(
+            lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
+        )
+        srem_grid.addWidget(l_sr_sub, 4, 0)
+        srem_grid.addWidget(self.ent_short_subtitle, 4, 1)
 
         l_sr_logo = QLabel("右上角 Logo 圖")
         l_sr_logo.setObjectName("FieldLabel")
@@ -2289,8 +2311,32 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         sr_logo_row.addWidget(self.ent_short_brand_logo, 1)
         sr_logo_row.addWidget(btn_sr_logo_pick)
         sr_logo_row.addWidget(btn_sr_logo_clear)
-        srem_grid.addWidget(l_sr_logo, 3, 0)
-        srem_grid.addLayout(sr_logo_row, 3, 1)
+        srem_grid.addWidget(l_sr_logo, 5, 0)
+        srem_grid.addLayout(sr_logo_row, 5, 1)
+
+        l_sr_blur = QLabel("背景模糊度")
+        l_sr_blur.setObjectName("FieldLabel")
+        sr_blur_row = QHBoxLayout()
+        sr_blur_row.setSpacing(6)
+        self.sl_short_remotion_blur = QSlider(Qt.Orientation.Horizontal)
+        self.sl_short_remotion_blur.setRange(0, 50)
+        self.sl_short_remotion_blur.setValue(18)
+        self.sl_short_remotion_blur.setToolTip("調整 9:16 商業排版背景的高斯模糊強度（0 = 不模糊，預設 18 px，50 = 強烈柔焦）")
+        self.lbl_short_remotion_blur = QLabel("18 px")
+        self.lbl_short_remotion_blur.setObjectName("FieldLabel")
+        self.lbl_short_remotion_blur.setFixedWidth(40)
+        self.lbl_short_remotion_blur.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        def _on_sr_blur_changed(val: int):
+            self.lbl_short_remotion_blur.setText(f"{int(val)} px")
+            if self.preview_mode == "short":
+                self.update_live_preview()
+
+        self.sl_short_remotion_blur.valueChanged.connect(_on_sr_blur_changed)
+        sr_blur_row.addWidget(self.sl_short_remotion_blur, 1)
+        sr_blur_row.addWidget(self.lbl_short_remotion_blur)
+        srem_grid.addWidget(l_sr_blur, 6, 0)
+        srem_grid.addLayout(sr_blur_row, 6, 1)
         st_lay.addLayout(srem_grid)
 
         # 單排底部動作列（移除與舞台頂部重複的「切換 9:16 預覽」按鈕）

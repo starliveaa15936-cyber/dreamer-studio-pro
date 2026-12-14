@@ -451,8 +451,11 @@ class RenderMixin:
                 if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
                 else "shippori_mincho"
             ),
+            "short_brand_left": self.ent_short_brand_left.text().strip() if hasattr(self, "ent_short_brand_left") else "",
             "short_brand_right": self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else "",
+            "short_subtitle": self.ent_short_subtitle.text().strip() if hasattr(self, "ent_short_subtitle") else "",
             "short_brand_logo_path": self.ent_short_brand_logo.text().strip() if hasattr(self, "ent_short_brand_logo") else "",
+            "short_remotion_bg_blur": int(self.sl_short_remotion_blur.value()) if hasattr(self, "sl_short_remotion_blur") else 18,
         }
 
     def _collect_render_style_cfg(self) -> dict:
@@ -579,9 +582,14 @@ class RenderMixin:
         sc["use_remotion_renderer"] = bool(spec.get("short_use_remotion", False))
         sc["remotion_template"] = str(spec.get("short_remotion_template", "luxury_card") or "luxury_card")
         sc["remotion_font"] = str(spec.get("short_remotion_font", "shippori_mincho") or "shippori_mincho")
+        if str(spec.get("short_brand_left") or "").strip():
+            sc["poster_brand_left"] = str(spec.get("short_brand_left") or "").strip()
         if str(spec.get("short_brand_right") or "").strip():
             sc["poster_brand_right"] = str(spec.get("short_brand_right") or "").strip()
+        if str(spec.get("short_subtitle") or "").strip():
+            sc["poster_subtitle"] = str(spec.get("short_subtitle") or "").strip()
         sc["brand_right_logo_path"] = str(spec.get("short_brand_logo_path") or "").strip()
+        sc["remotion_bg_blur"] = int(spec.get("short_remotion_bg_blur", 18))
         sc["intro_video_path"] = ""
         sc["outro_video_path"] = ""
         if spec.get("has_dedicated_visual"):
@@ -653,6 +661,34 @@ class RenderMixin:
             bg_preview_image=bg_img,
             fast_burn=fast_burn,
         )
+
+        from core.preflight import PreflightIssue
+        from core.remotion_bridge import is_remotion_available
+
+        needs_remotion = (include_main and bool(style_cfg.get("use_remotion_renderer"))) or (
+            include_short and bool((short_cfg or {}).get("use_remotion_renderer"))
+        )
+        if needs_remotion:
+            if fast_burn:
+                report.issues.insert(
+                    0,
+                    PreflightIssue(
+                        severity="warning",
+                        code="remotion_fast_burn_unsupported",
+                        title="極速燒錄不套用 Remotion 商業排版",
+                        detail="「極速直壓」僅執行純字幕快速燒錄，不會套用商業排版；若要輸出商業排版影片請改按「高畫質合成」。",
+                    ),
+                )
+            elif not is_remotion_available():
+                report.issues.insert(
+                    0,
+                    PreflightIssue(
+                        severity="error",
+                        code="remotion_not_ready",
+                        title="Remotion 商業排版引擎尚未完成安裝",
+                        detail="找不到 remotion_renderer/node_modules（或本機 Node.js/npx），無法以商業排版算圖。請先在 remotion_renderer 目錄執行 npm install，或先關閉商業排版開關。",
+                    ),
+                )
 
         dlg = PreflightDialog(report, allow_10s_preview=False, parent=self)
         if dlg.exec() != PreflightDialog.DialogCode.Accepted:
@@ -1633,11 +1669,20 @@ class RenderMixin:
                 if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
                 else "shippori_mincho"
             )
+            short_bl = self.ent_short_brand_left.text().strip() if hasattr(self, "ent_short_brand_left") else ""
+            if short_bl:
+                style_cfg["poster_brand_left"] = short_bl
             short_br = self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else ""
             if short_br:
                 style_cfg["poster_brand_right"] = short_br
+            short_sub = self.ent_short_subtitle.text().strip() if hasattr(self, "ent_short_subtitle") else ""
+            if short_sub:
+                style_cfg["poster_subtitle"] = short_sub
             style_cfg["brand_right_logo_path"] = (
                 self.ent_short_brand_logo.text().strip() if hasattr(self, "ent_short_brand_logo") else ""
+            )
+            style_cfg["remotion_bg_blur"] = (
+                int(self.sl_short_remotion_blur.value()) if hasattr(self, "sl_short_remotion_blur") else 18
             )
         else:
             ar = normalize_aspect_key(style_cfg.get("aspect_ratio", "9:16"))
@@ -1752,33 +1797,38 @@ class RenderMixin:
         if style_cfg and style_cfg.get("use_remotion_renderer"):
             from core.remotion_bridge import is_remotion_available, render_mv_with_remotion
 
-            if is_remotion_available():
-                rem_cfg = dict(style_cfg)
-                ar = normalize_aspect_key(rem_cfg.get("aspect_ratio", "16:9"))
-                if ar == "9:16":
-                    rem_cfg.setdefault("width", 1080)
-                    rem_cfg.setdefault("height", 1920)
-                else:
-                    rem_cfg.setdefault("width", 1920)
-                    rem_cfg.setdefault("height", 1080)
-                p0, p1 = prog_range
-
-                def _rem_prog(msg: str, pct: int):
-                    mapped = p0 + (p1 - p0) * (max(0, min(100, int(pct))) / 100.0)
-                    self._signals.progress.emit(mapped, f"[{stage_label}] {msg}", "#A855F7")
-
-                return render_mv_with_remotion(
-                    audio_path=audio_path,
-                    visual_path=visual_path,
-                    song_title=song_title,
-                    full_subtitles=full_subtitles,
-                    style_cfg=rem_cfg,
-                    output_path=output_path,
-                    start_sec=start_sec,
-                    end_sec=end_sec,
-                    progress_callback=_rem_prog,
-                    cancel_event=self.cancel_render_event,
+            if not is_remotion_available():
+                raise RuntimeError(
+                    "已啟用 Remotion 商業排版引擎，但本機環境尚未就緒（缺少 remotion_renderer/node_modules 或 Node.js/npx）。"
+                    "為避免靜默退回成不同版面的舊版引擎，已中止輸出；請先於 remotion_renderer 目錄執行 npm install。"
                 )
+
+            rem_cfg = dict(style_cfg)
+            ar = normalize_aspect_key(rem_cfg.get("aspect_ratio", "16:9"))
+            if ar == "9:16":
+                rem_cfg.setdefault("width", 1080)
+                rem_cfg.setdefault("height", 1920)
+            else:
+                rem_cfg.setdefault("width", 1920)
+                rem_cfg.setdefault("height", 1080)
+            p0, p1 = prog_range
+
+            def _rem_prog(msg: str, pct: int):
+                mapped = p0 + (p1 - p0) * (max(0, min(100, int(pct))) / 100.0)
+                self._signals.progress.emit(mapped, f"[{stage_label}] {msg}", "#A855F7")
+
+            return render_mv_with_remotion(
+                audio_path=audio_path,
+                visual_path=visual_path,
+                song_title=song_title,
+                full_subtitles=full_subtitles,
+                style_cfg=rem_cfg,
+                output_path=output_path,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                progress_callback=_rem_prog,
+                cancel_event=self.cancel_render_event,
+            )
 
         return render_mv_video(
             audio_path=audio_path,

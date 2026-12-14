@@ -437,8 +437,11 @@ class ProjectMixin:
                 if (hasattr(self, "cb_short_remotion_font") and self.cb_short_remotion_font.currentIndex() == 1)
                 else "shippori_mincho"
             ),
+            "short_brand_left": self.ent_short_brand_left.text().strip() if hasattr(self, "ent_short_brand_left") else "",
             "short_brand_right": self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else "",
+            "short_subtitle": self.ent_short_subtitle.text().strip() if hasattr(self, "ent_short_subtitle") else "",
             "short_brand_logo_path": self.ent_short_brand_logo.text().strip() if hasattr(self, "ent_short_brand_logo") else "",
+            "short_remotion_bg_blur": int(self.sl_short_remotion_blur.value()) if hasattr(self, "sl_short_remotion_blur") else 18,
             "short_enable_pb": self.sw_short_pb.isChecked(),
             "short_enable_fade": self.sw_short_fade.isChecked(),
             "short_loop_preview": self.sw_short_loop.isChecked(),
@@ -649,10 +652,19 @@ class ProjectMixin:
                 self.cb_short_remotion_template.setCurrentIndex(1 if "poster" in str(data["short_remotion_template"]) else 0)
             if hasattr(self, "cb_short_remotion_font") and "short_remotion_font" in data:
                 self.cb_short_remotion_font.setCurrentIndex(1 if "wenkai" in str(data["short_remotion_font"]) else 0)
+            if hasattr(self, "ent_short_brand_left") and "short_brand_left" in data:
+                self.ent_short_brand_left.setText(str(data.get("short_brand_left") or ""))
             if hasattr(self, "ent_short_brand_right") and "short_brand_right" in data:
                 self.ent_short_brand_right.setText(str(data.get("short_brand_right") or ""))
+            if hasattr(self, "ent_short_subtitle") and "short_subtitle" in data:
+                self.ent_short_subtitle.setText(str(data.get("short_subtitle") or ""))
             if hasattr(self, "ent_short_brand_logo") and "short_brand_logo_path" in data:
                 self.ent_short_brand_logo.setText(str(data.get("short_brand_logo_path") or ""))
+            if hasattr(self, "sl_short_remotion_blur") and "short_remotion_bg_blur" in data:
+                val_b = max(0, min(50, int(data.get("short_remotion_bg_blur", 18) or 0)))
+                self.sl_short_remotion_blur.setValue(val_b)
+                if hasattr(self, "lbl_short_remotion_blur"):
+                    self.lbl_short_remotion_blur.setText(f"{val_b} px")
 
             if "bg_dim" in data:
                 self.sl_dim.setValue(int(data["bg_dim"]))

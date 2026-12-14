@@ -19,9 +19,16 @@ import { EndingEffectStage, computeEndingAudioVolume } from "./EndingEffectStage
 const FONT_SERIF = "DreamerLuxurySerif";
 const FONT_FALLBACK = "DreamerLuxurySerifFallback";
 const FONT_SANS = "DreamerLuxurySans";
-const GOLD = "#EBD4A8";
-const GOLD_BRIGHT = "#FFF0CE";
-const GOLD_LINE = "rgba(235, 212, 168, 0.44)";
+const FRAME_LINE = "rgba(255, 255, 255, 0.22)";
+const TOP_TEXT = "rgba(255, 255, 255, 0.65)";
+
+/** 清除中文字元之間多餘的強制空格（如「火燒 阿房 燒不盡」→「火燒阿房燒不盡」），保留英文單字間距 */
+const cleanCjkSpaces = (raw: string): string => {
+  if (!raw) return "";
+  return raw
+    .replace(/([\u3400-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF])[ \t\u3000]+(?=[\u3400-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF])/g, "$1")
+    .trim();
+};
 
 const formatClock = (sec: number): string => {
   const s = Math.max(0, Math.floor(sec));
@@ -83,6 +90,7 @@ const ArtworkMedia: React.FC<{
   transitionStyle: EditorialMVProps["transitionStyle"];
   bgMotion: EditorialMVProps["bgMotion"];
   blurredBackdrop?: boolean;
+  bgBlurPx?: number;
 }> = ({
   mediaFile,
   mediaIsVideo,
@@ -90,21 +98,23 @@ const ArtworkMedia: React.FC<{
   transitionStyle,
   bgMotion,
   blurredBackdrop = false,
+  bgBlurPx = 18,
 }) => {
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
 
-  // 平穩的 Ken Burns 呼吸縮放（1.0 -> 1.05），與前景爆發力動態字形成動靜對比
+  // 背景：放大鋪滿＋可自訂高斯模糊（預設 18px）＋亮度 65%＋飽和度 130%；前景 16:9 視窗保持原始畫面不動
   const progress = durationInFrames > 1 ? frame / (durationInFrames - 1) : 0;
   const kenBurnsScale = blurredBackdrop
-    ? 1.16 + 0.03 * Math.sin((frame / fps) * 0.25)
+    ? 1.12 + 0.02 * Math.sin((frame / fps) * 0.22)
     : bgMotion === "static"
       ? 1.0
-      : 1.0 + 0.05 * progress;
+      : 1.0 + 0.04 * progress;
 
+  const safeBlur = Math.max(0, Math.min(60, Number.isFinite(bgBlurPx) ? bgBlurPx : 18));
   const filterCss = blurredBackdrop
-    ? "blur(28px) brightness(0.42) saturate(1.12)"
-    : "brightness(0.99) contrast(1.03) saturate(1.04)";
+    ? `${safeBlur > 0 ? `blur(${safeBlur}px) ` : ""}brightness(0.65) saturate(1.30)`
+    : "none";
 
   const mediaStyle: React.CSSProperties = {
     width: "100%",
@@ -301,7 +311,7 @@ const KineticTypographyStage: React.FC<{
   const activeIdx = subtitles.findIndex((c) => t >= c.start && t < c.end);
   if (activeIdx < 0) return null;
   const cue = subtitles[activeIdx];
-  const text = (cue.text || "").trim();
+  const text = cleanCjkSpaces(cue.text || "");
   if (!text) return null;
 
   const startFrame = Math.round(cue.start * fps);
@@ -549,43 +559,56 @@ const KineticTypographyStage: React.FC<{
   );
 };
 
+/**
+ * 極細上下中軸對稱垂直音頻柱（Symmetrical Vertical Bars）：
+ * - 72 根極細圓角柱（柱寬 2px、border-radius: 99px），寬度切齊 888px（x = 96..984）
+ * - 高低振幅落差放大 2.5 倍（中央波峰真正飽滿，每 3~5 根形成明顯波峰與波谷起伏）
+ * - 純白半透明 rgba(255,255,255,0.82)，左右兩端線性透明度漸層自然淡出
+ */
 const SymmetricAudioVisualizer: React.FC<{
   waveFrames: number[][];
+  widthPx: number;
   scaleK: number;
-}> = ({ waveFrames, scaleK }) => {
+}> = ({ waveFrames, widthPx, scaleK }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const t = frame / fps;
   const bands = waveFrames[Math.min(frame, Math.max(0, waveFrames.length - 1))] || [];
-  const barCount = 52;
-  const maxBarH = Math.round(58 * scaleK);
-  const minBarH = Math.round(8 * scaleK);
+  const barCount = 72;
+  const maxBarH = Math.max(24, Math.round(88 * scaleK));
+  const minBarH = Math.max(2, Math.round(5 * scaleK));
+  const barW = Math.max(1.5, Number((2.4 * scaleK).toFixed(2)));
 
   const bars = useMemo(() => {
-    const out: Array<{ h: number; centerWeight: number }> = [];
+    const out: number[] = [];
     const nBands = Math.max(1, bands.length);
-    const peakAll = bands.length > 0 ? Math.max(...bands) : 0.45;
-    const meanAll = bands.length > 0 ? bands.reduce((a, b) => a + b, 0) / nBands : 0.32;
+    const peakAll = bands.length > 0 ? Math.max(...bands) : 0.78;
+    const meanAll = bands.length > 0 ? bands.reduce((a, b) => a + b, 0) / nBands : 0.52;
+    const dynDrive = Math.min(1.0, Math.max(0.55, peakAll * 0.65 + meanAll * 0.35));
+
     for (let i = 0; i < barCount; i++) {
       const rel = i / (barCount - 1);
-      const distC = Math.abs(rel - 0.5) * 2.0;
-      const envelope = Math.exp(-Math.pow(distC / 0.72, 2.0));
-      let e = 0.28;
+      const distC = Math.abs(rel - 0.5) * 2.0; // 0 at center, 1 at edges
+      const bell = Math.exp(-Math.pow(distC / 0.62, 2.0));
+
+      // 每 3~5 根形成明顯交錯波峰與波谷（避免平平一排小點）
+      const crest = Math.pow(Math.abs(Math.sin(i * 0.68 + t * 5.0)), 1.45);
+      const subWave = 0.45 + 0.55 * Math.abs(Math.cos(i * 0.29 - t * 3.2));
+      let bandFactor = 1.0;
       if (bands.length > 0) {
-        const startB = Math.min(nBands - 1, Math.floor(nBands * 0.10));
+        const startB = Math.min(nBands - 1, Math.floor(nBands * 0.06));
         const spanB = Math.max(1, nBands - startB);
-        const idxF = startB + Math.min(1, distC * 0.95) * (spanB - 1);
+        const idxF = startB + Math.min(1, distC * 0.90) * (spanB - 1);
         const i0 = Math.floor(idxF);
         const i1 = Math.min(nBands - 1, i0 + 1);
         const fr = idxF - i0;
         const local = bands[i0] * (1 - fr) + bands[i1] * fr;
-        e = local * 0.48 + peakAll * 0.32 + meanAll * 0.20;
-      } else {
-        e = 0.38 + 0.34 * Math.abs(Math.sin(i * 0.48 + t * 5.4));
+        bandFactor = 0.55 + 0.65 * Math.min(1.0, local / Math.max(0.25, peakAll));
       }
-      const ripple = 0.78 + 0.22 * Math.abs(Math.sin(i * 0.68 + t * 6.8));
-      const h = minBarH + (maxBarH - minBarH) * Math.min(1, e * ripple) * (0.22 + 0.78 * envelope);
-      out.push({ h, centerWeight: 1 - distC });
+
+      const amp = Math.min(1.0, (0.14 + 0.86 * crest * subWave) * dynDrive * bandFactor) * bell;
+      const h = minBarH + (maxBarH - minBarH) * amp;
+      out.push(Math.max(minBarH, h));
     }
     return out;
   }, [bands, maxBarH, minBarH, t]);
@@ -595,24 +618,23 @@ const SymmetricAudioVisualizer: React.FC<{
       style={{
         display: "flex",
         alignItems: "center",
-        justifyContent: "center",
-        gap: `${Math.max(2, Math.round(7.5 * scaleK))}px`,
-        height: `${maxBarH + Math.round(6 * scaleK)}px`,
-        width: "100%",
+        justifyContent: "space-between",
+        width: `${widthPx}px`,
+        height: `${maxBarH + Math.round(4 * scaleK)}px`,
+        WebkitMaskImage:
+          "linear-gradient(to right, transparent 0%, black 14%, black 86%, transparent 100%)",
+        maskImage:
+          "linear-gradient(to right, transparent 0%, black 14%, black 86%, transparent 100%)",
       }}
     >
-      {bars.map((b, idx) => (
+      {bars.map((h, idx) => (
         <div
           key={idx}
           style={{
-            width: `${Math.max(2, Math.round(3.2 * scaleK))}px`,
-            height: `${Math.round(b.h)}px`,
-            borderRadius: "999px",
-            background:
-              b.centerWeight > 0.42
-                ? `linear-gradient(180deg, #FFFFFF 0%, ${GOLD_BRIGHT} 50%, #FFFFFF 100%)`
-                : "rgba(255, 255, 255, 0.72)",
-            boxShadow: b.centerWeight > 0.52 ? "0 0 8px rgba(255, 240, 206, 0.55)" : "none",
+            width: `${barW}px`,
+            height: `${Math.round(h)}px`,
+            borderRadius: "99px",
+            backgroundColor: "rgba(255, 255, 255, 0.82)",
           }}
         />
       ))}
@@ -655,7 +677,9 @@ const LyricsScrollerRoll: React.FC<{
     }
   }
 
-  const rowH = Math.round(52 * scaleK);
+  // 嚴格 5 行精簡聚焦（當前句 + 上 2 句 + 下 2 句），放大字級提升手機清晰度，行距 2.2 倍，下半部垂直置中
+  const curFontPx = Math.round(44 * scaleK);
+  const rowH = Math.round(curFontPx * 2.15);
 
   return (
     <div
@@ -664,56 +688,70 @@ const LyricsScrollerRoll: React.FC<{
         flex: 1,
         width: "100%",
         overflow: "hidden",
-        WebkitMaskImage:
-          "linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.32) 15%, black 32%, black 68%, rgba(0,0,0,0.32) 85%, transparent 100%)",
-        maskImage:
-          "linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.32) 15%, black 32%, black 68%, rgba(0,0,0,0.32) 85%, transparent 100%)",
       }}
     >
       {subtitles.map((cue, idx) => {
         const delta = idx - smoothIdx;
-        if (Math.abs(delta) > 5.2) return null;
+        if (Math.abs(delta) > 2.35) return null;
         const absD = Math.abs(delta);
         const isCurrent = absD < 0.45;
-        const opacity = isCurrent
-          ? 1.0
-          : absD < 1.5
-            ? interpolate(absD, [0.45, 1.5], [0.92, 0.35], { extrapolateRight: "clamp" })
-            : interpolate(absD, [1.5, 4.2], [0.35, 0.16], { extrapolateRight: "clamp" });
-        const blurPx = absD <= 1.3 ? 0 : Math.min(1.6, (absD - 1.3) * 0.65);
-        const scaleVal = isCurrent ? 1.05 : 0.96;
+        let opacity: number;
+        if (isCurrent) {
+          opacity = 1.0;
+        } else if (absD <= 1.35) {
+          opacity = interpolate(absD, [0.45, 1.0], [0.75, 0.45], {
+            extrapolateLeft: "clamp",
+            extrapolateRight: "clamp",
+          });
+        } else if (absD <= 2.05) {
+          opacity = interpolate(absD, [1.35, 2.0], [0.45, 0.18], {
+            extrapolateLeft: "clamp",
+            extrapolateRight: "clamp",
+          });
+        } else {
+          opacity = interpolate(absD, [2.05, 2.35], [0.18, 0.0], {
+            extrapolateLeft: "clamp",
+            extrapolateRight: "clamp",
+          });
+        }
+        if (opacity <= 0.01) return null;
+
+        const fontPx = isCurrent
+          ? curFontPx
+          : absD <= 1.35
+            ? Math.round(34 * scaleK)
+            : Math.round(30 * scaleK);
+        const cleanLine = cleanCjkSpaces(cue.text || "");
 
         return (
           <div
             key={`${idx}-${cue.start}`}
             style={{
               position: "absolute",
-              left: "6%",
-              right: "6%",
-              top: "48%",
+              left: "4%",
+              right: "4%",
+              top: "50%",
               height: `${rowH}px`,
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
               textAlign: "center",
               translate: `0px ${(delta * rowH - rowH / 2).toFixed(1)}px`,
-              scale: `${scaleVal}`,
               opacity,
-              filter: blurPx > 0.1 ? `blur(${blurPx.toFixed(2)}px)` : "none",
               fontFamily: serifStack,
               fontWeight: isCurrent ? 700 : 400,
-              fontSize: `${Math.round((isCurrent ? 31 : 27) * scaleK)}px`,
-              letterSpacing: "0.08em",
+              fontSize: `${fontPx}px`,
+              letterSpacing: `${(1.5 * scaleK).toFixed(1)}px`,
               color: "#FFFFFF",
               textShadow: isCurrent
-                ? "0 0 12px rgba(255,255,255,0.75), 0 2px 10px rgba(8,6,14,0.55)"
+                ? "0 0 16px rgba(255,255,255,0.45), 0 2px 10px rgba(0,0,0,0.45)"
                 : "none",
               whiteSpace: "nowrap",
               overflow: "hidden",
               textOverflow: "ellipsis",
             }}
           >
-            {cue.text}
+            {cleanLine}
           </div>
         );
       })}
@@ -726,15 +764,26 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
   const { width, height, fps, durationInFrames } = useVideoConfig();
   const scaleK = width / 1080;
   const serifStack = `'${FONT_SERIF}', '${FONT_FALLBACK}', 'Shippori Mincho', 'Noto Serif TC', serif`;
-  const sansStack = `'${FONT_SANS}', 'Montserrat', 'Segoe UI', sans-serif`;
+  const sansStack = `'${FONT_SANS}', '${FONT_FALLBACK}', 'Montserrat', 'Noto Sans TC', 'Microsoft JhengHei', 'Segoe UI', sans-serif`;
 
   const t = frame / fps;
   const clipSec = Math.max(1, durationInFrames / fps - (props.endBlackTailSec || 0));
   const progressRatio = Math.max(0, Math.min(1, t / clipSec));
 
-  const marginX = Math.round(width * 0.088);
-  const cardWidth = Math.round(760 * scaleK); // 16:9 橫向長方形圓角封面卡片（border-radius: 12px）
-  const cardHeight = Math.round((cardWidth * 9) / 16);
+  // 嚴格 1080x1920 同心網格座標（依 scaleK 等比縮放）
+  const frameX0 = Math.round(54 * scaleK);
+  const frameX1 = Math.round(1026 * scaleK);
+  const frameY0 = Math.round(140 * scaleK);
+  const frameY1 = Math.round(1780 * scaleK);
+  const tickLen = Math.round(12 * scaleK);
+
+  const contentX0 = Math.round(96 * scaleK);
+  const contentX1 = Math.round(984 * scaleK);
+  const contentWidth = contentX1 - contentX0; // 888px @1080w
+  const topBarCenterY = Math.round(105 * scaleK); // 外框上線 140 上方 35px
+  const cardWidth = contentWidth;
+  const cardHeight = Math.round((cardWidth * 9) / 16); // 500px @1080w
+  const innerPadTop = Math.round(42 * scaleK); // 與外框內側保持上/左/右等距 42px 內縮
 
   const [titleMain, titleSubFromPipe] = useMemo(() => {
     const raw = (props.songTitle || "").trim();
@@ -744,6 +793,7 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
     }
     return [raw, ""];
   }, [props.songTitle]);
+  // 僅在使用者主動輸入副標時才顯示，不再自動堆砌副標題
   const subtitleText = (props.posterSubtitle || "").trim() || titleSubFromPipe;
 
   const [leftMain, leftSub] = useMemo(() => {
@@ -752,7 +802,10 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
       const p = raw.split("||");
       return [p[0].trim(), (p[1] || "").trim()];
     }
-    return [raw, props.bpm > 0 ? `${Math.round(props.bpm)} BPM` : ""];
+    if (raw) {
+      return [raw, ""];
+    }
+    return [props.bpm > 0 ? `${Math.round(props.bpm)} BPM` : "", ""];
   }, [props.brandLeft, props.bpm]);
 
   const [rightMain, rightSub] = useMemo(() => {
@@ -764,7 +817,8 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
     return [raw, ""];
   }, [props.brandRight]);
 
-  const tickLen = Math.round(12 * scaleK);
+  const topLeftDisplay = leftSub ? `${leftMain}  ·  ${leftSub}` : leftMain;
+  const topRightDisplay = rightSub ? `${rightMain}  ·  ${rightSub}` : rightMain;
 
   return (
     <AbsoluteFill style={{ backgroundColor: "#000000" }}>
@@ -780,8 +834,8 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
         endingSfxFile={props.endingSfxFile}
         endBlackTailSec={props.endBlackTailSec}
       >
-        <AbsoluteFill style={{ backgroundColor: "#0E0B14" }}>
-      {/* 1. 環境背景層：全螢幕高斯模糊 blur(28px) + brightness(0.42) + 四角暗角 Vignette */}
+        <AbsoluteFill style={{ backgroundColor: "#0E0D14" }}>
+      {/* 1. 通透環境光暈背景：可自訂模糊半徑（預設 18px）＋65% 亮度＋130% 飽和度＋極淡暗角 */}
       <ArtworkMedia
         mediaFile={props.mediaFile}
         mediaIsVideo={props.mediaIsVideo}
@@ -789,57 +843,56 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
         transitionStyle={props.transitionStyle || "prism_flash"}
         bgMotion={props.bgMotion}
         blurredBackdrop
+        bgBlurPx={props.bgBlurPx ?? 18}
       />
       <AbsoluteFill
         style={{
           pointerEvents: "none",
           background:
-            "radial-gradient(ellipse 82% 76% at 50% 46%, rgba(0,0,0,0) 38%, rgba(8,6,12,0.56) 100%)",
+            "radial-gradient(ellipse 84% 78% at 50% 45%, rgba(0,0,0,0.04) 0%, rgba(0,0,0,0.25) 100%)",
         }}
       />
-      <SubtleStardust scaleK={scaleK} />
 
-      {/* 2. 頂部資訊列：極細無襯線 Montserrat（letter-spacing: 0.16em） */}
+      {/* 2. 乾淨閉合的長方形外框（x=54..1026, y=140..1780，四角直角閉合、絕不凸出） */}
+      <AbsoluteFill style={{ pointerEvents: "none" }}>
+        <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
+          <rect
+            x={frameX0}
+            y={frameY0}
+            width={frameX1 - frameX0}
+            height={frameY1 - frameY0}
+            fill="none"
+            stroke={FRAME_LINE}
+            strokeWidth={1}
+          />
+        </svg>
+      </AbsoluteFill>
+
+      {/* 3. 頂部資訊列：垂直置中於 y = 105px，左右嚴格切齊 x = 96px 與 x = 984px */}
       <div
         style={{
           position: "absolute",
-          left: `${marginX}px`,
-          right: `${marginX}px`,
-          top: `${Math.round(height * 0.048)}px`,
+          left: `${contentX0}px`,
+          width: `${contentWidth}px`,
+          top: `${topBarCenterY}px`,
+          transform: "translateY(-50%)",
           display: "flex",
           justifyContent: "space-between",
-          alignItems: "flex-start",
+          alignItems: "center",
           pointerEvents: "none",
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: `${Math.round(4 * scaleK)}px` }}>
-          {leftMain ? (
-            <div
-              style={{
-                fontFamily: sansStack,
-                fontWeight: 300,
-                fontSize: `${Math.round(20 * scaleK)}px`,
-                letterSpacing: "0.16em",
-                color: "rgba(255, 250, 240, 0.90)",
-              }}
-            >
-              {leftMain}
-            </div>
-          ) : null}
-          {leftSub ? (
-            <div
-              style={{
-                fontFamily: sansStack,
-                fontWeight: 300,
-                fontSize: `${Math.round(13 * scaleK)}px`,
-                letterSpacing: "0.20em",
-                textTransform: "uppercase",
-                color: "rgba(235, 212, 168, 0.68)",
-              }}
-            >
-              {leftSub}
-            </div>
-          ) : null}
+        <div
+          style={{
+            fontFamily: sansStack,
+            fontWeight: 400,
+            fontSize: `${Math.round(22 * scaleK)}px`,
+            letterSpacing: "0.14em",
+            color: TOP_TEXT,
+            whiteSpace: "nowrap",
+          }}
+        >
+          {topLeftDisplay}
         </div>
 
         <div
@@ -855,108 +908,56 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
             <Img
               src={staticFile(props.brandRightLogoFile)}
               style={{
-                maxHeight: `${Math.round(48 * scaleK)}px`,
-                maxWidth: `${Math.round(220 * scaleK)}px`,
+                maxHeight: `${Math.round(42 * scaleK)}px`,
+                maxWidth: `${Math.round(180 * scaleK)}px`,
                 width: "auto",
                 height: "auto",
                 objectFit: "contain",
-                filter: "drop-shadow(0 2px 10px rgba(0, 0, 0, 0.42))",
               }}
             />
           ) : null}
-          {rightMain || rightSub ? (
+          {topRightDisplay ? (
             <div
               style={{
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "flex-end",
-                gap: `${Math.round(4 * scaleK)}px`,
+                fontFamily: serifStack,
+                fontWeight: 600,
+                fontSize: `${Math.round(22 * scaleK)}px`,
+                letterSpacing: "0.14em",
+                color: TOP_TEXT,
+                whiteSpace: "nowrap",
               }}
             >
-              {rightMain ? (
-                <div
-                  style={{
-                    fontFamily: serifStack,
-                    fontWeight: 600,
-                    fontSize: `${Math.round(24 * scaleK)}px`,
-                    letterSpacing: "0.15em",
-                    color: "rgba(255, 252, 246, 0.94)",
-                  }}
-                >
-                  {rightMain}
-                </div>
-              ) : null}
-              {rightSub ? (
-                <div
-                  style={{
-                    fontFamily: sansStack,
-                    fontWeight: 300,
-                    fontSize: `${Math.round(12 * scaleK)}px`,
-                    letterSpacing: "0.22em",
-                    textTransform: "uppercase",
-                    color: "rgba(235, 212, 168, 0.72)",
-                  }}
-                >
-                  {rightSub}
-                </div>
-              ) : null}
+              {topRightDisplay}
             </div>
           ) : null}
         </div>
       </div>
 
-      {/* 極輕通透建築線框（不壓黑底，讓背景插畫光影自然透出） */}
+      {/* 4. 外框內主內容區：x = 96..984（總寬 888px），y = 140..1780 */}
       <div
         style={{
           position: "absolute",
-          left: `${marginX}px`,
-          right: `${marginX}px`,
-          top: `${Math.round(height * 0.098)}px`,
-          bottom: `${Math.round(height * 0.088)}px`,
-          border: `1px solid ${GOLD_LINE}`,
-          background: "rgba(14, 11, 18, 0.16)",
+          left: `${contentX0}px`,
+          width: `${contentWidth}px`,
+          top: `${frameY0}px`,
+          height: `${frameY1 - frameY0}px`,
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
-          paddingTop: `${Math.round(36 * scaleK)}px`,
-          paddingBottom: `${Math.round(132 * scaleK)}px`, // 底部留白避開 YT Shorts 訂閱鈕
+          paddingTop: `${innerPadTop}px`,
+          paddingBottom: `${Math.round(90 * scaleK)}px`,
           boxSizing: "border-box",
         }}
       >
-        {/* 四角極細十字刻度 */}
-        {[
-          { left: -tickLen, top: -1, w: tickLen, h: 1 },
-          { left: -1, top: -tickLen, w: 1, h: tickLen },
-          { right: -tickLen, top: -1, w: tickLen, h: 1 },
-          { right: -1, top: -tickLen, w: 1, h: tickLen },
-          { left: -tickLen, bottom: -1, w: tickLen, h: 1 },
-          { left: -1, bottom: -tickLen, w: 1, h: tickLen },
-          { right: -tickLen, bottom: -1, w: tickLen, h: 1 },
-          { right: -1, bottom: -tickLen, w: 1, h: tickLen },
-        ].map((s, idx) => (
-          <div
-            key={idx}
-            style={{
-              position: "absolute",
-              ...s,
-              width: `${s.w}px`,
-              height: `${s.h}px`,
-              backgroundColor: GOLD_LINE,
-              pointerEvents: "none",
-            }}
-          />
-        ))}
-
-        {/* 3. 主視覺方框（16:9 橫向長方形圓角封面卡片 border-radius: 12px）＋ 4. 動態歌詞舞台 */}
+        {/* 主視覺 16:9 視窗（保留原始畫面不動，x = 96..984） */}
         <div
           style={{
             position: "relative",
             width: `${cardWidth}px`,
             height: `${cardHeight}px`,
             borderRadius: `${Math.round(12 * scaleK)}px`,
-            border: "1px solid rgba(255, 244, 224, 0.42)",
-            boxShadow:
-              "0 20px 54px rgba(0, 0, 0, 0.42), inset 0 0 28px rgba(255, 244, 224, 0.18)",
+            border: "1px solid rgba(255, 255, 255, 0.15)",
+            boxShadow: "0 20px 50px rgba(0, 0, 0, 0.52)",
             overflow: "hidden",
             flexShrink: 0,
           }}
@@ -967,15 +968,6 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
             storyboardClips={props.storyboardClips || []}
             transitionStyle={props.transitionStyle || "prism_flash"}
             bgMotion={props.bgMotion}
-          />
-          {/* 極輕內發光與保護微暗角 */}
-          <AbsoluteFill
-            style={{
-              pointerEvents: "none",
-              boxShadow: "inset 0 0 36px rgba(255, 244, 224, 0.16)",
-              background:
-                "radial-gradient(ellipse 86% 84% at 50% 50%, rgba(12,10,18,0.08) 0%, rgba(12,10,18,0.28) 100%)",
-            }}
           />
           {props.enableSubtitles && props.subtitles.length > 0 ? (
             <KineticTypographyStage
@@ -988,15 +980,14 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
           ) : null}
         </div>
 
-        {/* 5. 中部擬態播放器 UI：明朝大標 + Montserrat 英文副標 + 菱形進度條 + 52 條對稱音頻波紋 */}
+        {/* 極簡播放器 UI：歌名 + 充足留白 + 2px 純白進度條 + 24px 雙層平滑聲波 */}
         <div
           style={{
-            width: `${cardWidth}px`,
+            width: `${contentWidth}px`,
             display: "flex",
             flexDirection: "column",
             alignItems: "center",
-            paddingTop: `${Math.round(32 * scaleK)}px`,
-            paddingBottom: `${Math.round(14 * scaleK)}px`,
+            paddingTop: `${Math.round(44 * scaleK)}px`,
             flexShrink: 0,
           }}
         >
@@ -1005,10 +996,10 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
               style={{
                 fontFamily: serifStack,
                 fontWeight: 700,
-                fontSize: `${Math.round(44 * scaleK)}px`,
-                letterSpacing: "0.08em",
+                fontSize: `${Math.round(46 * scaleK)}px`,
+                letterSpacing: "0.10em",
                 color: "#FFFFFF",
-                textShadow: "0 2px 14px rgba(0,0,0,0.42)",
+                textShadow: "0 2px 14px rgba(0,0,0,0.38)",
                 textAlign: "center",
               }}
             >
@@ -1019,13 +1010,12 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
           {subtitleText ? (
             <div
               style={{
-                marginTop: `${Math.round(8 * scaleK)}px`,
+                marginTop: `${Math.round(10 * scaleK)}px`,
                 fontFamily: sansStack,
-                fontWeight: 300,
-                fontSize: `${Math.round(18 * scaleK)}px`,
-                letterSpacing: "0.18em",
-                textTransform: "uppercase",
-                color: "rgba(255, 248, 236, 0.72)",
+                fontWeight: 400,
+                fontSize: `${Math.round(20 * scaleK)}px`,
+                letterSpacing: "0.16em",
+                color: "rgba(255, 255, 255, 0.55)",
                 textAlign: "center",
               }}
             >
@@ -1033,13 +1023,14 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
             </div>
           ) : null}
 
-          {/* 極細進度線 + 菱形(◆)節點 + Montserrat 時間碼 */}
-          <div style={{ width: "100%", marginTop: `${Math.round(24 * scaleK)}px` }}>
+          {/* 極簡 2px 純白進度條 + 精緻純白小圓點 + tabular-nums 時間碼（與歌名拉開充足間距） */}
+          <div style={{ width: "100%", marginTop: `${Math.round(40 * scaleK)}px` }}>
             <div
               style={{
                 position: "relative",
                 width: "100%",
                 height: `${Math.max(1.5, Math.round(2 * scaleK))}px`,
+                borderRadius: "99px",
                 backgroundColor: "rgba(255, 255, 255, 0.22)",
               }}
             >
@@ -1050,7 +1041,8 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
                   top: 0,
                   bottom: 0,
                   width: `${(progressRatio * 100).toFixed(2)}%`,
-                  background: `linear-gradient(90deg, ${GOLD} 0%, #FFFFFF 100%)`,
+                  borderRadius: "99px",
+                  backgroundColor: "#FFFFFF",
                 }}
               />
               <div
@@ -1058,11 +1050,12 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
                   position: "absolute",
                   left: `${(progressRatio * 100).toFixed(2)}%`,
                   top: "50%",
-                  width: `${Math.round(10 * scaleK)}px`,
-                  height: `${Math.round(10 * scaleK)}px`,
+                  width: `${Math.round(9 * scaleK)}px`,
+                  height: `${Math.round(9 * scaleK)}px`,
+                  borderRadius: "999px",
                   backgroundColor: "#FFFFFF",
-                  transform: "translate(-50%, -50%) rotate(45deg)",
-                  boxShadow: "0 0 10px rgba(255, 244, 214, 0.95)",
+                  transform: "translate(-50%, -50%)",
+                  boxShadow: "0 0 8px rgba(255, 255, 255, 0.65)",
                 }}
               />
             </div>
@@ -1071,12 +1064,13 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
               style={{
                 display: "flex",
                 justifyContent: "space-between",
-                marginTop: `${Math.round(8 * scaleK)}px`,
-                fontFamily: sansStack,
-                fontWeight: 300,
-                fontSize: `${Math.round(14 * scaleK)}px`,
-                letterSpacing: "0.14em",
-                color: "rgba(255, 248, 236, 0.62)",
+                marginTop: `${Math.round(10 * scaleK)}px`,
+                fontFamily: `'Consolas', 'SFMono-Regular', ${sansStack}`,
+                fontWeight: 400,
+                fontSize: `${Math.round(15 * scaleK)}px`,
+                letterSpacing: "0.06em",
+                fontVariantNumeric: "tabular-nums",
+                color: "rgba(255, 255, 255, 0.52)",
               }}
             >
               <span>{formatClock(t)}</span>
@@ -1084,15 +1078,19 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
             </div>
           </div>
 
-          {/* 52 根對稱垂直音頻波紋 */}
+          {/* 雙層平滑連續聲波曲線（總高 24px，左右與進度條完全切齊 x = 96..984） */}
           {props.enableWave ? (
-            <div style={{ width: "100%", marginTop: `${Math.round(18 * scaleK)}px` }}>
-              <SymmetricAudioVisualizer waveFrames={props.waveFrames} scaleK={scaleK} />
+            <div style={{ width: "100%", marginTop: `${Math.round(22 * scaleK)}px` }}>
+              <SymmetricAudioVisualizer
+                waveFrames={props.waveFrames}
+                widthPx={contentWidth}
+                scaleK={scaleK}
+              />
             </div>
           ) : null}
         </div>
 
-        {/* 6. 下半部預覽式滾動歌詞區（7~8 行 + mask-image 上下漸隱 + 35% 透明度對比） */}
+        {/* 5. 下半部 5 行精簡聚焦滾動歌詞區（行距 2.2 倍＋上下大留白） */}
         {props.enableSubtitles && props.subtitles.length > 0 ? (
           <LyricsScrollerRoll
             subtitles={props.subtitles}

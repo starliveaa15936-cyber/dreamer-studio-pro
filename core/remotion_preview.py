@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import math
 import os
+import re
+import struct
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
@@ -23,7 +25,20 @@ _FONTS_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 
 GOLD_RGB = (235, 212, 168)
 GOLD_BRIGHT_RGB = (255, 240, 206)
-GOLD_LINE_RGBA = (235, 212, 168, 112)
+GOLD_LINE_RGBA = (255, 255, 255, 42)
+ACCENT_CYAN_RGB = (126, 232, 250)
+SUB_MUTED_RGBA = (142, 146, 155, 255)
+
+_CJK_SPACE_RE = re.compile(
+    r"([\u3400-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF])[ \t\u3000]+(?=[\u3400-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF])"
+)
+
+
+def _clean_cjk_spaces(text: str) -> str:
+    """清除中文字詞間多餘的強制空格（如「火燒 阿房 燒不盡」→「火燒阿房燒不盡」），保留英文單字空白。"""
+    if not text:
+        return ""
+    return _CJK_SPACE_RE.sub(r"\1", text).strip()
 
 
 def _format_clock(sec: float) -> str:
@@ -55,12 +70,175 @@ def _resolve_remotion_preview_fonts(font_choice: str) -> Tuple[str, str]:
     return serif_path, sans_path
 
 
+@lru_cache(maxsize=32)
+def _load_font_cmap(font_path: str) -> Optional[FrozenSet[int]]:
+    """讀取 TTF/OTF/TTC 字體支援的 Unicode codepoint 集合（僅初始化讀取一次並快取）。"""
+    if not font_path or not os.path.isfile(font_path):
+        return None
+    try:
+        from fontTools.ttLib import TTFont
+
+        kw = {"fontNumber": 0} if font_path.lower().endswith(".ttc") else {}
+        with TTFont(font_path, lazy=True, **kw) as tt:
+            cmap = tt.getBestCmap()
+            if cmap:
+                return frozenset(cmap.keys())
+    except Exception:
+        pass
+
+    # 純 Python 輕量 cmap 解析備援（支援 TTF/OTF 與 TTC 第一字型，format 4 / format 12）
+    try:
+        with open(font_path, "rb") as fp:
+            data = fp.read()
+        if len(data) < 12:
+            return None
+        sfnt_off = 0
+        if data[:4] == b"ttcf" and len(data) >= 16:
+            sfnt_off = struct.unpack_from(">I", data, 12)[0]
+        num_tables = struct.unpack_from(">H", data, sfnt_off + 4)[0]
+        cmap_off = 0
+        for i in range(num_tables):
+            rec_off = sfnt_off + 12 + i * 16
+            if data[rec_off : rec_off + 4] == b"cmap":
+                cmap_off = struct.unpack_from(">I", data, rec_off + 8)[0]
+                break
+        if cmap_off <= 0 or cmap_off + 4 > len(data):
+            return None
+        num_sub = struct.unpack_from(">H", data, cmap_off + 2)[0]
+        best_sub = -1
+        best_fmt = -1
+        for i in range(num_sub):
+            sub_rec = cmap_off + 4 + i * 8
+            pid, eid, rel = struct.unpack_from(">HHI", data, sub_rec)
+            abs_off = cmap_off + rel
+            if abs_off + 2 > len(data):
+                continue
+            fmt = struct.unpack_from(">H", data, abs_off)[0]
+            if fmt == 12 and ((pid == 3 and eid == 10) or pid == 0):
+                best_sub, best_fmt = abs_off, 12
+                break
+            if fmt == 4 and ((pid == 3 and eid == 1) or pid == 0) and best_fmt < 4:
+                best_sub, best_fmt = abs_off, 4
+        if best_sub < 0:
+            return None
+        cps = set()
+        if best_fmt == 12:
+            n_groups = struct.unpack_from(">I", data, best_sub + 12)[0]
+            pos = best_sub + 16
+            for _ in range(n_groups):
+                start_c, end_c, _ = struct.unpack_from(">III", data, pos)
+                cps.update(range(start_c, min(end_c + 1, 0x110000)))
+                pos += 12
+        elif best_fmt == 4:
+            seg_count = struct.unpack_from(">H", data, best_sub + 6)[0] // 2
+            end_base = best_sub + 14
+            start_base = end_base + seg_count * 2 + 2
+            for s_i in range(seg_count):
+                end_c = struct.unpack_from(">H", data, end_base + s_i * 2)[0]
+                start_c = struct.unpack_from(">H", data, start_base + s_i * 2)[0]
+                if start_c <= end_c and start_c != 0xFFFF:
+                    cps.update(range(start_c, end_c + 1))
+        return frozenset(cps) if cps else None
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=16)
+def _get_fallback_font_paths(primary_path: str, is_sans: bool = False) -> Tuple[str, ...]:
+    """建立字體備援鏈：主字體缺字（例如日系明朝缺台灣繁中字「矽」）時自動無縫退回繁中字體。"""
+    win_fonts = os.path.join(os.environ.get("WINDIR") or "C:\\Windows", "Fonts")
+    if is_sans:
+        cands = [
+            primary_path,
+            os.path.join(win_fonts, "msjhbd.ttc"),
+            os.path.join(win_fonts, "msjh.ttc"),
+            os.path.join(win_fonts, "NotoSerifTC-VF.ttf"),
+            str(_FONTS_DIR / "LXGWWenKaiTC-Bold.ttf"),
+            os.path.join(win_fonts, "mingliu.ttc"),
+        ]
+    else:
+        cands = [
+            primary_path,
+            os.path.join(win_fonts, "NotoSerifTC-VF.ttf"),
+            str(_FONTS_DIR / "LXGWWenKaiTC-Bold.ttf"),
+            os.path.join(win_fonts, "mingliu.ttc"),
+            os.path.join(win_fonts, "msjhbd.ttc"),
+            os.path.join(win_fonts, "msjh.ttc"),
+        ]
+    seen = set()
+    out: List[str] = []
+    for p in cands:
+        if not p:
+            continue
+        norm = os.path.abspath(p)
+        if norm in seen or not os.path.isfile(norm):
+            continue
+        seen.add(norm)
+        out.append(norm)
+    return tuple(out)
+
+
+def _is_sans_font_path(font_path: str) -> bool:
+    name = os.path.basename(font_path or "").lower()
+    return ("montserrat" in name) or ("msjh" in name) or ("arial" in name)
+
+
+def _pick_font_for_char(
+    ch: str,
+    primary_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """若主字體缺少該字元 glyph（例如 ShipporiMincho 缺少「矽」），回傳同尺寸備援字體。"""
+    if not ch or ch.isspace():
+        return primary_font
+    primary_path = getattr(primary_font, "path", "") or ""
+    primary_size = getattr(primary_font, "size", 0) or 0
+    if not primary_path or not primary_size:
+        return primary_font
+    cp = ord(ch)
+    primary_cmap = _load_font_cmap(primary_path)
+    if primary_cmap is None or cp in primary_cmap:
+        return primary_font
+    for fb_path in _get_fallback_font_paths(primary_path, is_sans=_is_sans_font_path(primary_path)):
+        if fb_path == os.path.abspath(primary_path):
+            continue
+        fb_cmap = _load_font_cmap(fb_path)
+        if fb_cmap is not None and cp in fb_cmap:
+            return _load_font_cached(fb_path, int(primary_size))
+    return primary_font
+
+
+def _needs_char_fallback(text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> bool:
+    primary_path = getattr(font, "path", "") or ""
+    if not primary_path:
+        return False
+    cmap = _load_font_cmap(primary_path)
+    if cmap is None:
+        return False
+    for ch in text:
+        if not ch.isspace() and ord(ch) not in cmap:
+            return True
+    return False
+
+
 @lru_cache(maxsize=96)
 def _load_font_cached(font_path: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     px = max(8, int(size))
     if font_path and os.path.isfile(font_path):
         try:
-            return ImageFont.truetype(font_path, px)
+            fnt = ImageFont.truetype(font_path, px)
+            # 繁中可變字體（例如 NotoSerifTC-VF.ttf 預設 weight=200 極細）自動設為 Bold (700) 對齊商業明朝字重；保留 Light 字體原本細字重
+            if "light" not in os.path.basename(font_path).lower() and hasattr(fnt, "get_variation_axes") and hasattr(fnt, "set_variation_by_axes"):
+                try:
+                    axes = fnt.get_variation_axes()
+                    if axes:
+                        vals = [
+                            700 if (ax.get("name") == b"Weight" and ax.get("minimum", 0) <= 700 <= ax.get("maximum", 0)) else ax.get("default", 400)
+                            for ax in axes
+                        ]
+                        fnt.set_variation_by_axes(vals)
+                except Exception:
+                    pass
+            return fnt
         except Exception:
             pass
     for fallback in (
@@ -142,17 +320,43 @@ def _cover_crop_resize(src: Image.Image, target_w: int, target_h: int) -> Image.
     return resized.crop((x0, y0, x0 + target_w, y0 + target_h))
 
 
-def _make_blurred_backdrop(src_rgb: Image.Image, pw: int, ph: int, scale_k: float) -> Image.Image:
-    # 先縮到 1/3 解析度再套用高斯模糊，視覺與 CSS blur(28px) 一致且 30fps 零卡頓
-    small_w = max(48, pw // 3)
-    small_h = max(48, ph // 3)
-    small = _cover_crop_resize(src_rgb, small_w, small_h)
-    blur_r = max(3.5, 10.0 * scale_k)
-    small = small.filter(ImageFilter.GaussianBlur(radius=blur_r))
-    small = ImageEnhance.Brightness(small).enhance(0.42)
-    small = ImageEnhance.Color(small).enhance(1.12)
-    full = small.resize((pw, ph), Image.Resampling.BILINEAR).convert("RGBA")
-    full.alpha_composite(_vignette_overlay(pw, ph, 0.56))
+@lru_cache(maxsize=8)
+def _film_grain_overlay(w: int, h: int) -> Image.Image:
+    """快取細微底片噪點紋理（opacity ~0.03），營造沉穩深色毛玻璃質感。"""
+    rng = np.random.default_rng(2026)
+    noise = rng.integers(0, 256, size=(h, w), dtype=np.uint8)
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    arr[:, :, 0] = noise
+    arr[:, :, 1] = noise
+    arr[:, :, 2] = noise
+    arr[:, :, 3] = 8  # ~3.1% opacity
+    return Image.fromarray(arr)
+
+
+def _make_blurred_backdrop(
+    src_rgb: Image.Image,
+    pw: int,
+    ph: int,
+    scale_k: float,
+    bg_blur_px: float = 18.0,
+) -> Image.Image:
+    # 提升背景環境暈光：可自訂模糊半徑（預設 18px）、亮度 65%、飽和度 130%、僅疊加極淡 0.25 暗角
+    blur_val = max(0.0, min(60.0, float(bg_blur_px)))
+    if blur_val < 0.5:
+        full_rgb = _cover_crop_resize(src_rgb, pw, ph)
+    else:
+        # 依模糊度選擇降採樣倍數，保持低模糊清晰細膩、高模糊 30fps 流暢
+        down = 2 if blur_val <= 18.0 else 4
+        small_w = max(64, pw // down)
+        small_h = max(64, ph // down)
+        small = _cover_crop_resize(src_rgb, small_w, small_h)
+        blur_r = max(0.5, (blur_val * scale_k) / float(down))
+        small = small.filter(ImageFilter.GaussianBlur(radius=blur_r))
+        full_rgb = small.resize((pw, ph), Image.Resampling.BILINEAR)
+    full_rgb = ImageEnhance.Brightness(full_rgb).enhance(0.65)
+    full_rgb = ImageEnhance.Color(full_rgb).enhance(1.30)
+    full = full_rgb.convert("RGBA")
+    full.alpha_composite(_vignette_overlay(pw, ph, 0.25))
     return full
 
 
@@ -164,13 +368,15 @@ def _measure_spaced_text(
 ) -> Tuple[float, float]:
     if not text:
         return 0.0, 0.0
-    if abs(tracking_px) < 0.25:
+    needs_fb = _needs_char_fallback(text, font)
+    if abs(tracking_px) < 0.25 and not needs_fb:
         bbox = draw.textbbox((0, 0), text, font=font)
         return float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1])
     total_w = 0.0
     max_h = 0.0
     for idx, ch in enumerate(text):
-        bbox = draw.textbbox((0, 0), ch, font=font)
+        ch_font = _pick_font_for_char(ch, font) if needs_fb else font
+        bbox = draw.textbbox((0, 0), ch, font=ch_font)
         cw = float(bbox[2] - bbox[0])
         ch_h = float(bbox[3] - bbox[1])
         total_w += cw + (tracking_px if idx < len(text) - 1 else 0.0)
@@ -193,6 +399,7 @@ def _draw_spaced_text(
 ) -> None:
     if not text:
         return
+    needs_fb = _needs_char_fallback(text, font)
     tw, _ = _measure_spaced_text(draw, text, font, tracking_px)
     if align == "center":
         cur_x = x - tw / 2.0
@@ -201,17 +408,32 @@ def _draw_spaced_text(
     else:
         cur_x = x
 
-    if abs(tracking_px) < 0.25:
+    if abs(tracking_px) < 0.25 and not needs_fb:
         if shadow_rgba is not None:
             draw.text((cur_x + shadow_offset[0], y + shadow_offset[1]), text, font=font, fill=shadow_rgba)
         draw.text((cur_x, y), text, font=font, fill=fill)
         return
 
+    # 當主字體與備援字體混排時，以主字體 ascent 對齊基線，避免不同字體高度微差造成上下跳動
+    base_ascent = 0
+    if needs_fb and hasattr(font, "getmetrics"):
+        try:
+            base_ascent = font.getmetrics()[0]
+        except Exception:
+            base_ascent = 0
+
     for ch in text:
+        ch_font = _pick_font_for_char(ch, font) if needs_fb else font
+        dy = 0.0
+        if ch_font is not font and base_ascent > 0 and hasattr(ch_font, "getmetrics"):
+            try:
+                dy = float(base_ascent - ch_font.getmetrics()[0])
+            except Exception:
+                dy = 0.0
         if shadow_rgba is not None:
-            draw.text((cur_x + shadow_offset[0], y + shadow_offset[1]), ch, font=font, fill=shadow_rgba)
-        draw.text((cur_x, y), ch, font=font, fill=fill)
-        bbox = draw.textbbox((0, 0), ch, font=font)
+            draw.text((cur_x + shadow_offset[0], y + dy + shadow_offset[1]), ch, font=ch_font, fill=shadow_rgba)
+        draw.text((cur_x, y + dy), ch, font=ch_font, fill=fill)
+        bbox = draw.textbbox((0, 0), ch, font=ch_font)
         cur_x += float(bbox[2] - bbox[0]) + tracking_px
 
 
@@ -316,8 +538,9 @@ def _draw_kinetic_stage(
     if active_idx < 0:
         return
 
-    s, e, text, _ = cues[active_idx]
-    chars = list(text.strip())
+    s, e, raw_text, _ = cues[active_idx]
+    text = _clean_cjk_spaces(raw_text)
+    chars = list(text)
     if not chars:
         return
 
@@ -351,7 +574,7 @@ def _draw_kinetic_stage(
         widths = []
         for idx, ch in enumerate(chars):
             is_hero = idx == hero_idx and len(chars) >= 3
-            fnt = f_hero if is_hero else f_base
+            fnt = _pick_font_for_char(ch, f_hero if is_hero else f_base)
             bb = draw.textbbox((0, 0), ch, font=fnt)
             widths.append(float(bb[2] - bb[0]) + (16.0 * scale_k if is_hero else 0.0))
 
@@ -367,7 +590,7 @@ def _draw_kinetic_stage(
             widths = []
             for idx, ch in enumerate(chars):
                 is_hero = idx == hero_idx and len(chars) >= 3
-                fnt = f_hero if is_hero else f_base
+                fnt = _pick_font_for_char(ch, f_hero if is_hero else f_base)
                 bb = draw.textbbox((0, 0), ch, font=fnt)
                 widths.append(float(bb[2] - bb[0]) + (10.0 * scale_k if is_hero else 0.0))
             total_w = sum(widths) + gap * max(0, len(chars) - 1)
@@ -375,7 +598,7 @@ def _draw_kinetic_stage(
         cur_x = cx - total_w / 2.0
         for idx, ch in enumerate(chars):
             is_hero = idx == hero_idx and len(chars) >= 3
-            fnt = f_hero if is_hero else f_base
+            fnt = _pick_font_for_char(ch, f_hero if is_hero else f_base)
             dt = local_t - idx * stagger
             if dt <= 0.0:
                 cur_x += widths[idx] + gap
@@ -457,10 +680,11 @@ def _draw_kinetic_stage(
                 rad = math.radians(deg)
                 tx = cx + math.cos(rad) * arc_r
                 ty = arc_cy + math.sin(rad) * arc_r
-                bb = draw.textbbox((0, 0), ch, font=fnt)
+                ch_fnt = _pick_font_for_char(ch, fnt)
+                bb = draw.textbbox((0, 0), ch, font=ch_fnt)
                 cw, ch_h = bb[2] - bb[0], bb[3] - bb[1]
-                draw.text((tx - cw / 2.0, ty - ch_h / 2.0 + 2), ch, font=fnt, fill=(10, 8, 18, int(line_a * 0.55)))
-                draw.text((tx - cw / 2.0, ty - ch_h / 2.0), ch, font=fnt, fill=(255, 255, 255, line_a))
+                draw.text((tx - cw / 2.0, ty - ch_h / 2.0 + 2), ch, font=ch_fnt, fill=(10, 8, 18, int(line_a * 0.55)))
+                draw.text((tx - cw / 2.0, ty - ch_h / 2.0), ch, font=ch_fnt, fill=(255, 255, 255, line_a))
     else:
         # (C) 聚焦展開字距
         p = min(1.0, local_t / 0.32)
@@ -492,55 +716,71 @@ def _draw_kinetic_stage(
 
 
 def _draw_luxury_bars(
-    draw: ImageDraw.ImageDraw,
+    overlay: Image.Image,
     x0: float,
     y_center: float,
     width: float,
-    max_bar_h: float,
+    max_wave_h: float,
     heights: Optional[np.ndarray],
     t: float,
     scale_k: float,
 ) -> None:
-    bar_count = 52
-    min_bar_h = max(2.0, 8.0 * scale_k)
-    bar_w = max(1.5, 3.2 * scale_k)
-    step = width / max(1, bar_count)
+    """72 根極細上下中軸對稱垂直音頻柱（鐘形曲線包絡、純白 0.80、左右線性透明度漸層淡出）。"""
+    w_i = max(16, int(round(width)))
+    h_i = max(16, int(round(max_wave_h)))
+    layer = Image.new("RGBA", (w_i, h_i), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    mid_y = h_i / 2.0
+
+    bar_count = 72
+    max_bar_h = max(20.0, min(float(h_i - 2), 88.0 * scale_k))
+    min_bar_h = max(2.0, 5.0 * scale_k)
+    bar_w = max(1.2, 2.4 * scale_k)
+    step = (w_i - bar_w) / max(1, bar_count - 1)
 
     bands: List[float] = []
     if heights is not None and len(heights) > 0:
-        arr = np.clip(np.asarray(heights, dtype=np.float32) / 100.0, 0.0, 1.0)
-        bands = arr.tolist()
-
+        bands = np.clip(np.asarray(heights, dtype=np.float32) / 100.0, 0.0, 1.0).tolist()
     n_bands = max(1, len(bands))
-    peak_all = max(bands) if bands else 0.45
-    mean_all = (sum(bands) / n_bands) if bands else 0.32
+    peak_all = max(bands) if bands else 0.78
+    mean_all = (sum(bands) / n_bands) if bands else 0.52
+    dyn_drive = min(1.0, max(0.55, peak_all * 0.65 + mean_all * 0.35))
 
     for i in range(bar_count):
         rel = i / float(bar_count - 1)
         dist_c = abs(rel - 0.5) * 2.0
-        envelope = math.exp(-((dist_c / 0.72) ** 2.0))
+        bell = math.exp(-((dist_c / 0.62) ** 2.0))
+        # 每 3~5 根形成明顯交錯波峰與波谷起伏
+        crest = abs(math.sin(i * 0.68 + t * 5.0)) ** 1.45
+        sub_wave = 0.45 + 0.55 * abs(math.cos(i * 0.29 - t * 3.2))
+        band_factor = 1.0
         if bands:
-            start_b = min(n_bands - 1, int(n_bands * 0.10))
+            start_b = min(n_bands - 1, int(n_bands * 0.06))
             span_b = max(1, n_bands - start_b)
-            idx_f = start_b + min(1.0, dist_c * 0.95) * (span_b - 1)
+            idx_f = start_b + min(1.0, dist_c * 0.90) * (span_b - 1)
             i0 = int(idx_f)
             i1 = min(n_bands - 1, i0 + 1)
             fr = idx_f - i0
             local = bands[i0] * (1.0 - fr) + bands[i1] * fr
-            e = local * 0.48 + peak_all * 0.32 + mean_all * 0.20
-        else:
-            e = 0.38 + 0.34 * abs(math.sin(i * 0.48 + t * 5.4))
+            band_factor = 0.55 + 0.65 * min(1.0, local / max(0.25, peak_all))
 
-        ripple = 0.78 + 0.22 * abs(math.sin(i * 0.68 + t * 6.8))
-        h = min_bar_h + (max_bar_h - min_bar_h) * min(1.0, e * ripple) * (0.22 + 0.78 * envelope)
-        cx = x0 + (i + 0.5) * step
-        center_weight = 1.0 - dist_c
-        col = (255, 244, 218, 240) if center_weight > 0.42 else (255, 255, 255, 184)
-        draw.rounded_rectangle(
-            (cx - bar_w / 2.0, y_center - h / 2.0, cx + bar_w / 2.0, y_center + h / 2.0),
-            radius=max(1, int(bar_w)),
-            fill=col,
+        amp = min(1.0, (0.14 + 0.86 * crest * sub_wave) * dyn_drive * band_factor) * bell
+        bh = max(min_bar_h, min_bar_h + (max_bar_h - min_bar_h) * amp)
+        bx0 = i * step
+        bx1 = bx0 + bar_w
+        d.rounded_rectangle(
+            (bx0, mid_y - bh / 2.0, bx1, mid_y + bh / 2.0),
+            radius=max(1, int(round(bar_w))),
+            fill=(255, 255, 255, 210),
         )
+
+    # 左右兩端線性透明度漸層遮罩自然淡出（0..14% 淡入，86..100% 淡出至 0）
+    arr = np.asarray(layer, dtype=np.uint8).copy()
+    xs = np.linspace(0.0, 1.0, w_i, dtype=np.float32)
+    mask_x = np.minimum(np.clip(xs / 0.14, 0.0, 1.0), np.clip((1.0 - xs) / 0.14, 0.0, 1.0))
+    arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * mask_x[None, :]).astype(np.uint8)
+    faded = Image.fromarray(arr)
+    overlay.alpha_composite(faded, dest=(int(round(x0)), int(round(y_center - h_i / 2.0))))
 
 
 def _draw_lyrics_roll(
@@ -573,15 +813,18 @@ def _draw_lyrics_roll(
             ease = 1.0 - (1.0 - p) ** 3
             smooth_idx = (active_idx - 1) + ease
 
-    row_h = max(14.0, 52.0 * scale_k)
-    center_y = y0 + box_h * 0.48
+    # 嚴格 5 行精簡聚焦（當前句 + 上 2 句 + 下 2 句），放大字級、行距 2.2 倍、下半部垂直置中
+    cur_px = max(14, int(round(44 * scale_k)))
+    row_h = max(20.0, cur_px * 2.15)
+    center_y = y0 + box_h * 0.50
     cx = (x0 + x1) / 2.0
-    f_cur = _load_font_cached(serif_path, max(11, int(round(31 * scale_k))))
-    f_other = _load_font_cached(serif_path, max(10, int(round(27 * scale_k))))
+    f_cur = _load_font_cached(serif_path, cur_px)
+    f_near = _load_font_cached(serif_path, max(11, int(round(34 * scale_k))))
+    f_far = _load_font_cached(serif_path, max(10, int(round(30 * scale_k))))
 
-    for idx, (_, _, text, _) in enumerate(cues):
+    for idx, (_, _, raw_text, _) in enumerate(cues):
         delta = idx - smooth_idx
-        if abs(delta) > 5.0:
+        if abs(delta) > 2.35:
             continue
         line_y = center_y + delta * row_h
         if line_y < y0 + 4 or line_y > y1 - 8:
@@ -590,20 +833,24 @@ def _draw_lyrics_roll(
         is_cur = abs_d < 0.45
         if is_cur:
             op = 1.0
-        elif abs_d < 1.5:
-            op = 0.92 - (abs_d - 0.45) / 1.05 * 0.57
+        elif abs_d <= 1.35:
+            p_n = min(1.0, max(0.0, (abs_d - 0.45) / 0.55))
+            op = 0.75 - p_n * 0.30
+        elif abs_d <= 2.05:
+            p_f = min(1.0, max(0.0, (abs_d - 1.35) / 0.65))
+            op = 0.45 - p_f * 0.27
         else:
-            op = max(0.14, 0.35 - (abs_d - 1.5) / 2.7 * 0.19)
+            p_o = min(1.0, max(0.0, (abs_d - 2.05) / 0.30))
+            op = 0.18 * (1.0 - p_o)
 
-        # 上下邊緣漸隱遮罩
-        edge_dist = min(line_y - y0, y1 - line_y)
-        edge_fade = min(1.0, max(0.0, edge_dist / max(12.0, box_h * 0.24)))
-        alpha = int(round(op * edge_fade * 255))
-        if alpha <= 8:
+        alpha = int(round(op * 255))
+        if alpha <= 6:
             continue
 
-        fnt = f_cur if is_cur else f_other
-        _, th = _measure_spaced_text(draw, text, fnt, 2.0 * scale_k)
+        text = _clean_cjk_spaces(raw_text)
+        fnt = f_cur if is_cur else (f_near if abs_d <= 1.35 else f_far)
+        tracking = max(0.5, 1.5 * scale_k)
+        _, th = _measure_spaced_text(draw, text, fnt, tracking)
         _draw_spaced_text(
             draw,
             cx,
@@ -611,9 +858,9 @@ def _draw_lyrics_roll(
             text,
             fnt,
             fill=(255, 255, 255, alpha),
-            tracking_px=max(0.5, 2.2 * scale_k),
+            tracking_px=tracking,
             align="center",
-            shadow_rgba=(8, 6, 14, int(alpha * 0.5)) if is_cur else None,
+            shadow_rgba=(0, 0, 0, int(alpha * 0.45)) if is_cur else None,
             shadow_offset=(0, 1),
         )
 
@@ -637,117 +884,101 @@ def _render_luxury_card_preview(
     sans_path: str,
     progress_t: Optional[float] = None,
     brand_right_logo_path: str = "",
+    bg_blur_px: float = 18.0,
 ) -> Image.Image:
     scale_k = min(pw / 1080.0, ph / 1920.0) if ph >= pw else (ph / 1080.0) * 0.56
-    base = _make_blurred_backdrop(bg_rgb, pw, ph, scale_k)
+    base = _make_blurred_backdrop(bg_rgb, pw, ph, scale_k, bg_blur_px=bg_blur_px)
     overlay = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    _draw_stardust(draw, pw, ph, t, scale_k)
-
-    # 橫式 16:9 時居中以 9:16 比例呈現奢華卡片，避免畫面過度拉伸
+    # 嚴格 1080x1920 同心網格座標（橫式 16:9 時居中呈現，確保左右兩側完全對稱）
     if pw > ph:
-        frame_w = int(round(ph * 0.52))
-        margin_x = (pw - frame_w) // 2
+        frame_w = int(round(972 * scale_k))
+        fx0 = (pw - frame_w) // 2
+        fx1 = fx0 + frame_w
     else:
-        margin_x = int(round(pw * 0.088))
+        margin_side = int(round(54 * scale_k))
+        fx0 = margin_side
+        fx1 = pw - margin_side
+    margin_v = int(round(140 * scale_k))
+    fy0 = margin_v
+    fy1 = ph - margin_v
+    tick = max(4, int(round(12 * scale_k)))
 
-    # 2. 頂部資訊列
+    pad_in = int(round(42 * scale_k))
+    cx0 = fx0 + pad_in  # x = 96 @1080w
+    cx1 = fx1 - pad_in  # x = 984 @1080w
+    content_w = max(60, cx1 - cx0)  # 888px @1080w
+
+    # 1. 乾淨閉合的長方形外框（四角直角收齊，完全不凸出任何線段）
+    frame_col = (255, 255, 255, 56)
+    draw.rectangle((fx0, fy0, fx1, fy1), outline=frame_col, width=1)
+
+    # 2. 頂部資訊列：垂直置中於 y = 105px，左右嚴格對齊 x = 96px 與 x = 984px（純文字無圓點）
     left_main, left_sub = _split_pipe(brand_left)
-    if not left_sub and bpm and bpm > 0:
-        left_sub = f"{int(round(bpm))} BPM"
+    if not left_main and not left_sub and bpm and bpm > 0:
+        left_main = f"{int(round(bpm))} BPM"
     right_main, right_sub = _split_pipe(brand_right)
+    top_left_txt = f"{left_main}  ·  {left_sub}" if (left_main and left_sub) else left_main
+    top_right_txt = f"{right_main}  ·  {right_sub}" if (right_main and right_sub) else right_main
 
-    top_y = int(round(ph * 0.046))
-    f_lmain = _load_font_cached(sans_path, max(9, int(round(20 * scale_k))))
-    f_lsub = _load_font_cached(sans_path, max(8, int(round(13 * scale_k))))
-    f_rmain = _load_font_cached(serif_path, max(10, int(round(24 * scale_k))))
-    f_rsub = _load_font_cached(sans_path, max(8, int(round(12 * scale_k))))
+    top_cy = int(round(105 * scale_k))
+    top_col = (255, 255, 255, 166)
+    f_ltop = _load_font_cached(sans_path, max(9, int(round(22 * scale_k))))
+    f_rtop = _load_font_cached(serif_path, max(10, int(round(22 * scale_k))))
 
-    if left_main:
-        _draw_spaced_text(draw, margin_x, top_y, left_main, f_lmain, (255, 250, 240, 230), tracking_px=2.5 * scale_k)
-    if left_sub:
-        _draw_spaced_text(
-            draw,
-            margin_x,
-            top_y + int(round(26 * scale_k)),
-            left_sub.upper(),
-            f_lsub,
-            (235, 212, 168, 174),
-            tracking_px=2.2 * scale_k,
-        )
+    if top_left_txt:
+        _, lh = _measure_spaced_text(draw, top_left_txt, f_ltop, tracking_px=2.2 * scale_k)
+        _draw_spaced_text(draw, cx0, top_cy - lh / 2.0, top_left_txt, f_ltop, top_col, tracking_px=2.2 * scale_k)
+
     right_text_w = 0.0
-    if right_main:
-        w_m, _ = _measure_spaced_text(draw, right_main, f_rmain, tracking_px=2.8 * scale_k)
-        right_text_w = max(right_text_w, w_m)
+    if top_right_txt:
+        w_m, rh = _measure_spaced_text(draw, top_right_txt, f_rtop, tracking_px=2.4 * scale_k)
+        right_text_w = w_m
         _draw_spaced_text(
             draw,
-            pw - margin_x,
-            top_y,
-            right_main,
-            f_rmain,
-            (255, 252, 246, 240),
-            tracking_px=2.8 * scale_k,
-            align="right",
-        )
-    if right_sub:
-        w_s, _ = _measure_spaced_text(draw, right_sub.upper(), f_rsub, tracking_px=2.2 * scale_k)
-        right_text_w = max(right_text_w, w_s)
-        _draw_spaced_text(
-            draw,
-            pw - margin_x,
-            top_y + int(round(30 * scale_k)),
-            right_sub.upper(),
-            f_rsub,
-            (235, 212, 168, 184),
-            tracking_px=2.2 * scale_k,
+            cx1,
+            top_cy - rh / 2.0,
+            top_right_txt,
+            f_rtop,
+            top_col,
+            tracking_px=2.4 * scale_k,
             align="right",
         )
     logo_img = _load_brand_logo_rgba(
         brand_right_logo_path,
-        max_w=int(round(220 * scale_k)),
-        max_h=int(round(48 * scale_k)),
+        max_w=int(round(180 * scale_k)),
+        max_h=int(round(42 * scale_k)),
     )
     if logo_img is not None:
         gap_x = int(round(12 * scale_k)) if right_text_w > 0 else 0
-        lx = int(round(pw - margin_x - right_text_w - gap_x - logo_img.width))
-        block_h = int(round(44 * scale_k)) if (right_main and right_sub) else int(round(30 * scale_k))
-        ly = top_y + max(0, (block_h - logo_img.height) // 2) if right_text_w > 0 else top_y
-        lx = max(margin_x, min(pw - logo_img.width, lx))
+        lx = int(round(cx1 - right_text_w - gap_x - logo_img.width))
+        ly = int(round(top_cy - logo_img.height / 2.0))
+        lx = max(cx0, min(pw - logo_img.width, lx))
         ly = max(0, min(ph - logo_img.height, ly))
         overlay.alpha_composite(logo_img, dest=(lx, ly))
 
-    # 建築金框
-    fx0 = margin_x
-    fx1 = pw - margin_x
-    fy0 = int(round(ph * 0.098))
-    fy1 = ph - int(round(ph * 0.088))
-    draw.rectangle((fx0, fy0, fx1, fy1), fill=(14, 11, 18, 42), outline=GOLD_LINE_RGBA, width=1)
-
-    tick = max(4, int(round(12 * scale_k)))
-    for tx0, ty0, tx1, ty1 in (
-        (fx0 - tick, fy0, fx0, fy0),
-        (fx0, fy0 - tick, fx0, fy0),
-        (fx1, fy0, fx1 + tick, fy0),
-        (fx1, fy0 - tick, fx1, fy0),
-        (fx0 - tick, fy1, fx0, fy1),
-        (fx0, fy1, fx0, fy1 + tick),
-        (fx1, fy1, fx1 + tick, fy1),
-        (fx1, fy1, fx1, fy1 + tick),
-    ):
-        draw.line((tx0, ty0, tx1, ty1), fill=GOLD_LINE_RGBA, width=1)
-
-    # 3. 16:9 橫向長方形圓角主視覺封面卡片
-    avail_w = max(60, fx1 - fx0 - int(round(40 * scale_k)))
-    card_w = min(avail_w, max(60, int(round(760 * scale_k))))
+    # 3. 16:9 圓角主視覺視窗（x = 96..984 寬 888px，保留原始畫面不動，微邊框＋深色立體投影）
+    card_w = content_w
     card_h = max(34, int(round(card_w * 9.0 / 16.0)))
-    card_x = (pw - card_w) // 2
-    card_y = fy0 + int(round(36 * scale_k))
+    card_x = cx0
+    card_y = fy0 + pad_in
     card_r = max(4, int(round(12 * scale_k)))
 
+    sh_pad = max(10, int(round(24 * scale_k)))
+    sh_yoff = max(4, int(round(12 * scale_k)))
+    sh_layer = Image.new("RGBA", (card_w + sh_pad * 2, card_h + sh_pad * 2), (0, 0, 0, 0))
+    sh_draw = ImageDraw.Draw(sh_layer)
+    sh_draw.rounded_rectangle(
+        (sh_pad, sh_pad, sh_pad + card_w - 1, sh_pad + card_h - 1),
+        radius=card_r,
+        fill=(0, 0, 0, 134),
+    )
+    sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=max(4.0, 13.0 * scale_k)))
+
     card_art = _cover_crop_resize(bg_rgb, card_w, card_h).convert("RGBA")
-    card_art.alpha_composite(_vignette_overlay(card_w, card_h, 0.24))
     base.alpha_composite(overlay)
+    base.alpha_composite(sh_layer, dest=(card_x - sh_pad, card_y - sh_pad + sh_yoff))
     overlay = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
@@ -756,8 +987,8 @@ def _render_luxury_card_preview(
     draw.rounded_rectangle(
         (card_x, card_y, card_x + card_w - 1, card_y + card_h - 1),
         radius=card_r,
-        outline=(255, 244, 224, 108),
-        width=max(1, int(round(1.5 * scale_k))),
+        outline=(255, 255, 255, 38),
+        width=1,
     )
 
     # 4. 動態歌詞舞台（位於 16:9 卡片內）
@@ -771,13 +1002,13 @@ def _render_luxury_card_preview(
             serif_path,
         )
 
-    # 5. 中部擬態播放器 UI：歌名 + 英文副標 + 菱形進度條 + 52 條音浪
-    cur_y = card_y + card_h + int(round(30 * scale_k))
+    # 5. 極簡播放器 UI：歌名 + 充足留白 + 2px 純白進度條 + 24px 雙層平滑聲波（全部左右切齊 x = 96..984）
+    cur_y = card_y + card_h + int(round(44 * scale_k))
     title_main, title_sub_pipe = _split_pipe(song_title)
     sub_txt = (poster_subtitle or "").strip() or title_sub_pipe
 
     if title_main:
-        f_title = _load_font_cached(serif_path, max(14, int(round(44 * scale_k))))
+        f_title = _load_font_cached(serif_path, max(14, int(round(46 * scale_k))))
         _draw_spaced_text(
             draw,
             pw / 2.0,
@@ -785,64 +1016,74 @@ def _render_luxury_card_preview(
             title_main,
             f_title,
             (255, 255, 255, 252),
-            tracking_px=3.0 * scale_k,
+            tracking_px=3.6 * scale_k,
             align="center",
-            shadow_rgba=(0, 0, 0, 110),
-            shadow_offset=(0, 2),
+            shadow_rgba=(0, 0, 0, 96),
+            shadow_offset=(0, max(1, int(round(2 * scale_k)))),
         )
-        cur_y += int(round(54 * scale_k))
+        cur_y += int(round(56 * scale_k))
 
     if sub_txt:
-        f_sub = _load_font_cached(sans_path, max(9, int(round(18 * scale_k))))
+        f_sub = _load_font_cached(sans_path, max(9, int(round(20 * scale_k))))
         _draw_spaced_text(
             draw,
             pw / 2.0,
             cur_y,
-            sub_txt.upper(),
+            sub_txt,
             f_sub,
-            (255, 248, 236, 184),
-            tracking_px=2.8 * scale_k,
+            (255, 255, 255, 140),
+            tracking_px=2.2 * scale_k,
             align="center",
         )
         cur_y += int(round(28 * scale_k))
 
-    # 進度線 + 菱形節點 + 時間碼（9:16 短片時使用相對精華區間進度 progress_t / total_sec）
-    prog_y = cur_y + int(round(14 * scale_k))
-    prog_x0 = card_x
-    prog_x1 = card_x + card_w
+    # 極簡 2px 純白進度條 + 純白小圓點 + 時間碼（與歌名拉開充足呼吸間距）
+    prog_y = cur_y + int(round(36 * scale_k))
+    prog_x0 = cx0
+    prog_x1 = cx1
     pb_dur = max(1.0, float(total_sec))
     pb_t = float(t) if progress_t is None else max(0.0, min(pb_dur, float(progress_t)))
     ratio = max(0.0, min(1.0, pb_t / pb_dur))
     prog_x = prog_x0 + (prog_x1 - prog_x0) * ratio
-    line_w = max(1, int(round(2 * scale_k)))
-    draw.line((prog_x0, prog_y, prog_x1, prog_y), fill=(255, 255, 255, 56), width=line_w)
-    draw.line((prog_x0, prog_y, prog_x, prog_y), fill=(246, 234, 206, 245), width=line_w)
-    dia = max(3.5, 6.5 * scale_k)
-    draw.polygon(
-        [(prog_x, prog_y - dia), (prog_x + dia, prog_y), (prog_x, prog_y + dia), (prog_x - dia, prog_y)],
+    line_h = max(1.5, 2.0 * scale_k)
+    r_bar = max(1, int(round(line_h)))
+    draw.rounded_rectangle(
+        (prog_x0, prog_y - line_h / 2.0, prog_x1, prog_y + line_h / 2.0),
+        radius=r_bar,
+        fill=(255, 255, 255, 56),
+    )
+    if prog_x > prog_x0 + 1:
+        draw.rounded_rectangle(
+            (prog_x0, prog_y - line_h / 2.0, prog_x, prog_y + line_h / 2.0),
+            radius=r_bar,
+            fill=(255, 255, 255, 255),
+        )
+    thumb_r = max(2.5, 4.5 * scale_k)
+    draw.ellipse(
+        (prog_x - thumb_r, prog_y - thumb_r, prog_x + thumb_r, prog_y + thumb_r),
         fill=(255, 255, 255, 255),
     )
 
-    f_clk = _load_font_cached(sans_path, max(8, int(round(14 * scale_k))))
+    f_clk = _load_font_cached(sans_path, max(8, int(round(15 * scale_k))))
     clk_y = prog_y + int(round(10 * scale_k))
-    _draw_spaced_text(draw, prog_x0, clk_y, _format_clock(pb_t), f_clk, (255, 248, 236, 158), tracking_px=1.5 * scale_k)
+    _draw_spaced_text(draw, prog_x0, clk_y, _format_clock(pb_t), f_clk, (255, 255, 255, 134), tracking_px=1.0 * scale_k)
     _draw_spaced_text(
-        draw, prog_x1, clk_y, _format_clock(pb_dur), f_clk, (255, 248, 236, 158), tracking_px=1.5 * scale_k, align="right"
+        draw, prog_x1, clk_y, _format_clock(pb_dur), f_clk, (255, 255, 255, 134), tracking_px=1.0 * scale_k, align="right"
     )
     cur_y = clk_y + int(round(26 * scale_k))
 
-    # 52 條對稱音頻波紋
+    # 72 根極細對稱垂直音頻柱（振幅放大 2.5 倍＋波峰波谷律動，左右嚴格切齊 x = 96..984）
     if enable_wave:
-        bar_h = max(16.0, 58.0 * scale_k)
-        _draw_luxury_bars(draw, prog_x0, cur_y + bar_h * 0.5, float(card_w), bar_h, heights, t, scale_k)
-        cur_y += int(round(bar_h + 14 * scale_k))
+        wave_h = max(24.0, 92.0 * scale_k)
+        _draw_luxury_bars(overlay, prog_x0, cur_y + wave_h * 0.5, float(content_w), wave_h, heights, t, scale_k)
+        cur_y += int(round(wave_h + 12 * scale_k))
 
-    # 6. 下半部滾動歌詞區（底部保留安全區避開 YT Shorts 訂閱鈕）
-    roll_y1 = fy1 - int(round(132 * scale_k))
+    # 6. 下半部 5 行精簡聚焦滾動歌詞區（行距 2.2 倍，上下保留大留白）
+    roll_y1 = fy1 - int(round(90 * scale_k))
     if enable_subtitles and cues and (roll_y1 - cur_y) > 24:
         _draw_lyrics_roll(
             draw,
-            (fx0 + int(round(16 * scale_k)), cur_y, fx1 - int(round(16 * scale_k)), roll_y1),
+            (cx0, cur_y, cx1, roll_y1),
             cues,
             t,
             scale_k,
@@ -896,8 +1137,9 @@ def _render_editorial_poster_preview(
         vy = int(round(ph * (0.060 if is_portrait else 0.068)))
         step_y = max(14, int(round(48 * scale_k)))
         for ch in b_left:
-            draw.text((vx, vy + 2), ch, font=f_bl, fill=(38, 22, 42, 85))
-            draw.text((vx, vy), ch, font=f_bl, fill=(255, 255, 255, 246))
+            ch_fnt = _pick_font_for_char(ch, f_bl)
+            draw.text((vx, vy + 2), ch, font=ch_fnt, fill=(38, 22, 42, 85))
+            draw.text((vx, vy), ch, font=ch_fnt, fill=(255, 255, 255, 246))
             vy += step_y
 
     rx = int(round(pw * (0.950 if is_portrait else 0.958)))
@@ -1075,6 +1317,7 @@ def render_remotion_live_preview(
     enable_wave: bool = True,
     progress_t: Optional[float] = None,
     brand_right_logo_path: str = "",
+    bg_blur_px: float = 18.0,
 ) -> Image.Image:
     """
     即時渲染單幀 Remotion 商業排版預覽圖（RGB PIL.Image）。
@@ -1122,4 +1365,5 @@ def render_remotion_live_preview(
         sans_path=sans_path,
         progress_t=progress_t,
         brand_right_logo_path=brand_right_logo_path,
+        bg_blur_px=bg_blur_px,
     )

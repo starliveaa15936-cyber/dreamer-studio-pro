@@ -93,9 +93,11 @@ class _AsyncPreviewVideoReader:
         self._closed = False
         self._req_t: Optional[float] = float(initial_t) if async_open else None
         self._req_size: Tuple[int, int] = (self._target_w, self._target_h)
+        self._req_keep_aspect: bool = False
         self._last_bucket: int = -1
         self._last_frame: Optional[Image.Image] = None
         self._last_key: Optional[tuple] = None
+        self._last_keep_aspect: bool = False
         if not async_open:
             self._open_clip_sync()
         self._worker = threading.Thread(target=self._run, daemon=True)
@@ -123,7 +125,7 @@ class _AsyncPreviewVideoReader:
             except Exception:
                 return False
 
-    def _decode_one(self, t_bg: float, PW: int, PH: int) -> Optional[Image.Image]:
+    def _decode_one(self, t_bg: float, PW: int, PH: int, keep_aspect: bool = False) -> Optional[Image.Image]:
         with self._clip_lock:
             if self._closed:
                 return self._last_frame
@@ -141,15 +143,31 @@ class _AsyncPreviewVideoReader:
                 except Exception:
                     return self._last_frame
             bucket = int(t_bg * 30.0)
+            expected_key = (self.video_path, bucket, PW, PH, bool(keep_aspect))
             with self._lock:
-                if bucket == self._last_bucket and self._last_frame is not None and self._last_frame.size == (PW, PH):
+                if self._last_key == expected_key and self._last_frame is not None:
                     return self._last_frame
             arr = self._clip.get_frame(t_bg)
-        img = cover_resize(Image.fromarray(arr), PW, PH, resample=Image.BILINEAR)
+        raw_img = Image.fromarray(arr)
+        if keep_aspect:
+            # 保留影片原始長寬比（例如 16:9 完整放入商業排版 16:9 主視覺框，避免先被裁成 9:16 再二次裁切）
+            rw, rh = raw_img.size
+            max_side = max(PW, PH, 720)
+            if max(rw, rh) > max_side and rw > 0 and rh > 0:
+                scale = max_side / float(max(rw, rh))
+                img = raw_img.resize(
+                    (max(2, int(round(rw * scale))), max(2, int(round(rh * scale)))),
+                    Image.BILINEAR,
+                )
+            else:
+                img = raw_img
+        else:
+            img = cover_resize(raw_img, PW, PH, resample=Image.BILINEAR)
         with self._lock:
             self._last_bucket = bucket
             self._last_frame = img
-            self._last_key = (self.video_path, bucket, PW, PH)
+            self._last_key = expected_key
+            self._last_keep_aspect = bool(keep_aspect)
         return img
 
     def _run(self):
@@ -160,41 +178,59 @@ class _AsyncPreviewVideoReader:
                 with self._lock:
                     req_t = self._req_t
                     PW, PH = self._req_size
+                    keep_aspect = self._req_keep_aspect
                     self._req_t = None
                 if req_t is None:
                     break
                 try:
-                    self._decode_one(req_t, PW, PH)
+                    self._decode_one(req_t, PW, PH, keep_aspect=keep_aspect)
                 except Exception:
                     pass
 
-    def get_frame_at_bg_time(self, t_bg: float, PW: int, PH: int, is_playing: bool) -> Tuple[Optional[Image.Image], Optional[tuple]]:
+    def get_frame_at_bg_time(
+        self,
+        t_bg: float,
+        PW: int,
+        PH: int,
+        is_playing: bool,
+        keep_aspect: bool = False,
+    ) -> Tuple[Optional[Image.Image], Optional[tuple]]:
+        keep_flag = bool(keep_aspect)
         if not is_playing:
             with self._lock:
                 self._req_t = None
             try:
-                img = self._decode_one(t_bg, PW, PH)
+                img = self._decode_one(t_bg, PW, PH, keep_aspect=keep_flag)
                 return img, self._last_key
             except Exception:
                 return self._last_frame, self._last_key
         with self._lock:
             self._req_t = t_bg
             self._req_size = (PW, PH)
-            cur_img = self._last_frame
-            cur_key = self._last_key
+            self._req_keep_aspect = keep_flag
+            same_mode = self._last_keep_aspect == keep_flag
+            cur_img = self._last_frame if same_mode else None
+            cur_key = self._last_key if same_mode else None
         self._wake.set()
         if cur_img is None and (not self._async_open) and self._clip is not None:
-            # 僅在同步開啟且尚未有快取幀時解碼首幀避免黑屏；非同步開啟模式全程交由背景執行緒避免卡 UI 與競爭
+            # 僅在同步開啟且尚未有同模式快取幀時解碼首幀避免黑屏或比例錯亂；非同步開啟模式全程交由背景執行緒避免卡 UI 與競爭
             try:
-                cur_img = self._decode_one(t_bg, PW, PH)
+                cur_img = self._decode_one(t_bg, PW, PH, keep_aspect=keep_flag)
                 cur_key = self._last_key
             except Exception:
                 pass
         return cur_img, cur_key
 
-    def get_frame(self, t: float, PW: int, PH: int, is_playing: bool) -> Tuple[Optional[Image.Image], Optional[tuple]]:
+    def get_frame(
+        self,
+        t: float,
+        PW: int,
+        PH: int,
+        is_playing: bool,
+        keep_aspect: bool = False,
+    ) -> Tuple[Optional[Image.Image], Optional[tuple]]:
         t_bg = float(t) % max(0.1, self.duration)
-        return self.get_frame_at_bg_time(t_bg, PW, PH, is_playing=is_playing)
+        return self.get_frame_at_bg_time(t_bg, PW, PH, is_playing=is_playing, keep_aspect=keep_aspect)
 
     def close(self):
         self._closed = True
@@ -282,7 +318,7 @@ class PreviewMixin:
         except Exception:
             return VideoFileClip(video_path, audio=False)
 
-    def _get_preview_video_frame(self, video_path: str, t: float, PW: int, PH: int):
+    def _get_preview_video_frame(self, video_path: str, t: float, PW: int, PH: int, keep_aspect: bool = False):
         try:
             reader = getattr(self, "_preview_vid_reader", None)
             if self._preview_vid_path != video_path or reader is None:
@@ -293,7 +329,7 @@ class PreviewMixin:
                 self._preview_vid_path = video_path
                 self._preview_vid_frame_key = None
             is_playing = bool(getattr(getattr(self, "audio_player", None), "is_playing", False))
-            img, fkey = reader.get_frame(t, PW, PH, is_playing=is_playing)
+            img, fkey = reader.get_frame(t, PW, PH, is_playing=is_playing, keep_aspect=keep_aspect)
             self._preview_vid_frame_rgba = img
             self._preview_vid_frame_key = fkey
             return img
@@ -1025,8 +1061,26 @@ class PreviewMixin:
     ) -> Image.Image:
         sb_active = self._is_storyboard_preview_active(is_short_prev)
         if sb_active:
+            # 商業排版播放卡中央為 16:9 視窗，分鏡預覽改以 16:9 畫幅取樣避免先裁成 9:16 再塞入 16:9 框
+            sb_w = max(480, PW)
+            sb_h = max(270, int(round(sb_w * 9.0 / 16.0))) if PH > PW else PH
+            bg_motion_key_sb = (
+                normalize_bg_motion_key(self.cb_bg_motion.currentText())
+                if hasattr(self, "cb_bg_motion")
+                else "static"
+            )
             sb_img = self._render_preview_storyboard_cpu(
-                t, PW, PH, r_scale, 0, bass_energy, beat_pulse=beat_pulse, is_chorus=is_chorus
+                t,
+                sb_w,
+                sb_h,
+                0,
+                0,
+                bg_motion_key_sb,
+                is_bg_motion_static(bg_motion_key_sb),
+                bass_energy,
+                (255, 255, 255),
+                beat_pulse,
+                is_chorus,
             )
             if sb_img is not None:
                 return sb_img
@@ -1048,7 +1102,8 @@ class PreviewMixin:
                 _rng_fn_v = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
                 _s_rng_v, _ = _rng_fn_v(self.audio_duration)
                 vid_t = max(0.0, t - _s_rng_v)
-            vid_rgba = self._get_preview_video_frame(active_vid_path, vid_t, PW, PH)
+            # 保留原始影片比例（如 16:9），避免被預覽解碼器先 cover_resize 裁成 9:16 後再塞進 16:9 商業排版框
+            vid_rgba = self._get_preview_video_frame(active_vid_path, vid_t, PW, PH, keep_aspect=True)
             if vid_rgba is not None:
                 return vid_rgba
 
@@ -1141,13 +1196,24 @@ class PreviewMixin:
                     rem_prog_t = t
 
                 bpm_val = float(self.rhythm_data.get("bpm", 0.0) or 0.0) if isinstance(self.rhythm_data, dict) else 0.0
+                base_brand_left = self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else ""
+                short_brand_left = self.ent_short_brand_left.text().strip() if hasattr(self, "ent_short_brand_left") else ""
+                eff_brand_left = (short_brand_left or base_brand_left) if is_short_prev else base_brand_left
                 base_brand_right = self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else ""
                 short_brand_right = self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else ""
                 eff_brand_right = (short_brand_right or base_brand_right) if is_short_prev else base_brand_right
+                base_sub = self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else ""
+                short_sub = self.ent_short_subtitle.text().strip() if hasattr(self, "ent_short_subtitle") else ""
+                eff_sub = (short_sub or base_sub) if is_short_prev else base_sub
                 eff_brand_logo = (
                     self.ent_short_brand_logo.text().strip()
                     if (is_short_prev and hasattr(self, "ent_short_brand_logo"))
                     else ""
+                )
+                eff_bg_blur = (
+                    float(self.sl_short_remotion_blur.value())
+                    if (is_short_prev and hasattr(self, "sl_short_remotion_blur"))
+                    else float(blur_val)
                 )
                 composed = render_remotion_live_preview(
                     bg_image=bg_src,
@@ -1159,8 +1225,8 @@ class PreviewMixin:
                     template=tpl_key,
                     font_choice=fnt_key,
                     song_title=self.ent_song_title.text().strip() if hasattr(self, "ent_song_title") else "",
-                    poster_subtitle=self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else "",
-                    brand_left=self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else "",
+                    poster_subtitle=eff_sub,
+                    brand_left=eff_brand_left,
                     brand_right=eff_brand_right,
                     brand_right_logo_path=eff_brand_logo,
                     bpm=bpm_val,
@@ -1168,6 +1234,7 @@ class PreviewMixin:
                     wave_heights=current_heights,
                     enable_subtitles=enable_sub,
                     enable_wave=enable_wav,
+                    bg_blur_px=eff_bg_blur,
                 )
                 self.last_cd_bbox = None
                 self.last_pb_bbox = None

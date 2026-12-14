@@ -44,6 +44,7 @@ export interface EditorialMVProps {
   waveWidthPct: number;
   subOffsetY: number;
   bgMotion: "breathe" | "cinema_pan" | "static";
+  bgBlurPx?: number;
   colorGrade: "airy_bloom" | "jp_clean" | "warm_film" | "none";
   endingEffect: "none" | "crt_off" | "vortex_collapse";
   endingEffectDurationSec: number;
@@ -83,6 +84,7 @@ export const defaultEditorialMVProps: EditorialMVProps = {
   waveWidthPct: 86,
   subOffsetY: 0,
   bgMotion: "breathe",
+  bgBlurPx: 18,
   colorGrade: "airy_bloom",
   endingEffect: "none",
   endingEffectDurationSec: 0,

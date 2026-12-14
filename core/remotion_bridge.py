@@ -385,6 +385,7 @@ def build_remotion_props(
         "waveWidthPct": max(35, min(100, int(cfg.get("wave_width_pct", 86) or 86))),
         "subOffsetY": sy,
         "bgMotion": _map_bg_motion(cfg),
+        "bgBlurPx": max(0, min(60, int(round(float(cfg.get("remotion_bg_blur", 18) if cfg.get("remotion_bg_blur") is not None else 18))))),
         "colorGrade": _map_color_grade(cfg),
         "endingEffect": ending_fx_key,
         "endingEffectDurationSec": round(float(ending_fx_dur), 3),
@@ -538,13 +539,20 @@ def render_mv_with_remotion(
             _stage_file(font_path, public_job_dir / font_name)
             font_rel = f"{job_id}/{font_name}"
 
-        win_noto = os.path.join(os.environ.get("WINDIR") or "C:\\Windows", "Fonts", "NotoSerifTC-VF.ttf")
-        if os.path.isfile(win_noto) and os.path.abspath(win_noto) != os.path.abspath(font_path or ""):
-            _stage_file(win_noto, public_job_dir / "serif_fallback.ttf")
-            fallback_font_rel = f"{job_id}/serif_fallback.ttf"
+        bundled_fonts = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+        win_fonts = os.path.join(os.environ.get("WINDIR") or "C:\\Windows", "Fonts")
+        for fb_cand in (
+            os.path.join(win_fonts, "NotoSerifTC-VF.ttf"),
+            str(bundled_fonts / "LXGWWenKaiTC-Bold.ttf"),
+            os.path.join(win_fonts, "msjhbd.ttc"),
+        ):
+            if os.path.isfile(fb_cand) and os.path.abspath(fb_cand) != os.path.abspath(font_path or ""):
+                fb_ext = Path(fb_cand).suffix.lower() or ".ttf"
+                _stage_file(fb_cand, public_job_dir / f"serif_fallback{fb_ext}")
+                fallback_font_rel = f"{job_id}/serif_fallback{fb_ext}"
+                break
 
         sans_font_rel = ""
-        bundled_fonts = Path(__file__).resolve().parent.parent / "assets" / "fonts"
         for sf_name in ("Montserrat-Light.ttf", "Montserrat-Regular.ttf"):
             sf_cand = bundled_fonts / sf_name
             if sf_cand.is_file():
