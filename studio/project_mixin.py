@@ -903,8 +903,10 @@ class ProjectMixin:
         self.cached_audio_data = None
         self.cached_wave_envelope = None
         self.cached_bg_raw = None
+        self.cached_bg_orig = None
         self.cached_bg_size = None
         self.cached_short_bg_raw = None
+        self.cached_short_bg_orig = None
         self.cached_short_bg_size = None
         self.cached_bg_treated_key = None
         self.cached_bg_treated_prev = None

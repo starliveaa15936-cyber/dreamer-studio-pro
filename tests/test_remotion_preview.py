@@ -178,6 +178,72 @@ class TestRemotionLivePreview(unittest.TestCase):
         img_crop, _ = reader.get_frame(1.0, 389, 691, is_playing=False, keep_aspect=False)
         self.assertEqual(img_crop.size, (389, 691))
 
+    def test_luxury_card_cover_backdrop_and_outer_frame_glass_tint(self):
+        """9:16 音樂卡片背景應等比例 Cover 填滿上下邊緣，且主外框內層疊加 rgba(10, 12, 18, 0.35) 半透明深色毛玻璃底框。"""
+        # 純亮暖金色 16:9 圖片，若背景為 Fit Width 則上下會露出純暗色底
+        bg_16_9 = Image.new("RGB", (640, 360), (220, 180, 120))
+        out = render_remotion_live_preview(
+            bg_image=bg_16_9,
+            pw=432,
+            ph=768,
+            t=1.0,
+            total_sec=120.0,
+            template="luxury_card",
+            enable_subtitles=False,
+            enable_wave=False,
+            bg_blur_px=12.0,
+        )
+        arr = np.asarray(out, dtype=np.float32)
+
+        # 1. 上下最邊緣區域（原本 Fit Width 會留黑邊）必須充滿原圖暖金色調
+        top_strip_mean = float(arr[8:24, 180:252].mean())
+        bot_strip_mean = float(arr[744:760, 180:252].mean())
+        self.assertGreater(top_strip_mean, 65.0)
+        self.assertGreater(bot_strip_mean, 65.0)
+
+        # 2. 主外框線位於 x=fx0..fx1, y=fy0..fy1（432x768 時 scale_k=0.4, fx0=22, fy0=56, fy1=712）
+        # 外框外下方 vs 外框內下方（避開封面圖與文字）：內側應明顯較暗（~35% 深色底框）但仍保有通透亮度
+        outside_luma = float(arr[724:734, 180:252].mean())
+        inside_luma = float(arr[686:696, 180:252].mean())
+        self.assertGreater(inside_luma, 35.0)
+        self.assertLess(inside_luma, outside_luma * 0.80)
+
+    def test_luxury_card_center_16_9_frame_shows_full_width_without_crop(self):
+        """正中間 16:9 MV 取景框應完整顯示原始 16:9 畫面左右兩側（不裁切），同時背景維持 9:16 滿版 Cover。"""
+        # 16:9 測試圖：最左 15% 純紅、中間 70% 純綠、最右 15% 純藍
+        src = np.zeros((360, 640, 3), dtype=np.uint8)
+        src[:, :96, 0] = 240
+        src[:, 96:544, 1] = 220
+        src[:, 544:, 2] = 240
+        bg_16_9 = Image.fromarray(src)
+
+        out = render_remotion_live_preview(
+            bg_image=bg_16_9,
+            pw=432,
+            ph=768,
+            t=1.0,
+            total_sec=120.0,
+            template="luxury_card",
+            enable_subtitles=False,
+            enable_wave=False,
+            bg_blur_px=12.0,
+        )
+        arr = np.asarray(out)
+        # 432x768 下 scale_k=0.4，中間 16:9 卡片位於 x=39..393, y=73..272
+        card_mid_y = 172
+        left_px = arr[card_mid_y, 50]
+        center_px = arr[card_mid_y, 216]
+        right_px = arr[card_mid_y, 382]
+        self.assertGreater(int(left_px[0]), 200)
+        self.assertGreater(int(center_px[1]), 180)
+        self.assertGreater(int(right_px[2]), 200)
+
+        # 上下背景應取自中央綠色區域並滿版填滿（無黑邊）
+        top_bg = arr[16, 216]
+        bot_bg = arr[752, 216]
+        self.assertGreater(int(top_bg[1]), 80)
+        self.assertGreater(int(bot_bg[1]), 80)
+
 
 if __name__ == "__main__":
     unittest.main()

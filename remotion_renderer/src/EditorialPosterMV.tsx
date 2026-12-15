@@ -104,13 +104,17 @@ const AnimatedBackdrop: React.FC<{
           ? "brightness(1.01) contrast(1.02) sepia(0.12) saturate(1.06)"
           : "none";
 
-  const mediaStyle: React.CSSProperties = {
+  const baseMediaStyle: React.CSSProperties = {
     width: "100%",
     height: "100%",
-    objectFit: "cover",
+    objectPosition: "center",
     scale: `${scaleVal}`,
     translate: `${tx.toFixed(2)}px ${ty.toFixed(2)}px`,
     filter: filterCss,
+  };
+  const imgMediaStyle: React.CSSProperties = {
+    ...baseMediaStyle,
+    objectFit: "cover",
   };
 
   if (storyboardClips && storyboardClips.length > 0) {
@@ -150,9 +154,9 @@ const AnimatedBackdrop: React.FC<{
             <Sequence key={`${clip.file}-${idx}`} from={fromF} durationInFrames={durF}>
               <AbsoluteFill style={{ opacity: fadeIn }}>
                 {clip.isVideo ? (
-                  <Video src={staticFile(clip.file)} loop muted style={mediaStyle} />
+                  <Video src={staticFile(clip.file)} loop muted objectFit="cover" style={baseMediaStyle} />
                 ) : (
-                  <Img src={staticFile(clip.file)} style={mediaStyle} />
+                  <Img src={staticFile(clip.file)} style={imgMediaStyle} />
                 )}
               </AbsoluteFill>
             </Sequence>
@@ -188,9 +192,9 @@ const AnimatedBackdrop: React.FC<{
   return (
     <AbsoluteFill style={{ overflow: "hidden", backgroundColor: "#141622" }}>
       {mediaIsVideo ? (
-        <Video src={staticFile(mediaFile)} loop muted style={mediaStyle} />
+        <Video src={staticFile(mediaFile)} loop muted objectFit="cover" style={baseMediaStyle} />
       ) : (
-        <Img src={staticFile(mediaFile)} style={mediaStyle} />
+        <Img src={staticFile(mediaFile)} style={imgMediaStyle} />
       )}
     </AbsoluteFill>
   );

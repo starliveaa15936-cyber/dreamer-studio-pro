@@ -20,6 +20,7 @@ const FONT_SERIF = "DreamerLuxurySerif";
 const FONT_FALLBACK = "DreamerLuxurySerifFallback";
 const FONT_SANS = "DreamerLuxurySans";
 const FRAME_LINE = "rgba(255, 255, 255, 0.22)";
+const FRAME_GLASS_FILL = "rgba(10, 12, 18, 0.35)";
 const TOP_TEXT = "rgba(255, 255, 255, 0.65)";
 
 /** 清除中文字元之間多餘的強制空格（如「火燒 阿房 燒不盡」→「火燒阿房燒不盡」），保留英文單字間距 */
@@ -103,25 +104,29 @@ const ArtworkMedia: React.FC<{
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
 
-  // 背景：放大鋪滿＋可自訂高斯模糊（預設 18px）＋亮度 65%＋飽和度 130%；前景 16:9 視窗保持原始畫面不動
-  const progress = durationInFrames > 1 ? frame / (durationInFrames - 1) : 0;
+  // 背景：Cover 等比例填滿 9:16 並置中裁切＋高斯模糊；前景 16:9 取景框：Contain 完整顯示原始 16:9 畫面不裁切、不放大
   const kenBurnsScale = blurredBackdrop
     ? 1.12 + 0.02 * Math.sin((frame / fps) * 0.22)
-    : bgMotion === "static"
-      ? 1.0
-      : 1.0 + 0.04 * progress;
+    : 1.0;
 
   const safeBlur = Math.max(0, Math.min(60, Number.isFinite(bgBlurPx) ? bgBlurPx : 18));
   const filterCss = blurredBackdrop
     ? `${safeBlur > 0 ? `blur(${safeBlur}px) ` : ""}brightness(0.65) saturate(1.30)`
     : "none";
 
-  const mediaStyle: React.CSSProperties = {
+  const fitMode: "cover" | "contain" = blurredBackdrop ? "cover" : "contain";
+
+  // @remotion/media <Video> 必須透過 objectFit prop 才會生效（背景用 cover 滿版裁切，中間 16:9 取景框用 contain 完整顯示）
+  const baseMediaStyle: React.CSSProperties = {
     width: "100%",
     height: "100%",
-    objectFit: "cover",
+    objectPosition: "center",
     scale: `${kenBurnsScale.toFixed(4)}`,
     filter: filterCss,
+  };
+  const imgMediaStyle: React.CSSProperties = {
+    ...baseMediaStyle,
+    objectFit: fitMode,
   };
 
   if (storyboardClips && storyboardClips.length > 0) {
@@ -158,9 +163,9 @@ const ArtworkMedia: React.FC<{
             <Sequence key={`${clip.file}-${idx}`} from={fromF} durationInFrames={durF}>
               <AbsoluteFill style={{ opacity: fadeIn }}>
                 {clip.isVideo ? (
-                  <Video src={staticFile(clip.file)} loop muted style={mediaStyle} />
+                  <Video src={staticFile(clip.file)} loop muted objectFit={fitMode} style={baseMediaStyle} />
                 ) : (
-                  <Img src={staticFile(clip.file)} style={mediaStyle} />
+                  <Img src={staticFile(clip.file)} style={imgMediaStyle} />
                 )}
               </AbsoluteFill>
             </Sequence>
@@ -196,9 +201,9 @@ const ArtworkMedia: React.FC<{
   return (
     <AbsoluteFill style={{ overflow: "hidden", backgroundColor: "#14111A" }}>
       {mediaIsVideo ? (
-        <Video src={staticFile(mediaFile)} loop muted style={mediaStyle} />
+        <Video src={staticFile(mediaFile)} loop muted objectFit={fitMode} style={baseMediaStyle} />
       ) : (
-        <Img src={staticFile(mediaFile)} style={mediaStyle} />
+        <Img src={staticFile(mediaFile)} style={imgMediaStyle} />
       )}
     </AbsoluteFill>
   );
@@ -853,7 +858,7 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
         }}
       />
 
-      {/* 2. 乾淨閉合的長方形外框（x=54..1026, y=140..1780，四角直角閉合、絕不凸出） */}
+      {/* 2. 乾淨閉合的長方形外框＋內層半透明深色毛玻璃底框（x=54..1026, y=140..1780，四角直角閉合、絕不凸出） */}
       <AbsoluteFill style={{ pointerEvents: "none" }}>
         <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
           <rect
@@ -861,7 +866,7 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
             y={frameY0}
             width={frameX1 - frameX0}
             height={frameY1 - frameY0}
-            fill="none"
+            fill={FRAME_GLASS_FILL}
             stroke={FRAME_LINE}
             strokeWidth={1}
           />

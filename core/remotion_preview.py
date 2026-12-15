@@ -320,6 +320,29 @@ def _cover_crop_resize(src: Image.Image, target_w: int, target_h: int) -> Image.
     return resized.crop((x0, y0, x0 + target_w, y0 + target_h))
 
 
+def _contain_resize(
+    src: Image.Image,
+    target_w: int,
+    target_h: int,
+    bg_color: Tuple[int, int, int] = (20, 17, 26),
+) -> Image.Image:
+    """等比例完整縮放放入目標 16:9 視窗（Contain，不裁切畫面內容）。"""
+    sw, sh = src.size
+    if sw <= 0 or sh <= 0:
+        return Image.new("RGB", (target_w, target_h), bg_color)
+    scale = min(target_w / sw, target_h / sh)
+    nw = max(1, min(target_w, int(round(sw * scale))))
+    nh = max(1, min(target_h, int(round(sh * scale))))
+    resized = src.resize((nw, nh), Image.Resampling.BILINEAR)
+    if nw == target_w and nh == target_h:
+        return resized
+    canvas = Image.new("RGB", (target_w, target_h), bg_color)
+    x0 = (target_w - nw) // 2
+    y0 = (target_h - nh) // 2
+    canvas.paste(resized, (x0, y0))
+    return canvas
+
+
 @lru_cache(maxsize=8)
 def _film_grain_overlay(w: int, h: int) -> Image.Image:
     """快取細微底片噪點紋理（opacity ~0.03），營造沉穩深色毛玻璃質感。"""
@@ -910,9 +933,10 @@ def _render_luxury_card_preview(
     cx1 = fx1 - pad_in  # x = 984 @1080w
     content_w = max(60, cx1 - cx0)  # 888px @1080w
 
-    # 1. 乾淨閉合的長方形外框（四角直角收齊，完全不凸出任何線段）
+    # 1. 乾淨閉合的長方形外框＋內層半透明深色毛玻璃底框（rgba(10, 12, 18, 0.35)，四角直角收齊）
+    frame_glass_fill = (10, 12, 18, 89)
     frame_col = (255, 255, 255, 56)
-    draw.rectangle((fx0, fy0, fx1, fy1), outline=frame_col, width=1)
+    draw.rectangle((fx0, fy0, fx1, fy1), fill=frame_glass_fill, outline=frame_col, width=1)
 
     # 2. 頂部資訊列：垂直置中於 y = 105px，左右嚴格對齊 x = 96px 與 x = 984px（純文字無圓點）
     left_main, left_sub = _split_pipe(brand_left)
@@ -976,7 +1000,7 @@ def _render_luxury_card_preview(
     )
     sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=max(4.0, 13.0 * scale_k)))
 
-    card_art = _cover_crop_resize(bg_rgb, card_w, card_h).convert("RGBA")
+    card_art = _contain_resize(bg_rgb, card_w, card_h).convert("RGBA")
     base.alpha_composite(overlay)
     base.alpha_composite(sh_layer, dest=(card_x - sh_pad, card_y - sh_pad + sh_yoff))
     overlay = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))

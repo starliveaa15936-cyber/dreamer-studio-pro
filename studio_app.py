@@ -293,8 +293,10 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.cached_wave_envelope: Optional[np.ndarray] = None
 
         self.cached_bg_raw: Optional[Image.Image] = None
+        self.cached_bg_orig: Optional[Image.Image] = None
         self.cached_bg_size: Optional[Tuple[int, int]] = None
         self.cached_short_bg_raw: Optional[Image.Image] = None
+        self.cached_short_bg_orig: Optional[Image.Image] = None
         self.cached_short_bg_size: Optional[Tuple[int, int]] = None
         self.cached_bg_treated_key = None
         self.cached_bg_treated_prev: Optional[Image.Image] = None
@@ -3976,6 +3978,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.ent_short_visual.clear()
         self._cached_short_bg_path = ""
         self.cached_short_bg_raw = None
+        self.cached_short_bg_orig = None
         self.cached_short_bg_size = None
         self.cached_bg_treated_key = None
         self._ensure_active_short_visual_cache()
@@ -4453,10 +4456,12 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                 raw_img = Image.fromarray(frame).convert("RGBA")
             else:
                 raw_img = Image.open(path).convert("RGBA")
+            self.cached_bg_orig = raw_img.copy()
             self.cached_bg_raw = cover_resize(raw_img, W, H, resample=Image.BILINEAR)
             self.cached_bg_size = (W, H)
         except Exception:
             self.cached_bg_raw = None
+            self.cached_bg_orig = None
             self.cached_bg_size = None
 
     def load_short_visual_cache(self, path: str):
@@ -4469,11 +4474,13 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                 raw_img = Image.fromarray(frame).convert("RGBA")
             else:
                 raw_img = Image.open(path).convert("RGBA")
+            self.cached_short_bg_orig = raw_img.copy()
             self.cached_short_bg_raw = cover_resize(raw_img, W, H, resample=Image.BILINEAR)
             self.cached_short_bg_size = (W, H)
             self._cached_short_bg_path = path
         except Exception:
             self.cached_short_bg_raw = None
+            self.cached_short_bg_orig = None
             self.cached_short_bg_size = None
             self._cached_short_bg_path = ""
 

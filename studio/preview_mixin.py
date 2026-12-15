@@ -1107,8 +1107,15 @@ class PreviewMixin:
             if vid_rgba is not None:
                 return vid_rgba
 
-        if is_short_prev and self.cached_short_bg_raw is not None:
-            return self.cached_short_bg_raw
+        if is_short_prev:
+            orig_short = getattr(self, "cached_short_bg_orig", None)
+            if orig_short is not None:
+                return orig_short
+            if self.cached_short_bg_raw is not None:
+                return self.cached_short_bg_raw
+        orig_main = getattr(self, "cached_bg_orig", None)
+        if orig_main is not None:
+            return orig_main
         if self.cached_bg_raw is not None:
             return self.cached_bg_raw
         if self.cached_default_bg is None or self.cached_default_bg_size != (PW, PH):
