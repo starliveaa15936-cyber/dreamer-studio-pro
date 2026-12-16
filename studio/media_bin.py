@@ -239,9 +239,9 @@ class MediaBin(QWidget):
             sub = menu.addMenu(name)
             sub.addAction(
                 "放置或循環填滿",
-                lambda _, p=parts: self.studio.video_lane.open_repeat(p),
+                lambda _=False, p=parts: self.studio.video_lane.open_repeat(p),
             )
-            sub.addAction("從群組庫移除", lambda _, n=name: self.remove_pattern(n))
+            sub.addAction("從群組庫移除", lambda _=False, n=name: self.remove_pattern(n))
         menu.exec(self.saved.mapToGlobal(self.saved.rect().bottomLeft()))
         self.refresh_patterns()
 

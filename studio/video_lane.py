@@ -422,7 +422,7 @@ class VideoLane(QWidget):
         menu = QMenu(self)
         for action, label in self.ACTIONS.items():
             menu.addAction(
-                label + "\t" + self.KEYS[action], lambda _, a=action: self.run(a)
+                label + "\t" + self.KEYS[action], lambda _=False, a=action: self.run(a)
             )
         menu.addSeparator()
         for key, title, options in (
@@ -434,7 +434,7 @@ class VideoLane(QWidget):
             sub = menu.addMenu(title)
             sub.setEnabled(bool(self.selected))
             for value, name in options.items():
-                sub.addAction(name, lambda _, k=key, v=value: self.batch_set(k, v))
+                sub.addAction(name, lambda _=False, k=key, v=value: self.batch_set(k, v))
         menu.addAction("循環填滿或重複指定次數", lambda: self.open_repeat())
         menu.addAction("將選取片段存為素材庫群組", self.save_group)
         menu.exec(event.globalPos())

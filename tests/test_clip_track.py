@@ -76,6 +76,41 @@ class WindowTests(unittest.TestCase):
         self.w.close()
         sip.delete(self.w)
 
+    def test_context_menu_delete_image_and_undo(self):
+        from unittest.mock import patch
+        from PyQt6.QtCore import QPoint, Qt
+        from PyQt6.QtGui import QContextMenuEvent
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QMenu
+        from PIL import Image
+
+        w, lane = self.w, self.lane
+        w.audio_duration = 30
+        w._sync_timeline()
+        paths = [str(self.folder / f"shot{i}.png") for i in range(2)]
+        for i, path in enumerate(paths):
+            Image.new("RGB", (64, 36), ("blue", "red")[i]).save(path)
+            w.place_media(path, i * 5)
+        before = list(w.storyboard_paths)
+        self.assertIn(paths[1], before)
+        lane.selected.clear()
+        pos = QPoint(round(w.timeline._sec_to_x(7)), 18)
+        QTest.mouseClick(lane, Qt.MouseButton.RightButton, pos=pos)
+        event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos, lane.mapToGlobal(pos))
+
+        def choose_delete(menu, global_pos):
+            action = next(a for a in menu.actions() if a.text().split("\t")[0] == "刪除")
+            action.trigger()
+            return action
+
+        with patch.object(QMenu, "exec", choose_delete):
+            lane.contextMenuEvent(event)
+        self.assertNotIn(paths[1], w.storyboard_paths)
+        self.assertIn(paths[0], w.storyboard_paths)
+        self.assertTrue(Path(paths[1]).exists())
+        w.perform_undo()
+        self.assertEqual(w.storyboard_paths, before)
+
     def test_main_trim_preview(self):
         from unittest.mock import Mock, patch
         from PyQt6.QtTest import QTest
