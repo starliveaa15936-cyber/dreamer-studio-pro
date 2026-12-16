@@ -1,0 +1,652 @@
+"""Interactive visual track; uses the lyric timeline's zoom and scroll transform."""
+
+import os
+from PyQt6.QtCore import Qt, QRectF, QEvent
+from PyQt6.QtGui import QPainter, QColor, QKeySequence
+from PyQt6.QtWidgets import (
+    QWidget,
+    QFrame,
+    QHBoxLayout,
+    QVBoxLayout,
+    QFormLayout,
+    QCheckBox,
+    QPushButton,
+    QLabel,
+    QDoubleSpinBox,
+    QMenu,
+    QToolTip,
+    QScrollArea,
+)
+from core import clip_track as edits
+from core.shot_effects import LOOPS, CAMERAS
+from core.arrangement import pattern
+from studio.arrange_dialog import combo, seconds, ArrangeDialog, RepeatDialog
+from PyQt6.QtWidgets import QInputDialog
+
+
+class ClipInspector(QScrollArea):
+    def __init__(self, lane):
+        super().__init__()
+        self.lane = lane
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        self.setWidget(content)
+        layout = QVBoxLayout(content)
+        self.name = QLabel()
+        self.name.setWordWrap(True)
+        self.name.setProperty("heading", True)
+        layout.addWidget(self.name)
+        form = QFormLayout()
+        self.fields = {}
+        for key, label in [
+            ("start_sec", "歌曲起點"),
+            ("end_sec", "歌曲終點"),
+            ("clip_in", "原片 In"),
+            ("clip_out", "原片 Out"),
+            ("speed", "播放速度"),
+            ("phase", "循環內時間偏移"),
+        ]:
+            box = QDoubleSpinBox()
+            box.setRange(0, 86400)
+            box.setSuffix(" 秒")
+            box.setSingleStep(0.1)
+            if key == "speed":
+                box.setRange(0.25, 4)
+                box.setSuffix(" ×")
+                box.setSingleStep(0.25)
+            if key == "clip_out":
+                box.setSpecialValueText("原片結尾")
+            self.fields[key] = box
+            form.addRow(label, box)
+        self.loop = combo(LOOPS)
+        self.fade = seconds(0.6, 0.05, 10)
+        self.fade.setToolTip("有效淡化不超過原片裁切長度的四分之一")
+        self.reverse = QCheckBox("倒放原片")
+        self.camera = combo(CAMERAS)
+        self.zoom = QDoubleSpinBox()
+        self.zoom.setRange(100, 400)
+        self.zoom.setSuffix(" %")
+        self.travel = QDoubleSpinBox()
+        self.travel.setRange(1, 100)
+        self.travel.setSuffix(" %")
+        self.period = seconds(5, 0.1, 86400)
+        self.mx = QCheckBox("水平鏡像")
+        self.my = QCheckBox("垂直鏡像")
+        form.addRow("影片延伸", self.loop)
+        form.addRow("接縫淡化", self.fade)
+        form.addRow("", self.reverse)
+        form.addRow("畫面縮放", self.zoom)
+        form.addRow("獨立運鏡", self.camera)
+        form.addRow("運鏡幅度", self.travel)
+        form.addRow("運鏡時長", self.period)
+        form.addRow(self.mx, self.my)
+        self.loop.currentIndexChanged.connect(self.update_enabled)
+        self.camera.currentIndexChanged.connect(self.update_enabled)
+        layout.addLayout(form)
+        self.hard = QCheckBox("直接切入，不套用轉場")
+        layout.addWidget(self.hard)
+        self.apply_btn = QPushButton("套用片段設定")
+        self.apply_btn.setProperty("variant", "primary")
+        self.apply_btn.clicked.connect(self.apply)
+        layout.addWidget(self.apply_btn)
+        tip = QLabel(
+            "拖曳中央移動並覆寫目標區間，空位回到主背景。拖曳邊界調整相鄰兩鏡。Shift 多選，Ctrl 拖曳複製。"
+        )
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+        layout.addStretch()
+        self.refresh()
+
+    def update_enabled(self):
+        self.fade.setEnabled(
+            self.loop.isEnabled() and self.loop.currentData() == "crossfade"
+        )
+        for box in (self.travel, self.period):
+            box.setEnabled(
+                self.camera.isEnabled()
+                and self.camera.currentData() not in ("", "still")
+            )
+
+    def refresh(self):
+        track = self.lane.track()
+        chosen = self.lane.selected
+        active = len(chosen) == 1 and max(chosen) < len(track)
+        shot = track[min(chosen)] if active else {}
+        video = (
+            shot.get("path", "")
+            .lower()
+            .endswith((".mov", ".avi", ".mkv", ".webm", ".mp4"))
+        )
+        editable = active and not shot.get("locked")
+        self.name.setText(
+            ("已鎖定 · " if shot.get("locked") else "") + os.path.basename(shot["path"])
+            if active
+            else f"已選取 {len(chosen)} 個片段" if chosen else "在影像軌選取一個片段"
+        )
+        for key, box in self.fields.items():
+            box.setValue(shot.get(key) or (1 if key == "speed" else 0))
+            box.setEnabled(
+                bool(editable and (video or key in ("start_sec", "end_sec")))
+            )
+        for widget in (self.loop, self.reverse):
+            widget.setEnabled(bool(editable and video))
+        for widget in (self.camera, self.zoom, self.mx, self.my):
+            widget.setEnabled(bool(editable))
+        self.loop.setCurrentIndex(max(0, self.loop.findData(shot.get("loop_mode", ""))))
+        self.camera.setCurrentIndex(
+            max(0, self.camera.findData(shot.get("camera", "")))
+        )
+        self.fade.setValue(shot.get("loop_fade", 0.6))
+        self.zoom.setValue(shot.get("zoom", 1) * 100)
+        self.period.setValue(shot.get("camera_seconds", 5))
+        self.travel.setValue(shot.get("travel", 0.15) * 100)
+        self.mx.setChecked(bool(shot.get("mirror_x")))
+        self.my.setChecked(bool(shot.get("mirror_y")))
+        self.reverse.setChecked(bool(shot.get("reverse")))
+        self.update_enabled()
+        self.hard.setChecked(bool(shot.get("hard_cut")))
+        self.hard.setEnabled(bool(editable))
+        self.apply_btn.setEnabled(bool(editable))
+
+    def apply(self):
+        lane = self.lane
+        if len(lane.selected) != 1:
+            return
+        track = lane.track()
+        i = min(lane.selected)
+        values = {
+            key: box.value() for key, box in self.fields.items() if box.isEnabled()
+        }
+        start, end = values.pop("start_sec"), values.pop("end_sec")
+        try:
+            edits.unlocked(track, {i})
+            if values:
+                from core.video_reader import open_video as VideoFileClip
+
+                with VideoFileClip(track[i]["path"], audio=False) as clip:
+                    limit = clip.duration
+                values["clip_out"] = values["clip_out"] or None
+                out = values["clip_out"] or limit
+                if out > limit + 0.005 or out <= values["clip_in"] + 0.1:
+                    raise ValueError(f"原片長度 {limit:.2f} 秒，請確認 In / Out 範圍")
+                values.update(
+                    loop_mode=self.loop.currentData(),
+                    loop_fade=self.fade.value(),
+                    reverse=self.reverse.isChecked(),
+                )
+            values.update(
+                zoom=self.zoom.value() / 100,
+                camera=self.camera.currentData(),
+                travel=self.travel.value() / 100,
+                camera_seconds=self.period.value(),
+                mirror_x=self.mx.isChecked(),
+                mirror_y=self.my.isChecked(),
+            )
+            before, after = track[i]["start_sec"], track[i]["end_sec"]
+            track[i].update(values, hard_cut=self.hard.isChecked())
+            if end != after:
+                if i + 1 == len(track):
+                    track = edits.resize(
+                        track, i + 1, end, lane.studio.track_background()
+                    )
+                else:
+                    edits.unlocked(track, {i + 1})
+                    track[i]["end_sec"] = track[i + 1]["start_sec"] = end
+            if start != before:
+                if not i:
+                    track = edits.resize(
+                        track, 0, start, lane.studio.track_background()
+                    )
+                    i = 1
+                else:
+                    edits.unlocked(track, {i - 1})
+                    track[i - 1]["end_sec"] = track[i]["start_sec"] = start
+            lane.commit(track, "片段設定", {i})
+        except (ValueError, OSError) as exc:
+            lane.warn(str(exc))
+
+
+class VideoLane(QWidget):
+    ACTIONS = {
+        "split": "分割",
+        "copy": "複製",
+        "paste": "貼上",
+        "delete": "刪除",
+        "lock": "鎖定 / 解鎖",
+        "group": "群組",
+        "ungroup": "解散",
+    }
+    KEYS = {
+        "split": "Ctrl+B",
+        "copy": "Ctrl+C",
+        "paste": "Ctrl+V",
+        "delete": "Del",
+        "lock": "Ctrl+L",
+        "group": "Ctrl+G",
+        "ungroup": "Ctrl+Shift+G",
+    }
+
+    def __init__(self, studio):
+        super().__init__()
+        self.studio = studio
+        self.timeline = studio.timeline
+        self.timeline.installEventFilter(self)
+        self.setFixedHeight(43)
+        self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+        self.marker = self.drag = None
+        self.ghosts = []
+        self.selected = set()
+        self.clipboard = []
+        self.inspector = ClipInspector(self)
+        self.toolbar = QFrame()
+        row = QHBoxLayout(self.toolbar)
+        row.setContentsMargins(10, 2, 10, 2)
+        row.setSpacing(5)
+        for key, text in self.ACTIONS.items():
+            btn = QPushButton(text)
+            btn.setFixedHeight(26)
+            btn.setToolTip(self.KEYS[key])
+            btn.clicked.connect(lambda _, action=key: self.run(action))
+            row.addWidget(btn)
+        repeat = QPushButton("循環填滿")
+        repeat.clicked.connect(lambda: self.open_repeat())
+        smart = QPushButton("智慧編排")
+        smart.setProperty("variant", "primary")
+        smart.clicked.connect(self.open_arrange)
+        for btn in (repeat, smart):
+            btn.setFixedHeight(26)
+            row.addWidget(btn)
+        row.addStretch()
+        self.info = QLabel("拖入素材建立切點")
+        row.addWidget(self.info)
+        self.snap = QCheckBox("吸附")
+        self.snap.setToolTip("吸附播放頭、歌詞邊界、節拍與分鏡切點。拖曳時按住 Alt 可暫停吸附。")
+        self.snap.setChecked(True)
+        row.addWidget(self.snap)
+        self.setToolTip(
+            "Alt 點選群組內單鏡。右鍵可將選取片段存為素材庫群組。拖曳素材至此軌。距原切點半秒內會替換該鏡，其餘延續至下一鏡。"
+        )
+
+    def track(self):
+        w = self.studio
+        return edits.materialize(
+            w.storyboard_items, w.storyboard_schedule, w.audio_duration
+        )
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Paint:
+            self.update()
+        return False
+
+    def refresh(self):
+        self.selected.intersection_update(range(len(self.track())))
+        self.inspector.refresh()
+        self.info.setText(f"{len(self.track())} 鏡   ·   已選 {len(self.selected)}")
+        self.update()
+
+    def warn(self, message):
+        self.studio._set_status(message, "#F5B942")
+        QToolTip.showText(self.mapToGlobal(self.rect().center()), message, self)
+
+    def commit(self, track, label, selected):
+        edits.check(track, self.studio.audio_duration)
+        if self.studio.apply_shots(edits.serialize(track), label):
+            self.selected = selected
+            self.refresh()
+            return True
+        return False
+
+    def open_arrange(self):
+        if self.studio.audio_duration < 0.5:
+            self.warn("請先載入主音樂")
+            return
+        dialog = ArrangeDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def open_repeat(self, parts=None):
+        try:
+            if self.studio.audio_duration < 0.5:
+                raise ValueError("請先載入主音樂")
+            dialog = RepeatDialog(self, parts)
+            dialog.exec()
+            dialog.deleteLater()
+        except ValueError as exc:
+            self.warn(str(exc))
+
+    def save_group(self):
+        try:
+            parts = pattern(self.track(), self.selected)
+        except ValueError as exc:
+            self.warn(str(exc))
+            return
+        name, ok = QInputDialog.getText(self, "儲存循環群組", "素材庫群組名稱")
+        if ok and name.strip():
+            shelf = self.studio.media_bin
+            if name.strip() in shelf.patterns:
+                self.warn("名稱已存在，請使用其他名稱")
+                return
+            self.studio._push_undo_snapshot("儲存循環群組")
+            shelf.patterns[name.strip()] = parts
+            shelf.refresh_patterns()
+            self.studio.session_rendered = False
+
+    def run(self, action):
+        self.setFocus()
+        w = self.studio
+        track = self.track()
+        chosen = self.selected
+        t = round(w.preview_time, 2)
+        try:
+            if action == "split":
+                result = edits.split(track, t)
+                chosen = {i for i, s in enumerate(result) if s["start_sec"] == t}
+            elif action == "paste":
+                self.place(self.clipboard, t)
+                return
+            elif not chosen:
+                raise ValueError("請先選取片段")
+            elif action == "copy":
+                self.clipboard = [dict(track[i]) for i in sorted(chosen)]
+                self.info.setText(f"已複製 {len(chosen)} 鏡")
+                return
+            elif action == "delete":
+                result = edits.erase(track, chosen, w.track_background())
+                chosen = set()
+            elif action == "lock":
+                lock = not all(track[i].get("locked") for i in chosen)
+                result = [
+                    dict(s, locked=lock) if i in chosen else s
+                    for i, s in enumerate(track)
+                ]
+            else:
+                result = edits.group(track, chosen, action == "ungroup")
+            self.commit(result, self.ACTIONS[action], chosen)
+        except ValueError as exc:
+            self.warn(str(exc))
+
+    def place(self, clips, target, moving=None):
+        w = self.studio
+        result = edits.paste(
+            self.track(),
+            clips,
+            target,
+            w.audio_duration,
+            w.track_background() if clips else "",
+            moving,
+        )
+        starts = {
+            round(c["start_sec"] + target - clips[0]["start_sec"], 2) for c in clips
+        }
+        self.commit(
+            result,
+            "移動" if moving else "貼上",
+            {i for i, s in enumerate(result) if s["start_sec"] in starts},
+        )
+
+    def batch_set(self, key, value):
+        track = self.track()
+        try:
+            edits.unlocked(track, self.selected)
+            if key in ("speed", "loop_mode"):
+                from studio.media_bin import VIDEOS
+                if any(not track[i]["path"].lower().endswith(VIDEOS) for i in self.selected):
+                    raise ValueError("播放速度與循環模式請只選影片")
+            for i in self.selected:
+                track[i][key] = value
+            self.commit(track, "批次調整片段", self.selected.copy())
+        except ValueError as exc:
+            self.warn(str(exc))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_A and event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            self.selected = set(range(len(self.track())))
+            self.refresh()
+            return
+        if event.key() == Qt.Key.Key_Escape:
+            self.drag = self.marker = None
+            self.ghosts.clear()
+            self.selected.clear()
+            self.refresh()
+            return
+        for action, key in self.KEYS.items():
+            if event.keyCombination().toCombined() == QKeySequence(key)[0].toCombined():
+                self.run(action)
+                return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        for action, label in self.ACTIONS.items():
+            menu.addAction(
+                label + "\t" + self.KEYS[action], lambda _, a=action: self.run(a)
+            )
+        menu.addSeparator()
+        for key, title, options in (
+            ("camera", "批次鏡頭運動", CAMERAS),
+            ("loop_mode", "批次影片循環", LOOPS),
+            ("speed", "批次播放速度", {v: f"{v}×" for v in (0.5, 0.75, 1, 1.25, 1.5, 2)}),
+            ("hard_cut", "批次轉場", {True: "硬切", False: "跟隨專案"}),
+        ):
+            sub = menu.addMenu(title)
+            sub.setEnabled(bool(self.selected))
+            for value, name in options.items():
+                sub.addAction(name, lambda _, k=key, v=value: self.batch_set(k, v))
+        menu.addAction("循環填滿或重複指定次數", lambda: self.open_repeat())
+        menu.addAction("將選取片段存為素材庫群組", self.save_group)
+        menu.exec(event.globalPos())
+
+    def snap_time(self, t, bypass=False):
+        if self.snap.isChecked() and not bypass:
+            tl = self.timeline
+            points = [0, self.studio.audio_duration, tl._cur_time, *tl._beats]
+            points.extend(v for line in tl._subtitles for v in line[:2])
+            points.extend(s["start_sec"] for s in self.track())
+            nearest = min(points, key=lambda pt: abs(pt - t))
+            if abs(tl._sec_to_x(nearest) - tl._sec_to_x(t)) <= 7:
+                t = nearest
+        return round(t, 2)
+
+    def dragEnterEvent(self, event):
+        if event.source() is self.studio.media_bin.listing:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+
+    def drop_position(self, event):
+        t = self.timeline._x_to_sec(event.position().x())
+        return self.snap_time(t, event.modifiers() & Qt.KeyboardModifier.AltModifier)
+
+    def drop_span(self, t):
+        duration = self.studio.audio_duration
+        if duration < 0.5:
+            return []
+        starts = [s["start_sec"] for s in self.track()]
+        t = min(duration - 0.5, max(0, t))
+        t = 0 if t < 0.5 else next((s for s in starts if abs(s - t) < 0.5), t)
+        return [(t, next((s for s in starts if s > t), duration))]
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+        self.ghosts = self.drop_span(self.drop_position(event))
+        self.marker = self.ghosts[0][0] if self.ghosts else None
+        self.update()
+
+    def dragLeaveEvent(self, event):
+        self.ghosts.clear()
+        self.marker = None
+        self.update()
+
+    def dropEvent(self, event):
+        self.ghosts.clear()
+        self.marker = None
+        self.update()
+        media = self.studio.media_bin
+        if event.source() is media.listing and media.listing.currentRow() >= 0:
+            t = self.drop_position(event)
+            path = media.paths[media.listing.currentRow()]
+            self.studio.place_media(path, t)
+            self.dragEnterEvent(event)
+
+    def hit(self, x):
+        tl = self.timeline
+        track = self.track()
+        for i, s in enumerate(track):
+            left, right = tl._sec_to_x(s["start_sec"]), tl._sec_to_x(s["end_sec"])
+            if left <= x < right:
+                margin = min(7, (right - left) / 4)
+                edge = (
+                    i if x - left <= margin else i + 1 if right - x <= margin else None
+                )
+                return i, edge
+        return None, None
+
+    def mousePressEvent(self, event):
+        self.setFocus()
+        x = event.position().x()
+        i, edge = self.hit(x)
+        if i is None:
+            return
+        track = self.track()
+        token = track[i].get("group")
+        group = {
+            j for j, s in enumerate(track) if token and s.get("group") == token
+        } or {i}
+        self._ctrl_toggle = None
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self._ctrl_toggle = self.selected ^ group
+            if i not in self.selected:
+                self.selected = group
+        elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.selected ^= group
+        elif event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            self.selected = {i}
+        elif i not in self.selected:
+            self.selected = group
+        self.refresh()
+        self.studio._switch_tab("clip", 6)
+        if event.button() == Qt.MouseButton.LeftButton and i in self.selected:
+            self.drag = (x, edge, i)
+
+    def mouseMoveEvent(self, event):
+        x = event.position().x()
+        if not self.drag:
+            i, edge = self.hit(x)
+            self.setCursor(
+                Qt.CursorShape.SizeHorCursor
+                if edge is not None
+                else Qt.CursorShape.OpenHandCursor
+            )
+            return
+        self.ghosts.clear()
+        origin, edge, i = self.drag
+        if not self.selected or max(self.selected) >= len(self.track()):
+            self.marker = None
+            return
+        if abs(x - origin) < 3:
+            self.marker = None
+        else:
+            tl = self.timeline
+            t = tl._x_to_sec(x)
+            if edge is None:
+                t += self.track()[min(self.selected)]["start_sec"] - tl._x_to_sec(
+                    origin
+                )
+            self.marker = self.snap_time(max(0, t), event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            if edge is None:
+                track = self.track()
+                delta = self.marker - track[min(self.selected)]["start_sec"]
+                self.ghosts = [(track[j]["start_sec"] + delta, track[j]["end_sec"] + delta)
+                               for j in sorted(self.selected)]
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        self.ghosts.clear()
+        if not self.drag:
+            return
+        self.mouseMoveEvent(event)
+        origin, edge, i = self.drag
+        t = self.marker
+        self.drag = self.marker = None
+        self.ghosts.clear()
+        self.update()
+        if t is None:
+            if self._ctrl_toggle is not None:
+                self.selected = self._ctrl_toggle
+                self.refresh()
+            if not event.modifiers():
+                self.studio.seek_to(self.timeline._x_to_sec(origin))
+            return
+        track = self.track()
+        try:
+            if edge is not None:
+                result = edits.resize(track, edge, t, self.studio.track_background())
+                self.commit(
+                    result, "調整長度", {j + int(edge == 0) for j in self.selected}
+                )
+            else:
+                copying = event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                clips = [track[j] for j in sorted(self.selected)]
+                self.place(clips, t, None if copying else self.selected)
+        except ValueError as exc:
+            self.warn(str(exc))
+
+    def wheelEvent(self, event):
+        self.timeline.wheelEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#181A22"))
+        p.setPen(QColor("#CDD1E6"))
+        p.drawText(10, 26, "影像")
+        tl = self.timeline
+        start = int(tl._track_x0())
+        p.setClipRect(start, 0, int(tl._track_w()), self.height())
+        track = self.track()
+        if not track:
+            title = (
+                os.path.basename(self.studio.ent_visual.text())
+                or "從素材庫拖曳圖片或影片至任一時間點"
+            )
+            p.drawText(start + 8, 26, title)
+        for i, shot in enumerate(track):
+            x = tl._sec_to_x(shot["start_sec"])
+            width = tl._sec_to_x(shot["end_sec"]) - x
+            if width <= 1 or x + width < start or x >= self.width():
+                continue
+            r = QRectF(x, 3, width - 1, 36)
+            shade = "#30313C" if shot.get("fill") else "#413A69" if i % 2 else "#30445E"
+            p.fillRect(r, QColor("#6652AD" if i in self.selected else shade))
+            if i in self.selected:
+                p.setPen(QColor("#CEBDFF"))
+                p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+            if shot.get("group"):
+                p.fillRect(QRectF(x, 3, width - 1, 3), QColor("#45C8D6"))
+            p.setPen(QColor("#F1F2F5"))
+            label = ("鎖定 " if shot.get("locked") else "") + (
+                "底圖 " if shot.get("fill") else ""
+            )
+            label += os.path.basename(shot["path"])
+            if width > 14:
+                p.drawText(
+                    r.adjusted(6, 0, -4, 0), Qt.AlignmentFlag.AlignVCenter,
+                    p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideMiddle, int(width - 12))
+                )
+        p.fillRect(int(tl._sec_to_x(tl._cur_time)), 0, 2, 43, QColor("#45C8D6"))
+        for a, b in self.ghosts:
+            left = tl._sec_to_x(a)
+            ghost = QRectF(left, 3, tl._sec_to_x(b) - left, 36)
+            valid = a >= 0 and b <= self.studio.audio_duration + .001
+            p.fillRect(ghost, QColor(57, 223, 190, 85) if valid else QColor(249, 90, 90, 110))
+            p.setPen(QColor("#72F5DA" if valid else "#FF8585"))
+            p.drawRect(ghost)
+        if self.marker is not None:
+            x = int(tl._sec_to_x(self.marker))
+            p.fillRect(x, 0, 2, 43, QColor("#F8DE97"))
+            label = max(start, x - 78)
+            p.fillRect(label, 8, 76, 24, QColor("#101114"))
+            p.setPen(QColor("#F8DE97"))
+            p.drawText(label + 4, 25, f"{self.marker:.2f}s")
+        p.end()

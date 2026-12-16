@@ -134,6 +134,7 @@ const ArtworkMedia: React.FC<{
     let flashPeak = 0;
     if (!blurredBackdrop && transitionStyle === "prism_flash") {
       for (let i = 1; i < storyboardClips.length; i++) {
+        if (storyboardClips[i].hardCut) continue;
         const cutF = Math.round(storyboardClips[i].startSec * fps);
         const d = Math.abs(frame - cutF);
         if (d < transFrames) {
@@ -153,7 +154,7 @@ const ArtworkMedia: React.FC<{
           );
           if (durF <= 0) return null;
           const fadeIn =
-            idx === 0 || transFrames === 0
+            idx === 0 || clip.hardCut || transFrames === 0
               ? 1
               : interpolate(frame - fromF, [0, transFrames], [0, 1], {
                   extrapolateLeft: "clamp",
@@ -163,7 +164,13 @@ const ArtworkMedia: React.FC<{
             <Sequence key={`${clip.file}-${idx}`} from={fromF} durationInFrames={durF}>
               <AbsoluteFill style={{ opacity: fadeIn }}>
                 {clip.isVideo ? (
-                  <Video src={staticFile(clip.file)} loop muted objectFit={fitMode} style={baseMediaStyle} />
+                  <Sequence from={-Math.round((clip.phase ?? 0) * fps)} layout="none">
+                    <Video src={staticFile(clip.file)} loop muted
+                      trimBefore={Math.round((clip.sourceIn ?? 0) * fps)}
+                      trimAfter={clip.sourceOut ? Math.round(clip.sourceOut * fps) : undefined}
+                      playbackRate={clip.speed ?? 1}
+                      objectFit={fitMode} style={baseMediaStyle} />
+                  </Sequence>
                 ) : (
                   <Img src={staticFile(clip.file)} style={imgMediaStyle} />
                 )}

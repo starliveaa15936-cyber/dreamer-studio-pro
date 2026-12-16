@@ -29,7 +29,29 @@ from core import render_engine
 from core.logging_utils import get_log_file_path, get_logger, reset_logging, setup_logging
 
 
+def setUpModule():
+    from PyQt6.QtWidgets import QApplication
+    global _previous_windows, _test_app
+    # Earlier test modules may already have initialized the process-wide logger.
+    setup_logging(force=True)
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _test_app = QApplication.instance() or QApplication([])
+    _previous_windows = set(_test_app.topLevelWidgets())
+
+
 def tearDownModule():
+    # Destroy the test module's remaining Qt windows before SIP interpreter shutdown.
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    from PyQt6.QtWidgets import QDialog, QMainWindow
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    for window in _test_app.topLevelWidgets():
+        if sip.isdeleted(window) or window in _previous_windows:
+            continue
+        if window.parent() is None and isinstance(window, (QDialog, QMainWindow)):
+            sip.delete(window)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     reset_logging()
     shutil.rmtree(_TEST_LOG_DIR, ignore_errors=True)
 
@@ -2792,8 +2814,10 @@ class TestShortsCover(unittest.TestCase):
             cover = os.path.join(td, "CoverSong_short_cover.jpg")
             self.assertTrue(os.path.exists(thumb), "主片 16:9 縮圖沒有產出")
             self.assertTrue(os.path.exists(cover), "雙重輸出時沒有連動產出 9:16 封面")
-            self.assertEqual(Image.open(thumb).size, (1280, 720))
-            self.assertEqual(Image.open(cover).size, (720, 1280))
+            with Image.open(thumb) as image:
+                self.assertEqual(image.size, (1280, 720))
+            with Image.open(cover) as image:
+                self.assertEqual(image.size, (720, 1280))
             # 9:16 封面使用 9:16 專屬背景（藍），主片縮圖使用主背景（紅）
             def _top_color(p):
                 c = np.asarray(Image.open(p).convert("RGB"))[40:200, 100:-100].reshape(-1, 3).mean(axis=0)
@@ -2831,10 +2855,11 @@ class TestShortsCover(unittest.TestCase):
                 dlg.close()
                 cover = os.path.join(td, "KitSong_yt_short_cover.jpg")
                 self.assertEqual(os.path.exists(cover), dual, dlg.lbl_status.text())
-                self.assertEqual(Image.open(os.path.join(td, "KitSong_yt_thumb.jpg")).size, (1280, 720))
-            im = Image.open(cover)
-            self.assertEqual(im.size, (720, 1280))
-            px = np.asarray(im.convert("RGB"))[200:500, 100:600].reshape(-1, 3).mean(axis=0)
+                with Image.open(os.path.join(td, "KitSong_yt_thumb.jpg")) as image:
+                    self.assertEqual(image.size, (1280, 720))
+            with Image.open(cover) as im:
+                self.assertEqual(im.size, (720, 1280))
+                px = np.asarray(im.convert("RGB"))[200:500, 100:600].reshape(-1, 3).mean(axis=0)
             self.assertGreater(px[2], px[0], "9:16 封面應使用 9:16 專屬背景")
         finally:
             shutil.rmtree(td, ignore_errors=True)
@@ -2867,8 +2892,10 @@ class TestShortsCover(unittest.TestCase):
                 )
             self.assertTrue(res.get("short_mp4"))
             self.assertTrue(res.get("short_thumbnail") and os.path.exists(res["short_thumbnail"]))
-            self.assertEqual(Image.open(res["short_thumbnail"]).size, (720, 1280))
-            self.assertEqual(Image.open(res["thumbnail"]).size, (1280, 720))
+            with Image.open(res["short_thumbnail"]) as image:
+                self.assertEqual(image.size, (720, 1280))
+            with Image.open(res["thumbnail"]) as image:
+                self.assertEqual(image.size, (1280, 720))
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
@@ -4739,7 +4766,13 @@ class TestJuryAuditCriticalAndHighFixes(unittest.TestCase):
             spec_txt = f.read()
         self.assertIn('"_sounddevice_data"', spec_txt)
         self.assertIn('"ctranslate2"', spec_txt)
-        self.assertIn("v3.5.0", spec_txt)
+        self.assertIn("4.0 Beta", spec_txt)
+        self.assertIn("assets/fonts", spec_txt)
+        self.assertIn("remotion_renderer", spec_txt)
+        self.assertIn("node_modules", spec_txt)
+        from core.updater import APP_VERSION, is_newer_version
+        self.assertTrue(is_newer_version(APP_VERSION, "4.0.0-alpha.6"))
+        self.assertTrue(is_newer_version("4.0.0", APP_VERSION))
 
 
 class TestCompilationEngine(unittest.TestCase):

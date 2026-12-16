@@ -1,12 +1,43 @@
-# Dreamer Studio Pro (v3.5.0)
+# Dreamer Studio Pro 4.0 RC 2
+
+[操作手冊](MANUAL.md) 包含首次啟動、舊版專案升級、分鏡循環、字幕對齊、生成預算和工作區復原。
+
+### 使用個人 Gemini API 金鑰
+
+1. 在[Google AI Studio](https://aistudio.google.com/api-keys) 建立自己的金鑰，確認所屬專案已開通所選模型及所需計費。
+2. 從素材庫開啟「Gen AI」，選「個人 Gemini API 金鑰」，貼入遮罩欄位。此模式免裝 Google Cloud CLI，無需 projects.json。預設僅供本次視窗使用。「加密儲存」可讓此 Windows 帳戶下次沿用。「忘記金鑰」僅移除本機副本。
+3. 按「測試連線」查詢模型權限。此步驟不生圖，也無法確認抵免資格。選圖片、尺寸與比例，輸入提示詞，設定月預算及本次上限，兩者須留足畫面顯示的緩衝金額。
+4. 勾選費用確認後生成，成功後圖片會加入素材庫。上限是本機送出前的估算檢查，實際費用由金鑰所屬專案結算。失敗時不切換帳戶，也不使用 Flow。
+
+[RC 1 驗收與已知限制](RC1.md) 記錄 Windows 可攜版驗收方式。此版本供本機驗收，尚未正式發布。
+
+[Beta 3 操作與驗收紀錄](BETA3.md) 涵蓋拖曳落點預覽、批次調整、字幕時間保留、生成預算與工作區復原。
+
+[開源版金鑰防護與提交檢查](SECURITY.md)
+
+[Beta 2 實戰驗收紀錄](BETA2.md) 包含雙曲批次輸出、逐字對齊、離線聽寫、記憶體量測與 Windows 封裝檢查。
+
+[Beta 1 驗收與打包檢查](BETA.md) 包含橫直雙輸出、素材庫搜尋與更新效能、封裝啟動自檢及已知限制。
+
+[Alpha 6 工具視窗與素材重用](ALPHA6.md) 分鏡與封面都能選用專案素材，付款被拒時會釋放本機預算。
+
+[Alpha 5 生成素材與計費說明](ALPHA5.md) 從素材庫開啟 Gen AI，自訂提示詞生成圖片或影片。
+
+[Alpha 4 使用與驗收紀錄](ALPHA4.md) 包含片段循環、倒放、獨立運鏡、群組重複與智慧分鏡。點選影像片段可設定循環，從時間軸上方開啟「循環填滿」或「智慧編排」。
+
+使用原本的 `啟動_DreamerStudio.bat` 開啟工作室。先在「歌詞」載入音樂，或從「素材」匯入音檔再按右鍵設為主音樂。匯入圖片和影片後，從素材庫拖曳至影像軌，同一素材可以重複使用。點選片段可調整時間與影片裁切。Ctrl 拖曳會複製並覆寫目的區間，Ctrl+Z 可復原。
+
+詳見 [Alpha 3 操作與驗收紀錄](ALPHA3.md)。若要保留相容 V3.5 的舊檔，請將編輯後的專案另存新檔。
+
+## V3.5.0 既有功能
 
 核心功能可純本機免費離線執行（LRCLIB 抓詞與 GitHub 檢查更新需連網）：AI 歌詞對齊、自動掃漏詞與 OpenGL 3.3 全 GPU 統一預覽／FFmpeg 直寫渲染 MV 雙重輸出剪輯工作室（Windows / PyQt6 / ModernGL / FFmpeg / Whisper `stable-ts`）。
 
 ## 主要功能
 
-- **✨ 合一「AI 對齊＆掃漏詞」＋ 雙色即時審核列**：
+- **✨ AI 強制對齊、AI 補漏詞與雙色審核列**
   - 支援 `tiny` / `base` / `small` / `medium` / `large-v3-turbo` / `large-v3`，自動偵測 NVIDIA CUDA 12（`cublas`/`cudnn`）與 VRAM 防呆（RTX 3070 Ti 等 6GB+ 顯卡自動啟用 `CUDA float16`，缺庫或低顯存自動無縫退回 CPU）。
-  - 開啟 **`掃漏詞`** 後，強制對齊完成直接共用同一個 Whisper 模型掃描空白段落漏唱人聲（歌詞框留空則自動全曲 AI 聽寫），自動轉台灣繁體並濾除間奏幻覺。
+  - 先按「AI 強制對齊」處理既有歌詞。完成後有需要才按「AI 補漏詞」掃描空白段落。歌詞框留空時，補漏詞會執行全曲聽寫。兩個任務互斥。
   - 編輯框與底部時間軸雙色區隔：**🔴 紅字**（原本歌詞未對上）vs **🟦 青綠字**（AI 自動補入候選句），支援浮動審核列一鍵 `⬇ 下個試聽`、`✔ 保留`、`🗑 刪除`、`✔ 全留`、`🗑 全刪`，時間軸右鍵亦可針對任意空檔單點補辨識。
   - 內建 LRCLIB 免費抓詞、**本機免費防跑版雙語翻譯（直連 Ollama / LM Studio，滑動視窗＋ID 嚴格校驗＋對半拆批重試，零時間軸錯位）**、Suno 結構標籤清理與 `pythonw.exe` 無主控台穩定防呆。
 - **📱 16:9 主片 ＋ 9:16 短影音雙重輸出**：
@@ -86,7 +117,7 @@
 .venv\Scripts\python.exe cli.py translate --input song.lrc --output song_bi.lrc --model qwen2.5:7b
 
 # 3. 資料夾級無人值守滿血產線（支援斷點續跑帳本、無詞全曲聽寫/掃漏詞、紅字過多自動轉存 needs_review/*.dsp.json、完成後自動組裝長合輯）
-.venv\Scripts\python.exe cli.py batch --input-dir D:\Songs --output-dir D:\MV_Out --align --detect-missing --auto-theme --short --srt --thumb --yt-kit --register-review --auto-compile --compile-title "精選歌單合輯"
+.venv\Scripts\python.exe cli.py batch --input-dir D:\Songs --output-dir D:\MV_Out --align --auto-theme --short --srt --thumb --yt-kit --register-review --auto-compile --compile-title "精選歌單合輯"
 
 # 4. 獨立將資料夾內多支單曲主片組裝為長片歌單合輯（自動排除 *_shorts.mp4，產出合輯 MP4 + 合併總 SRT + 精準章節時間軸文案包）
 .venv\Scripts\python.exe cli.py compile --input-dir D:\MV_Out --out D:\MV_Out\深夜作業用歌單.mp4 --title "深夜作業用歌單" --thumb --yt-kit

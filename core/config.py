@@ -9,6 +9,7 @@ Dreamer Studio Pro — 設定結構、英文內部鍵值（Enum / Key）與向�
 4. 拖曳座標以畫布實際像素範圍邊界限制，避免任何元件被拖出畫面外找不到。
 """
 
+from core.credential_guard import public_data
 import base64
 import ctypes
 import json
@@ -669,7 +670,7 @@ class _DPAPI_DATA_BLOB(ctypes.Structure):
 
 
 def _protect_secret_str(plaintext: str) -> str:
-    """在 Windows 以目前使用者的 DPAPI (CryptProtectData) 加密字串；非 Windows 退回本地 0600 檔案存放。"""
+    """在 Windows 以目前使用者的 DPAPI (CryptProtectData) 加密字串；無法加密時拒絕寫入。"""
     text = (plaintext or "").strip()
     if not text:
         return ""
@@ -690,8 +691,8 @@ def _protect_secret_str(plaintext: str) -> str:
                     kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
                 return "dpapi:" + base64.b64encode(enc).decode("ascii")
         except Exception:
-            logger.warning("DPAPI 加密失敗，退回本機專屬憑證檔存放", exc_info=True)
-    return "b64:" + base64.b64encode(raw).decode("ascii")
+            logger.warning("DPAPI 加密失敗，取消儲存", exc_info=True)
+    return ""
 
 
 def _unprotect_secret_str(encoded: str) -> str:
@@ -731,11 +732,14 @@ def save_gemini_api_key_secret(api_key: str) -> bool:
     data = load_json_safe(path) or {}
     clean = (api_key or "").strip()
     if clean:
-        data["gemini_api_key_enc"] = _protect_secret_str(clean)
+        encrypted = _protect_secret_str(clean)
+        if not encrypted.startswith("dpapi:"):
+            return False
+        data["gemini_api_key_enc"] = encrypted
     else:
         data.pop("gemini_api_key_enc", None)
     data.pop("gemini_api_key", None)
-    ok = save_json_atomic(path, data, compact=False)
+    ok = save_json_atomic(path, data, compact=False, _private=True)
     if ok and sys.platform != "win32":
         try:
             os.chmod(path, 0o600)
@@ -744,13 +748,15 @@ def save_gemini_api_key_secret(api_key: str) -> bool:
     return ok
 
 
-def load_gemini_api_key_secret() -> str:
+def load_gemini_api_key_secret(*, encrypted_only=False) -> str:
     """從本機加密機密檔讀取 Gemini API Key。"""
     path = get_local_secrets_path()
     data = load_json_safe(path)
     if not data:
         return ""
     enc = str(data.get("gemini_api_key_enc") or "").strip()
+    if encrypted_only and not enc.startswith("dpapi:"):
+        return ""
     if enc:
         return _unprotect_secret_str(enc)
     return str(data.get("gemini_api_key") or "").strip()
@@ -778,11 +784,13 @@ def load_json_safe(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def save_json_atomic(path: str, data: Dict[str, Any], compact: bool = False) -> bool:
+def save_json_atomic(path: str, data: Dict[str, Any], compact: bool = False, *, _private=False) -> bool:
     """以暫存檔原子取代方式寫入 JSON，防止當機造成設定檔損毀；compact=True 可大幅縮小 session 體積。"""
     try:
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
+        if not _private:
+            data = public_data(data)
         fd, tmp_path = tempfile.mkstemp(prefix=".dreamer_tmp_", suffix=".json", dir=parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:

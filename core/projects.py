@@ -11,6 +11,7 @@ import threading
 import uuid
 from typing import Callable, Dict, List, Optional
 
+from core.credential_guard import public_data
 from core.config import load_json_safe, save_json_atomic
 from core.logging_utils import get_logger
 
@@ -295,11 +296,10 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
     將專案設定 (.dsp.json) 與所有引用的本機素材（音訊、背景、分鏡、字體、浮水印、片頭片尾）
     一鍵打包為可攜式 .zip 搬家包，換電腦解壓即可無痛開啟。
     """
-    import copy
     import json
     import zipfile
 
-    doc = copy.deepcopy(project_doc)
+    doc = public_data(project_doc)
     sess = doc.setdefault("session", {})
     cfg = doc.setdefault("settings", {})
     packed_map: Dict[str, str] = {}
@@ -308,6 +308,12 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
         p = str(raw_p or "").strip()
         if not p or not os.path.isfile(p):
             return p
+        media = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".aac", ".opus", ".wma", ".aiff",
+                 ".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".wmv", ".ts", ".mpeg", ".mpg",
+                 ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".avif",
+                 ".otf", ".ttf", ".ttc", ".woff", ".woff2"}
+        if any(os.path.splitext(f)[1].lower() not in media for f in (p, os.path.realpath(p))):
+            raise ValueError("搬家包僅接受媒體與字型，已停止匯出。")
         norm = os.path.normcase(os.path.abspath(p))
         if norm in packed_map:
             return packed_map[norm]
@@ -318,6 +324,11 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
     for k in _SESSION_ASSET_KEYS:
         if sess.get(k):
             sess[k] = _pack_path(sess[k])
+    for pattern in (sess.get("shot_patterns") or {}).values():
+        for shot in pattern:
+            shot["path"] = _pack_path(shot["path"])
+    if sess.get("media_paths"):
+        sess["media_paths"] = [_pack_path(p) for p in sess["media_paths"]]
     if sess.get("storyboard_paths"):
         sess["storyboard_paths"] = [_pack_path(p) for p in sess["storyboard_paths"]]
     if sess.get("storyboard_items"):
@@ -383,6 +394,11 @@ def import_project_bundle_zip(zip_path: str, extract_dir: str) -> Dict:
     for k in _SESSION_ASSET_KEYS:
         if sess.get(k):
             sess[k] = _resolve_rel(sess[k])
+    for pattern in (sess.get("shot_patterns") or {}).values():
+        for shot in pattern:
+            shot["path"] = _resolve_rel(shot["path"])
+    if sess.get("media_paths"):
+        sess["media_paths"] = [_resolve_rel(p) for p in sess["media_paths"]]
     if sess.get("storyboard_paths"):
         sess["storyboard_paths"] = [_resolve_rel(p) for p in sess["storyboard_paths"]]
     if sess.get("storyboard_items"):

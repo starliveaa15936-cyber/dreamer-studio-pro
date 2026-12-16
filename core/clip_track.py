@@ -1,0 +1,165 @@
+"""Non-destructive edits on a continuous single visual track, in song seconds."""
+
+from uuid import uuid4
+
+MIN = 0.5
+
+
+def materialize(items, schedule, duration):
+    if not items:
+        return []
+    if not schedule:
+        schedule = [(0, duration, 0)]
+    return [
+        dict(items[i], start_sec=round(a, 2), end_sec=round(b, 2))
+        for a, b, i in schedule
+    ]
+
+
+def serialize(track):
+    return [{k: v for k, v in shot.items() if k != "end_sec"} for shot in track]
+
+
+def check(track, duration):
+    cursor = 0
+    for shot in track:
+        if abs(shot["start_sec"] - cursor) > 0.011:
+            raise ValueError("片段之間有空隙或重疊")
+        if shot["end_sec"] - cursor < MIN - 0.001:
+            raise ValueError("片段至少需 0.5 秒，請移近切點或放大時間軸")
+        cursor = shot["end_sec"]
+    if track and abs(cursor - duration) > 0.011:
+        raise ValueError("片段超出歌曲範圍")
+
+
+def unlocked(track, chosen):
+    if not chosen:
+        raise ValueError("請先選取影像片段")
+    if any(track[i].get("locked") for i in chosen):
+        raise ValueError("選取範圍有已鎖定片段")
+
+
+def group(track, chosen, remove=False):
+    unlocked(track, chosen)
+    if not remove and len(chosen) < 2:
+        raise ValueError("按住 Shift 點選多個片段再群組")
+    token = uuid4().hex if not remove else ""
+    return [dict(s, group=token) if i in chosen else s for i, s in enumerate(track)]
+
+
+def tail(shot, start):
+    offset = shot.get("phase", 0) + start - shot["start_sec"]
+    return dict(shot, start_sec=start, phase=round(offset, 3), hard_cut=True)
+
+
+def split(track, t):
+    t = round(t, 2)
+    for i, s in enumerate(track):
+        if s["start_sec"] < t < s["end_sec"]:
+            unlocked(track, {i})
+            follow = tail(s, t)
+            if i and not s.get("hard_cut"):
+                prev = track[i - 1]
+                follow["phase"] += min(
+                    0.95, 0.35 * (prev["end_sec"] - prev["start_sec"])
+                )
+            result = track[:i] + [dict(s, end_sec=t), follow] + track[i + 1 :]
+            check(result, track[-1]["end_sec"])
+            return result
+    raise ValueError("請將播放游標移至片段內")
+
+
+def resize(track, edge, t, background=None):
+    if edge in (0, len(track)):
+        unlocked(track, {0 if not edge else len(track) - 1})
+        duration = track[-1]["end_sec"]
+        fill = dict(path=background or track[0]["path"], fill=True, hard_cut=True)
+        if edge == 0:
+            result = [
+                dict(fill, start_sec=0, end_sec=t),
+                dict(track[0], start_sec=t),
+            ] + track[1:]
+        else:
+            result = track[:-1] + [
+                dict(track[-1], end_sec=t),
+                dict(fill, start_sec=t, end_sec=duration),
+            ]
+        check(result, duration)
+        return result
+    unlocked(track, {edge - 1, edge})
+    left, right = track[edge - 1 : edge + 1]
+    t = round(max(left["start_sec"] + MIN, min(right["end_sec"] - MIN, t)), 2)
+    return (
+        track[: edge - 1]
+        + [dict(left, end_sec=t), dict(right, start_sec=t)]
+        + track[edge + 1 :]
+    )
+
+
+def erase(track, chosen, background):
+    unlocked(track, chosen)
+    if len(chosen) == len(track):
+        return []
+    result = []
+    for i, s in enumerate(track):
+        if i in chosen:
+            if result and result[-1].get("fill"):
+                result[-1]["end_sec"] = s["end_sec"]
+            else:
+                result.append(
+                    dict(
+                        path=background,
+                        start_sec=s["start_sec"],
+                        end_sec=s["end_sec"],
+                        fill=True,
+                    )
+                )
+        else:
+            result.append(s)
+    return result
+
+
+def overwrite(track, shot):
+    """Preserve the unaffected head and tail when a clip overlaps another."""
+    start, end = shot["start_sec"], shot["end_sec"]
+    result = []
+    for src in track:
+        a, b = src["start_sec"], src["end_sec"]
+        if a >= end or b <= start:
+            result.append(src)
+            continue
+        if src.get("locked"):
+            raise ValueError("目的範圍含鎖定片段，已取消覆寫")
+        if a < start:
+            result.append(dict(src, end_sec=start))
+        if end < b:
+            result.append(tail(src, end))
+    return sorted(result + [shot], key=lambda s: s["start_sec"])
+
+
+def paste(track, clips, target, duration, background, moving=None):
+    if not clips:
+        raise ValueError("請先複製片段")
+    delta = round(target - clips[0]["start_sec"], 2)
+    if target < 0 or clips[-1]["end_sec"] + delta > duration + 0.01:
+        raise ValueError("放置位置超出歌曲，請往前移")
+    if moving:
+        track = erase(track, moving, background)
+    if not track:
+        track = [
+            dict(path=background, start_sec=0, end_sec=round(duration, 2), fill=True)
+        ]
+    groups = {}
+    for clip in clips:
+        shot = dict(
+            clip,
+            start_sec=round(clip["start_sec"] + delta, 2),
+            end_sec=round(clip["end_sec"] + delta, 2),
+        )
+        if not moving:
+            shot.pop("locked", None)
+            if shot.get("group"):
+                shot["group"] = groups.setdefault(shot["group"], uuid4().hex)
+        track = overwrite(track, shot)
+    check(track, duration)
+    return track

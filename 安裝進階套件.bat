@@ -37,12 +37,24 @@ echo.
 echo [2/3] 依 requirements.txt 安裝核心 UI、合成與 AI 對齊套件 ...
 "%PY_EXE%" -m pip install -r requirements.txt
 if errorlevel 1 (
-    echo [警告] 部分套件安裝失敗，請檢視上方訊息。
+    echo [錯誤] 部分套件安裝失敗，請檢視上方訊息。
+    pause
+    exit /b 1
 )
 
 echo.
 echo [3/3] 安裝 Demucs 人聲分離核心 ...
 "%PY_EXE%" -m pip install demucs==4.1.0 --no-deps
+if errorlevel 1 (
+    echo [錯誤] Demucs 安裝失敗。
+    pause
+    exit /b 1
+)
+
+echo 如需 Remotion 渲染與打包，請確認已安裝 Node.js。
+if not exist "remotion_renderer\node_modules\@remotion\cli" (
+    echo 請於 remotion_renderer 資料夾執行 npm ci。
+)
 
 echo.
 echo ============================================================

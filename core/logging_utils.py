@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 from logging.handlers import RotatingFileHandler
+from core.credential_guard import SafeFormatter
 from typing import Optional
 
 _LOG_INITIALIZED = False
@@ -80,7 +81,7 @@ def setup_logging(
                 backupCount=2,
                 encoding="utf-8",
             )
-            formatter = logging.Formatter(
+            formatter = SafeFormatter(
                 "%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
                 datefmt="%Y-%m-%d %H:%M:%S",
             )
@@ -88,6 +89,7 @@ def setup_logging(
             root.addHandler(handler)
         except Exception:
             sh = logging.StreamHandler(sys.stderr)
+            sh.setFormatter(SafeFormatter())
             root.addHandler(sh)
 
     _LOG_INITIALIZED = True

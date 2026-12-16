@@ -38,22 +38,19 @@ def get_remotion_project_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "remotion_renderer"
 
 
-def _find_npx_executable() -> Optional[str]:
-    if os.name == "nt":
-        return shutil.which("npx.cmd") or shutil.which("npx")
-    return shutil.which("npx")
+def _node_executable() -> Optional[str]:
+    import sys
+    if getattr(sys, "frozen", False):
+        node = Path(__file__).resolve().parent.parent / "node" / "node.exe"
+        return str(node) if node.is_file() else None
+    return shutil.which("node")
 
 
 def is_remotion_available(project_dir: Optional[Path] = None) -> bool:
-    """檢查本機是否具備執行 Remotion 商業渲染所需的 Node/npx 與已安裝套件。"""
+    """Use the installed CLI directly, without npm or automatic package installs."""
     proj = Path(project_dir) if project_dir else get_remotion_project_dir()
-    if not _find_npx_executable():
-        return False
-    if not (proj / "src" / "index.ts").is_file():
-        return False
-    if not (proj / "node_modules" / "@remotion" / "cli").exists():
-        return False
-    return True
+    return bool(_node_executable() and (proj / "src/index.ts").is_file()
+                and (proj / "node_modules/@remotion/cli/remotion-cli.js").is_file())
 
 
 def _stage_file(src_path: str, dst_path: Path) -> None:
@@ -208,12 +205,48 @@ def _normalize_remotion_offsets(style_cfg: Dict[str, Any], height: int) -> Tuple
     return tx, ty, wy, sy
 
 
+def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event):
+    """Bake per-shot sampling that browser video elements cannot reproduce."""
+    from contextlib import ExitStack
+    from moviepy import VideoClip
+    from core.video_reader import open_video as VideoFileClip
+    from PIL import Image
+    from core.render_engine import _sample_video_loop_frame
+    from core.shot_effects import playback, transform
+
+    fps = int(cfg.get("fps") or 30)
+    opts = playback(shot, cfg.get("video_loop_mode") or "crossfade")
+    source = shot["path"]
+    with ExitStack() as stack:
+        video = None
+        if Path(source).suffix.lower() in VIDEO_EXTS:
+            video = stack.enter_context(VideoFileClip(source, audio=False))
+        else:
+            raw = stack.enter_context(Image.open(source)).convert("RGB")
+
+        def frame(t):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("已取消分鏡渲染")
+            local = t + offset
+            img = raw if video is None else Image.fromarray(
+                _sample_video_loop_frame(video, local, video.duration, **opts))
+            result = transform(img, shot, local)
+            if result.width % 2 or result.height % 2:
+                result = result.resize((result.width + result.width % 2, result.height + result.height % 2))
+            return np.asarray(result)
+
+        clip = stack.enter_context(VideoClip(frame, duration=seconds))
+        clip.write_videofile(str(target), fps=fps, audio=False, codec="libx264",
+                             preset="veryfast", ffmpeg_params=["-crf","15"],logger=None)
+
+
 def _stage_storyboard_clips(
     style_cfg: Dict[str, Any],
     public_job_dir: Path,
     job_id: str,
     start_sec: float,
     duration_sec: float,
+    cancel_event=None,
 ) -> List[Dict[str, Any]]:
     """將 Studio 分鏡腳本（storyboard_items / storyboard_paths）暫存並換算為相對剪輯區間的 Remotion clips。"""
     raw_items = style_cfg.get("storyboard_items") or []
@@ -233,34 +266,61 @@ def _stage_storyboard_clips(
             if ps and os.path.isfile(ps):
                 entries.append((ps, None))
 
-    if len(entries) < 2:
+    if not entries or (len(entries) == 1 and not raw_items):
         return []
 
     n = len(entries)
     s0 = max(0.0, float(start_sec or 0.0))
     total_dur = max(0.5, float(duration_sec))
-    has_explicit_times = any(t is not None for _, t in entries)
+    from core.shot_effects import has_camera
+    has_explicit_times = any(t is not None for _, t in entries) or bool(raw_items)
+    if raw_items and any(t is None for _, t in entries):
+        from core.beat_analyzer import plan_storyboard_schedule
+        duration = max(float(style_cfg.get("storyboard_duration") or 0),s0+total_dur)
+        schedule = plan_storyboard_schedule(n,duration,style_cfg.get("storyboard_rhythm"),
+                                             manual_starts=[t for _,t in entries])
+        valid = [s for s in raw_items if isinstance(s,dict) and os.path.isfile(s.get("path") or "")]
+        raw_items = [dict(valid[i],start_sec=a) for a,b,i in schedule]
+        entries = [(s["path"],s["start_sec"]) for s in raw_items]
 
     clips: List[Dict[str, Any]] = []
     if has_explicit_times:
         # 依時間點排序，切分出落在 [s0, s0 + total_dur] 內的片段
-        timed = [(p, float(t) if t is not None else 0.0) for p, t in entries]
+        source = [it for it in raw_items if isinstance(it, dict) and os.path.isfile(str(it.get("path") or ""))]
+        timed = [(p, float(t) if t is not None else 0.0, source[i] if i < len(source) else {})
+                 for i, (p, t) in enumerate(entries)]
         timed.sort(key=lambda x: x[1])
         win_end = s0 + total_dur
-        for idx, (p, st_abs) in enumerate(timed):
+        for idx, (p, st_abs, shot) in enumerate(timed):
             ed_abs = timed[idx + 1][1] if idx + 1 < len(timed) else win_end
             if ed_abs <= s0 or st_abs >= win_end:
                 continue
             rel_s = max(0.0, st_abs - s0)
-            rel_e = min(total_dur, max(rel_s + 0.4, ed_abs - s0))
+            rel_e = min(total_dur, ed_abs - s0)
             ext = Path(p).suffix.lower() or ".png"
             fname = f"clip_{idx:02d}{ext}"
-            _stage_file(p, public_job_dir / fname)
+            phase = float(shot.get("phase") or 0) + max(0, s0 - st_abs)
+            baked = has_camera(shot) or (ext in VIDEO_EXTS and (
+                shot.get("reverse") or shot.get("loop_mode") or style_cfg.get("video_loop_mode") in ("pingpong","crossfade","freeze")))
+            if baked:
+                fname = f"clip_{idx:02d}_fx.mp4"
+                overlap = .6 if ed_abs < win_end else 0
+                _stage_effect_clip(shot,public_job_dir/fname,rel_e-rel_s+overlap,phase,style_cfg,cancel_event)
+                phase = 0
+                shot = {"hard_cut": shot.get("hard_cut")}
+            else:
+                _stage_file(p, public_job_dir / fname)
             clips.append(
                 {
                     "file": f"{job_id}/{fname}",
-                    "isVideo": ext in VIDEO_EXTS,
+                    "isVideo": baked or ext in VIDEO_EXTS,
+                    "baked": bool(baked),
                     "startSec": round(rel_s, 3),
+                    "sourceIn": float(shot.get("clip_in") or 0),
+                    "sourceOut": shot.get("clip_out"),
+                    "speed": float(shot.get("speed") or 1),
+                    "phase": phase,
+                    "hardCut": bool(shot.get("hard_cut")),
                     "durationSec": round(rel_e - rel_s, 3),
                 }
             )
@@ -436,8 +496,8 @@ def render_mv_with_remotion(
     - 當 `still_frame` 為 None 時呼叫 `npx remotion render` 產出 H.264 MP4
     """
     proj = Path(project_dir) if project_dir else get_remotion_project_dir()
-    npx_exe = _find_npx_executable()
-    if not npx_exe or not is_remotion_available(proj):
+    node_exe = _node_executable()
+    if not node_exe or not is_remotion_available(proj):
         raise RuntimeError(
             "Remotion 商業渲染環境尚未就緒（請確認已安裝 Node.js 並在 remotion_renderer/ 執行 npm install）。"
         )
@@ -476,6 +536,7 @@ def render_mv_with_remotion(
 
     job_id = f"_job_{uuid.uuid4().hex[:10]}"
     public_job_dir = proj / "public" / job_id
+    proc = None
     props_tmp_path: Optional[Path] = None
 
     try:
@@ -484,8 +545,12 @@ def render_mv_with_remotion(
         # 2. 暫存背景圖/影片與多分鏡腳本素材
         media_rel = ""
         media_is_video = False
+        if (not cfg.get("storyboard_items") and not cfg.get("storyboard_paths")
+                and visual_path and Path(visual_path).suffix.lower() in VIDEO_EXTS
+                and cfg.get("video_loop_mode") in ("freeze","pingpong","crossfade")):
+            cfg["storyboard_items"] = [dict(path=visual_path,start_sec=0)]
         storyboard_clips = _stage_storyboard_clips(
-            cfg, public_job_dir, job_id, start_sec=start_sec, duration_sec=duration_sec
+            cfg, public_job_dir, job_id, start_sec=start_sec, duration_sec=duration_sec, cancel_event=cancel_event
         )
         if not storyboard_clips and visual_path and os.path.isfile(visual_path):
             ext = Path(visual_path).suffix.lower() or ".png"
@@ -595,8 +660,8 @@ def render_mv_with_remotion(
         if still_frame is not None:
             safe_frame = max(0, min(props["durationInFrames"] - 1, int(still_frame)))
             cmd = [
-                npx_exe,
-                "remotion",
+                node_exe,
+                str(proj / "node_modules/@remotion/cli/remotion-cli.js"),
                 "still",
                 comp_id,
                 str(out_abs),
@@ -605,8 +670,8 @@ def render_mv_with_remotion(
             ]
         else:
             cmd = [
-                npx_exe,
-                "remotion",
+                node_exe,
+                str(proj / "node_modules/@remotion/cli/remotion-cli.js"),
                 "render",
                 comp_id,
                 str(out_abs),
@@ -668,6 +733,8 @@ def render_mv_with_remotion(
 
         return str(out_abs)
     finally:
+        if proc is not None and proc.stdout is not None:
+            proc.stdout.close()
         if props_tmp_path is not None:
             try:
                 props_tmp_path.unlink(missing_ok=True)

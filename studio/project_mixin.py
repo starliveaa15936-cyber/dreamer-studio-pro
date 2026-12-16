@@ -1,6 +1,12 @@
 # -*- coding: utf-8 -*-
 import os
 import threading
+import json
+import hashlib
+import time
+from pathlib import Path
+from copy import deepcopy
+from PyQt6.QtWidgets import QInputDialog
 from typing import Optional
 
 from PyQt6.QtCore import QTimer
@@ -36,8 +42,13 @@ class ProjectMixin:
 
     def _capture_undo_state(self) -> dict:
         return {
+            "auto_background": getattr(self, "_auto_background", False),
+            "shots": [dict(it) for it in self.storyboard_items],
+            "background": self.ent_visual.text(),
             "lyrics_text": self.txt_lyrics.toPlainText(),
-            "aligned_lines_cache": list(self.aligned_lines_cache),
+            "aligned_lines_cache": deepcopy(self.aligned_lines_cache),
+            "selection": sorted(self.video_lane.selected),
+            "patterns": deepcopy(self.media_bin.patterns),
             "unmatched_lines": sorted(self.unmatched_lines),
             "supplemented_lines": sorted(self.supplemented_lines),
             "song_title": self.ent_song_title.text(),
@@ -87,9 +98,21 @@ class ProjectMixin:
         self._undo_applying = True
         self._suppress_ui_events = True
         try:
+            if "shots" in snap and (snap["shots"] != self.storyboard_items or snap["background"] != self.ent_visual.text()):
+                self._auto_background = snap.get("auto_background", False)
+                self.ent_visual.setText(snap["background"])
+                self.load_visual_cache(snap["background"])
+                self.storyboard_items = [dict(it) for it in snap["shots"]]
+                self._reload_storyboard_cache()
+                self._refresh_storyboard_schedule()
+            if "patterns" in snap:
+                self.media_bin.patterns = deepcopy(snap["patterns"])
+                self.media_bin.refresh_patterns()
+            self.video_lane.selected = set(snap.get("selection", []))
+            self.video_lane.refresh()
             self.ent_song_title.setText(str(snap.get("song_title") or ""))
             self.txt_lyrics.setPlainText(str(snap.get("lyrics_text") or ""))
-            self.aligned_lines_cache = list(snap.get("aligned_lines_cache") or [])
+            self.aligned_lines_cache = deepcopy(snap.get("aligned_lines_cache") or [])
             self._apply_unmatched_marks(snap.get("unmatched_lines") or [])
             self._apply_supplemented_marks(snap.get("supplemented_lines") or [])
 
@@ -226,6 +249,10 @@ class ProjectMixin:
             "aligned_lines_cache": list(self.aligned_lines_cache),
             "unmatched_lines": sorted(self.unmatched_lines),
             "supplemented_lines": sorted(self.supplemented_lines),
+            "auto_background": getattr(self, "_auto_background", False),
+            "shot_patterns": {k:[dict(s) for s in v] for k,v in self.media_bin.patterns.items()},
+            "media_paths": list(self.media_bin.paths),
+            "media_meta": [dict(self.media_bin.meta.get(p, {})) for p in self.media_bin.paths],
             "storyboard_paths": list(self.storyboard_paths),
             "storyboard_items": [dict(it) for it in self.storyboard_items],
             "extra_short_clips": (
@@ -394,7 +421,6 @@ class ProjectMixin:
             "align_lang": self.cb_align_lang.currentText(),
             "align_voice_filter": self.sw_voice_filter.isChecked(),
             "align_vocal_sep": self.sw_vocal_sep.isChecked(),
-            "align_auto_missing": self.sw_auto_missing.isChecked(),
             "enable_dual_short": self.sw_dual_short.isChecked(),
             "enable_loudnorm": self.sw_loudnorm.isChecked(),
             "export_extras": self.sw_export_extras.isChecked(),
@@ -529,10 +555,10 @@ class ProjectMixin:
                 _set_cb(self.cb_ending_effect, "ending_effect")
             if hasattr(self, "ent_intro_video") and "intro_video_path" in data:
                 p_iv = str(data.get("intro_video_path") or "").strip()
-                self.ent_intro_video.setText(p_iv if (p_iv and os.path.exists(p_iv)) else "")
+                self.ent_intro_video.setText(p_iv or "")
             if hasattr(self, "ent_outro_video") and "outro_video_path" in data:
                 p_ov = str(data.get("outro_video_path") or "").strip()
-                self.ent_outro_video.setText(p_ov if (p_ov and os.path.exists(p_ov)) else "")
+                self.ent_outro_video.setText(p_ov or "")
             if hasattr(self, "cb_bilingual_color"):
                 _set_cb(self.cb_bilingual_color, "bilingual_sub_color")
             if hasattr(self, "cb_color_grade"):
@@ -620,7 +646,6 @@ class ProjectMixin:
                 (self.sw_snap, "enable_snap"),
                 (self.sw_voice_filter, "align_voice_filter"),
                 (self.sw_vocal_sep, "align_vocal_sep"),
-                (self.sw_auto_missing, "align_auto_missing"),
                 (self.sw_dual_short, "enable_dual_short"),
                 (self.sw_loudnorm, "enable_loudnorm"),
                 (self.sw_watermark, "enable_watermark"),
@@ -811,13 +836,88 @@ class ProjectMixin:
             return False
         return bool(
             str(data.get("audio_path") or "").strip()
+            or data.get("media_paths") or data.get("visual_path") or data.get("storyboard_items")
+            or data.get("storyboard_paths") or data.get("shot_patterns")
             or str(data.get("lyrics_text") or "").strip()
             or str(data.get("song_title") or "").strip()
         )
 
+    def _recovery_files(self):
+        directory = Path(SESSION_FILE).parent / "dreamer_recovery"
+        return sorted(directory.glob("snapshot-*.json"), reverse=True)
+
+    def _checkpoint(self, force=False):
+        if self._suppress_ui_events or self._pending_startup_session is not None:
+            return False
+        if not force and (self.is_aligning or self.is_rendering):
+            return False
+        try:
+            session = self._build_session_snapshot_dict()
+            if not self._has_meaningful_session(session):
+                return False
+            doc = {"session": session, "settings": normalize_config_for_save(self._collect_settings_dict())}
+            digest = hashlib.sha256(json.dumps(doc, ensure_ascii=False, sort_keys=True).encode()).digest()
+            if not force and getattr(self, "_recovery_digest", None) == digest:
+                return False
+            directory = Path(SESSION_FILE).parent / "dreamer_recovery"
+            path = directory / f"snapshot-{time.time_ns()}.json"
+            if not save_json_atomic(str(path), doc, compact=True):
+                raise OSError("snapshot")
+            self._recovery_digest = digest
+            for old in self._recovery_files()[5:]:
+                if old.stem[9:].isdigit():
+                    old.unlink(missing_ok=True)
+            self.recovery_action.setText("復原自動備份…  ·  " + time.strftime("%H:%M:%S"))
+            return True
+        except Exception:
+            logger.exception("無法自動備份")
+            self._set_status("自動備份失敗，請檢查磁碟空間與寫入權限", "#F5B942")
+            return False
+
+    def _load_checkpoint(self, doc):
+        if not isinstance(doc, dict) or not self._has_meaningful_session(doc.get("session")):
+            return False
+        self.stop_preview_playback()
+        if isinstance(doc.get("settings"), dict):
+            self._apply_settings_dict(doc["settings"])
+        self.load_session_state(preloaded=doc["session"])
+        self._recovery_digest = None
+        self._set_status("已復原工作區，請確認素材位置與時間軸", "#62DCC1")
+        return True
+
+    def recover_workspace(self):
+        if self.is_aligning or self.is_rendering:
+            return
+        choices = {}
+        for path in self._recovery_files():
+            doc = load_json_safe(str(path))
+            if isinstance(doc, dict) and self._has_meaningful_session(doc.get("session")):
+                data = doc["session"]
+                label = time.strftime("%m/%d %H:%M:%S", time.localtime(path.stat().st_mtime))
+                title = data.get("song_title") or os.path.basename(data.get("audio_path") or "") or "未命名"
+                choices[f"{len(choices)+1}  ·  {label}  ·  {title}"] = doc
+        if not choices:
+            QMessageBox.information(self, "復原", "尚無可用的自動備份。工作區每 30 秒檢查一次變更。")
+            return
+        label, ok = QInputDialog.getItem(self, "復原自動備份", "先備份目前工作區，再載入下列版本", list(choices), 0, False)
+        if ok:
+            if self._has_meaningful_session(self._build_session_snapshot_dict()) and not self._checkpoint(True):
+                return
+            self._load_checkpoint(choices[label])
+
     def _prepare_startup_session(self):
         """啟動時檢查上次工作區：若有內容且在互動模式下，改由啟動對話框詢問是否開全新工作區。"""
         data = load_json_safe(SESSION_FILE)
+        current_time = Path(SESSION_FILE).stat().st_mtime_ns if Path(SESSION_FILE).is_file() and data else 0
+        if self._prompt_session_enabled:
+            for path in self._recovery_files():
+                if path.stat().st_mtime_ns <= current_time:
+                    break
+                doc = load_json_safe(str(path))
+                if isinstance(doc, dict) and self._has_meaningful_session(doc.get("session")):
+                    self._pending_startup_session = doc["session"]
+                    self._pending_recovery = doc
+                    return
         if not self._has_meaningful_session(data):
             return
         if self._prompt_session_enabled:
@@ -846,9 +946,15 @@ class ProjectMixin:
             last_rendered_at=last_rendered_at,
             parent=self,
         )
+        recovery = getattr(self, "_pending_recovery", None)
+        self._pending_recovery = None
+        if recovery:
+            dlg.setWindowTitle("發現較新的自動備份，繼續即可復原")
         res = dlg.exec()
         if res == dlg.DialogCode.Accepted and dlg.result_action == "new":
             self.start_new_workspace(confirm=False, keep_style=dlg.keep_style, persist=True)
+        elif recovery:
+            self._load_checkpoint(recovery)
         else:
             self.load_session_state(preloaded=data)
 
@@ -859,7 +965,7 @@ class ProjectMixin:
             return
 
         has_unsaved = bool(
-            (self.ent_audio.text().strip() or self.txt_lyrics.toPlainText().strip())
+            (self.ent_audio.text().strip() or self.txt_lyrics.toPlainText().strip() or self.media_bin.paths)
             and not self.session_rendered
         )
         if confirm and has_unsaved:
@@ -911,6 +1017,15 @@ class ProjectMixin:
         self.cached_bg_treated_key = None
         self.cached_bg_treated_prev = None
         self.rhythm_data = None
+        self.undo_stack.clear()
+        self._refresh_undo_buttons()
+        self.video_lane.selected.clear()
+        self.video_lane.clipboard.clear()
+        self.media_bin.patterns.clear()
+        self.media_bin.refresh_patterns()
+        self.media_bin.reset([])
+        self._auto_background = False
+        self._source_frames = {}
         self.storyboard_items = []
         self.storyboard_paths = []
         self.cached_storyboard_raws = []
@@ -964,6 +1079,10 @@ class ProjectMixin:
             "supplemented_lines": sorted(self.supplemented_lines),
             "last_rendered": bool(self.session_rendered),
             "last_rendered_at": self.session_rendered_at,
+            "auto_background": getattr(self, "_auto_background", False),
+            "shot_patterns": {k:[dict(s) for s in v] for k,v in self.media_bin.patterns.items()},
+            "media_paths": list(self.media_bin.paths),
+            "media_meta": [dict(self.media_bin.meta.get(p, {})) for p in self.media_bin.paths],
             "storyboard_paths": list(self.storyboard_paths),
             "storyboard_items": [dict(it) for it in self.storyboard_items],
             "extra_short_clips": (
@@ -981,11 +1100,25 @@ class ProjectMixin:
         try:
             self._suppress_ui_events = True
             try:
+                self.undo_stack.clear()
+                self._refresh_undo_buttons()
+                self._close_preview_video()
+                self._close_storyboard_preview_videos()
+                self._auto_background = bool(data.get("auto_background"))
+                self.ent_visual.setText(str(data.get("visual_path") or ""))
+                self.ent_audio.setText(str(data.get("audio_path") or ""))
+                self.cached_bg_orig = self.cached_bg_raw = self.cached_bg_size = None
+                self.cached_bg_treated_key = self.cached_bg_treated_prev = None
+                self.cached_audio_data = self.cached_wave_envelope = self.rhythm_data = None
+                self.audio_duration = self.preview_time = 0.0
+                self.storyboard_items = []
+                self.storyboard_paths = []
+                self.storyboard_schedule = []
                 self.session_rendered = bool(data.get("last_rendered", False))
                 self.session_rendered_at = str(data.get("last_rendered_at") or "").strip()
                 self.ent_song_title.setText(str(data.get("song_title") or ""))
                 cd_p = str(data.get("cd_cover_path") or "")
-                self.ent_cd_cover.setText(cd_p if (cd_p and os.path.exists(cd_p)) else "")
+                self.ent_cd_cover.setText(cd_p)
                 self.cached_cd_key = None
                 if data.get("visual_path") and os.path.exists(data["visual_path"]):
                     self._close_preview_video()
@@ -1010,20 +1143,26 @@ class ProjectMixin:
                 sv = self.ent_short_visual.text().strip()
                 if sv and os.path.exists(sv):
                     self.load_short_visual_cache(sv)
+                self.video_lane.selected.clear()
+                self.video_lane.clipboard.clear()
+                self.media_bin.patterns = {k:[dict(s) for s in v] for k,v in (data.get("shot_patterns") or {}).items()}
+                self.media_bin.refresh_patterns()
+                self.media_bin.reset(data.get("media_paths") or [], data.get("media_meta") or [])
+                self.media_bin.add([data.get("visual_path"), data.get("audio_path")])
                 sb_items_saved = data.get("storyboard_items") or []
                 sb_saved = data.get("storyboard_paths") or []
                 if sb_items_saved:
                     self.storyboard_items = [
                         it for it in sb_items_saved
-                        if isinstance(it, dict) and it.get("path") and os.path.exists(it["path"])
-                    ][:8]
+                        if isinstance(it, dict) and it.get("path")
+                    ]
                     self.storyboard_paths = [it["path"] for it in self.storyboard_items]
                     self._reload_storyboard_cache()
                     self._refresh_storyboard_schedule()
                 elif sb_saved:
                     self.storyboard_items = [
-                        {"path": p, "start_sec": None} for p in sb_saved if p and os.path.exists(p)
-                    ][:8]
+                        {"path": p, "start_sec": None} for p in sb_saved if p
+                    ]
                     self.storyboard_paths = [it["path"] for it in self.storyboard_items]
                     self._reload_storyboard_cache()
                     self._refresh_storyboard_schedule()
@@ -1038,9 +1177,6 @@ class ProjectMixin:
                     restored_ex = []
                     for idx_ex, item in enumerate(raw_ex[:4], start=2):
                         norm = self._normalize_extra_short_clip(item, idx_ex)
-                        vp = norm.get("visual_path", "")
-                        if vp and not os.path.exists(vp):
-                            norm["visual_path"] = ""
                         restored_ex.append(norm)
                     self.extra_short_clips = restored_ex
                     self.active_short_index = 0
@@ -1084,6 +1220,10 @@ class ProjectMixin:
                 "aligned_lines_cache": list(self.aligned_lines_cache),
                 "unmatched_lines": sorted(self.unmatched_lines),
                 "supplemented_lines": sorted(self.supplemented_lines),
+                "auto_background": getattr(self, "_auto_background", False),
+                "shot_patterns": {k:[dict(s) for s in v] for k,v in self.media_bin.patterns.items()},
+                "media_paths": list(self.media_bin.paths),
+                "media_meta": [dict(self.media_bin.meta.get(p, {})) for p in self.media_bin.paths],
                 "storyboard_paths": list(self.storyboard_paths),
                 "storyboard_items": [dict(it) for it in self.storyboard_items],
             },

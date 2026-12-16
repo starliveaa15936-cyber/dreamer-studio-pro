@@ -27,7 +27,7 @@ set /p "PRESET_FILE=選配：貼上工作室儲存的風格模板 .json 路徑 [
 set "MAKE_COMP=Y"
 set /p "MAKE_COMP=完成後是否自動將所有過關單曲組裝成一支長合輯 MV？(Y/N) [Y]: "
 
-set "EXTRA_ARGS=--align --detect-missing --short --srt --thumb --yt-kit --register-review"
+set "EXTRA_ARGS=--align --short --srt --thumb --yt-kit --register-review"
 if "%PRESET_FILE%"=="" (
     set "EXTRA_ARGS=%EXTRA_ARGS% --auto-theme"
 ) else (

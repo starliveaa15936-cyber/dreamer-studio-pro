@@ -304,7 +304,7 @@ def _vignette_overlay(w: int, h: int, strength: float = 0.56) -> Image.Image:
     arr[:, :, 1] = 6
     arr[:, :, 2] = 12
     arr[:, :, 3] = alpha.astype(np.uint8)
-    return Image.fromarray(arr, mode="RGBA")
+    return Image.fromarray(arr)
 
 
 def _cover_crop_resize(src: Image.Image, target_w: int, target_h: int) -> Image.Image:
@@ -374,8 +374,22 @@ def _make_blurred_backdrop(
         small_h = max(64, ph // down)
         small = _cover_crop_resize(src_rgb, small_w, small_h)
         blur_r = max(0.5, (blur_val * scale_k) / float(down))
+        if pw * ph <= 1_000_000 and small.mode == "RGB":
+            # Key by pixels so in-place edits invalidate the cache. Callers paint over the copy.
+            return _cached_backdrop(small.tobytes(), small.size, blur_r, pw, ph).copy()
         small = small.filter(ImageFilter.GaussianBlur(radius=blur_r))
         full_rgb = small.resize((pw, ph), Image.Resampling.BILINEAR)
+    return _shade_backdrop(full_rgb, pw, ph)
+
+
+@lru_cache(maxsize=2)
+def _cached_backdrop(pixels, size, blur_r, pw, ph):
+    small = Image.frombytes("RGB", size, pixels)
+    blurred = small.filter(ImageFilter.GaussianBlur(radius=blur_r))
+    return _shade_backdrop(blurred.resize((pw, ph), Image.Resampling.BILINEAR), pw, ph)
+
+
+def _shade_backdrop(full_rgb, pw, ph):
     full_rgb = ImageEnhance.Brightness(full_rgb).enhance(0.65)
     full_rgb = ImageEnhance.Color(full_rgb).enhance(1.30)
     full = full_rgb.convert("RGBA")
@@ -1150,7 +1164,7 @@ def _render_editorial_poster_preview(
     mist_arr[:, :, 1] = 24
     mist_arr[:, :, 2] = 38
     mist_arr[:, :, 3] = alpha_col[:, None]
-    base.alpha_composite(Image.fromarray(mist_arr, mode="RGBA"), dest=(0, mist_y0))
+    base.alpha_composite(Image.fromarray(mist_arr), dest=(0, mist_y0))
 
     # 左上直排品牌 + 右上英文品牌
     b_left = (brand_left or "").split("||")[0].strip()

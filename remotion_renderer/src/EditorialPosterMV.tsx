@@ -123,6 +123,7 @@ const AnimatedBackdrop: React.FC<{
     let flashPeak = 0;
     if (transitionStyle === "prism_flash") {
       for (let idx = 1; idx < storyboardClips.length; idx++) {
+        if (storyboardClips[idx].hardCut) continue;
         const cutFrame = Math.round(storyboardClips[idx].startSec * fps);
         const dist = Math.abs(frame - cutFrame);
         if (dist < transFrames) {
@@ -143,7 +144,7 @@ const AnimatedBackdrop: React.FC<{
 
           const localF = frame - fromF;
           const fadeIn =
-            idx === 0 || transFrames === 0
+            idx === 0 || clip.hardCut || transFrames === 0
               ? 1
               : interpolate(localF, [0, transFrames], [0, 1], {
                   extrapolateLeft: "clamp",
@@ -154,7 +155,13 @@ const AnimatedBackdrop: React.FC<{
             <Sequence key={`${clip.file}-${idx}`} from={fromF} durationInFrames={durF}>
               <AbsoluteFill style={{ opacity: fadeIn }}>
                 {clip.isVideo ? (
-                  <Video src={staticFile(clip.file)} loop muted objectFit="cover" style={baseMediaStyle} />
+                  <Sequence from={-Math.round((clip.phase ?? 0) * fps)} layout="none">
+                    <Video src={staticFile(clip.file)} loop muted
+                      trimBefore={Math.round((clip.sourceIn ?? 0) * fps)}
+                      trimAfter={clip.sourceOut ? Math.round(clip.sourceOut * fps) : undefined}
+                      playbackRate={clip.speed ?? 1}
+                      objectFit="cover" style={clip.baked ? {...baseMediaStyle, scale: "1", translate: "none"} : baseMediaStyle} />
+                  </Sequence>
                 ) : (
                   <Img src={staticFile(clip.file)} style={imgMediaStyle} />
                 )}

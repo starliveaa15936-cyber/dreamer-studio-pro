@@ -600,6 +600,29 @@ def clean_suno_tags_preserve_timestamps(raw_text: str) -> str:
     return "\n".join(out_lines)
 
 
+def anchor_subtitles(result, subtitles):
+    """Keep the supplied line times and scale the estimated word positions."""
+    from copy import deepcopy
+    anchored = deepcopy(result)
+    suspect = set(result.get("unmatched_indices", []))
+    for i, (row, (start, end, _)) in enumerate(zip(anchored["lines"], subtitles, strict=True), 1):
+        if abs(start - row["start"]) > 1.5 or abs(end - row["end"]) > 1.5:
+            suspect.add(i)
+            row["unmatched"] = True
+    anchored["unmatched_indices"] = sorted(suspect)
+    for row, (start, end, text) in zip(anchored["lines"], subtitles, strict=True):
+        old = row["start"]
+        if text.strip() != row["text"].strip() or end <= start or row["end"] <= old:
+            raise ValueError("SRT and alignment must have matching text and positive durations")
+        scale = (end - start) / (row["end"] - old)
+        for word in row["words"]:
+            for key in ("start", "end"):
+                stamp = start + (word[key] - old) * scale
+                word[key] = round(max(start, min(end, stamp)), 3)
+        row.update(start=start, end=end, srt_anchor=True)
+    return anchored
+
+
 def format_for_app(aligned_lines: List[Dict]) -> str:
     """輸出成 Dreamer Studio 文字框可直接使用的格式：`mm:ss.xx, 歌詞`"""
     return "\n".join(
@@ -2686,6 +2709,7 @@ def _transcribe_gaps_with_model(
     report_fn: Optional[Callable[[float, str], None]] = None,
     pct_start: float = 22.0,
     pct_span: float = 72.0,
+    use_vad: bool = True,
 ) -> Tuple[List[Dict], str]:
     """
     共用已載入的 Whisper 模型與 16kHz 音訊，對指定的空白區段執行人聲聽寫、繁體化、幻覺過濾與去重。
@@ -2712,7 +2736,7 @@ def _transcribe_gaps_with_model(
                 beam_size=3,
                 best_of=1,
                 word_timestamps=True,
-                vad_filter=True,
+                vad_filter=use_vad,
                 vad_parameters={"min_silence_duration_ms": 400, "threshold": 0.45},
                 condition_on_previous_text=False,
                 repetition_penalty=1.18,
@@ -2974,6 +2998,20 @@ def detect_missing_lyrics(
         pct_start=22.0,
         pct_span=72.0,
     )
+
+    # A speech detector may discard sustained notes and entire sung passages.
+    coverage = sum(max(0, row["end"] - row["start"]) for row in deduped)
+    if (mode == "full" and duration >= 30 and coverage < duration * 0.10
+            and hasattr(model, "transcribe_original") and np.max(np.abs(audio_16k)) > 0.015):
+        _report(94, "整曲辨識覆蓋不足，保留長音重新聽寫中…")
+        retry, retry_lang = _transcribe_gaps_with_model(
+            model=model, audio_16k=audio_16k, duration=duration, existing_subtitles=(),
+            scan_gaps=scan_gaps, lang_param=lang_param, model_size=model_size,
+            backend=backend, mode=mode, prompt_hint=prompt_hint, cancel_event=cancel_event,
+            report_fn=_report, pct_start=94, pct_span=5, use_vad=False,
+        )
+        if sum(row["end"] - row["start"] for row in retry) > coverage:
+            deduped, detected_lang = retry, retry_lang
 
     if deduped:
         _report(100.0, f"🎙️ AI 人聲辨識完成！共找到 {len(deduped)} 句待確認歌詞")

@@ -11,7 +11,7 @@ Dreamer Studio Pro — 無頭命令列自動化入口（100% 免費離線，零 
 使用範例：
   .venv\\Scripts\\python.exe cli.py render --audio song.mp3 --bg cover.jpg --lyrics song.lrc --out out.mp4 --short --srt --thumb --yt-kit
   .venv\\Scripts\\python.exe cli.py translate --input song.lrc --output song_bi.lrc --model qwen2.5:7b
-  .venv\\Scripts\\python.exe cli.py batch --input-dir D:\\Songs --output-dir D:\\MV_Out --align --detect-missing --short --srt --thumb --yt-kit --auto-compile
+  .venv\\Scripts\\python.exe cli.py batch --input-dir D:\\Songs --output-dir D:\\MV_Out --align --short --srt --thumb --yt-kit --auto-compile
   .venv\\Scripts\\python.exe cli.py compile --input-dir D:\\MV_Out --out D:\\MV_Out\\精選歌單合輯.mp4 --title "深夜作業用歌單" --thumb --yt-kit
 """
 
@@ -272,20 +272,29 @@ def render_single_song_pipeline(
 
     # 階段 1：選配 AI 對齊＆掃漏詞（若無歌詞檔且開啟 --align，自動進入全曲 AI 人聲聽寫模式；跑完立即釋放 VRAM）
     if align:
-        eff_detect_missing = bool(detect_missing or not raw_lyrics.strip())
+        if detect_missing and raw_lyrics.strip():
+            raise ValueError("有歌詞時不能同時對齊與掃漏詞，請移除 --detect-missing，完成後另用 AI 補漏詞。")
+        eff_detect_missing = not raw_lyrics.strip()
         if not quiet:
-            mode_note = "全曲聽寫" if not raw_lyrics.strip() else ("對齊+掃漏詞" if eff_detect_missing else "強制對齊")
+            mode_note = "全曲聽寫" if not raw_lyrics.strip() else "強制對齊"
             print(f"[align] 正在執行 AI {mode_note}：{title} (model={whisper_model})", flush=True)
         import lyrics_aligner
 
+        anchors = []
+        if lyrics_path and Path(lyrics_path).suffix.lower() == ".srt" and raw_lyrics.strip():
+            anchors = lyrics_aligner.parse_any_subtitles(raw_lyrics)
+            if not anchors:
+                raise ValueError("SRT 沒有有效的時間碼，請先檢查檔案。")
         res = lyrics_aligner.align_lyrics(
             media_path=str(audio_p),
-            raw_lyrics=raw_lyrics,
+            raw_lyrics="\n".join(t for _, _, t in anchors) if anchors else raw_lyrics,
             model_size=whisper_model,
             language="auto",
             vocal_separation=bool(vocal_separation),
             detect_missing=eff_detect_missing,
         )
+        if anchors:
+            res = lyrics_aligner.anchor_subtitles(res, anchors)
         aligned_lines = list(res.get("lines") or [])
         unmatched_indices = [int(x) for x in (res.get("unmatched_indices") or []) if int(x) > 0]
         supplemented_indices = [int(x) for x in (res.get("supplemented_indices") or []) if int(x) > 0]
@@ -895,7 +904,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--remotion-template", default="", choices=["", "luxury_card", "editorial_poster"], help="Remotion 模板：luxury_card（奢華金框播放卡＋動態字舞台）/ editorial_poster（全螢幕日系海報）")
         sp.add_argument("--remotion-font", default="", choices=["", "shippori_mincho", "wenkai_tc"], help="Remotion 藝術字體：shippori_mincho（商業明朝）/ wenkai_tc（古風霞鶩文楷）")
         sp.add_argument("--align", action="store_true", help="渲染前執行本機 Whisper AI 對齊（若無歌詞檔則自動全曲 AI 聽寫）")
-        sp.add_argument("--detect-missing", action="store_true", help="AI 對齊時共用模型自動掃描空白區段補齊漏唱人聲")
+        sp.add_argument("--detect-missing", action="store_true", help="僅適用於無歌詞的全曲聽寫，已有歌詞請分開操作")
         sp.add_argument("--vocal-sep", action="store_true", help="AI 對齊前先以 Demucs 分離純人聲（適合重編曲／強混響歌曲）")
         sp.add_argument("--whisper-model", default="large-v3-turbo", help="Whisper 模型大小")
         sp.add_argument("--translate-model", default="", help="本機 Ollama/LM Studio 翻譯模型名稱（留空不翻譯）")

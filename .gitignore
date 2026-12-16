@@ -9,6 +9,7 @@ venv/
 # User runtime configs, sessions, and logs
 dreamer_config.json
 dreamer_session.json
+dreamer_recovery/
 dreamer.log
 dreamer.log.*
 
@@ -38,3 +39,37 @@ graphify-out/
 remotion_renderer/node_modules/
 remotion_renderer/public/_job_*/
 remotion_renderer/out/
+
+# Screenshots referenced in Alpha verification notes
+!docs/alpha3-workspace.png
+!docs/alpha4-workspace.png
+!docs/alpha4-arrange.png
+!docs/alpha4-repeat.png
+!docs/alpha5-0.png
+!docs/alpha5-1.png
+!docs/alpha6-storyboard.png
+/beta-output/
+/build/
+/dist/
+
+# Credentials, billing profiles and local-only artifacts
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.p12
+*.pfx
+*.key
+*secrets*.json
+*credentials*.json
+*service-account*.json
+*service_account*.json
+*client_secret*.json
+projects.json
+*.sqlite*
+*.log
+*.dsp.json
+*.zip
+.dreamer_tmp_*
+.gcloud/

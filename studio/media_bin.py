@@ -1,0 +1,603 @@
+import os
+from ui_tools import tool_layout
+from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (
+    QWidget,
+    QListWidget,
+    QListWidgetItem,
+    QFileDialog, QMessageBox,
+    QVBoxLayout,
+    QPushButton,
+    QLineEdit,
+    QLabel,
+)
+
+
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+
+from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QUrl, pyqtSignal
+from PyQt6.QtGui import QImage, QPixmap, QColor
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QMenu,
+    QSlider,
+    QAbstractItemView,
+    QListView,
+    QStyledItemDelegate,
+    QStyle,
+)
+
+IMAGES = (".jpg", ".jpeg", ".png", ".webp")
+VIDEOS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+AUDIO = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac")
+SUPPORTED = IMAGES + VIDEOS + AUDIO
+
+
+def insert_cut(items, schedule, background, path, second, duration):
+    """Freeze existing automatic cuts before inserting a new one."""
+    if duration < 0.5:
+        raise ValueError("請先載入音樂")
+    cuts = [dict(items[i], start_sec=s) for s, _, i in schedule]
+    if not cuts and items:
+        cuts = [dict(items[0], start_sec=0)]
+    if not cuts and background:
+        cuts = [dict(path=background, start_sec=0)]
+    t = round(max(0, min(duration - 0.5, second)), 2)
+    if not cuts and t >= 0.5:
+        raise ValueError("請先在起點放入第一個畫面，或設定主背景")
+    if t < 0.5:
+        t = 0
+    for i, cut in enumerate(cuts):
+        if abs(cut["start_sec"] - t) < 0.5:
+            cuts[i] = dict(path=path, start_sec=cut["start_sec"])
+            return cuts
+    return sorted(cuts + [dict(path=path, start_sec=t)], key=lambda c: c["start_sec"])
+
+
+def kind(path):
+    return (
+        "影片"
+        if path.lower().endswith(VIDEOS)
+        else "音樂" if path.lower().endswith(AUDIO) else "圖片"
+    )
+
+
+@lru_cache(maxsize=128)
+def thumbnail(path, modified):
+    if kind(path) == "影片":
+        from core.video_reader import open_video as VideoFileClip
+
+        with VideoFileClip(path, audio=False, target_resolution=(None, 200)) as clip:
+            rgb = clip.get_frame(min(0.4, clip.duration / 3))
+            h, w = rgb.shape[:2]
+            image = QImage(
+                rgb.tobytes(), w, h, 3 * w, QImage.Format.Format_RGB888
+            ).copy()
+    else:
+        image = QImage(path)
+    return image.scaled(
+        192,
+        108,
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+
+
+class Results(QObject):
+    ready = pyqtSignal(str, QImage)
+
+
+class ThumbJob(QRunnable):
+    def __init__(self, path, results):
+        super().__init__()
+        self.path, self.results = path, results
+
+    def run(self):
+        try:
+            image = thumbnail(self.path, os.stat(self.path).st_mtime_ns)
+        except Exception:
+            image = QImage()
+        self.results.ready.emit(self.path, image)
+
+
+class CardDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        return QSize(104, 104)
+
+    def paint(self, painter, option, index):
+        path = index.data(Qt.ItemDataRole.UserRole)
+        shelf = self.parent().shelf
+        if (
+            path
+            and path not in shelf.requested
+            and kind(path) != "音樂"
+            and shelf.exists.get(path)
+        ):
+            shelf.requested.add(path)
+            shelf.pool.start(ThumbJob(path, shelf.results))
+        painter.save()
+        r = option.rect.adjusted(3, 3, -3, -3)
+        active = option.state & QStyle.StateFlag.State_Selected
+        hover = option.state & QStyle.StateFlag.State_MouseOver
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(
+            QColor("#473D75" if active else "#343446" if hover else "#23262E")
+        )
+        painter.drawRoundedRect(r, 6, 6)
+        text = index.data() or ""
+        name, _, info = text.partition("\n")
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        area = r.adjusted(4, 3, -4, -43)
+        painter.setPen(QColor("#ADA0FC"))
+        if icon and not icon.isNull():
+            icon.paint(painter, area)
+        else:
+            painter.drawText(
+                area, Qt.AlignmentFlag.AlignCenter, "♫" if "音樂" in info else "◇"
+            )
+        painter.setPen(QColor("#F3F3FA"))
+        painter.drawText(r.adjusted(3, 55, -3, -22), Qt.AlignmentFlag.AlignCenter, name)
+        painter.setPen(QColor("#BFB6FA" if active else "#A2B2CB"))
+        painter.drawText(r.adjusted(3, 75, -3, -2), Qt.AlignmentFlag.AlignCenter, info)
+        painter.restore()
+
+
+class AssetList(QListWidget):
+    def __init__(self, shelf):
+        super().__init__()
+        self.shelf = shelf
+        self.setItemDelegate(CardDelegate(self))
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setMovement(QListView.Movement.Static)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setGridSize(QSize(104, 104))
+        self.setIconSize(QSize(92, 52))
+        self.setUniformItemSizes(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self.setAcceptDrops(True)
+        self.setDragEnabled(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self, event):
+        self.shelf.import_paths(
+            [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        )
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
+
+class MediaBin(QWidget):
+    def __init__(self, studio):
+        super().__init__()
+        self.studio = studio
+        self.paths = []
+        self.by_path = {}
+        self.exists = {}
+        self.labels = {}
+        self.meta = {}
+        self.patterns = {}
+        self.requested = set()
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(2)
+        self.results = Results()
+        self.results.ready.connect(self.receive)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 12, 10, 8)
+        self.title = QLabel("專案素材")
+        self.title.setProperty("heading", True)
+        layout.addWidget(self.title)
+        row = QHBoxLayout()
+        for label, fn in [("＋ 匯入", self.choose), ("資料夾", self.folder)]:
+            b = QPushButton(label)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        layout.addLayout(row)
+        self.gen_button = QPushButton("Gen AI  ·  生成圖片／影片")
+        self.gen_button.clicked.connect(self.open_generator)
+        layout.addWidget(self.gen_button)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜尋檔名或群組")
+        self.search.setClearButtonEnabled(True)
+        layout.addWidget(self.search)
+        self.categories = QComboBox()
+        self.categories.addItems(["全部素材", "圖片", "影片", "音樂", "收藏", "遺失"])
+        layout.addWidget(self.categories)
+        self.listing = AssetList(self)
+        layout.addWidget(self.listing, 1)
+        self.saved = QPushButton("循環群組")
+        self.saved.clicked.connect(self.pattern_menu)
+        layout.addWidget(self.saved)
+        self.saved.hide()
+        self.help = QLabel("拖入圖片、影片或音樂，或從上方匯入")
+        self.help.setWordWrap(True)
+        layout.addWidget(self.help)
+        self.search.textChanged.connect(self.filter_items)
+        self.categories.currentTextChanged.connect(self.filter_items)
+        self.listing.itemDoubleClicked.connect(self.preview)
+        self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.listing.customContextMenuRequested.connect(self.menu)
+
+    def refresh_patterns(self):
+        self.saved.setVisible(bool(self.patterns))
+        self.saved.setText(f"循環群組  ·  {len(self.patterns)}  ▾")
+
+    def pattern_menu(self):
+        menu = QMenu(self)
+        for name, parts in self.patterns.items():
+            sub = menu.addMenu(name)
+            sub.addAction(
+                "放置或循環填滿",
+                lambda _, p=parts: self.studio.video_lane.open_repeat(p),
+            )
+            sub.addAction("從群組庫移除", lambda _, n=name: self.remove_pattern(n))
+        menu.exec(self.saved.mapToGlobal(self.saved.rect().bottomLeft()))
+        self.refresh_patterns()
+
+    def remove_pattern(self, name):
+        self.studio._push_undo_snapshot("移除循環群組")
+        self.patterns.pop(name, None)
+        self.refresh_patterns()
+
+    def receive(self, path, image):
+        if path in self.by_path and not image.isNull():
+            self.by_path[path].setIcon(QIcon(QPixmap.fromImage(image)))
+
+    def open_generator(self):
+        from studio.gen_dialog import Generator
+
+        dialog = Generator(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def choose(self):
+        pattern = " ".join("*" + ext for ext in SUPPORTED)
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "匯入素材", "", f"影音素材 ({pattern})"
+        )
+        self.import_paths(files)
+
+    def folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "匯入資料夾與子資料夾")
+        if folder:
+            self.import_paths([folder])
+
+    def import_paths(self, paths):
+        sources = []
+        for p in paths:
+            if os.path.isdir(p):
+                sources.extend(
+                    str(f) for f in sorted(Path(p).rglob("*")) if f.is_file()
+                )
+            elif os.path.isfile(p):
+                sources.append(p)
+        self.categories.setCurrentIndex(0)
+        self.search.clear()
+        self.add([p for p in sources if p.lower().endswith(SUPPORTED)])
+
+    def add(self, paths):
+        seen = set(map(os.path.normcase, self.paths))
+        for p in paths:
+            if not p or not isinstance(p, str):
+                continue
+            p = os.path.abspath(p)
+            key = os.path.normcase(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            self.paths.append(p)
+            item = QListWidgetItem()
+            item.setToolTip(p)
+            item.setData(Qt.ItemDataRole.UserRole, p)
+            self.by_path[p] = item
+            self.listing.addItem(item)
+        self.refresh(check_files=False)
+
+    def refresh(self, *, check_files=True):
+        counts = Counter(map(os.path.normcase, self.studio.storyboard_paths))
+        audio = os.path.normcase(self.studio.ent_audio.text())
+        metrics = self.fontMetrics()
+        folders = set()
+        for p in self.paths:
+            meta = self.meta.get(p, {})
+            folder = meta.get("folder")
+            if folder:
+                folders.add("群組 · " + folder)
+            if check_files or p not in self.exists:
+                present = os.path.isfile(p)
+                if self.exists.get(p) != present:
+                    self.requested.discard(p)
+                    self.by_path[p].setIcon(QIcon())
+                self.exists[p] = present
+            norm = os.path.normcase(p)
+            media_type = kind(p)
+            count = int(audio == norm) if media_type == "音樂" else counts[norm]
+            state = (self.exists[p], bool(meta.get("star")), count)
+            if self.labels.get(p) == state:
+                continue
+            self.labels[p] = state
+            label = "★ " if state[1] else ""
+            label += media_type if state[0] else "遺失"
+            if count:
+                label += f" ×{count}"
+            name = metrics.elidedText(
+                os.path.basename(p), Qt.TextElideMode.ElideMiddle, 90
+            )
+            self.by_path[p].setText(name + "\n" + label)
+        groups = sorted(folders)
+        if groups != [
+            self.categories.itemText(i) for i in range(6, self.categories.count())
+        ]:
+            previous = self.categories.currentText()
+            self.categories.blockSignals(True)
+            while self.categories.count() > 6:
+                self.categories.removeItem(6)
+            self.categories.addItems(groups)
+            self.categories.setCurrentIndex(max(0, self.categories.findText(previous)))
+            self.categories.blockSignals(False)
+        self.filter_items()
+
+    def reset(self, paths, meta=()):
+        self.pool.clear()
+        self.requested.clear()
+        self.by_path.clear()
+        self.labels.clear()
+        self.exists.clear()
+        self.listing.clear()
+        self.paths = []
+        self.meta = {
+            os.path.abspath(p): dict(m)
+            for p, m in zip(paths, meta)
+            if p and isinstance(m, dict)
+        }
+        self.search.clear()
+        self.categories.setCurrentIndex(0)
+        while self.categories.count() > 6:
+            self.categories.removeItem(6)
+        self.add(paths)
+
+    def filter_items(self):
+        cat = self.categories.currentText()
+        query = self.search.text().strip().casefold()
+        shown = 0
+        for path, item in self.by_path.items():
+            meta = self.meta.get(path, {})
+            folder = meta.get("folder") or ""
+            match = (
+                cat == "全部素材"
+                or cat == kind(path)
+                or (cat == "收藏" and meta.get("star"))
+                or cat == "群組 · " + folder
+                or (cat == "遺失" and not self.exists.get(path))
+            )
+            visible = bool(
+                match
+                and (
+                    not query
+                    or query in os.path.basename(path).casefold()
+                    or query in folder.casefold()
+                )
+            )
+            if item.isHidden() == visible:
+                item.setHidden(not visible)
+            shown += visible
+        total = len(self.paths)
+        self.title.setText(
+            f"專案素材  ·  {shown}/{total}"
+            if shown != total
+            else f"專案素材  ·  {total}"
+        )
+        self.help.setText(
+            "沒有符合的素材，請清除搜尋或切換分類"
+            if not shown and total
+            else (
+                "拖入影像軌 · 雙擊預覽 · 右鍵管理"
+                if total
+                else "拖入圖片、影片或音樂，或從上方匯入"
+            )
+        )
+
+    def menu(self, pos):
+        item = self.listing.itemAt(pos)
+        if not item:
+            return
+        path = item.toolTip()
+        menu = QMenu(self)
+        meta = self.meta.setdefault(path, {})
+        use = menu.addAction("設為主音樂" if kind(path) == "音樂" else "放入播放位置")
+        view = menu.addAction("預覽")
+        fav = menu.addAction("取消收藏" if meta.get("star") else "加入收藏")
+        group = menu.addAction("指定素材群組…")
+        link = menu.addAction("重新連結…")
+        remove = menu.addAction("從素材庫移除")
+        choice = menu.exec(self.listing.viewport().mapToGlobal(pos))
+        if choice == use:
+            if not os.path.isfile(path):
+                self.relink(path)
+            elif kind(path) == "音樂":
+                self.studio._on_audio_selected(path)
+            else:
+                self.studio.place_media(path, self.studio.preview_time)
+        elif choice == view:
+            self.preview(item)
+        elif choice == fav:
+            meta["star"] = not meta.get("star")
+        elif choice == group:
+            name, ok = QInputDialog.getText(
+                self, "素材群組", "群組名稱（留空移出）", text=meta.get("folder", "")
+            )
+            if ok:
+                meta["folder"] = name.strip()
+        elif choice == link:
+            self.relink(path)
+        elif choice == remove:
+            if any(
+                s["path"] == path for parts in self.patterns.values() for s in parts
+            ) or path in self.studio.storyboard_paths + [
+                self.studio.ent_audio.text(),
+                self.studio.ent_visual.text(),
+            ]:
+                self.help.setText("使用中的素材請先從專案解除。")
+                return
+            self.listing.takeItem(self.paths.index(path))
+            self.paths.remove(path)
+            self.by_path.pop(path, None)
+            self.labels.pop(path, None)
+            self.exists.pop(path, None)
+            self.requested.discard(path)
+            self.meta.pop(path, None)
+        self.refresh()
+
+    def relink(self, old, new=None):
+        new = new or QFileDialog.getOpenFileName(self, "重新連結同類型素材")[0]
+        if not new:
+            return
+        new = os.path.abspath(new)
+        if (
+            not os.path.isfile(new)
+            or not new.lower().endswith(SUPPORTED)
+            or kind(old) != kind(new)
+        ):
+            self.help.setText("請選擇有效且同類型的素材。")
+            return
+        self.replace_paths({old: new})
+
+    def path_fields(self):
+        names = ("ent_audio", "ent_visual", "ent_cd_cover", "ent_short_visual", "ent_watermark",
+                 "ent_intro_video", "ent_outro_video", "ent_ending_sfx", "ent_font")
+        return [getattr(self.studio, n) for n in names if hasattr(self.studio, n)]
+
+    def references(self):
+        yield from self.studio.storyboard_items
+        for parts in self.patterns.values():
+            yield from parts
+
+    def missing_paths(self):
+        paths = set(self.paths)
+        paths.update(field.text().strip() for field in self.path_fields())
+        paths.update(item.get("path") for item in self.references())
+        paths.update(item["visual_path"] for item in self.studio._get_normalized_extra_shorts())
+        return sorted(p for p in paths if p and not os.path.isfile(p))
+
+    def relink_folder(self):
+        missing = self.missing_paths()
+        if not missing:
+            self.studio._set_status("所有素材均已連結", "#62DCC1")
+            return
+        root = QFileDialog.getExistingDirectory(self, "選取素材的新位置（包含子資料夾）")
+        if not root:
+            return
+        matches = self.match_paths(missing, root)
+        if not matches:
+            QMessageBox.information(self, "重新連結", "沒有唯一符合的同名檔案。重名素材請個別指定。")
+            return
+        preview = "\n".join(f"{old} → {new}" for old, new in list(matches.items())[:6])
+        if QMessageBox.question(self, "確認重新連結", f"找到 {len(matches)} / {len(missing)} 個唯一符合的檔案。\n{preview}\n套用並保留目前備份？") == QMessageBox.StandardButton.Yes:
+            if self.studio._checkpoint(True):
+                self.replace_paths(matches)
+
+    @staticmethod
+    def match_paths(missing, root):
+        from collections import Counter
+        counts = Counter(os.path.basename(p).casefold() for p in missing)
+        found = {}
+        for base, _, names in os.walk(root):
+            for name in names:
+                key = name.casefold()
+                if counts[key] == 1 and name.lower().endswith(SUPPORTED + (".ttf", ".otf", ".ttc")):
+                    found[key] = None if key in found else os.path.join(base, name)
+        return {p: found[key] for p in missing if found.get(key := os.path.basename(p).casefold())}
+
+    def replace_paths(self, replacements):
+        w = self.studio
+        if w.is_rendering or w.is_aligning:
+            w._set_status("請等待目前工作結束後再重新連結", "#F5B942")
+            return
+        w.stop_preview_playback()
+        paths = [replacements.get(p, p) for p in self.paths]
+        self.reset(paths, [self.meta.get(p, {}) for p in self.paths])
+        for field in self.path_fields():
+            new = replacements.get(field.text().strip())
+            if new:
+                field.setText(new)
+                if field is w.ent_audio:
+                    w.load_audio_cache(new)
+                elif field is w.ent_visual:
+                    w.load_visual_cache(new)
+                elif field is w.ent_short_visual:
+                    w.load_short_visual_cache(new)
+        for shot in self.references():
+            if shot.get("path") in replacements:
+                shot["path"] = replacements[shot["path"]]
+        for item in w._get_normalized_extra_shorts():
+            item["visual_path"] = replacements.get(item["visual_path"], item["visual_path"])
+        w._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
+        w.cached_cd_key = w._watermark_preview_cache_key = None
+        w.session_rendered = False
+        w._reload_storyboard_cache()
+        w._refresh_storyboard_schedule()
+        w.update_live_preview()
+        w.save_session_state()
+        w._set_status(f"已重連 {len(replacements)} 個素材，仍有 {len(self.missing_paths())} 個待處理", "#62DCC1")
+
+    def preview(self, item):
+        path = item.toolTip()
+        if not os.path.isfile(path):
+            self.relink(path)
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(os.path.basename(path))
+        layout = tool_layout(dlg, "素材", kind(path) + "預覽")
+        if kind(path) == "圖片":
+            dlg.resize(860, 610)
+            label = QLabel()
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setPixmap(
+                QPixmap(path).scaled(
+                    800,
+                    500,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            layout.addWidget(label)
+        else:
+            from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+            from PyQt6.QtMultimediaWidgets import QVideoWidget
+
+            player = QMediaPlayer(dlg)
+            audio = QAudioOutput(dlg)
+            player.setAudioOutput(audio)
+            if kind(path) == "影片":
+                dlg.resize(720, 560)
+                video = QVideoWidget()
+                video.setMinimumSize(640, 360)
+                layout.addWidget(video)
+                player.setVideoOutput(video)
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setMinimumWidth(400)
+            player.durationChanged.connect(slider.setMaximum)
+            player.positionChanged.connect(slider.setValue)
+            slider.sliderMoved.connect(player.setPosition)
+            layout.addWidget(slider)
+            play = QPushButton("播放 / 暫停")
+            play.clicked.connect(
+                lambda: player.pause() if player.isPlaying() else player.play()
+            )
+            layout.addWidget(play)
+            player.setSource(QUrl.fromLocalFile(path))
+            player.play()
+            dlg.finished.connect(player.stop)
+        dlg.exec()
+        dlg.deleteLater()

@@ -2,6 +2,7 @@
 # 建議使用「安裝進階套件.bat」自動建立 .venv 虛擬環境並安裝。
 
 # --- 桌面工作室 UI 與即時音訊 ---
+requests>=2.32.4,<3
 PyQt6==6.12.0
 sounddevice==0.5.6
 
@@ -35,3 +36,7 @@ PyYAML==6.0.3
 tqdm==4.69.0
 safetensors==0.8.0
 sphn==0.2.1
+
+# Windows runtime for Numba parallel workers and HTTP client compatibility
+tbb==2023.2.0; sys_platform == "win32"
+idna>=3.18,<4

@@ -15,10 +15,12 @@ import math
 import os
 import tempfile
 import threading
+import time
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PIL import Image
+from ui_tools import tool_layout
 from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
@@ -1198,8 +1200,8 @@ class StudioTimelineWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setMouseTracking(True)
-        self.setFixedHeight(148)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(124)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self._duration: float = 0.0
         self._cur_time: float = 0.0
@@ -1251,6 +1253,10 @@ class StudioTimelineWidget(QWidget):
         self._vol_points: List[List[float]] = []
         self._vol_hover_idx: int = -1
         self._vol_drag_idx: int = -1
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._wave_h = max(30, self.height() - 94)
 
     def set_volume_curve_state(self, edit_mode: bool, track_key: str, points: Sequence[Sequence[float]]):
         self._vol_edit_mode = bool(edit_mode)
@@ -2564,42 +2570,14 @@ class InsertLyricDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("在目前預覽時間插入／指定歌詞")
         self.setModal(True)
-        self.setFixedWidth(520)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #121622;
-                color: #F1F5F9;
-                border: 1px solid #2A3550;
-            }
-            QListWidget {
-                background-color: #0B0E16;
-                color: #E2E8F0;
-                border: 1px solid #232B3E;
-                border-radius: 7px;
-                padding: 4px;
-                outline: 0;
-            }
-            QListWidget::item {
-                padding: 5px 8px;
-                border-radius: 5px;
-            }
-            QListWidget::item:selected {
-                background-color: #253052;
-                color: #FFFFFF;
-            }
-            QListWidget::item:hover {
-                background-color: #1A2238;
-            }
-            """
-        )
+        self.resize(580, 420)
 
         self.result_mode: str = "insert"
         self.result_time_str: str = time_str
         self.result_text: str = ""
         self.result_line_no: Optional[int] = None
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "歌詞", "插入與定位")
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
@@ -2711,19 +2689,11 @@ class SessionChoiceDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("工作區啟動選項 — Dreamer Studio Pro")
         self.setModal(True)
-        self.setMinimumWidth(500)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #0E121B;
-                border: 1px solid #26314A;
-            }
-            """
-        )
+        self.setMinimumWidth(480)
         self.result_action: str = "new" if last_rendered else "resume"
         self.keep_style: bool = True
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "專案", "工作區啟動選項")
         lay.setContentsMargins(22, 20, 22, 20)
         lay.setSpacing(14)
 
@@ -2847,29 +2817,6 @@ class LrclibSearchDialog(QDialog):
         self.setWindowTitle("🌐 免費線上搜尋歌詞 (LRCLIB) — Dreamer Studio Pro")
         self.setModal(True)
         self.resize(640, 480)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #0E121B;
-                border: 1px solid #26314A;
-            }
-            QListWidget {
-                background-color: #131826;
-                border: 1px solid #242E47;
-                border-radius: 8px;
-                color: #E2E8F0;
-                padding: 4px;
-            }
-            QListWidget::item {
-                padding: 6px 8px;
-                border-radius: 5px;
-            }
-            QListWidget::item:selected {
-                background-color: #253052;
-                color: #FFFFFF;
-            }
-            """
-        )
 
         self.selected_lyrics: str = ""
         self.selected_title: str = ""
@@ -2877,7 +2824,7 @@ class LrclibSearchDialog(QDialog):
         self._search_seq: int = 0
         self._searchFinished.connect(self._on_search_finished)
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "歌詞", "線上搜尋")
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
 
@@ -3054,39 +3001,16 @@ class StoryboardEditorDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("🎞️ 多鏡位分鏡故事板編輯器 — Dreamer Studio Pro")
         self.setModal(True)
-        self.resize(620, 460)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #0E121B;
-                border: 1px solid #26314A;
-            }
-            QListWidget {
-                background-color: #131826;
-                border: 1px solid #242E47;
-                border-radius: 8px;
-                color: #E2E8F0;
-                padding: 5px;
-            }
-            QListWidget::item {
-                padding: 7px 10px;
-                border-radius: 6px;
-            }
-            QListWidget::item:selected {
-                background-color: #253052;
-                color: #FFFFFF;
-            }
-            """
-        )
+        self.resize(780, 530)
 
         self.result_items: List[dict] = [dict(it) for it in items]
         self._duration = float(duration or 0.0)
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "片段", "分鏡編輯")
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
 
-        hdr = QLabel("🎞️ 多鏡位分鏡時間軸（支援 .jpg/.png 圖片與 .mp4/.mov 短片混剪，轉場自動 0.95s 淡入淡出）")
+        hdr = QLabel("選取素材後可重複加入，每個鏡位都能獨立設定。")
         hdr.setStyleSheet("color: #38BDF8; font-size: 12.5px; font-weight: 700;")
         hdr.setWordWrap(True)
         lay.addWidget(hdr)
@@ -3105,10 +3029,32 @@ class StoryboardEditorDialog(QDialog):
         lbl_ref.setWordWrap(True)
         lay.addWidget(lbl_ref)
 
+        from studio.media_bin import IMAGES, VIDEOS
+
+        shelf = getattr(parent, "media_bin", None)
+        self.source = QComboBox()
+        self.source.setMinimumContentsLength(18)
+        self.source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        for path in getattr(shelf, "paths", ()):
+            if path.lower().endswith(IMAGES + VIDEOS) and os.path.isfile(path):
+                self.source.addItem(os.path.basename(path), path)
+                self.source.setItemData(self.source.count()-1, path, Qt.ItemDataRole.ToolTipRole)
+        sources = QHBoxLayout()
+        sources.addWidget(QLabel("專案素材"))
+        sources.addWidget(self.source, 1)
+        self.append_source = QPushButton("加入分鏡")
+        self.append_source.setProperty("variant", "primary")
+        self.append_source.setEnabled(bool(self.source.count()))
+        if not self.source.count():
+            self.source.setPlaceholderText("請先匯入圖片或影片")
+        self.append_source.clicked.connect(self._append_from_shelf)
+        sources.addWidget(self.append_source)
+        lay.addLayout(sources)
+
         # 工具列
         bar = QHBoxLayout()
         bar.setSpacing(6)
-        btn_add = QPushButton("＋ 加入圖片／短片")
+        btn_add = QPushButton("從電腦匯入")
         btn_add.setProperty("variant", "cyan")
         btn_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_add.clicked.connect(self._add_media)
@@ -3125,6 +3071,9 @@ class StoryboardEditorDialog(QDialog):
         btn_trim.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_trim.clicked.connect(self._edit_selected_clip_trim)
         bar.addWidget(btn_trim)
+        bar.addStretch()
+        lay.addLayout(bar)
+        bar = QHBoxLayout()
 
         btn_up = QPushButton("▲ 上移")
         btn_up.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -3195,17 +3144,21 @@ class StoryboardEditorDialog(QDialog):
         if self.result_items:
             self.list_items.setCurrentRow(max(0, min(keep_row, len(self.result_items) - 1)))
 
+    def _append_from_shelf(self):
+        path = self.source.currentData()
+        if path and os.path.isfile(path):
+            self.result_items.append({"path": path, "start_sec": None})
+            self._refresh_list(len(self.result_items) - 1)
+
     def _add_media(self):
         from PyQt6.QtWidgets import QFileDialog
         paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "加入圖片或短片（最多 8 個分鏡）",
+            "加入圖片或短片",
             "",
             "圖片與影片 (*.jpg *.jpeg *.png *.webp *.mp4 *.mov *.avi *.mkv *.webm)",
         )
         for p in paths:
-            if len(self.result_items) >= 8:
-                break
             if os.path.exists(p):
                 self.result_items.append({"path": p, "start_sec": None})
         self._refresh_list(len(self.result_items) - 1)
@@ -3268,9 +3221,8 @@ class StoryboardEditorDialog(QDialog):
         dlg = QDialog(self)
         dlg.setWindowTitle(f"✂️ 剪輯短片鏡位 {row + 1}")
         dlg.setModal(True)
-        dlg.resize(360, 210)
-        dlg.setStyleSheet("QDialog { background-color: #0E121B; border: 1px solid #26314A; } QLabel { color: #CBD5E1; }")
-        lay = QVBoxLayout(dlg)
+        dlg.resize(420, 280)
+        lay = tool_layout(dlg, "片段", "剪輯範圍與播速")
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(8)
 
@@ -3340,7 +3292,7 @@ class PreflightDialog(QDialog):
         self.result_action: str = "cancel"   # "proceed" | "preview10s" | "jump" | "cancel"
         self.jump_spec: Optional[Tuple[str, object]] = None
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "匯出", "輸出前健檢")
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
 
@@ -3496,29 +3448,6 @@ class MissingLyricsDialog(QDialog):
         self.setWindowTitle("🎙️ AI 人聲辨識補漏詞 — 核對與寫入")
         self.setModal(True)
         self.resize(690, 520)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #0E121B;
-                border: 1px solid #26314A;
-            }
-            QCheckBox {
-                color: #E2E8F0;
-                spacing: 6px;
-            }
-            QCheckBox::indicator {
-                width: 16px;
-                height: 16px;
-                border-radius: 4px;
-                border: 1px solid #3B496B;
-                background-color: #141926;
-            }
-            QCheckBox::indicator:checked {
-                border: 1px solid #22D3EE;
-                background-color: #0891B2;
-            }
-            """
-        )
 
         self._candidates = list(candidates or [])
         self._preview_cb = preview_cb
@@ -3526,7 +3455,7 @@ class MissingLyricsDialog(QDialog):
         self.selected_items: List[dict] = []
         self.mark_as_review: bool = (mode != "full")
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "歌詞", "辨識結果核對")
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
 
@@ -3699,14 +3628,13 @@ class ProjectManagerDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("📁 多歌曲專案庫 — Dreamer Studio Pro")
         self.resize(680, 440)
-        self.setStyleSheet(STUDIO_QSS)
         self._library = library
         self._on_save_current = on_save_current
         self._on_load_project = on_load_project
         self._on_enqueue_project = on_enqueue_project
         self._items: List[Dict] = []
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "專案", "歌曲專案庫")
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
@@ -3834,7 +3762,6 @@ class BatchQueueDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("📦 批次佇列渲染 — Dreamer Studio Pro")
         self.resize(700, 460)
-        self.setStyleSheet(STUDIO_QSS)
         self._queue = queue
         self._render_fn = render_fn
         self._on_add_current = on_add_current
@@ -3844,7 +3771,7 @@ class BatchQueueDialog(QDialog):
         self._progSig.connect(self._on_prog)
         self._doneSig.connect(self._on_done)
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "匯出", "批次渲染佇列")
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
@@ -3878,6 +3805,9 @@ class BatchQueueDialog(QDialog):
         )
         lay.addWidget(self.list_w, 1)
 
+        self.summary = QLabel()
+        self.summary.setStyleSheet("color:#CFC6FF; font-weight:600;")
+        lay.addWidget(self.summary)
         self.pbar = QProgressBar()
         self.pbar.setRange(0, 1000)
         self.pbar.setValue(0)
@@ -3887,6 +3817,7 @@ class BatchQueueDialog(QDialog):
 
         self.lbl_status = QLabel("就緒 — 可加入多首歌曲後一鍵開始依序渲染。")
         self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_status.setWordWrap(True)
         lay.addWidget(self.lbl_status)
 
         bot = QHBoxLayout()
@@ -3926,10 +3857,26 @@ class BatchQueueDialog(QDialog):
         err = f" — {j['error'][:40]}" if j.get("error") else ""
         return f"{st}  |  {j['title']} {dual}  →  {os.path.basename(j['output_path'])}{err}"
 
+    def _update_summary(self):
+        jobs = self._queue.jobs
+        waiting = sum(j["status"] in ("pending", "cancelled") for j in jobs)
+        failed = sum(j["status"] == "error" for j in jobs)
+        done = sum(j["status"] == "done" for j in jobs)
+        self.summary.setText(f"共 {len(jobs)} 首    ·    待處理 {waiting}    ·    完成 {done}    ·    失敗 {failed}")
+        self.btn_clear_done.setEnabled(not self._running and any(j["status"] in ("done","cancelled") for j in jobs))
+        self.btn_run.setEnabled(not self._running and bool(waiting + failed))
+        self.btn_run.setText("重試失敗任務" if failed and not waiting else "開始渲染未完成項目")
+
+    @staticmethod
+    def _job_tip(job):
+        return "\n".join(filter(None, [job.get("output_path"), (job.get("short_job") or {}).get("output_path"), job.get("error")]))
+
     def _refresh(self):
+        self._update_summary()
         self.list_w.clear()
         for j in self._queue.jobs:
             self.list_w.addItem(self._format_job_row(j))
+            self.list_w.item(self.list_w.count()-1).setToolTip(self._job_tip(j))
 
     def _refresh_in_place(self):
         if self.list_w.count() != len(self._queue.jobs):
@@ -3941,6 +3888,8 @@ class BatchQueueDialog(QDialog):
                 txt = self._format_job_row(j)
                 if item.text() != txt:
                     item.setText(txt)
+                    item.setToolTip(self._job_tip(j))
+                    self._update_summary()
 
     def _add_current(self):
         if self._on_add_current is not None:
@@ -3965,7 +3914,19 @@ class BatchQueueDialog(QDialog):
     def _start_batch(self):
         if self._running or not self._queue.jobs:
             return
+        destinations = set()
+        for job in self._queue.jobs:
+            for filename in (job.get("output_path"), (job.get("short_job") or {}).get("output_path")):
+                if not filename:
+                    continue
+                key = os.path.normcase(os.path.abspath(filename))
+                if key in destinations:
+                    self.lbl_status.setText(f"輸出檔名重複，請移除重複任務或另選輸出位置：{filename}")
+                    return
+                destinations.add(key)
         self._running = True
+        self._batch_started = time.monotonic()
+        self.btn_clear_done.setEnabled(False)
         self._cancel_ev.clear()
         self.btn_run.setEnabled(False)
         self.btn_add_cur.setEnabled(False)
@@ -4001,7 +3962,12 @@ class BatchQueueDialog(QDialog):
 
     def _on_prog(self, _j_i: int, overall_pct: float, msg: str):
         self.pbar.setValue(int(max(0.0, min(100.0, overall_pct)) * 10))
-        self.lbl_status.setText(msg)
+        elapsed = time.monotonic() - self._batch_started
+        timing = f"{overall_pct:.1f}%"
+        if 2 <= overall_pct < 100 and elapsed >= 3:
+            remaining = round(elapsed * (100 - overall_pct) / overall_pct)
+            timing += f" · 預估剩餘 {remaining//60:02d}:{remaining%60:02d}"
+        self.lbl_status.setText(f"{timing}    {msg}")
         self._refresh_in_place()
 
     def _on_done(self, res: dict):
@@ -4052,7 +4018,6 @@ class WordTimingEditorDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("🔤 卡拉 OK 逐字時間軸微調 — Dreamer Studio Pro")
         self.resize(640, 480)
-        self.setStyleSheet(STUDIO_QSS)
         self._lines = [
             {
                 "start": float(it.get("start", 0.0)),
@@ -4067,7 +4032,7 @@ class WordTimingEditorDialog(QDialog):
         self._spin_rows: List[Tuple[int, QDoubleSpinBox, QDoubleSpinBox]] = []
         self.updated_lines: Optional[List[Dict]] = None
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "歌詞", "逐字時間微調")
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
@@ -4204,7 +4169,6 @@ class LocalTranslateDialog(QDialog):
         self.setWindowTitle("🌐 本機免費雙語翻譯（Ollama / LM Studio）")
         self.setModal(True)
         self.resize(680, 520)
-        self.setStyleSheet("QDialog { background-color: #0E121B; border: 1px solid #26314A; }")
 
         import threading
         from core.local_translator import LOCAL_ENDPOINT_PRESETS, TARGET_LANGUAGES
@@ -4222,7 +4186,7 @@ class LocalTranslateDialog(QDialog):
         self._doneSig.connect(self._on_translate_done)
         self._errSig.connect(self._on_translate_error)
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "歌詞", "本機雙語翻譯")
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(9)
 
@@ -4473,7 +4437,7 @@ class YouTubePublishDialog(QDialog):
         self._ollama_url = ollama_url
         self._ollama_model = ollama_model
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "匯出", "YouTube 文案與縮圖")
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
@@ -4688,7 +4652,7 @@ class AudioExtendDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("🔗 延長音訊（無縫拼接尾奏 / Suno Extend）")
-        self.setMinimumWidth(560)
+        self.resize(680, 600)
         self._main_audio_path = str(main_audio_path or "").strip()
         self._main_duration = max(0.0, float(main_duration or 0.0))
         self._ext_duration: float = 0.0
@@ -4707,7 +4671,7 @@ class AudioExtendDialog(QDialog):
         out_dir = default_output_dir if (default_output_dir and os.path.isdir(default_output_dir)) else os.path.dirname(os.path.abspath(self._main_audio_path))
         default_out = os.path.join(out_dir, f"{base_name}_extended.wav")
 
-        lay = QVBoxLayout(self)
+        lay = tool_layout(self, "音訊", "延長與拼接")
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 

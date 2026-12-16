@@ -20,6 +20,7 @@ except Exception:
     HAS_ALIGNER = False
 
 from mv_renderer import CD_SIZE_MAP, get_canvas_size, get_theme_colors
+from ui_tools import tool_layout
 from ui_widgets import BatchQueueDialog, PreflightDialog
 from core.beat_analyzer import suggest_preview_10s_range
 from core.config import (
@@ -46,6 +47,7 @@ from core.lyrics_ops import (
     slice_export_lines_for_range,
     slice_subtitles_and_words,
 )
+from core.shot_effects import loop_key
 from core.preflight import run_export_preflight
 from core.render_engine import render_mv_video
 from core.thumbnail import generate_youtube_thumbnail
@@ -99,7 +101,7 @@ class RenderMixin:
             cfg["bg_motion"] = normalize_bg_motion_key(proj_cfg["bg_motion"])
         if "video_loop_mode" in proj_cfg:
             vlm = str(proj_cfg["video_loop_mode"] or "")
-            cfg["video_loop_mode"] = "pingpong" if "ping" in vlm.lower() else ("loop" if vlm.lower() == "loop" or "硬切" in vlm else "crossfade")
+            cfg["video_loop_mode"] = loop_key(vlm)
         if "particle_style" in proj_cfg:
             cfg["particle_style"] = normalize_particle_style_key(proj_cfg["particle_style"])
         if "storyboard_transition" in proj_cfg:
@@ -218,6 +220,9 @@ class RenderMixin:
         base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
         base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
         base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
+        # A queued project must not inherit the open song's timing.
+        base_cfg.pop("storyboard_duration", None)
+        base_cfg.pop("storyboard_rhythm", None)
         lrc_txt = str(sess.get("lyrics_text") or "")
         subs = parse_lyrics_with_cache(lrc_txt, base_cfg["aligned_lines_cache"])
 
@@ -497,10 +502,7 @@ class RenderMixin:
             "bg_dim": self.sl_dim.value(),
             "bg_blur": self.sl_blur.value(),
             "bg_motion": normalize_bg_motion_key(self.cb_bg_motion.currentText()),
-            "video_loop_mode": (
-                "pingpong" if (hasattr(self, "cb_video_loop") and "Ping-Pong" in self.cb_video_loop.currentText())
-                else ("loop" if (hasattr(self, "cb_video_loop") and "Loop" in self.cb_video_loop.currentText()) else "crossfade")
-            ),
+            "video_loop_mode": loop_key(self.cb_video_loop.currentText()) if hasattr(self,"cb_video_loop") else "crossfade",
             "particle_style": normalize_particle_style_key(self.cb_particle_style.currentText()),
             "storyboard_transition": normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
             "enable_vignette": self.sw_vignette.isChecked(),
@@ -546,6 +548,8 @@ class RenderMixin:
             "aligned_lines_cache": list(self.aligned_lines_cache),
             "storyboard_paths": list(self.storyboard_paths),
             "storyboard_items": [dict(it) for it in self.storyboard_items],
+            "storyboard_duration": self.audio_duration,
+            "storyboard_rhythm": {k:list((self.rhythm_data or {}).get(k) or []) for k in ("beats","section_cuts")},
         }
 
     def _build_short_style_cfg(self, base_cfg: dict, spec: dict) -> dict:
@@ -1404,6 +1408,10 @@ class RenderMixin:
             _add(f"🎞️ 分鏡 #{idx}", p)
         for idx, sp in enumerate(getattr(self, "storyboard_paths", None) or (), start=1):
             _add(f"🎞️ 分鏡 #{idx}", sp)
+        from studio.media_bin import IMAGES, VIDEOS
+        for path in getattr(getattr(self, "media_bin", None), "paths", ()):
+            if path.lower().endswith(IMAGES + VIDEOS):
+                _add("專案素材", path)
         return out
 
     def _pick_cover_source_dialog(self, mode: str, out_dir: str) -> Optional[str]:
@@ -1427,17 +1435,8 @@ class RenderMixin:
         dlg = QDialog(self)
         mode_lbl = {"landscape": "橫式封面 (16:9)", "portrait": "直式封面 (9:16)", "both": "橫＋直兩張封面"}.get(mode, "封面")
         dlg.setWindowTitle(f"選擇{mode_lbl}底圖來源")
-        dlg.resize(640, 380)
-        dlg.setStyleSheet(
-            "QDialog { background-color: #0F172A; color: #E2E8F0; }"
-            "QListWidget { background-color: #141926; color: #E2E8F0; border: 1px solid #2A3550; border-radius: 8px; padding: 4px; }"
-            "QListWidget::item { padding: 7px 10px; border-radius: 5px; }"
-            "QListWidget::item:selected { background-color: #1E3A5F; color: #38BDF8; }"
-            "QPushButton { background-color: #1E293B; color: #E2E8F0; border: 1px solid #334155; border-radius: 6px; padding: 6px 14px; }"
-            "QPushButton:hover { background-color: #273549; border-color: #38BDF8; }"
-        )
-
-        root = QVBoxLayout(dlg)
+        dlg.resize(760, 480)
+        root = tool_layout(dlg, "匯出", mode_lbl + "底圖")
         root.setSpacing(10)
         hint = QLabel("請點選要作為封面的圖片／分鏡，或點擊下方按鈕另選電腦中的圖片：")
         hint.setStyleSheet("color: #94A3B8; font-size: 12px;")
@@ -1530,10 +1529,7 @@ class RenderMixin:
         btn_cancel.clicked.connect(dlg.reject)
         btn_ok = QPushButton("確認匯出")
         btn_ok.setDefault(True)
-        btn_ok.setStyleSheet(
-            "QPushButton { background-color: #0284C7; color: #FFFFFF; border: 1px solid #38BDF8; border-radius: 6px; padding: 6px 16px; font-weight: bold; }"
-            "QPushButton:hover { background-color: #0369A1; }"
-        )
+        btn_ok.setProperty("variant", "primary")
         btn_ok.clicked.connect(dlg.accept)
         btn_row.addWidget(btn_cancel)
         btn_row.addWidget(btn_ok)
@@ -1748,13 +1744,14 @@ class RenderMixin:
         try:
             dlg = QDialog(self)
             dlg.setWindowTitle("✨ Remotion 商業海報單幀實拍預覽")
-            dlg.resize(560, 860)
-            v = QVBoxLayout(dlg)
+            height = min(920, dlg.screen().availableGeometry().height() - 90)
+            dlg.resize(620, max(360, height))
+            v = tool_layout(dlg, "匯出", "Remotion 單幀預覽")
             lbl = QLabel()
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             pix = QPixmap(png_path)
             if not pix.isNull():
-                lbl.setPixmap(pix.scaled(520, 780, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                lbl.setPixmap(pix.scaled(560, max(180, height-150), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
             v.addWidget(lbl, 1)
             btn_row = QHBoxLayout()
             btn_open = QPushButton("📂 以系統檢視器開原圖")

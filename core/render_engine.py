@@ -39,7 +39,8 @@ def _get_moviepy_classes():
 
 def VideoFileClip(*args, **kwargs):
     _, _VFC = _get_moviepy_classes()
-    return _VFC(*args, **kwargs)
+    from core.video_reader import guard_reader
+    return guard_reader(_VFC(*args, **kwargs))
 
 
 def AudioFileClip(*args, **kwargs):
@@ -57,6 +58,7 @@ except Exception:
             pass
 
 from core.audio_io import load_audio_mono_ffmpeg
+from core.shot_effects import has_camera, transform, playback
 from core.beat_analyzer import (
     analyze_audio_rhythm,
     plan_storyboard_schedule,
@@ -118,7 +120,18 @@ logger = get_logger("render_engine")
 _NVENC_CACHE: Optional[bool] = None
 
 
-def compute_video_loop_sample(
+def compute_video_loop_sample(t_local, dur, loop_mode="crossfade", fade_sec=.6, clip_in=0., clip_out=None, speed=1., reverse=False):
+    first, second, mix = _forward_sample(t_local,dur,loop_mode,fade_sec,clip_in,clip_out,speed)
+    if not reverse:
+        return first, second, mix
+    start = max(0.,min(float(clip_in or 0),max(0.,dur-.1)))
+    end = min(dur,clip_out) if clip_out and clip_out > start+.1 else dur
+    def reflect(pos):
+        return max(start, end-.03-(pos-start))
+    return reflect(first), reflect(second) if second is not None else None, mix
+
+
+def _forward_sample(
     t_local: float,
     dur: float,
     loop_mode: str = "crossfade",
@@ -146,6 +159,9 @@ def compute_video_loop_sample(
     safe_max = max(0.0, d - 0.03)
     mode = str(loop_mode or "crossfade").strip().lower()
 
+    if mode == "freeze":
+        return c_in + min(t_pos, safe_max), None, 0.0
+
     if mode == "pingpong":
         span = max(0.05, safe_max)
         cyc = t_pos % (2.0 * span)
@@ -154,7 +170,7 @@ def compute_video_loop_sample(
 
     if mode == "crossfade":
         f = min(float(fade_sec), d * 0.25)
-        if f >= 0.12 and d > f * 2.2:
+        if f > 0 and d > f * 2.2:
             eff = d - f
             if t_pos < f:
                 return c_in + min(safe_max, t_pos), None, 0.0
@@ -361,10 +377,12 @@ def _sample_video_loop_frame(
     clip_in: float = 0.0,
     clip_out: Optional[float] = None,
     speed: float = 1.0,
+    reverse: bool = False,
+    fade_sec: float = .6,
 ) -> np.ndarray:
     """依指定無縫循環模式與 In/Out/播速從 VideoFileClip 取得當前影格 (uint8 RGB)。"""
     t1, t2, alpha = compute_video_loop_sample(
-        t_local, dur, loop_mode=loop_mode, clip_in=clip_in, clip_out=clip_out, speed=speed,
+        t_local, dur, loop_mode=loop_mode, clip_in=clip_in, clip_out=clip_out, speed=speed, reverse=reverse, fade_sec=fade_sec,
     )
     f1 = vc.get_frame(t1)
     if t2 is None or alpha <= 0.001:
@@ -587,7 +605,7 @@ def _build_frame_renderer(
     raw_sb_items = style_cfg.get("storyboard_items") or []
     media_entries: List[dict] = []  # [{"type": "video"|"static"|"overscan", "asset": ..., "dur": float, "path": str}]
 
-    def _register_media_entry(path: str) -> Optional[dict]:
+    def _register_media_entry(path: str, custom=False) -> Optional[dict]:
         if not path or not os.path.exists(path):
             return None
         if path.lower().endswith(_VIDEO_EXTS):
@@ -599,7 +617,7 @@ def _build_frame_renderer(
         except Exception:
             logger.warning("略過無法辨識的圖片素材：%s", path, exc_info=True)
             return None
-        if is_static:
+        if is_static or custom:
             bg_resized = cover_resize(img_raw, W, H, resample=Image.LANCZOS)
             # 若將走 GPU Shader，不預先烘焙 atmo_overlay，改交由 GPU 統一套用（避免靜態圖＋影片分鏡轉場瞬間雙重變暗）
             if bool(style_cfg.get("enable_gpu", False)) and bg_motion != "stardust":
@@ -616,8 +634,23 @@ def _build_frame_renderer(
         ).convert("RGB")
         return {"type": "overscan", "asset": over, "dur": 1.0, "path": path}
 
+    readers = {}
+
     def _ensure_video_open(ent: dict):
+        if ent["path"] in readers:
+            first = readers.pop(ent["path"])
+            readers[ent["path"]] = first
+            ent["dur"] = first["dur"]
+            ent["focal_x"] = first.get("focal_x")
+            return first["asset"]
         if ent["asset"] is None:
+            # Retain the active transition pair plus two recently used videos.
+            if len(readers) >= 4:
+                stale = readers.pop(next(iter(readers)))
+                old_clip = stale["asset"]
+                stale["asset"] = None
+                open_video_clips[:] = [obj for obj in open_video_clips if obj is not old_clip]
+                _safe_close_clip(old_clip)
             src_p = ent["path"]
             # HDR -> SDR 自動防褪色：render_mv_video 已在主程序預先轉好共用暫存檔，這裡只查快取、不重複轉檔
             try:
@@ -625,7 +658,7 @@ def _build_frame_renderer(
             except Exception:
                 logger.warning("HDR 快取查詢略過，改用原影片開啟", exc_info=True)
 
-            vc = VideoFileClip(src_p).without_audio()
+            vc = VideoFileClip(src_p, audio=False)
             ent["asset"] = vc
             ent["dur"] = max(0.1, float(vc.duration or 1.0))
             # 橫向影片轉 9:16 直式時，於首幀鎖定單一智慧主體焦點 X，確保全段構圖穩定不晃動
@@ -638,24 +671,27 @@ def _build_frame_renderer(
                 except Exception:
                     ent["focal_x"] = None
             open_video_clips.append(vc)
+            readers[ent["path"]] = ent
         return ent["asset"]
 
     if raw_sb_items:
-        for it in raw_sb_items[:8]:
+        static_assets = {}
+        for it in raw_sb_items:
             p = it.get("path") if isinstance(it, dict) else str(it)
-            ent = _register_media_entry(p)
+            shot = it if isinstance(it,dict) else {}
+            cache_key = (p,has_camera(shot))
+            ent = dict(static_assets[cache_key]) if cache_key in static_assets else _register_media_entry(p,cache_key[1])
             if ent is not None:
-                if isinstance(it, dict):
-                    ent["clip_in"] = float(it.get("clip_in") or 0.0)
-                    ent["clip_out"] = (float(it["clip_out"]) if it.get("clip_out") is not None else None)
-                    ent["speed"] = float(it.get("speed") or 1.0)
+                if ent["type"] != "video":
+                    static_assets[cache_key] = dict(ent)
+                ent["shot"] = shot
                 media_entries.append(ent)
     if not media_entries:
         first_ent = _register_media_entry(visual_path) if visual_path else None
         if first_ent is not None:
             media_entries.append(first_ent)
         vis_norm = os.path.normcase(os.path.abspath(visual_path)) if visual_path else ""
-        for sp in (style_cfg.get("storyboard_paths") or [])[:6]:
+        for sp in (style_cfg.get("storyboard_paths") or []):
             if sp and os.path.exists(sp) and os.path.normcase(os.path.abspath(sp)) != vis_norm:
                 ent = _register_media_entry(sp)
                 if ent is not None:
@@ -674,12 +710,12 @@ def _build_frame_renderer(
             ).convert("RGB")
             media_entries.append({"type": "overscan", "asset": over, "dur": 1.0, "path": ""})
 
-    active_schedule = storyboard_schedule if (storyboard_schedule and len(media_entries) > 1) else None
+    active_schedule = storyboard_schedule if (storyboard_schedule and media_entries) else None
     sb_time_offset = max(0.0, float(storyboard_time_offset or 0.0))
 
     def _sample_storyboard(t_local: float):
         """以整首歌時間查詢分鏡，再把各鏡位起點換回本片段的區域時間（影片鏡位的播放位置因此與主片一致）。"""
-        ia, sa, ib, sb, alpha = sample_storyboard_blend_ex(active_schedule, t_local + sb_time_offset, crossfade_sec=0.95)
+        ia, sa, ib, sb, alpha = sample_storyboard_blend_ex(active_schedule, t_local + sb_time_offset, crossfade_sec=0.95, shots=raw_sb_items)
         return ia, sa - sb_time_offset, ib, sb - sb_time_offset, alpha
 
     enable_letterbox = bool(style_cfg.get("enable_letterbox", False))
@@ -812,14 +848,15 @@ def _build_frame_renderer(
     def _upload_bg_entry_to_gpu(idx: int, t: float, seg_start: float, slot: str) -> Tuple[bool, bool]:
         """將指定鏡位上載至 GPU 紋理槽 ('a'|'b')，回傳 (needs_motion_uv, needs_atmo_shader)。"""
         ent = media_entries[idx % len(media_entries)]
+        shot = ent.get("shot", {})
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
             frame = _sample_video_loop_frame(
-                vc, max(0.0, t - seg_start), ent["dur"], loop_mode=video_loop_mode,
-                clip_in=float(ent.get("clip_in") or 0.0),
-                clip_out=ent.get("clip_out"),
-                speed=float(ent.get("speed") or 1.0),
+                vc, max(0.0, t - seg_start), ent["dur"], **playback(shot, video_loop_mode),
             )
+            if has_camera(shot):
+                canvas = cover_resize(Image.fromarray(frame), W,H,resample=Image.BILINEAR)
+                frame = np.asarray(transform(canvas,shot,t-seg_start))
             fx = ent.get("focal_x")
             if H > W and fx is not None and frame.shape[1] > frame.shape[0]:
                 cropped = cover_resize(Image.fromarray(frame), W, H, resample=Image.BILINEAR, focal_x=fx)
@@ -827,6 +864,9 @@ def _build_frame_renderer(
             else:
                 gpu_comp.set_background_array(frame, key=None, slot=slot)
             return False, True
+        if has_camera(shot):
+            gpu_comp.set_background_array(np.asarray(transform(ent["asset"],shot,t-seg_start)),key=None,slot=slot)
+            return False, ent["type"] == "static_gpu"
         gpu_comp.set_background_image(ent["asset"], key=id(ent["asset"]), slot=slot)
         if ent["type"] == "overscan":
             return True, True
@@ -836,21 +876,23 @@ def _build_frame_renderer(
 
     def _render_bg_index(idx: int, t: float, seg_start: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
         ent = media_entries[idx % len(media_entries)]
+        shot = ent.get("shot", {})
+        if has_camera(shot) and ent["type"] != "video":
+            img = transform(ent["asset"],shot,t-seg_start)
+            return apply_background_treatment(img,blur_radius=0,atmosphere_overlay=atmo_overlay) if ent["type"]=="static_gpu" else img.copy()
         if ent["type"] == "static_gpu":
             return apply_background_treatment(ent["asset"], blur_radius=0, atmosphere_overlay=atmo_overlay)
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
             # 分鏡影片從該鏡位切入點 (0.0s) 起播，套用片段 In/Out、播速與無縫循環模式！
             frame = _sample_video_loop_frame(
-                vc, max(0.0, t - seg_start), ent["dur"], loop_mode=video_loop_mode,
-                clip_in=float(ent.get("clip_in") or 0.0),
-                clip_out=ent.get("clip_out"),
-                speed=float(ent.get("speed") or 1.0),
+                vc, max(0.0, t - seg_start), ent["dur"], **playback(shot, video_loop_mode),
             )
             raw_bg = Image.fromarray(frame)
             if raw_bg.mode != "RGB":
                 raw_bg = raw_bg.convert("RGB")
-            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR, focal_x=ent.get("focal_x")) if raw_bg.size != (W, H) else raw_bg
+            bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR, focal_x=None if has_camera(shot) else ent.get("focal_x")) if raw_bg.size != (W, H) else raw_bg
+            bg_fit = transform(bg_fit,shot,t-seg_start)
             return apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
         if ent["type"] == "overscan":
             return render_animated_bg_frame(
@@ -1791,11 +1833,11 @@ def render_mv_video(
                 logger.warning("分鏡規劃略過損毀或無法辨識的圖片素材：%s", path)
                 return False
 
-        # 與 _build_frame_renderer 嚴格對齊上限（storyboard_items 最多 8 段、storyboard_paths 額外最多 6 段）與有效性過濾
+        # 與 _build_frame_renderer 嚴格對齊有效性過濾
         sb_items_cfg = [
             it for it in (style_cfg.get("storyboard_items") or [])
             if isinstance(it, dict) and _is_usable_media(str(it.get("path") or ""))
-        ][:8]
+        ]
         if style_cfg.get("storyboard_items"):
             style_cfg = dict(style_cfg)
             style_cfg["storyboard_items"] = sb_items_cfg
@@ -1806,7 +1848,7 @@ def render_mv_video(
         sb_plan_dur = full_dur if is_clip else duration
         sb_rhythm = analyze_audio_rhythm(y_full, sr=sr_vis, duration=full_dur) if is_clip else rhythm_data
         storyboard_time_offset = s_t if is_clip else 0.0
-        if len(sb_items_cfg) >= 2:
+        if sb_items_cfg:
             manual_starts = [it.get("start_sec") for it in sb_items_cfg]
             storyboard_schedule = plan_storyboard_schedule(len(sb_items_cfg), sb_plan_dur, sb_rhythm, manual_starts=manual_starts)
         else:
@@ -1814,7 +1856,7 @@ def render_mv_video(
             sb_extra = [
                 p for p in (style_cfg.get("storyboard_paths") or [])
                 if p and os.path.normcase(os.path.abspath(p)) != vis_norm and _is_usable_media(p)
-            ][:6]
+            ]
             if style_cfg.get("storyboard_paths"):
                 style_cfg = dict(style_cfg)
                 style_cfg["storyboard_paths"] = sb_extra

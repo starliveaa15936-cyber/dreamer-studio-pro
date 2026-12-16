@@ -8,7 +8,7 @@ import re
 import urllib.request
 from typing import Dict, Tuple
 
-APP_VERSION = "3.5.0"
+APP_VERSION = "4.0.0-rc.2"
 GITHUB_REPO = "starliveaa15936-cyber/dreamer-studio-pro"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
@@ -22,7 +22,15 @@ def parse_semver(ver: str) -> Tuple[int, int, int]:
 
 
 def is_newer_version(latest: str, current: str = APP_VERSION) -> bool:
-    return parse_semver(latest) > parse_semver(current)
+    def release_key(value):
+        version = parse_semver(value)
+        suffix = re.search(r"-(alpha|beta|rc)[.-]?(\d*)", str(value), re.I)
+        if not suffix:
+            return version, 3, 0
+        stage = {"alpha": 0, "beta": 1, "rc": 2}[suffix.group(1).lower()]
+        return version, stage, int(suffix.group(2) or 0)
+
+    return release_key(latest) > release_key(current)
 
 
 def check_github_update(current_version: str = APP_VERSION, timeout_sec: float = 4.5) -> Dict:

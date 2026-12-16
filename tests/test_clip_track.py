@@ -1,0 +1,308 @@
+import os
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+from core import clip_track as edits
+from core.beat_analyzer import sample_storyboard_blend_ex
+
+
+class EditTests(unittest.TestCase):
+    def setUp(self):
+        self.track = [
+            dict(path=p, start_sec=5 * i, end_sec=5 * i + 5)
+            for i, p in enumerate("ABCD")
+        ]
+
+    def test_overwrite_move_copy_lock_group(self):
+        t = self.track
+        clipped = edits.paste(t, [t[1]], 12, 20, "X", {1})
+        self.assertEqual([s["path"] for s in clipped], list("AXCBD"))
+        self.assertEqual([s["start_sec"] for s in clipped], [0, 5, 10, 12, 17])
+        grouped = edits.group(t, {0, 1})
+        copied = edits.paste(grouped, grouped[:2], 10, 20, "X")
+        self.assertEqual(copied[2]["group"], copied[3]["group"])
+        self.assertNotEqual(copied[0]["group"], copied[2]["group"])
+        self.assertFalse(edits.group(copied, {0, 1}, True)[0]["group"])
+        t[1]["locked"] = True
+        for fn in [
+            lambda: edits.erase(t, {1}, "X"),
+            lambda: edits.paste(t, [t[0]], 3, 20, "X"),
+            lambda: edits.resize(t, 2, 9),
+            lambda: edits.split(t, 6),
+        ]:
+            with self.assertRaises(ValueError):
+                fn()
+
+    def test_trim_and_split_preserve_source(self):
+        t = edits.resize(self.track, 1, 7)
+        self.assertEqual((t[0]["end_sec"], t[1]["start_sec"]), (7, 7))
+        t = edits.resize(t, 0, 1, "X")
+        t = edits.resize(t, len(t), 19, "X")
+        self.assertEqual([s["path"] for s in t], list("XABCDX"))
+        split = edits.split(t, 8)
+        schedule = [(s["start_sec"], s["end_sec"], i) for i, s in enumerate(split)]
+        a, b, _, _, _ = sample_storyboard_blend_ex(schedule, 8.1, shots=split)
+        self.assertEqual(a, 3)
+        self.assertAlmostEqual(b, 6.05)
+        self.assertEqual(len(edits.serialize(split)), 7)
+        self.assertNotIn("end_sec", edits.serialize(split)[0])
+
+
+class WindowTests(unittest.TestCase):
+    def setUp(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        from studio_app import DreamerStudioWindow
+
+        global _qt
+        _qt = QApplication.instance() or QApplication([])
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.w = w = DreamerStudioWindow(prompt_session=False)
+        w.save_session_state = w.save_last_config = lambda: None
+        w.start_new_workspace(confirm=False, persist=False)
+        w.resize(1500, 900)
+        w.show()
+        _qt.processEvents()
+        self.lane = w.video_lane
+        self.folder = Path(self.tmp.name)
+
+    def tearDown(self):
+        from PyQt6 import sip
+
+        self.w.media_bin.pool.waitForDone()
+        self.w.close()
+        sip.delete(self.w)
+
+    def test_main_trim_preview(self):
+        from unittest.mock import Mock, patch
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtCore import Qt
+
+        w = self.w
+        w.audio_duration = 60
+        w.ent_audio.setText("mock.wav")
+        player = Mock(is_playing=False)
+        with patch.object(w, "audio_player", player), patch.object(
+            w.timeline, "set_current_time", wraps=w.timeline.set_current_time
+        ) as cursor, patch.object(w, "update_live_preview") as preview:
+            w.ent_main_trim_start.selectAll()
+            QTest.keyClicks(w.ent_main_trim_start, "00:17")
+            QTest.keyClick(w.ent_main_trim_start, Qt.Key.Key_Return)
+            self.assertEqual(w.preview_time, 17)
+            cursor.assert_called_with(17)
+            preview.assert_called()
+            w.seek_to(0)
+            w.start_preview_playback()
+            player.play.assert_called_with(17)
+            w.stop_preview_playback()
+            w.seek_to(23)
+            w.start_preview_playback()
+            player.play.assert_called_with(23)
+            w.ent_main_trim_end.setText("00:30")
+            player.is_playing = True
+            player.current_time.return_value = 30.02
+            player.stop.side_effect = lambda: setattr(player, "is_playing", False)
+            w._on_playback_tick_inner()
+            self.assertEqual(w.preview_time, 30)
+            w.start_preview_playback()
+            player.play.assert_called_with(17)
+            w.stop_preview_playback()
+            w.preview_mode = "short"
+            w.seek_to(5)
+            w.start_preview_playback()
+            player.play.assert_called_with(5)
+            w.stop_preview_playback()
+            w.set_preview_mode("main")
+            self.assertEqual(w.preview_time, 17)
+            w._reset_main_trim()
+            self.assertEqual(w.preview_time, 0)
+
+    def test_qt_drop_drag_keys_and_restore(self):
+        from PyQt6.QtCore import Qt, QPoint, QPointF, QMimeData
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtGui import QDropEvent
+        from PIL import Image
+
+        w, lane = self.w, self.lane
+        w.audio_duration = 30
+        w._sync_timeline()
+        paths = [str(self.folder / f"{i}.png") for i in range(3)]
+        for p, color in zip(paths, ["red", "green", "blue"]):
+            Image.new("RGB", (64, 36), color).save(p)
+        w.media_bin.add(paths)
+        listing = w.media_bin.listing
+
+        class Drop(QDropEvent):
+            def source(self):
+                return listing
+
+        left = Qt.MouseButton.LeftButton
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        shift = Qt.KeyboardModifier.ShiftModifier
+        no = Qt.KeyboardModifier.NoModifier
+
+        def pos(t):
+            return QPoint(round(w.timeline._sec_to_x(t)), 18)
+
+        mime = QMimeData()
+        for i, t in enumerate((0, 5, 10, 15, 20, 25)):
+            listing.setCurrentRow(i % 3)
+            ev = Drop(QPointF(pos(t)), Qt.DropAction.CopyAction, mime, left, no)
+            lane.dropEvent(ev)
+            self.assertTrue(ev.isAccepted())
+        self.assertEqual(w.storyboard_paths, paths * 2)
+        self.assertEqual(listing.count(), 3)
+        lane.snap.setChecked(False)
+
+        def drag(a, b, mod=no):
+            QTest.mousePress(lane, left, mod, pos(a))
+            QTest.mouseMove(lane, pos(b))
+            QTest.mouseRelease(lane, left, mod, pos(b))
+
+        drag(5, 6)
+        self.assertAlmostEqual(lane.track()[1]["start_sec"], 6, delta=0.06)
+        drag(7, 12)
+        self.assertEqual(lane.track()[1].get("fill"), True)
+        w.perform_undo()
+        self.assertEqual(w.storyboard_paths, paths * 2)
+        drag(7, 12, ctrl)
+        self.assertEqual(w.storyboard_paths.count(paths[1]), 3)
+        w.perform_undo()
+        QTest.mouseClick(lane, left, no, pos(7))
+        QTest.keyClick(lane, Qt.Key.Key_C, ctrl)
+        w.seek_to(21)
+        QTest.keyClick(lane, Qt.Key.Key_V, ctrl)
+        self.assertEqual(w.storyboard_paths.count(paths[1]), 3)
+        w.perform_undo()
+        w.seek_to(13)
+        QTest.keyClick(lane, Qt.Key.Key_B, ctrl)
+        self.assertEqual(len(lane.track()), 7)
+        QTest.keyClick(lane, Qt.Key.Key_Delete)
+        self.assertTrue(lane.track()[3].get("fill"))
+        w.perform_undo()
+        QTest.mouseClick(lane, left, no, pos(2))
+        QTest.mouseClick(lane, left, shift, pos(8))
+        QTest.keyClick(lane, Qt.Key.Key_G, ctrl)
+        self.assertTrue(lane.track()[0].get("group"))
+        QTest.keyClick(lane, Qt.Key.Key_L, ctrl)
+        self.assertTrue(lane.track()[1].get("locked"))
+        lane.snap.setChecked(True)
+        w.timeline._beats = [11.0]
+        w.timeline._subtitles = [(17.0, 18.0, "test", 1)]
+        self.assertEqual(lane.snap_time(11.02), 11)
+        self.assertEqual(lane.snap_time(17.02), 17)
+
+    def test_first_drop_at_nonzero_and_both_outer_edges(self):
+        from PIL import Image
+
+        w = self.w
+        src = str(self.folder / "image.png")
+        Image.new("RGB", (160, 90), "red").save(src)
+        w.audio_duration = 30
+        w.place_media(src, 12)
+        self.assertEqual(self.lane.track()[1]["start_sec"], 12)
+        w.perform_undo()
+        self.assertEqual(self.lane.track(), [])
+        w.place_media(src, 0)
+        panel = self.lane.inspector
+        panel.fields["start_sec"].setValue(3)
+        panel.fields["end_sec"].setValue(18)
+        panel.apply()
+        self.assertEqual([s["start_sec"] for s in self.lane.track()], [0, 3, 18])
+        self.assertTrue(self.lane.track()[-1].get("fill"))
+
+    def test_tenth_clip_preview_and_encoded_mp4(self):
+        import cli
+        import numpy as np
+        from moviepy import ColorClip, concatenate_videoclips, VideoFileClip
+        from PIL import Image
+        from core.render_engine import render_mv_video
+
+        w = self.w
+        img, vid, wav, out = [
+            str(self.folder / name)
+            for name in ["red.png", "source.mp4", "audio.wav", "result.mp4"]
+        ]
+        Image.new("RGB", (160, 90), "red").save(img)
+        seq = concatenate_videoclips(
+            [
+                ColorClip((160, 90), color=c, duration=1)
+                for c in [(0, 0, 255), (0, 255, 0)]
+            ]
+        )
+        seq.write_videofile(vid, fps=10, logger=None)
+        seq.close()
+        with wave.open(wav, "wb") as f:
+            f.setparams((1, 2, 22050, 0, "NONE", ""))
+            f.writeframes(bytes(22050 * 2 * 12))
+        w.audio_duration = 12
+        shots = [
+            dict(path=img if i % 2 == 0 else vid, start_sec=float(i), hard_cut=True)
+            for i in range(10)
+        ]
+        w.apply_shots(shots, "測試")
+        lane = w.video_lane
+        lane.selected = {9}
+        lane.refresh()
+        panel = lane.inspector
+        for k, val in [("clip_in", 1.1), ("clip_out", 1.9), ("speed", 0.5)]:
+            panel.fields[k].setValue(val)
+        panel.apply()
+        self.assertEqual(w.storyboard_items[9]["clip_in"], 1.1)
+        self.assertNotIn("clip_in", w.storyboard_items[1])
+        from core.remotion_bridge import _stage_storyboard_clips
+
+        stage = self.folder / "job"
+        stage.mkdir()
+        staged = _stage_storyboard_clips(
+            {"storyboard_items": w.storyboard_items}, stage, "job", 7, 4
+        )
+        self.assertEqual(len(staged), 3)
+        self.assertEqual(staged[-1]["sourceIn"], 1.1)
+        self.assertEqual(staged[-1]["sourceOut"], 1.9)
+        self.assertEqual(staged[-1]["speed"], 0.5)
+        self.assertTrue(staged[-1]["hardCut"])
+        cfg = cli.build_default_style_cfg(
+            aspect_ratio="16:9",
+            fps=5,
+            quality_mode="fast",
+            enable_gpu=False,
+            enable_subtitles=False,
+        )
+        cfg.update(
+            storyboard_items=w.storyboard_items,
+            enable_wave=False,
+            enable_cd=False,
+            enable_pb=False,
+            enable_vignette=False,
+            enable_scrim=False,
+            bg_dim=0,
+            bg_motion="static",
+            enable_intro_card=False,
+        )
+        render_mv_video(
+            audio_path=wav,
+            visual_path=img,
+            cd_cover_path="",
+            song_title="test",
+            output_path=out,
+            full_subtitles=[],
+            style_cfg=cfg,
+            start_sec=7,
+            end_sec=11,
+            enable_parallel=False,
+        )
+
+        def channel(frame):
+            return int(np.argmax(np.asarray(frame)[:, :, :3].mean(axis=(0, 1))))
+
+        with VideoFileClip(out, audio=False) as result:
+            for t, color in [(7.4, 2), (8.4, 0), (9.4, 1), (10.4, 1)]:
+                preview = w._render_preview_background(
+                    False, t, 320, 180, 0.25, 0, 0.0, (255, 255, 255)
+                )
+                self.assertEqual(channel(preview), color, t)
+                self.assertEqual(channel(result.get_frame(t - 7)), color, t)

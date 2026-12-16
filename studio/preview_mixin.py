@@ -11,7 +11,8 @@ def VideoFileClip(*args, **kwargs):
         from moviepy import VideoFileClip as _VFC
     except ImportError:
         from moviepy.editor import VideoFileClip as _VFC
-    return _VFC(*args, **kwargs)
+    from core.video_reader import guard_reader
+    return guard_reader(_VFC(*args, **kwargs))
 
 try:
     import lyrics_aligner
@@ -50,6 +51,7 @@ from mv_renderer import (
     prepare_watermark_asset,
     render_animated_bg_frame,
 )
+from core.shot_effects import has_camera, transform, playback, loop_key
 from core.beat_analyzer import sample_rhythm_at, sample_storyboard_blend, sample_storyboard_blend_ex
 from core.remotion_preview import render_remotion_live_preview
 from core.config import (
@@ -329,7 +331,16 @@ class PreviewMixin:
                 self._preview_vid_path = video_path
                 self._preview_vid_frame_key = None
             is_playing = bool(getattr(getattr(self, "audio_player", None), "is_playing", False))
-            img, fkey = reader.get_frame(t, PW, PH, is_playing=is_playing, keep_aspect=keep_aspect)
+            from core.render_engine import compute_video_loop_sample
+            mode = loop_key(self.cb_video_loop.currentText()) if hasattr(self,"cb_video_loop") else "loop"
+            first,second,mix = compute_video_loop_sample(t,reader.duration,loop_mode=mode)
+            img, fkey = reader.get_frame_at_bg_time(first,PW,PH,is_playing=is_playing,keep_aspect=keep_aspect)
+            if second is not None and mix > .001 and img is not None:
+                other = self._get_or_create_sb_video_reader(video_path,PW,PH,channel="main-fade")
+                if other:
+                    alt, key2 = other.get_frame_at_bg_time(second,PW,PH,is_playing=is_playing,keep_aspect=keep_aspect)
+                    if alt is not None and alt.size==img.size:
+                        img, fkey = Image.blend(img,alt,mix), (fkey,key2,round(mix,4))
             self._preview_vid_frame_rgba = img
             self._preview_vid_frame_key = fkey
             return img
@@ -350,7 +361,7 @@ class PreviewMixin:
         """
         分鏡（>= 2 鏡）一律優先於主背景欄位；9:16 預覽若有指定專屬背景，則改用專屬背景（與匯出規則一致）。
         """
-        if len(getattr(self, "cached_storyboard_raws", []) or []) < 2 or not getattr(self, "storyboard_schedule", None):
+        if len(getattr(self, "cached_storyboard_raws", []) or []) < 1 or not getattr(self, "storyboard_schedule", None):
             return False
         if is_short_prev and self._has_dedicated_short_visual():
             return False
@@ -380,16 +391,18 @@ class PreviewMixin:
         PH: int,
         async_open: bool = False,
         initial_t: float = 0.0,
+        channel=None,
     ) -> Optional[_AsyncPreviewVideoReader]:
         cache = getattr(self, "_sb_preview_vids", None)
         if cache is None:
             cache = {}
             self._sb_preview_vids = cache
-        reader = cache.get(path)
+        cache_key=(path,channel) if channel is not None else path
+        reader = cache.get(cache_key)
         if reader is not None:
             # 簡易 LRU：移到最尾端避免被淘汰
-            cache.pop(path, None)
-            cache[path] = reader
+            cache.pop(cache_key, None)
+            cache[cache_key] = reader
             return reader
         while len(cache) >= 6:
             old_key, old_reader = next(iter(cache.items()))
@@ -400,7 +413,7 @@ class PreviewMixin:
                 pass
         try:
             reader = _AsyncPreviewVideoReader(path, PW, PH, async_open=async_open, initial_t=initial_t)
-            cache[path] = reader
+            cache[cache_key] = reader
             return reader
         except Exception:
             logger.warning("分鏡影片預覽讀取器建立失敗：%s", path, exc_info=True)
@@ -408,6 +421,8 @@ class PreviewMixin:
 
     def _prewarm_upcoming_storyboard_video(self, t: float, PW: int, PH: int) -> None:
         """在播放接近下一個分鏡切點前 2.5 秒於背景預開影片解碼器並預解首幀，避免切換瞬間卡一幀。"""
+        if not getattr(getattr(self, "audio_player", None), "is_playing", False):
+            return
         sched = getattr(self, "storyboard_schedule", None) or []
         if len(sched) < 2:
             return
@@ -420,9 +435,9 @@ class PreviewMixin:
                         if vspec:
                             vp, c_in, _, _ = vspec
                             cache = getattr(self, "_sb_preview_vids", None) or {}
-                            if vp not in cache:
+                            if (vp,idx_b) not in cache:
                                 self._get_or_create_sb_video_reader(
-                                    vp, PW, PH, async_open=True, initial_t=max(0.0, float(c_in or 0.0))
+                                    vp, PW, PH, async_open=True, initial_t=max(0.0, float(c_in or 0.0)), channel=idx_b
                                 )
                 break
 
@@ -435,21 +450,36 @@ class PreviewMixin:
         clip_in: float = 0.0,
         clip_out: Optional[float] = None,
         speed: float = 1.0,
+        shot=None,
+        channel=None,
     ) -> Tuple[Optional[Image.Image], Optional[tuple]]:
         """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面與快取鍵（播放時走非同步背景解碼不卡 UI）。"""
         from core.render_engine import compute_video_loop_sample
         is_playing = bool(getattr(getattr(self, "audio_player", None), "is_playing", False))
         reader = self._get_or_create_sb_video_reader(
-            path, PW, PH, async_open=is_playing, initial_t=max(0.0, float(clip_in or 0.0))
+            path, PW, PH, async_open=is_playing, initial_t=max(0.0, float(clip_in or 0.0)), channel=channel
         )
         if reader is None:
             return None, None
+        # A prewarmed reader has a provisional 1 s duration until the source opens.
+        # Paused seeks must wait for metadata before mapping reverse/loop positions.
+        if reader._clip is None and (is_playing or not reader._open_clip_sync()):
+            return None, None
         try:
-            t_bg, _, _ = compute_video_loop_sample(
-                max(0.0, float(t_local)), reader.duration, loop_mode="loop",
-                clip_in=clip_in, clip_out=clip_out, speed=speed,
+            mode_text = self.cb_video_loop.currentText() if hasattr(self, "cb_video_loop") else "Loop"
+            mode = loop_key(mode_text)
+            t_bg, second, mix = compute_video_loop_sample(
+                max(0., t_local), reader.duration, **playback(shot or dict(clip_in=clip_in,clip_out=clip_out,speed=speed),mode),
             )
-            return reader.get_frame_at_bg_time(t_bg, PW, PH, is_playing=is_playing)
+            frame, key = reader.get_frame_at_bg_time(t_bg, PW, PH, is_playing=is_playing)
+            if second is not None and mix > .001 and frame is not None:
+                alt = self._get_or_create_sb_video_reader(path,PW,PH,channel=("fade",channel),initial_t=second)
+                other,key2 = alt.get_frame_at_bg_time(second,PW,PH,is_playing=is_playing) if alt else (None,None)
+                if other is not None and other.size==frame.size:
+                    frame, key = Image.blend(frame, other, mix), (key, key2, round(mix, 4))
+            if frame is not None and shot and has_camera(shot):
+                return transform(frame,shot,t_local), None
+            return frame, key
         except Exception:
             logger.warning("分鏡影片預覽讀取失敗：%s", path, exc_info=True)
             return None, None
@@ -463,10 +493,12 @@ class PreviewMixin:
         clip_in: float = 0.0,
         clip_out: Optional[float] = None,
         speed: float = 1.0,
+        shot=None,
+        channel=None,
     ) -> Optional[Image.Image]:
         """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面（支援 In/Out 精剪與播速）。"""
         img, _ = self._get_storyboard_video_frame_with_key(
-            path, t_local, PW, PH, clip_in=clip_in, clip_out=clip_out, speed=speed
+            path, t_local, PW, PH, clip_in=clip_in, clip_out=clip_out, speed=speed, shot=shot, channel=channel
         )
         return img
 
@@ -501,12 +533,17 @@ class PreviewMixin:
         sb_key = (PW, PH, tuple(id(im) for im in all_raws), blur_val, is_static_only)
         if self.cached_storyboard_key != sb_key or len(self.cached_storyboard_treated) != len(all_raws):
             treated_list = []
+            by_image = {}
             for src in all_raws:
+                if id(src) in by_image:
+                    treated_list.append(by_image[id(src)])
+                    continue
                 if is_static_only:
                     bf = cover_resize(src, PW, PH, resample=Image.BILINEAR)
                     treated_list.append(apply_background_treatment(bf, blur_radius=blur_scaled, atmosphere_overlay=None))
                 else:
                     treated_list.append(prepare_animated_bg_base(src, PW, PH, blur_radius=blur_scaled, overscan=1.14))
+                by_image[id(src)] = treated_list[-1]
             self.cached_storyboard_treated = treated_list
             self.cached_storyboard_key = sb_key
 
@@ -514,13 +551,17 @@ class PreviewMixin:
             vspec = self._storyboard_item_video_spec(idx)
             if vspec:
                 vp, c_in, c_out, spd = vspec
-                fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd)
+                fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd, shot=self.storyboard_items[idx], channel=idx)
                 if fr is not None:
                     return apply_background_treatment(
                         fr if fr.mode == "RGBA" else fr.convert("RGBA"),
                         blur_radius=blur_scaled,
                         atmosphere_overlay=self.cached_atmo_overlay,
                     )
+            shot = self.storyboard_items[idx]
+            if has_camera(shot):
+                frame = cover_resize(all_raws[idx],PW,PH,resample=Image.BILINEAR)
+                return apply_background_treatment(transform(frame,shot,t-seg_start),blur_radius=blur_scaled,atmosphere_overlay=self.cached_atmo_overlay)
             return render_animated_bg_frame(
                 overscan_bg=self.cached_storyboard_treated[idx % len(self.cached_storyboard_treated)],
                 W=PW, H=PH, t=t, motion_style=bg_motion_key,
@@ -529,7 +570,7 @@ class PreviewMixin:
             )
 
         self._prewarm_upcoming_storyboard_video(t, PW, PH)
-        idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95)
+        idx_a, start_a, idx_b, start_b, blend_a = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95, shots=self.storyboard_items)
         img = _one(idx_a, start_a)
         if idx_b is not None and blend_a > 0.01:
             img_b = _one(idx_b, start_b)
@@ -544,7 +585,7 @@ class PreviewMixin:
         vspec = self._storyboard_item_video_spec(idx)
         if vspec:
             vp, c_in, c_out, spd = vspec
-            fr, fkey = self._get_storyboard_video_frame_with_key(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd)
+            fr, fkey = self._get_storyboard_video_frame_with_key(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd, shot=self.storyboard_items[idx], channel=idx)
             if fr is not None:
                 v_cache_key = (fkey, blur_scaled) if fkey is not None else None
                 swap_fn = getattr(gpu_comp, "_try_swap_cached_slot", None)
@@ -556,6 +597,10 @@ class PreviewMixin:
         all_raws = self.cached_storyboard_raws
         raw = all_raws[idx % len(all_raws)]
         img = self._prepare_gpu_preview_bg_image(raw, PW, PH, blur_scaled)
+        shot = self.storyboard_items[idx]
+        if has_camera(shot):
+            gpu_comp.set_background_array(np.asarray(transform(img,shot,t-seg_start)),key=None,slot=slot)
+            return False
         gpu_comp.set_background_image(img, key=(id(raw), PW, PH, blur_scaled), slot=slot)
         return True
 
@@ -1325,7 +1370,7 @@ class PreviewMixin:
                 if sb_active:
                     # 分鏡故事板優先（與匯出一致）：圖片鏡位套用運鏡，影片鏡位依鏡位起播時間實際播放
                     self._prewarm_upcoming_storyboard_video(t, PW, PH)
-                    idx_a, start_a, idx_b, start_b, blend_ratio = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95)
+                    idx_a, start_a, idx_b, start_b, blend_ratio = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95, shots=self.storyboard_items)
                     mot_a = self._upload_preview_storyboard_slot(gpu_comp, idx_a, start_a, t, PW, PH, blur_scaled, "a")
                     mot_b = mot_a
                     if idx_b is not None and blend_ratio > 0.005:

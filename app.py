@@ -44,6 +44,9 @@ def _show_fatal_dialog(title: str, message: str):
 
 def main():
     multiprocessing.freeze_support()
+    if sys.argv[1:] in (["--self-test"], ["--rc-test"]):
+        from core.release_check import run
+        sys.exit(run(extended=sys.argv[1] == "--rc-test"))
     log_path = setup_logging()
     logger = get_logger("launcher")
 

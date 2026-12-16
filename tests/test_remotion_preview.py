@@ -20,7 +20,7 @@ class TestRemotionLivePreview(unittest.TestCase):
         arr[:, :, 0] = np.linspace(40, 210, 640, dtype=np.uint8)[None, :]
         arr[:, :, 1] = np.linspace(30, 140, 360, dtype=np.uint8)[:, None]
         arr[:, :, 2] = 120
-        return Image.fromarray(arr, mode="RGB")
+        return Image.fromarray(arr)
 
     def _sample_subtitles(self):
         return [

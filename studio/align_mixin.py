@@ -31,15 +31,19 @@ class AlignMixin:
         if not a_path or not os.path.exists(a_path):
             QMessageBox.critical(self, "素材缺少", "請先在左上角選擇音樂檔！")
             return
-        auto_missing = self.sw_auto_missing.isChecked() if hasattr(self, "sw_auto_missing") else False
-        if not raw_lyrics and not auto_missing:
-            QMessageBox.critical(
-                self,
-                "歌詞空白",
-                "請先在歌詞編輯區貼上純文字歌詞（每行一句），或開啟上方「掃漏詞」開關讓 AI 直接全曲聽寫！",
-            )
+        if not raw_lyrics:
+            QMessageBox.information(self, "歌詞空白", "請先貼上歌詞。若要全曲聽寫，請另按「AI 補漏詞」。")
             return
 
+        self._source_anchors = []
+        if self.keep_srt.isChecked():
+            cache = self.aligned_lines_cache
+            if cache and all(line.get("srt_anchor") for line in cache):
+                if lyrics_aligner.format_for_app(cache).strip() != raw_lyrics:
+                    QMessageBox.information(self, "字幕時間已變動", "請重新匯入 SRT，或關閉保留字幕時間再對齊。")
+                    return
+                self._source_anchors = [(line["start"], line["end"], line["text"]) for line in cache]
+                raw_lyrics = "\n".join(t for _, _, t in self._source_anchors)
         self.stop_preview_playback()
         model_size = self.cb_align_model.currentText().split()[0].strip()
         lang_raw = self.cb_align_lang.currentText().strip()
@@ -51,20 +55,15 @@ class AlignMixin:
         self.is_aligning = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
-        if not raw_lyrics and auto_missing:
-            self._set_status("🎙️ 歌詞欄空白，啟動 AI 全曲人聲聽寫（可隨時點「⏹ 取消」）...", "#2DD4BF")
-        elif auto_missing:
-            self._set_status("✨ 啟動 AI 強制對齊＋同步掃描漏詞（可隨時點「⏹ 取消」）...", "#F59E0B")
-        else:
-            self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「⏹ 取消」）...", "#F59E0B")
+        self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「⏹ 取消」）...", "#F59E0B")
 
         threading.Thread(
             target=self._run_ai_align,
-            args=(a_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep, auto_missing),
+            args=(a_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep),
             daemon=True,
         ).start()
 
-    def _run_ai_align(self, audio_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep, auto_missing=False):
+    def _run_ai_align(self, audio_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep):
         def _on_prog(pct, msg):
             self._signals.progress.emit(float(pct), msg, "#F59E0B" if pct < 100 else "#34D399")
 
@@ -76,7 +75,7 @@ class AlignMixin:
                 model_size=model_size,
                 only_voice_freq=only_voice_freq,
                 vocal_separation=vocal_sep,
-                detect_missing=bool(auto_missing),
+                detect_missing=False,
                 cancel_event=self.cancel_align_event,
                 progress_callback=_on_prog,
             )
@@ -90,6 +89,15 @@ class AlignMixin:
             self._signals.workerFinished.emit("align")
 
     def _on_align_done(self, res: dict):
+        anchors = getattr(self, "_source_anchors", [])
+        self._source_anchors = []
+        if anchors:
+            try:
+                res = lyrics_aligner.anchor_subtitles(res, anchors)
+            except ValueError:
+                self._on_align_error("字幕行數或文字不符，已保留原始字幕。")
+                return
+        self._push_undo_snapshot("歌詞對齊")
         aligned_lines = res["lines"]
         formatted_text = lyrics_aligner.format_for_app(aligned_lines)
         self.aligned_lines_cache = aligned_lines
@@ -142,7 +150,7 @@ class AlignMixin:
                 "#FDA4AF",
             )
         else:
-            self._set_status(f"✨ AI 完美對齊完成！共 {len(aligned_lines)} 句（點下方色塊或按空白鍵即可確認對軸）", "#34D399")
+            self._set_status(f"✨ AI 對齊完成！共 {len(aligned_lines)} 句（點下方色塊或按空白鍵即可確認對軸）", "#34D399")
 
         self.save_session_state()
         self._refresh_dual_short_ui()

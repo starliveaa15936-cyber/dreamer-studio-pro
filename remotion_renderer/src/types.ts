@@ -10,9 +10,15 @@ export interface StoryboardClip {
   isVideo: boolean;
   startSec: number;
   durationSec: number;
+  sourceIn?: number;
+  sourceOut?: number | null;
+  speed?: number;
+  phase?: number;
+  hardCut?: boolean;
+  baked?: boolean;
 }
 
-export interface EditorialMVProps {
+export type EditorialMVProps = {
   width: number;
   height: number;
   fps: number;
