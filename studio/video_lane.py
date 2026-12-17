@@ -885,7 +885,8 @@ class VideoLane(QWidget):
                     text = f"{a:.2f} – {b:.2f} 秒"
                 if self.drop_x is not None:
                     replace = any(s["start_sec"] == self.marker and not s.get("fill") for s in track)
-                    text = ("替換 " if replace else "新增 ") + text
+                    a, b = self.ghosts[0]
+                    text = ("替換 " if replace else "放置 ") + f"{a:.2f} – {b:.2f} 秒"
                 width = p.fontMetrics().horizontalAdvance(text) + 14
                 label = min(self.width() - width - 4, x + 5)
                 p.fillRect(label, 8, width, 24, QColor("#101114"))

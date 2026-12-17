@@ -214,6 +214,8 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(lane.drop_span(21.8))
         self.assertFalse(lane.drop_span(22))
         lane.mode.setCurrentIndex(1)
+        # Replacing an occupied slot must preserve its original end.
+        self.assertTrue(lane.track()[3]["fill"])
         self.assertEqual(lane.drop_span(21.8), [(22, 27)])
         self.assertEqual(w.preview_time, 31.25)
         snapshot = w._build_session_snapshot_dict()
@@ -307,6 +309,79 @@ class WindowTests(unittest.TestCase):
         self.assertAlmostEqual(bounds()[1], 37, delta=.09)
         w.perform_redo()
         self.assertEqual(bounds(), (17, 48))
+
+    def test_drop_fills_only_remaining_gap_from_mouse(self):
+        from PyQt6.QtCore import Qt, QPointF, QMimeData
+        from PyQt6.QtGui import QDropEvent
+        from PIL import Image
+
+        w, lane = self.w, self.lane
+        w.audio_duration = 48
+        w._sync_timeline()
+        w.seek_to(6)
+        paths = [str(self.folder / f"{name}.png") for name in "ABCD"]
+        for path in paths:
+            Image.new("RGB", (160, 90), "red").save(path)
+        w.media_bin.add(paths)
+        listing = w.media_bin.listing
+        listing.setCurrentRow(w.media_bin.paths.index(paths[3]))
+        mime = QMimeData()
+
+        class Drop(QDropEvent):
+            def source(self):
+                return listing
+
+        def drop(at, stop):
+            ev = Drop(QPointF(w.timeline._sec_to_x(at), 17), Qt.DropAction.CopyAction,
+                      mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+            before = lane.track()
+            lane.dragMoveEvent(ev)
+            self.assertEqual(lane.ghosts, [(at, stop)])
+            self.assertEqual(lane.track(), before)
+            lane.dropEvent(ev)
+            shot = lane.track()[min(lane.selected)]
+            self.assertEqual((shot["path"], shot["start_sec"], shot["end_sec"]),
+                             (paths[3], at, stop))
+            self.assertTrue(shot["hard_cut"])
+            self.assertEqual(w.preview_time, 6)
+            w.perform_undo()
+            self.assertEqual(lane.track(), before)
+
+        drop(17, 48)
+        w.apply_shots([dict(path=paths[0], start_sec=0),
+                       dict(path=paths[1], start_sec=30, fill=True)], "原鏡止於 30 秒")
+        before = lane.track()
+        drop(17, 30)
+        w.perform_redo()
+        self.assertEqual(lane.track(), [
+            dict(before[0], end_sec=17),
+            dict(path=paths[3], start_sec=17, end_sec=30, hard_cut=True),
+            before[1],
+        ])
+        w.perform_undo()
+        w.apply_shots([dict(path=paths[0], start_sec=0),
+                       dict(path=paths[1], start_sec=10, fill=True),
+                       dict(path=paths[1], start_sec=20, fill=True),
+                       dict(path=paths[2], start_sec=30)], "準備空白")
+        original = lane.track()
+        self.assertFalse(lane.drop_span(10.2))
+        self.assertFalse(lane.drop_span(29.8))
+        drop(17, 30)
+        w.perform_redo()
+        result = lane.track()
+        self.assertEqual(result[0], original[0])
+        self.assertEqual(result[1], dict(original[1], end_sec=17))
+        self.assertEqual(result[-1], original[-1])
+        w.perform_undo()
+        drop(8, 10)
+        self.assertFalse(lane.drop_span(9.8))
+        lane.selected = {2}
+        lane.run("lock")
+        drop(17, 20)
+        w.perform_undo()
+        w.ent_main_trim_end.setText("26")
+        w.ent_main_trim_end.editingFinished.emit()
+        drop(17, 26)
 
     def test_fixed_cut_video_drag_preserves_trim_and_cursor(self):
         from PyQt6.QtCore import Qt, QPoint, QPointF, QMimeData

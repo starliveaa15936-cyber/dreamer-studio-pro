@@ -49,15 +49,30 @@ def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
         raise ValueError("放置位置超出主片終點")
     if not track:
         track = [dict(path="", start_sec=0, end_sec=duration, fill=True, hard_cut=True)]
-    for shot in track:
-        start = shot["start_sec"]
-        if abs(round(start - t, 2)) < edits.MIN and floor <= start < ceiling:
-            if replace or shot.get("fill") and t >= start:
-                t = start
+    # A gap may consist of several background slots after trim/delete.
+    # Only explicit overwrite may move the start to a nearby occupied cut.
+    if replace:
+        t = next((s["start_sec"] for s in track
+                  if floor <= s["start_sec"] < ceiling and not s.get("fill")
+                  and abs(round(s["start_sec"] - t, 2)) < edits.MIN), t)
+    index = next((i for i, s in enumerate(track) if s["start_sec"] <= t < s["end_sec"]), None)
+    if index is None:
+        raise ValueError("游標不在影像軌內")
+    current = track[index]
+    if not replace and t == current["start_sec"] and not current.get("fill"):
+        raise ValueError("此切點已有素材，若要替換請選「時間 · 移動覆寫」")
+    if 0 < round(t - current["start_sec"], 2) < edits.MIN:
+        raise ValueError("前方不足 0.5 秒，請移開或對準空白起點")
+    # An occupied slot has a deliberate end, even when followed by empty space.
+    end = min(ceiling, current["end_sec"])
+    if current.get("fill"):
+        for following in track[index + 1:]:
+            if end >= ceiling or following.get("locked") or not following.get("fill"):
                 break
-            raise ValueError("距切點不足 0.5 秒，請移開或選擇「時間 · 移動覆寫」")
-    end = min([ceiling] + [s["start_sec"] for s in track if s["start_sec"] > t])
-    result = edits.overwrite(track, dict(path=path, start_sec=t, end_sec=end))
+            end = min(ceiling, following["end_sec"])
+    if round(end - t, 2) < edits.MIN:
+        raise ValueError("距下一鏡或主片終點不足 0.5 秒，請往前移")
+    result = edits.overwrite(track, dict(path=path, start_sec=t, end_sec=end, hard_cut=True))
     edits.check(result, duration)
     return result, (t, end)
 
