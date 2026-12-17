@@ -44,6 +44,9 @@ def _show_fatal_dialog(title: str, message: str):
 
 def main():
     multiprocessing.freeze_support()
+    if sys.argv[1:] in (["--rc-model-download"], ["--rc-model-offline"]):
+        from core.release_check import check_model
+        sys.exit(check_model(download=sys.argv[1] == "--rc-model-download"))
     if sys.argv[1:] in (["--self-test"], ["--rc-test"]):
         from core.release_check import run
         sys.exit(run(extended=sys.argv[1] == "--rc-test"))

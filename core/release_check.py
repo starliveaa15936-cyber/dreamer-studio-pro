@@ -42,8 +42,8 @@ def _exercise_release(win, work, results):
     win.load_session_state(previous)
     results["upgrade"] = (win.storyboard_paths == [image, image]
                           and win.ent_song_title.text() == previous["song_title"]
-                          and is_newer_version("4.0.0-rc.3", "4.0.0-rc.2")
-                          and is_newer_version("4.0.0", "4.0.0-rc.3"))
+                          and is_newer_version("4.0.0-rc.4", "4.0.0-rc.3")
+                          and is_newer_version("4.0.0", "4.0.0-rc.4"))
     original_duration = win.audio_duration
     try:
         win.audio_duration = 20
@@ -66,7 +66,7 @@ def _exercise_release(win, work, results):
                            all(Path(item["path"]).is_file() for item in restored["session"]["storyboard_items"]))
     cfg = {**win._collect_render_style_cfg(), "storyboard_items": [], "width": 640, "height": 360, "fps": 24, "enable_wave": False, "enable_cd": False,
            "enable_intro_card": False, "enable_subtitles": False, "enable_gpu": False}
-    common = dict(audio_path=audio, visual_path=image, song_title="RC3", full_subtitles=[], style_cfg=cfg)
+    common = dict(audio_path=audio, visual_path=image, song_title="RC4", full_subtitles=[], style_cfg=cfg)
     video = str(work / "render.mp4")
     render_mv_video(**common, cd_cover_path="", output_path=video, enable_parallel=False)
     results["encode_decode"] = subprocess.run(
@@ -79,6 +79,48 @@ def _exercise_release(win, work, results):
     with Image.open(still) as frame:
         frame.load()
         results["remotion_still"] = min(frame.size) > 0
+
+
+def check_model(download):
+    """Exercise only the public small model in a separate acceptance directory."""
+    root = os.environ.get("DREAMER_MODEL_CHECK_DIR")
+    if not root or not Path(root).is_absolute():
+        return 2
+    work = Path(root)
+    work.mkdir(parents=True, exist_ok=True)
+    report = work / ("download.json" if download else "offline.json")
+    cache = work / "hf" / "hub"
+    os.environ.update(HF_HOME=str(cache.parent), HF_HUB_CACHE=str(cache),
+                      HF_HUB_OFFLINE="0" if download else "1",
+                      HF_HUB_DISABLE_IMPLICIT_TOKEN="1", HF_HUB_DISABLE_XET="1",
+                      HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DOWNLOAD_TIMEOUT="120",
+                      DREAMER_CONFIG_DIR=str(work), DREAMER_LOG_DIR=str(work))
+    result = {"model": "small", "inference": False}
+    try:
+        import lyrics_aligner as la
+        import numpy as np
+        result["cached_before"] = la.is_whisper_model_cached("small")
+        if result["cached_before"] == download:
+            raise RuntimeError("Unexpected initial cache state")
+        if not download:
+            import sys
+            def offline_guard(event, args):
+                if event in ("socket.connect", "socket.getaddrinfo"):
+                    result["network_attempt"] = True
+                    raise RuntimeError("Offline check attempted network access")
+            sys.addaudithook(offline_guard)
+        model = la._load_alignment_model("small", force_cpu=True)
+        model.transcribe(np.zeros(8000, dtype=np.float32), language="en",
+                         verbose=None, beam_size=1, vad_filter=False)
+        result["inference"] = True
+        result["cached_after"] = la.is_whisper_model_cached("small")
+    except Exception as exc:
+        result["error_type"] = type(exc).__name__
+        result["frames"] = [frame.name for frame in traceback.extract_tb(exc.__traceback__)]
+        if isinstance(exc, ModuleNotFoundError):
+            result["missing_module"] = exc.name
+    report.write_text(json.dumps(result, indent=2), encoding="utf8")
+    return int(not result.get("cached_after") or not result["inference"] or result.get("network_attempt", False))
 
 
 def run(extended=False):

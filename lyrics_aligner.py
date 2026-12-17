@@ -40,7 +40,12 @@ def is_demucs_installed() -> bool:
 
 
 def _hf_hub_cache_dir() -> str:
-    return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+    cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if not cache:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        home = os.environ.get("HF_HOME") or os.path.join(base, "huggingface")
+        cache = os.path.join(home, "hub")
+    return os.path.expanduser(cache)
 
 
 # faster-whisper 模型名稱 → HuggingFace repo（與 faster_whisper.utils._MODELS 相同）。

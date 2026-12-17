@@ -38,5 +38,5 @@ Write-Output "Report $path"
 foreach($name in 'modules','remotion','fonts','ffmpeg','workspace','image_default','upgrade','exclusive','recovery','portable','encode_decode','remotion_still','personal_key','trim_preview') {
     if($result.$name -ne $true) { throw "Failed $name. See $path." }
 }
-if($result.version -ne '4.0.0-rc.3' -or $proc.ExitCode -ne 0) { throw 'Unexpected version or exit status' }
+if($result.version -ne '4.0.0-rc.4' -or $proc.ExitCode -ne 0) { throw 'Unexpected version or exit status' }
 Write-Output "PASS $($result.version) 14 checks"
