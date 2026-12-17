@@ -42,8 +42,8 @@ def _exercise_release(win, work, results):
     win.load_session_state(previous)
     results["upgrade"] = (win.storyboard_paths == [image, image]
                           and win.ent_song_title.text() == previous["song_title"]
-                          and is_newer_version("4.0.0-rc.4", "4.0.0-rc.3")
-                          and is_newer_version("4.0.0", "4.0.0-rc.4"))
+                          and is_newer_version("4.0.0-rc.5", "4.0.0-rc.4")
+                          and is_newer_version("4.0.0", "4.0.0-rc.5"))
     original_duration = win.audio_duration
     try:
         win.audio_duration = 20

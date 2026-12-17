@@ -765,22 +765,30 @@ class RenderMixin:
             daemon=True,
         ).start()
 
+    def _parse_range(self, start, end):
+        from core.clip_track import parse_clock
+        a = parse_clock(start or "0")
+        b = parse_clock(end) if end else None
+        duration = self.audio_duration
+        if duration > .5 and (a > duration - .5 or (b is not None and b > duration + .005)):
+            raise ValueError("主片時間超出歌曲範圍")
+        if b is not None and b - a < .499:
+            raise ValueError("主片終點須比起點晚至少 0.5 秒")
+        return a, b
+
     def _get_main_trim_range(self) -> Tuple[float, Optional[float]]:
-        """解析主片頭尾裁切區間；若未設定或等於全曲則回傳 (0.0, None)。"""
-        s_txt = self.ent_main_trim_start.text().strip() if hasattr(self, "ent_main_trim_start") else ""
-        e_txt = self.ent_main_trim_end.text().strip() if hasattr(self, "ent_main_trim_end") else ""
-        s_sec = max(0.0, float(self._parse_time_str(s_txt))) if s_txt else 0.0
-        e_sec: Optional[float] = None
-        if e_txt:
-            val = float(self._parse_time_str(e_txt))
-            if val > s_sec + 0.5:
-                e_sec = val
-        if self.audio_duration > 0.5:
-            if s_sec >= self.audio_duration - 0.5:
-                s_sec = 0.0
-            if e_sec is not None and e_sec >= self.audio_duration - 0.15:
-                e_sec = None
-        return round(s_sec, 2), (round(e_sec, 2) if e_sec is not None else None)
+        if not hasattr(self, "ent_main_trim_start"):
+            return 0.0, None
+        fields = self.ent_main_trim_start, self.ent_main_trim_end
+        if not any(f.hasFocus() and f.isModified() for f in fields):
+            try:
+                return self._parse_range(*(f.text().strip() for f in fields))
+            except ValueError:
+                pass
+        try:
+            return self._parse_range(*self._accepted_trim[:2])
+        except ValueError:
+            return 0.0, None
 
     def start_fast_burn_thread(self):
         if not HAS_ALIGNER or self.is_aligning or self.is_rendering:

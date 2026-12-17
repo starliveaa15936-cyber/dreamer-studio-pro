@@ -43,6 +43,7 @@ class ProjectMixin:
     def _capture_undo_state(self) -> dict:
         return {
             "auto_background": getattr(self, "_auto_background", False),
+            "trim": self._accepted_trim,
             "shots": [dict(it) for it in self.storyboard_items],
             "background": self.ent_visual.text(),
             "lyrics_text": self.txt_lyrics.toPlainText(),
@@ -98,6 +99,8 @@ class ProjectMixin:
         self._undo_applying = True
         self._suppress_ui_events = True
         try:
+            previous_start = self._accepted_trim[0]
+            self._restore_trim(snap.get("trim", self._accepted_trim))
             if "shots" in snap and (snap["shots"] != self.storyboard_items or snap["background"] != self.ent_visual.text()):
                 self._auto_background = snap.get("auto_background", False)
                 self.ent_visual.setText(snap["background"])
@@ -203,6 +206,9 @@ class ProjectMixin:
         self.preview_sub_cache.clear()
         self._refresh_color_swatch()
         self._sync_timeline()
+        self.video_lane.refresh()
+        if previous_start != self._accepted_trim[0]:
+            self._sync_main_trim_start()
         self.update_live_preview()
 
     def _push_undo_snapshot(self, label: str = "編輯"):
@@ -254,6 +260,7 @@ class ProjectMixin:
             "media_paths": list(self.media_bin.paths),
             "media_meta": [dict(self.media_bin.meta.get(p, {})) for p in self.media_bin.paths],
             "storyboard_paths": list(self.storyboard_paths),
+            "main_range": self._accepted_trim,
             "storyboard_items": [dict(it) for it in self.storyboard_items],
             "extra_short_clips": (
                 [dict(c) for c in self._get_normalized_extra_shorts()]
@@ -440,8 +447,9 @@ class ProjectMixin:
                 if hasattr(self, "_get_normalized_extra_shorts")
                 else []
             ),
-            "main_trim_start": self.ent_main_trim_start.text().strip() if hasattr(self, "ent_main_trim_start") else "00:00.0",
-            "main_trim_end": self.ent_main_trim_end.text().strip() if hasattr(self, "ent_main_trim_end") else "",
+            "main_trim_locked": self._accepted_trim[2],
+            "main_trim_start": self._accepted_trim[0],
+            "main_trim_end": self._accepted_trim[1],
             "short_font_size": self.cb_short_fsize.currentText(),
             "short_sub_backdrop": self.cb_short_backdrop.currentText(),
             "short_wave_style": (
@@ -612,6 +620,8 @@ class ProjectMixin:
                 self.ent_main_trim_start.setText(str(data["main_trim_start"]))
             if hasattr(self, "ent_main_trim_end") and "main_trim_end" in data:
                 self.ent_main_trim_end.setText(str(data["main_trim_end"]))
+            self._restore_trim((self.ent_main_trim_start.text(), self.ent_main_trim_end.text(),
+                                bool(data.get("main_trim_locked"))))
             if data.get("local_translate_url"):
                 self.local_translate_url = str(data["local_translate_url"]).strip()
             if data.get("local_translate_model"):
@@ -794,6 +804,7 @@ class ProjectMixin:
         # 單曲專屬設定（頭尾裁切、專屬背景、片頭尾影片、音量關鍵影格曲線）不寫入全域設定檔，避免換歌或重開程式時污染新歌
         raw_cfg["main_trim_start"] = "00:00.0"
         raw_cfg["main_trim_end"] = ""
+        raw_cfg["main_trim_locked"] = False
         raw_cfg["short_visual_path"] = ""
         raw_cfg["extra_short_clips"] = []
         raw_cfg["intro_video_path"] = ""
@@ -814,6 +825,7 @@ class ProjectMixin:
             data = dict(data)
             data["main_trim_start"] = "00:00.0"
             data["main_trim_end"] = ""
+            data["main_trim_locked"] = False
             data["short_visual_path"] = ""
             data["extra_short_clips"] = []
             data["intro_video_path"] = ""
@@ -997,7 +1009,7 @@ class ProjectMixin:
             if hasattr(self, "ent_main_trim_start"):
                 self.ent_main_trim_start.setText("00:00.0")
             if hasattr(self, "ent_main_trim_end"):
-                self.ent_main_trim_end.setText("")
+                self._restore_trim(("00:00.0", "", False))
         finally:
             self._suppress_ui_events = False
 
@@ -1084,6 +1096,7 @@ class ProjectMixin:
             "media_paths": list(self.media_bin.paths),
             "media_meta": [dict(self.media_bin.meta.get(p, {})) for p in self.media_bin.paths],
             "storyboard_paths": list(self.storyboard_paths),
+            "main_range": self._accepted_trim,
             "storyboard_items": [dict(it) for it in self.storyboard_items],
             "extra_short_clips": (
                 [dict(c) for c in self._get_normalized_extra_shorts()]
@@ -1104,6 +1117,8 @@ class ProjectMixin:
                 self._refresh_undo_buttons()
                 self._close_preview_video()
                 self._close_storyboard_preview_videos()
+                if "main_range" in data:
+                    self._restore_trim(data["main_range"])
                 self._auto_background = bool(data.get("auto_background"))
                 self.ent_visual.setText(str(data.get("visual_path") or ""))
                 self.ent_audio.setText(str(data.get("audio_path") or ""))
@@ -1225,6 +1240,7 @@ class ProjectMixin:
                 "media_paths": list(self.media_bin.paths),
                 "media_meta": [dict(self.media_bin.meta.get(p, {})) for p in self.media_bin.paths],
                 "storyboard_paths": list(self.storyboard_paths),
+                "main_range": self._accepted_trim,
                 "storyboard_items": [dict(it) for it in self.storyboard_items],
             },
         }

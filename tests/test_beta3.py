@@ -121,7 +121,10 @@ class Beta3(unittest.TestCase):
                 win.audio_duration = 10
                 win.storyboard_schedule = [(0, 5, 0), (5, 10, 1)]
                 lane = win.video_lane
+                self.assertEqual(lane.drop_span(5.2), [])
+                lane.mode.setCurrentIndex(1)
                 self.assertEqual(lane.drop_span(5.2), [(5, 10)])
+                lane.mode.setCurrentIndex(0)
                 lane.selected = {0, 1}
                 lane.batch_set("camera", "in")
                 self.assertTrue(all(s["camera"] == "in" for s in win.storyboard_items))

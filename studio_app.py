@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QLineEdit,
+    QLineEdit, QAbstractSpinBox,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -250,7 +250,7 @@ from studio import AlignMixin, CompilationMixin, PreviewMixin, ProjectMixin, Ren
 
 
 from studio.workspace import WORKSPACE_QSS, nav_button
-from studio.media_bin import MediaBin, insert_cut
+from studio.media_bin import MediaBin
 from studio.video_lane import VideoLane
 
 
@@ -512,6 +512,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.timeline.volumeCurveFinished.connect(self._on_timeline_vol_curve_finished)
         self.video_lane = VideoLane(self)
         self.tab_stack.addWidget(self.video_lane.inspector)
+        tl_lay.addWidget(self.trim_bar)
         tl_lay.addWidget(self.video_lane.toolbar)
         tl_lay.addWidget(self.video_lane)
         tl_lay.addWidget(self.timeline)
@@ -1959,47 +1960,43 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         mod_lay.addLayout(t_row)
         lay.addWidget(c_mod)
 
-        # 主片頭尾裁切（預設收合避免誤觸砍掉前奏；需要時再點開）
-        c_trim, trm_lay, _trm_body, _trm_btn = self._make_collapsible_card("✂️ 主片頭尾裁切（選填）", expanded=False)
-        trm_g = QGridLayout()
-        trm_g.setHorizontalSpacing(6)
-        trm_g.setVerticalSpacing(5)
-
-        l_ts = QLabel("主片起點")
-        l_ts.setObjectName("FieldLabel")
+        self.trim_bar = QWidget()
+        row = QHBoxLayout(self.trim_bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
         self.ent_main_trim_start = QLineEdit("00:00.0")
-        self.ent_main_trim_start.setPlaceholderText("00:00.0")
-        self.ent_main_trim_start.setStyleSheet("font-family: Consolas; font-weight: 700; color: #38BDF8;")
-        b_ts_now = QPushButton("設為目前")
-        b_ts_now.setProperty("variant", "chip")
-        b_ts_now.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        b_ts_now.clicked.connect(lambda: self._set_main_trim_from_playhead("start"))
-        trm_g.addWidget(l_ts, 0, 0)
-        trm_g.addWidget(self.ent_main_trim_start, 0, 1)
-        trm_g.addWidget(b_ts_now, 0, 2)
-
-        l_te = QLabel("主片終點")
-        l_te.setObjectName("FieldLabel")
-        self.ent_main_trim_end = QLineEdit("")
-        self.ent_main_trim_start.editingFinished.connect(self._sync_main_trim_start)
-        self.ent_main_trim_start.textChanged.connect(lambda: self.video_lane.update() if hasattr(self, "video_lane") else None)
-        self.ent_main_trim_end.setPlaceholderText("留空＝完整結尾")
-        self.ent_main_trim_end.setStyleSheet("font-family: Consolas; font-weight: 700; color: #38BDF8;")
-        b_te_now = QPushButton("設為目前")
-        b_te_now.setProperty("variant", "chip")
-        b_te_now.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        b_te_now.clicked.connect(lambda: self._set_main_trim_from_playhead("end"))
-        b_te_rst = QPushButton("全曲")
-        b_te_rst.setProperty("variant", "chip")
-        b_te_rst.setToolTip("重置主片裁切為完整全曲")
-        b_te_rst.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        b_te_rst.clicked.connect(self._reset_main_trim)
-        trm_g.addWidget(l_te, 1, 0)
-        trm_g.addWidget(self.ent_main_trim_end, 1, 1)
-        trm_g.addWidget(b_te_now, 1, 2)
-        trm_g.addWidget(b_te_rst, 1, 3)
-        trm_lay.addLayout(trm_g)
-        lay.addWidget(c_trim)
+        self.ent_main_trim_end = QLineEdit()
+        self.ent_main_trim_end.setPlaceholderText("歌曲結尾")
+        self.trim_controls = []
+        self._accepted_trim = ("00:00.0", "", False)
+        for title, field, key in (("主片起點", self.ent_main_trim_start, "start"),
+                                  ("主片終點", self.ent_main_trim_end, "end")):
+            row.addWidget(QLabel(title))
+            field.setFixedWidth(94)
+            field.setToolTip("輸入秒數或分:秒，按 Enter 確認")
+            field.editingFinished.connect(self._accept_trim)
+            row.addWidget(field)
+            button = QPushButton("取游標")
+            button.clicked.connect(lambda _, k=key: self._set_main_trim_from_playhead(k))
+            row.addWidget(button)
+            self.trim_controls.extend([field, button])
+        reset = QPushButton("全曲")
+        reset.clicked.connect(self._reset_main_trim)
+        self.trim_controls.append(reset)
+        row.addWidget(reset)
+        self.trim_lock = QPushButton("鎖定範圍")
+        self.trim_lock.setCheckable(True)
+        self.trim_lock.clicked.connect(self._accept_trim)
+        row.addWidget(self.trim_lock)
+        row.addStretch()
+        row.addWidget(QLabel("播放位置"))
+        self.jump_time = QLineEdit("00:00.00")
+        self.jump_time.setFixedWidth(94)
+        self.jump_time.returnPressed.connect(self._jump_to_time)
+        row.addWidget(self.jump_time)
+        jump = QPushButton("跳轉")
+        jump.clicked.connect(self._jump_to_time)
+        row.addWidget(jump)
 
         # 元件精準座標微調（預設收合，平常直接拖曳畫布即可）
         c_pos, pos_lay, _pos_body, _pos_btn = self._make_collapsible_card("📐 元件精準座標微調（畫布可直接拖曳）", expanded=False)
@@ -2812,7 +2809,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
     def _is_typing_widget(self) -> bool:
         fw = QApplication.focusWidget()
-        return isinstance(fw, (QLineEdit, LyricsCodeEditor))
+        return isinstance(fw, (QLineEdit, QAbstractSpinBox, LyricsCodeEditor))
 
     def _on_space_shortcut(self):
         if self._is_typing_widget():
@@ -2848,15 +2845,57 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         )
         dlg.exec()
 
+    def _jump_to_time(self):
+        from core.clip_track import parse_clock
+        try:
+            t = parse_clock(self.jump_time.text())
+            if t > self.audio_duration:
+                raise ValueError("播放位置超出歌曲長度")
+            self.jump_time.clearFocus()
+            self.seek_to(t)
+        except ValueError as exc:
+            self.video_lane.warn(str(exc))
+
+    def _restore_trim(self, state):
+        start, end, locked = state
+        self._accepted_trim = tuple(state)
+        self.ent_main_trim_start.setText(start)
+        self.ent_main_trim_end.setText(end)
+        self.trim_lock.setChecked(locked)
+        self.trim_lock.setText("已鎖定" if locked else "鎖定範圍")
+        for control in self.trim_controls:
+            control.setEnabled(not locked)
+
+    def _accept_trim(self):
+        if self._suppress_ui_events:
+            return
+        old = self._accepted_trim
+        state = (self.ent_main_trim_start.text().strip() or "00:00.0",
+                 self.ent_main_trim_end.text().strip(), self.trim_lock.isChecked())
+        try:
+            self._parse_range(*state[:2])
+        except ValueError as exc:
+            self._restore_trim(old)
+            self.video_lane.warn(str(exc) + "，已保留原範圍")
+            return
+        if old != state:
+            self._push_undo_snapshot("主片範圍")
+        self._restore_trim(state)
+        if old[:2] != state[:2]:
+            self.video_lane.selected.clear()
+            self.session_rendered = False
+        self.video_lane.refresh()
+        if old[0] != state[0]:
+            self._sync_main_trim_start()
+
     def _set_main_trim_from_playhead(self, which: str):
+        from core.clip_track import clock_text
+        if self.trim_lock.isChecked():
+            return
         cur_t = self.audio_player.current_time() if self.audio_player.is_playing else self.preview_time
-        t_str = format_mmss_short(max(0.0, float(cur_t)))
-        if which == "start":
-            self.ent_main_trim_start.setText(t_str)
-            self._set_status(f"✂️ 已設定主片起點為 {t_str}", "#38BDF8")
-        else:
-            self.ent_main_trim_end.setText(t_str)
-            self._set_status(f"✂️ 已設定主片終點為 {t_str}", "#38BDF8")
+        field = self.ent_main_trim_start if which == "start" else self.ent_main_trim_end
+        field.setText(clock_text(cur_t))
+        self._accept_trim()
 
     def _sync_main_trim_start(self):
         if self._suppress_ui_events or self.preview_mode != "main" or self.audio_duration <= 0:
@@ -2866,10 +2905,11 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.video_lane.refresh()
 
     def _reset_main_trim(self):
+        if self.trim_lock.isChecked():
+            return
         self.ent_main_trim_start.setText("00:00.0")
-        self.ent_main_trim_end.setText("")
-        self._sync_main_trim_start()
-        self._set_status("✂️ 已重置主片為完整全曲輸出", "#94A3B8")
+        self.ent_main_trim_end.clear()
+        self._accept_trim()
 
     def _connect_worker_signals(self):
         self._signals.progress.connect(self._on_worker_progress)
@@ -3013,42 +3053,20 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         return path
 
     def place_media(self, path, second):
-        background = self.ent_visual.text().strip()
         if path.lower().endswith((".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac")):
             self._set_status("音樂請在素材庫按右鍵設為主音樂", "#F5B942")
             return
         if not os.path.isfile(path):
             self._set_status("素材已遺失，請重新匯入", "#F5B942")
             return
-        floor = self.video_lane.floor()
-        second = max(second, floor)
-        if floor and not self.video_lane.drop_span(second):
-            self.video_lane.warn("該位置太靠近主片起點前的切點，已保留原分鏡")
-            return
-        generated_fill = second >= .5 and self.audio_duration >= .5 and not self.storyboard_items and not os.path.isfile(background)
-        if generated_fill:
-            background = self.track_background()
+        lane = self.video_lane
         try:
-            cuts = insert_cut(self.storyboard_items, self.storyboard_schedule or [],
-                              background if os.path.isfile(background) else "", path, second, self.audio_duration)
-        except ValueError as exc:
-            self._set_status(str(exc), "#F5B942")
-            return
-        if generated_fill and cuts[0]["path"] == background:
-            cuts[0]["fill"] = True
-        if any(it.get("locked") for it in self.storyboard_items):
-            from core.clip_track import materialize
-            old = self.video_lane.track()
-            schedule = plan_storyboard_schedule(len(cuts), self.audio_duration, self.rhythm_data,
-                                                manual_starts=[it["start_sec"] for it in cuts])
-            new = materialize(cuts, schedule, self.audio_duration)
-            if any(shot.get("locked") and shot not in new for shot in old):
-                self.video_lane.warn("放置會更動已鎖定片段")
-                return
-        if self.apply_shots(cuts, "放置分鏡"):
-            self.video_lane.selected = {min(range(len(cuts)), key=lambda i: abs(cuts[i]["start_sec"]-second))}
-            self.video_lane.refresh()
-            self.video_lane.setFocus()
+            result, (start, _) = lane.plan_drop(second, path)
+            index = next(i for i, shot in enumerate(result) if shot["start_sec"] == start)
+            if lane.commit(result, "放置分鏡", {index}):
+                lane.setFocus()
+        except (ValueError, OSError) as exc:
+            lane.warn(str(exc))
 
     def apply_shots(self, cuts, label):
         background = self.ent_visual.text().strip()
@@ -3209,6 +3227,9 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
     # ==================== 播控與底部多軌時間軸同步 ====================
     def _update_timecode(self, cur_sec: float):
+        from core.clip_track import clock_text
+        if hasattr(self, "jump_time") and not self.jump_time.hasFocus():
+            self.jump_time.setText(clock_text(cur_sec))
         m, s = int(cur_sec // 60), cur_sec % 60
         tm, ts = int(self.audio_duration // 60), self.audio_duration % 60
         self.lbl_timecode.setText(f"{m:02d}:{s:04.1f}")
@@ -4099,7 +4120,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.media_bin.add([path])
         # 載入新歌時自動重設單曲專屬設定（主片頭尾裁切、時間軸音量曲線），避免沿用上一首歌設定污染新歌
         if hasattr(self, "_reset_main_trim"):
-            self._reset_main_trim()
+            self._restore_trim(("00:00.0", "", False))
         if hasattr(self, "audio_mix_cfg") and isinstance(self.audio_mix_cfg, dict):
             self.audio_mix_cfg["curves"] = {"master": [], "vocals": [], "instrumental": []}
             if hasattr(self, "_sync_audio_mix_ui"):

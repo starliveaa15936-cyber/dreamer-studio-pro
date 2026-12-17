@@ -170,12 +170,11 @@ class RepeatDialog(PreviewDialog):
             if parts
             else lane.track()[max(lane.selected)]["end_sec"]
         )
-        self.start = seconds(
-            default if default < self.duration else 0, 0, self.duration
-        )
-        self.end = seconds(self.duration, 0, self.duration)
+        floor, ceiling = lane.floor(), lane.ceiling()
+        self.start = seconds(default if floor <= default < ceiling else floor, floor, ceiling)
+        self.end = seconds(ceiling, floor, ceiling)
         self.count = QSpinBox()
-        self.count.setRange(1, max(1, int(self.duration / span)))
+        self.count.setRange(1, max(1, int((ceiling - floor) / span)))
         self.count.setEnabled(False)
         self.mode.currentIndexChanged.connect(lambda i: self.end.setEnabled(not i))
         self.mode.currentIndexChanged.connect(lambda i: self.count.setEnabled(bool(i)))
@@ -194,6 +193,8 @@ class RepeatDialog(PreviewDialog):
         self.watch()
 
     def plan(self):
+        if self.mode.currentIndex() and self.start.value() + self.count.value() * self.parts[-1]["end_sec"] > self.lane.ceiling() + .001:
+            raise ValueError("重複後將超出主片終點，請減少次數")
         return repeat(
             self.lane.track(),
             self.parts,
@@ -346,8 +347,16 @@ class ArrangeDialog(PreviewDialog):
         except ValueError:
             raise ValueError("請以秒數填寫副歌，例如 30-45, 80-95")
         rhythm = self.w.rhythm_data or {}
-        return arrange(
-            self.lane.track(),
+        track = self.lane.track()
+        floor, ceiling = self.lane.floor(), self.lane.ceiling()
+        if not track and (floor or ceiling < self.duration):
+            from core.clip_track import isolate_range
+            track = isolate_range([dict(path=self.w.track_background(), start_sec=0,
+                                        end_sec=self.duration, fill=True)], floor, ceiling)
+        outside = {s["start_sec"]: s for s in track
+                   if s["start_sec"] < floor or s["end_sec"] > ceiling}
+        result = arrange(
+            [dict(s, locked=True) if s["start_sec"] in outside else s for s in track],
             self.duration,
             paths(1),
             chorus_paths=paths(2),
@@ -365,3 +374,4 @@ class ArrangeDialog(PreviewDialog):
             seed=self.seed.value(),
             **{k: v.isChecked() for k, v in self.flags.items()},
         )
+        return [outside.get(s["start_sec"], s) for s in result]

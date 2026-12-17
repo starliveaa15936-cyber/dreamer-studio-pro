@@ -39,25 +39,27 @@ AUDIO = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac")
 SUPPORTED = IMAGES + VIDEOS + AUDIO
 
 
-def insert_cut(items, schedule, background, path, second, duration):
-    """Freeze existing automatic cuts before inserting a new one."""
-    if duration < 0.5:
+def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
+    """Calculate the same complete edit for the drag preview and the drop."""
+    from core import clip_track as edits
+    if duration < edits.MIN:
         raise ValueError("請先載入音樂")
-    cuts = [dict(items[i], start_sec=s) for s, _, i in schedule]
-    if not cuts and items:
-        cuts = [dict(items[0], start_sec=0)]
-    if not cuts and background:
-        cuts = [dict(path=background, start_sec=0)]
-    t = round(max(0, min(duration - 0.5, second)), 2)
-    if not cuts and t >= 0.5:
-        raise ValueError("請先在起點放入第一個畫面，或設定主背景")
-    if t < 0.5:
-        t = 0
-    for i, cut in enumerate(cuts):
-        if abs(cut["start_sec"] - t) < 0.5:
-            cuts[i] = dict(path=path, start_sec=cut["start_sec"])
-            return cuts
-    return sorted(cuts + [dict(path=path, start_sec=t)], key=lambda c: c["start_sec"])
+    t = round(max(second, floor), 2)
+    if t >= ceiling:
+        raise ValueError("放置位置超出主片終點")
+    if not track:
+        track = [dict(path="", start_sec=0, end_sec=duration, fill=True, hard_cut=True)]
+    for shot in track:
+        start = shot["start_sec"]
+        if abs(round(start - t, 2)) < edits.MIN and floor <= start < ceiling:
+            if replace or shot.get("fill") and t >= start:
+                t = start
+                break
+            raise ValueError("距切點不足 0.5 秒，請移開或選擇「時間 · 移動覆寫」")
+    end = min([ceiling] + [s["start_sec"] for s in track if s["start_sec"] > t])
+    result = edits.overwrite(track, dict(path=path, start_sec=t, end_sec=end))
+    edits.check(result, duration)
+    return result, (t, end)
 
 
 def kind(path):

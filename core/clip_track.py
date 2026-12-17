@@ -52,6 +52,24 @@ def tail(shot, start):
     return dict(shot, start_sec=start, phase=round(offset, 3), hard_cut=True)
 
 
+def isolate_range(track, start, end):
+    """Build an editable view without changing the stored schedule on selection."""
+    for boundary in (start, end):
+        for i, shot in enumerate(track):
+            a, b = shot["start_sec"], shot["end_sec"]
+            if not a < boundary < b:
+                continue
+            if shot.get("locked") or min(boundary - a, b - boundary) < MIN - .001:
+                break
+            head = dict(shot, end_sec=boundary)
+            follow = tail(shot, boundary)
+            for part in (head, follow):
+                part.pop("slide_duration", None)
+            track = track[:i] + [head, follow] + track[i+1:]
+            break
+    return track
+
+
 def split(track, t):
     t = round(t, 2)
     for i, s in enumerate(track):
@@ -63,7 +81,10 @@ def split(track, t):
                 follow["phase"] += min(
                     0.95, 0.35 * (prev["end_sec"] - prev["start_sec"])
                 )
-            result = track[:i] + [dict(s, end_sec=t), follow] + track[i + 1 :]
+            head = dict(s, end_sec=t)
+            head.pop("slide_duration", None)
+            follow.pop("slide_duration", None)
+            result = track[:i] + [head, follow] + track[i + 1 :]
             check(result, track[-1]["end_sec"])
             return result
     raise ValueError("請將播放游標移至片段內")
@@ -96,12 +117,26 @@ def resize(track, edge, t, background=None):
     )
 
 
-def adjust_clip(track, index, edge, target, floor=0.0):
-    """Preview a slide or trim. Empty paths are resolved only on commit."""
+def parse_clock(text):
+    import re
+    raw = text.strip()
+    if not re.fullmatch(r"(?:[0-9]{1,4}:[0-5]?[0-9]|[0-9]{1,5})(?:[.][0-9]{1,2})?", raw):
+        raise ValueError("請輸入秒數或分:秒，例如 17、01:17.50")
+    minutes, _, seconds = raw.rpartition(":")
+    return round(int(minutes or 0) * 60 + float(seconds), 2)
+
+
+def clock_text(value):
+    minutes, centis = divmod(round(value * 100), 6000)
+    return f"{minutes:02d}:{centis / 100:05.2f}"
+
+
+def adjust_clip(track, index, edge, target, floor=0.0, ceiling=None, roll=False, bounds=None):
     unlocked(track, {index})
-    clip = track[index]
+    clip = dict(track[index])
     a, b = clip["start_sec"], clip["end_sec"]
-    if clip.get("fill") or b <= floor:
+    ceiling = ceiling if ceiling is not None else track[-1]["end_sec"]
+    if clip.get("fill") or b <= floor or a >= ceiling:
         raise ValueError("請拖曳主片範圍內的影像")
     left, right = index, index + 1
     while left and track[left-1].get("fill") and not track[left-1].get("locked"):
@@ -110,37 +145,48 @@ def adjust_clip(track, index, edge, target, floor=0.0):
         right += 1
     start = track[left]["start_sec"]
     end = track[right-1]["end_sec"]
+    lower, upper = max(start, floor), min(end, ceiling)
     target = round(target, 2)
-    if edge is not None:
-        # A shared cut rolls between adjacent real shots. Never move the
-        # opposite edge of the clip being edited.
+    if upper - lower < MIN - .001:
+        raise ValueError("主片內可用時間不足 0.5 秒")
+    if bounds is not None:
+        a, b = bounds
+        if a < lower or b > upper or b - a < MIN - .001:
+            raise ValueError("請在主片空間內設定至少 0.5 秒，不能覆蓋相鄰片段")
+        clip.pop("slide_duration", None)
+    elif edge is not None:
         neighbor = index-1 if edge == index else index+1
-        if 0 <= neighbor < len(track) and not track[neighbor].get("fill"):
-            if track[edge-1]["end_sec"] <= floor and target < floor:
-                raise ValueError("無法越過主片起點")
-            t = max(target, floor if edge == index else floor + MIN)
-            result = resize(track, edge, t)
+        if roll and 0 <= neighbor < len(track) and not track[neighbor].get("fill"):
+            if not floor < track[edge]["start_sec"] < ceiling:
+                raise ValueError("不能滾動主片範圍外的切點")
+            result = resize(track, edge, max(floor + MIN, min(ceiling - MIN, target)))
+            for j in (edge-1, edge):
+                result[j].pop("slide_duration", None)
             check(result, track[-1]["end_sec"])
             return result, index
-    lower = max(start, floor)
-    if end - lower < MIN - 0.001:
-        raise ValueError("主片內可用時間不足 0.5 秒")
-    if edge == index:
-        a = min(b - MIN, max(lower, target))
-    elif edge == index + 1:
-        b = max(max(a, floor) + MIN, min(end, target))
+        clip.pop("slide_duration", None)
+        if edge == index:
+            a = min(min(b, ceiling) - MIN, max(lower, target))
+            if 0 < round(a - start, 2) < MIN and start >= floor:
+                a = start
+        else:
+            b = max(max(a, floor) + MIN, min(upper, target))
+            if 0 < round(end - b, 2) < MIN and end <= ceiling:
+                b = end
     else:
-        length = b - max(a, floor)
-        # Allow a clip filling the song to move right. When surrounded by
-        # other shots, preserve its length and never overwrite the next shot.
-        latest = end - MIN if right == len(track) else end - length
+        length = clip.pop("slide_duration", None) or min(b, ceiling) - max(a, floor)
+        full = length >= upper - lower - .001 and upper == ceiling
+        latest = upper - (MIN if full else length)
+        if latest < lower - .001:
+            raise ValueError("空間不足，請先縮短片段")
         a = min(latest, max(lower, target))
-        b = min(end, a + length)
-    # Absorb sub-minimum gaps without changing the opposite trim handle.
-    if 0 < round(a - start, 2) < MIN:
-        a = start if start >= floor else start + MIN
-    if 0 < round(end - b, 2) < MIN:
-        b = end
+        if 0 < round(a - start, 2) < MIN and start >= floor:
+            a = start
+        if not full and 0 < round(end - a - length, 2) < MIN and end <= ceiling:
+            a = end - length
+        b = min(upper, a + length)
+        if b < a + length - .001:
+            clip["slide_duration"] = round(length, 2)
     a, b = round(a, 2), round(b, 2)
     fill = dict(fill=True, hard_cut=True, path="")
     result = track[:left]
@@ -190,16 +236,20 @@ def overwrite(track, shot):
         if src.get("locked"):
             raise ValueError("目的範圍含鎖定片段，已取消覆寫")
         if a < start:
-            result.append(dict(src, end_sec=start))
+            head = dict(src, end_sec=start)
+            head.pop("slide_duration", None)
+            result.append(head)
         if end < b:
-            result.append(tail(src, end))
+            follow = tail(src, end)
+            follow.pop("slide_duration", None)
+            result.append(follow)
     return sorted(result + [shot], key=lambda s: s["start_sec"])
 
 
-def reorder(track, chosen, gap, floor=0.0):
+def reorder(track, chosen, gap, floor=0.0, ceiling=float("inf")):
     """Insert selected sources at a gap, preserving song-time slots and filler."""
     slots = [i for i, s in enumerate(track)
-             if not s.get("fill") and s["end_sec"] > floor]
+             if not s.get("fill") and s["end_sec"] > floor and s["start_sec"] < ceiling]
     if not chosen or not chosen.issubset(slots):
         raise ValueError("請選取主片範圍內的素材")
     unlocked(track, chosen)
@@ -217,6 +267,7 @@ def reorder(track, chosen, gap, floor=0.0):
             raise ValueError("排序會移動鎖定片段，請先解除鎖定")
         result[dst] = dict(track[src], start_sec=track[dst]["start_sec"],
                            end_sec=track[dst]["end_sec"])
+        result[dst].pop("slide_duration", None)
     return result, selected
 
 

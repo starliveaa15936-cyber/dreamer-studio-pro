@@ -52,16 +52,33 @@ class EditTests(unittest.TestCase):
 
     def test_shared_handle_and_locked_neighbor(self):
         track = self.track
-        rolled, selected = edits.adjust_clip(track, 1, 2, 13)
+        rolled, selected = edits.adjust_clip(track, 1, 2, 13, roll=True)
         self.assertEqual(selected, 1)
         self.assertEqual([s["start_sec"] for s in rolled], [0, 5, 13, 15])
         self.assertEqual(rolled[1]["end_sec"], 13)
-        rolled, _ = edits.adjust_clip(rolled, 1, 1, 3)
+        rolled, _ = edits.adjust_clip(rolled, 1, 1, 3, roll=True)
         self.assertEqual((rolled[1]["start_sec"], rolled[1]["end_sec"]), (3, 13))
         track[2]["locked"] = True
         with self.assertRaises(ValueError):
-            edits.adjust_clip(track, 1, 2, 14)
+            edits.adjust_clip(track, 1, 2, 14, roll=True)
         self.assertEqual(track[1]["end_sec"], 10)
+
+    def test_default_trim_preserves_neighbor_and_slide_restores_tail(self):
+        track = [dict(path="A", start_sec=0, end_sec=10),
+                 dict(path="B", start_sec=10, end_sec=20, locked=True)]
+        shorter, i = edits.adjust_clip(track, 0, 1, 8)
+        self.assertTrue(shorter[1]["fill"])
+        self.assertEqual(shorter[2], track[1])
+        self.assertEqual(edits.adjust_clip(shorter, i, 1, 11)[0], track)
+        track = [dict(path="blank", fill=True, start_sec=0, end_sec=17),
+                 dict(path="video", start_sec=17, end_sec=48)]
+        shifted, i = edits.adjust_clip(track, 1, None, 21, 17)
+        self.assertEqual(shifted[i]["start_sec"], 21)
+        restored, _ = edits.adjust_clip(shifted, i, None, 17, 17)
+        self.assertEqual(restored, track)
+        shorter, i = edits.adjust_clip(shifted, i, i+1, 34, 17)
+        restored, i = edits.adjust_clip(shorter, i, None, 17, 17)
+        self.assertEqual(restored[i]["end_sec"], 30)
 
     def test_trim_and_split_preserve_source(self):
         t = edits.resize(self.track, 1, 7)
@@ -103,6 +120,108 @@ class WindowTests(unittest.TestCase):
         self.w.media_bin.pool.waitForDone()
         self.w.close()
         sip.delete(self.w)
+
+    def test_trimmed_project_repeat_and_hidden_slots(self):
+        from PIL import Image
+        from studio.arrange_dialog import RepeatDialog
+        w, lane = self.w, self.lane
+        w.audio_duration = 48
+        for name, t in (("A", 0), ("B", 23), ("C", 35)):
+            path = str(self.folder / (name + ".png"))
+            Image.new("RGB", (160, 90), "blue").save(path)
+            w.place_media(path, t)
+        original = list(w.storyboard_paths)
+        w.ent_main_trim_start.setText("17")
+        w.ent_main_trim_end.setText("30")
+        w.ent_main_trim_end.editingFinished.emit()
+        self.assertEqual(w.storyboard_paths, original)
+        before = lane.track()
+        self.assertEqual([s["start_sec"] for s in before], [0, 17, 23, 30, 35])
+        lane.selected = {1}
+        lane.move_one(1)
+        after = lane.track()
+        self.assertEqual(after[0], before[0])
+        self.assertEqual(after[3:], before[3:])
+        self.assertEqual([s["path"] for s in after[1:3]], original[1::-1])
+        lane.selected = {1}
+        dialog = RepeatDialog(lane)
+        try:
+            self.assertEqual(dialog.start.minimum(), 17)
+            self.assertEqual(dialog.end.maximum(), 30)
+            result = dialog.plan()
+            self.assertEqual(result[-2:], after[-2:])
+            dialog.mode.setCurrentIndex(1)
+            dialog.count.setValue(2)
+            with self.assertRaises(ValueError):
+                dialog.plan()
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+        w.perform_undo()
+        self.assertEqual(w.storyboard_paths, original)
+        self.assertEqual(w._get_main_trim_range(), (17, 30))
+
+    def test_clock_range_and_non_destructive_drops(self):
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtCore import Qt
+        from PIL import Image
+        from unittest.mock import patch
+        w, lane = self.w, self.lane
+        w.audio_duration = 120
+        path = str(self.folder / "clock.png")
+        Image.new("RGB", (160, 90), "red").save(path)
+
+        def enter(field, value):
+            field.setFocus()
+            field.selectAll()
+            QTest.keyClicks(field, value)
+            QTest.keyClick(field, Qt.Key.Key_Return)
+
+        enter(w.ent_main_trim_start, "17")
+        enter(w.ent_main_trim_end, "01:30")
+        self.assertEqual(w.preview_time, 17)
+        with patch.object(lane, "warn") as warn:
+            enter(w.ent_main_trim_start, "130")
+            enter(w.ent_main_trim_end, "16")
+            self.assertEqual(warn.call_count, 2)
+        self.assertEqual(w._get_main_trim_range(), (17, 90))
+        w.trim_lock.click()
+        self.assertFalse(w.ent_main_trim_start.isEnabled())
+        w.perform_undo()
+        self.assertTrue(w.ent_main_trim_start.isEnabled())
+        w.perform_redo()
+        self.assertTrue(w.trim_lock.isChecked())
+        enter(w.jump_time, "31.25")
+        w.place_media(path, 17)
+        self.assertEqual(lane.track()[1]["end_sec"], 90)
+        self.assertFalse(lane.drop_span(95))
+        self.assertEqual(lane.hit(w.timeline._sec_to_x(100)), (None, None))
+        panel = lane.inspector
+        w._switch_tab("clip", 6)
+        enter(panel.fields["end_sec"], "01:17.50")
+        self.assertEqual(panel.fields["end_sec"].value(), 77.5)
+        panel.apply()
+        self.assertEqual(lane.track()[1]["end_sec"], 77.5)
+        enter(panel.fields["length"], "10")
+        panel.apply()
+        self.assertEqual(lane.track()[1]["end_sec"], 27)
+        with patch.object(lane, "warn") as warn:
+            enter(panel.fields["start_sec"], "12")
+            panel.apply()
+            warn.assert_called_once()
+        self.assertEqual(lane.track()[1]["start_sec"], 17)
+        w.place_media(path, 22)
+        self.assertFalse(lane.drop_span(21.8))
+        self.assertFalse(lane.drop_span(22))
+        lane.mode.setCurrentIndex(1)
+        self.assertEqual(lane.drop_span(21.8), [(22, 27)])
+        self.assertEqual(w.preview_time, 31.25)
+        snapshot = w._build_session_snapshot_dict()
+        w.start_new_workspace(confirm=False, persist=False)
+        self.assertFalse(w.trim_lock.isChecked())
+        w.load_session_state(snapshot)
+        self.assertTrue(w.trim_lock.isChecked())
+        self.assertEqual(w._get_main_trim_range(), (17, 90))
 
     def test_context_menu_delete_image_and_undo(self):
         from unittest.mock import patch
@@ -358,7 +477,9 @@ class WindowTests(unittest.TestCase):
             QTest.mouseMove(lane, pos(b))
             QTest.mouseRelease(lane, left, mod, pos(b))
 
+        lane.mode.setCurrentIndex(2)  # Explicit rolling edit
         drag(5, 6)
+        lane.mode.setCurrentIndex(1)
         self.assertAlmostEqual(lane.track()[1]["start_sec"], 6, delta=0.06)
         drag(7, 12)
         self.assertEqual(lane.track()[1].get("fill"), True)
