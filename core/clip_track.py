@@ -96,6 +96,65 @@ def resize(track, edge, t, background=None):
     )
 
 
+def adjust_clip(track, index, edge, target, floor=0.0):
+    """Preview a slide or trim. Empty paths are resolved only on commit."""
+    unlocked(track, {index})
+    clip = track[index]
+    a, b = clip["start_sec"], clip["end_sec"]
+    if clip.get("fill") or b <= floor:
+        raise ValueError("請拖曳主片範圍內的影像")
+    left, right = index, index + 1
+    while left and track[left-1].get("fill") and not track[left-1].get("locked"):
+        left -= 1
+    while right < len(track) and track[right].get("fill") and not track[right].get("locked"):
+        right += 1
+    start = track[left]["start_sec"]
+    end = track[right-1]["end_sec"]
+    target = round(target, 2)
+    if edge is not None:
+        # A shared cut rolls between adjacent real shots. Never move the
+        # opposite edge of the clip being edited.
+        neighbor = index-1 if edge == index else index+1
+        if 0 <= neighbor < len(track) and not track[neighbor].get("fill"):
+            if track[edge-1]["end_sec"] <= floor and target < floor:
+                raise ValueError("無法越過主片起點")
+            t = max(target, floor if edge == index else floor + MIN)
+            result = resize(track, edge, t)
+            check(result, track[-1]["end_sec"])
+            return result, index
+    lower = max(start, floor)
+    if end - lower < MIN - 0.001:
+        raise ValueError("主片內可用時間不足 0.5 秒")
+    if edge == index:
+        a = min(b - MIN, max(lower, target))
+    elif edge == index + 1:
+        b = max(max(a, floor) + MIN, min(end, target))
+    else:
+        length = b - max(a, floor)
+        # Allow a clip filling the song to move right. When surrounded by
+        # other shots, preserve its length and never overwrite the next shot.
+        latest = end - MIN if right == len(track) else end - length
+        a = min(latest, max(lower, target))
+        b = min(end, a + length)
+    # Absorb sub-minimum gaps without changing the opposite trim handle.
+    if 0 < round(a - start, 2) < MIN:
+        a = start if start >= floor else start + MIN
+    if 0 < round(end - b, 2) < MIN:
+        b = end
+    a, b = round(a, 2), round(b, 2)
+    fill = dict(fill=True, hard_cut=True, path="")
+    result = track[:left]
+    if a > start:
+        result.append(dict(track[left] if left < index else fill, start_sec=start, end_sec=a))
+    selected = len(result)
+    result.append(dict(clip, start_sec=a, end_sec=b))
+    if b < end:
+        result.append(dict(track[right-1] if right > index+1 else fill, start_sec=b, end_sec=end))
+    result.extend(track[right:])
+    check(result, track[-1]["end_sec"])
+    return result, selected
+
+
 def erase(track, chosen, background):
     unlocked(track, chosen)
     if len(chosen) == len(track):
@@ -104,7 +163,7 @@ def erase(track, chosen, background):
     for i, s in enumerate(track):
         if i in chosen:
             if result and result[-1].get("fill"):
-                result[-1]["end_sec"] = s["end_sec"]
+                result[-1] = dict(result[-1], end_sec=s["end_sec"])
             else:
                 result.append(
                     dict(

@@ -3025,7 +3025,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if floor and not self.video_lane.drop_span(second):
             self.video_lane.warn("該位置太靠近主片起點前的切點，已保留原分鏡")
             return
-        if second >= .5 and self.audio_duration >= .5 and not self.storyboard_items and not os.path.isfile(background):
+        generated_fill = second >= .5 and self.audio_duration >= .5 and not self.storyboard_items and not os.path.isfile(background)
+        if generated_fill:
             background = self.track_background()
         try:
             cuts = insert_cut(self.storyboard_items, self.storyboard_schedule or [],
@@ -3033,6 +3034,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         except ValueError as exc:
             self._set_status(str(exc), "#F5B942")
             return
+        if generated_fill and cuts[0]["path"] == background:
+            cuts[0]["fill"] = True
         if any(it.get("locked") for it in self.storyboard_items):
             from core.clip_track import materialize
             old = self.video_lane.track()

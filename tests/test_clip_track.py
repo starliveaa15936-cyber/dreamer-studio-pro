@@ -50,6 +50,19 @@ class EditTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fn()
 
+    def test_shared_handle_and_locked_neighbor(self):
+        track = self.track
+        rolled, selected = edits.adjust_clip(track, 1, 2, 13)
+        self.assertEqual(selected, 1)
+        self.assertEqual([s["start_sec"] for s in rolled], [0, 5, 13, 15])
+        self.assertEqual(rolled[1]["end_sec"], 13)
+        rolled, _ = edits.adjust_clip(rolled, 1, 1, 3)
+        self.assertEqual((rolled[1]["start_sec"], rolled[1]["end_sec"]), (3, 13))
+        track[2]["locked"] = True
+        with self.assertRaises(ValueError):
+            edits.adjust_clip(track, 1, 2, 14)
+        self.assertEqual(track[1]["end_sec"], 10)
+
     def test_trim_and_split_preserve_source(self):
         t = edits.resize(self.track, 1, 7)
         self.assertEqual((t[0]["end_sec"], t[1]["start_sec"]), (7, 7))
@@ -126,6 +139,56 @@ class WindowTests(unittest.TestCase):
         w.perform_undo()
         self.assertEqual(w.storyboard_paths, before)
 
+    def test_drag_handles_and_single_clip_default(self):
+        from PyQt6.QtCore import Qt, QPoint
+        from PyQt6.QtTest import QTest
+        from moviepy import ColorClip
+        w, lane = self.w, self.lane
+        w.audio_duration = 48
+        w._sync_timeline()
+        w.ent_main_trim_start.setText("00:17")
+        w.ent_main_trim_start.editingFinished.emit()
+        w.seek_to(31.25)
+        path = str(self.folder / "loop.mp4")
+        with ColorClip((160, 90), (0, 0, 200), duration=2) as video:
+            video.write_videofile(path, fps=5, audio=False, logger=None)
+        w.place_media(path, 17)
+        self.assertEqual(lane.mode.currentIndex(), 0)
+        def pos(t):
+            return QPoint(round(w.timeline._sec_to_x(t)), 18)
+        def bounds():
+            clips = [s for s in lane.track() if not s.get("fill")]
+            self.assertEqual(len(clips), 1)
+            self.assertEqual(clips[0]["path"], path)
+            return clips[0]["start_sec"], clips[0]["end_sec"]
+        def drag(a, b, start, end):
+            left, no = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+            original = bounds()
+            QTest.mousePress(lane, left, no, pos(a))
+            QTest.mouseMove(lane, pos(b))
+            self.assertEqual(bounds(), original)
+            self.assertIsNotNone(lane.adjust_preview)
+            shown = lane.ghosts[0]
+            QTest.mouseRelease(lane, left, no, pos(b))
+            self.assertEqual(bounds(), shown)
+            self.assertAlmostEqual(shown[0], start, delta=.09)
+            self.assertAlmostEqual(shown[1], end, delta=.09)
+            self.assertEqual(w._get_main_trim_range(), (17, None))
+            self.assertEqual(w.preview_time, 31.25)
+            self.assertEqual(w.timeline._cur_time, 31.25)
+        drag(24, 28, 21, 48)
+        drag(48, 34, 21, 34)
+        drag(34, 39, 21, 39)
+        drag(21, 24, 24, 39)
+        drag(24, 19, 19, 39)
+        drag(25, 29, 23, 43)
+        drag(29, 23, 17, 37)
+        drag(37, 48, 17, 48)
+        w.perform_undo()
+        self.assertAlmostEqual(bounds()[1], 37, delta=.09)
+        w.perform_redo()
+        self.assertEqual(bounds(), (17, 48))
+
     def test_fixed_cut_video_drag_preserves_trim_and_cursor(self):
         from PyQt6.QtCore import Qt, QPoint, QPointF, QMimeData
         from PyQt6.QtTest import QTest
@@ -196,7 +259,7 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(w.storyboard_paths[1:], paths[2:] + paths[:2])
             w.timeline._zoom = 2
             w.timeline._view_start = 16
-            QTest.mousePress(lane, left, no, pos(23))
+            QTest.mousePress(lane, left, no, pos(26))
             QTest.mouseMove(lane, pos(37))
             w.timeline.set_current_time(41)
             self.assertEqual(w.timeline._view_start, 16)

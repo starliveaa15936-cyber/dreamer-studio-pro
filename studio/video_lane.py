@@ -239,7 +239,7 @@ class VideoLane(QWidget):
         self.setMouseTracking(True)
         self.marker = self.drag = None
         self.ghosts = []
-        self.order_preview = None
+        self.order_preview = self.adjust_preview = None
         self.order_error = ""
         self.drop_x = None
         self.selected = set()
@@ -264,8 +264,8 @@ class VideoLane(QWidget):
             btn.setFixedHeight(26)
             row.addWidget(btn)
         self.mode = QComboBox()
-        self.mode.addItems(["排序 · 固定切點", "時間 · 移動覆寫"])
-        self.mode.setToolTip("排序只移動素材，時間和播放頭不動。切換至時間模式才可拖曳邊緣調整長度。")
+        self.mode.addItems(["移動 · 自動排序", "時間 · 移動覆寫"])
+        self.mode.setToolTip("拖中間可移動，拖到另一鏡交換順序並保留切點。拖左右把手調整長度。")
         self.mode.setFixedWidth(142)
         row.addWidget(self.mode)
         row.addStretch()
@@ -276,7 +276,7 @@ class VideoLane(QWidget):
         self.snap.setChecked(False)
         row.addWidget(self.snap)
         self.setToolTip(
-            "拖曳分鏡可改順序，或按 Alt + ← / → 前後移動。Alt 點選群組內單鏡。右鍵可將選取片段存為素材庫群組。拖曳素材至此軌。距原切點半秒內會替換該鏡，其餘延續至下一鏡。"
+            "拖左右白色把手調整長度。拖中間可移入空位或與其他分鏡排序，Alt + ← / → 前後移動。Alt 點選群組內單鏡。右鍵可將選取片段存為素材庫群組。拖曳素材至此軌。距原切點半秒內會替換該鏡，其餘延續至下一鏡。"
         )
 
     def floor(self):
@@ -284,9 +284,13 @@ class VideoLane(QWidget):
 
     def track(self):
         w = self.studio
-        return edits.materialize(
-            w.storyboard_items, w.storyboard_schedule, w.audio_duration
-        )
+        track = edits.materialize(w.storyboard_items, w.storyboard_schedule, w.audio_duration)
+        # Older projects stored an automatically inserted backdrop as a normal shot.
+        if track and getattr(w, "_auto_background", False):
+            first = os.path.normcase(os.path.normpath(track[0]["path"]))
+            if first.endswith(os.path.normcase(os.path.join("DreamerStudio", "backdrops", "default.png"))):
+                track[0]["fill"] = True
+        return track
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.Paint:
@@ -444,7 +448,7 @@ class VideoLane(QWidget):
             self.refresh()
             return
         if event.key() == Qt.Key.Key_Escape:
-            self.drag = self.marker = self.order_preview = None
+            self.drag = self.marker = self.order_preview = self.adjust_preview = None
             self.timeline._video_drag_active = False
             self.unsetCursor()
             self.order_error = ""
@@ -547,10 +551,18 @@ class VideoLane(QWidget):
     def hit(self, x):
         tl = self.timeline
         track = self.track()
+        floor = self.floor()
         for i, s in enumerate(track):
-            left, right = tl._sec_to_x(s["start_sec"]), tl._sec_to_x(s["end_sec"])
-            if left <= x < right:
-                margin = min(7, (right - left) / 4)
+            if s.get("fill") or s["end_sec"] <= floor:
+                continue
+            left = tl._sec_to_x(max(floor, s["start_sec"]))
+            right = tl._sec_to_x(s["end_sec"])
+            # The end of a track is itself a valid grab point. Also allow
+            # grabbing a handle from the blank side of a cut.
+            pad_l = 4 if i == 0 or track[i-1].get("fill") else 0
+            pad_r = 4 if i == len(track)-1 or track[i+1].get("fill") else 0
+            if left - pad_l <= x < right + pad_r:
+                margin = min(9, (right - left) / 4)
                 edge = (
                     i if x - left <= margin else i + 1 if right - x <= margin else None
                 )
@@ -584,8 +596,24 @@ class VideoLane(QWidget):
             sorting = self.mode.currentIndex() == 0 and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             self.drag = (x, edge, i, sorting)
             self.timeline._video_drag_active = True
-            self.order_preview = None
+            self.order_preview = self.adjust_preview = None
             self.order_error = ""
+
+    def _preview_adjust(self, track, i, edge, t):
+        try:
+            result, index = edits.adjust_clip(track, i, edge, t, self.floor())
+        except ValueError as exc:
+            self.order_error = str(exc)
+            self.marker = None
+            self.info.setText("無法調整")
+            return
+        a = max(self.floor(), result[index]["start_sec"])
+        b = result[index]["end_sec"]
+        self.marker = b if edge == i + 1 else a
+        self.ghosts = [(a, b)]
+        self.adjust_preview = result, index
+        shortened = edge is None and b - a < track[i]["end_sec"] - max(self.floor(), track[i]["start_sec"]) - .01
+        self.info.setText(("尾端截短 " if shortened else "長度 ") + f"{b - a:.2f} 秒")
 
     def _preview_order(self, x, track):
         tl = self.timeline
@@ -614,35 +642,47 @@ class VideoLane(QWidget):
             i, edge = self.hit(x)
             self.setCursor(
                 Qt.CursorShape.SizeHorCursor
-                if edge is not None and self.mode.currentIndex() == 1
+                if edge is not None
                 else Qt.CursorShape.OpenHandCursor
             )
             return
         self.ghosts.clear()
         origin, edge, i, sorting = self.drag
-        self.order_preview = None
+        self.order_preview = self.adjust_preview = None
         self.order_error = ""
         track = self.track()
         if not self.selected or max(self.selected) >= len(track):
             self.marker = None
             return
+        tl = self.timeline
+        point = tl._x_to_sec(x)
+        target = next((n for n, s in enumerate(track) if point < s["end_sec"]), len(track)-1)
+        free = any(0 <= n < len(track) and track[n].get("fill") for n in (i-1, i+1))
+        floor = self.floor()
+        single = sum(not s.get("fill") and s["end_sec"] > floor for s in track) == 1
+        slide = (len(self.selected) == 1 and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                 and (single or (free and (target == i or track[target].get("fill")))))
         if abs(x - origin) < 3:
             self.marker = None
+        elif edge is not None or slide:
+            self.setCursor(Qt.CursorShape.SizeHorCursor if edge is not None else Qt.CursorShape.ClosedHandCursor)
+            t = point
+            if edge is None:
+                t += max(floor, track[i]["start_sec"]) - tl._x_to_sec(origin)
+            # Converting two rounded mouse coordinates back to seconds can
+            # leave a one-pixel gap at the manually specified song start.
+            if abs(tl._sec_to_x(t) - tl._sec_to_x(floor)) <= 1.1:
+                t = floor
+            self._preview_adjust(track, i, edge, self.snap_time(t, event.modifiers() & Qt.KeyboardModifier.AltModifier))
         elif sorting:
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self._preview_order(x, track)
         else:
-            tl = self.timeline
-            t = tl._x_to_sec(x)
-            if edge is None:
-                t += track[min(self.selected)]["start_sec"] - tl._x_to_sec(
-                    origin
-                )
-            self.marker = max(self.floor(), self.snap_time(max(0, t), event.modifiers() & Qt.KeyboardModifier.AltModifier))
-            if edge is None:
-                delta = self.marker - track[min(self.selected)]["start_sec"]
-                self.ghosts = [(track[j]["start_sec"] + delta, track[j]["end_sec"] + delta)
-                               for j in sorted(self.selected)]
+            t = point + track[min(self.selected)]["start_sec"] - tl._x_to_sec(origin)
+            self.marker = max(floor, self.snap_time(max(0, t), event.modifiers() & Qt.KeyboardModifier.AltModifier))
+            delta = self.marker - track[min(self.selected)]["start_sec"]
+            self.ghosts = [(track[j]["start_sec"] + delta, track[j]["end_sec"] + delta)
+                           for j in sorted(self.selected)]
         self.update()
 
     def mouseReleaseEvent(self, event):
@@ -653,8 +693,8 @@ class VideoLane(QWidget):
         self.timeline._video_drag_active = False
         origin, edge, i, sorting = self.drag
         t = self.marker
-        order, error = self.order_preview, self.order_error
-        self.drag = self.marker = self.order_preview = None
+        order, error, adjustment = self.order_preview, self.order_error, self.adjust_preview
+        self.drag = self.marker = self.order_preview = self.adjust_preview = None
         self.order_error = ""
         self.unsetCursor()
         self.ghosts.clear()
@@ -662,10 +702,20 @@ class VideoLane(QWidget):
         if error:
             self.warn(error)
             return
+        if adjustment is not None:
+            result, index = adjustment
+            if result != self.track():
+                for shot in result:
+                    if shot.get("fill") and not shot["path"]:
+                        shot["path"] = self.studio.track_background()
+                self.commit(result, "調整長度" if edge is not None else "移動影像", {index})
+            return
         if order is not None:
             result, chosen = order
             if result != self.track():
                 self.commit(result, "分鏡排序", chosen)
+            else:
+                self.studio._set_status("此處沒有空位。拖至另一鏡可排序，拖兩側把手可改長度。", "#7DD3FC")
             return
         if t is None:
             if self._ctrl_toggle is not None:
@@ -676,15 +726,9 @@ class VideoLane(QWidget):
             return
         track = self.track()
         try:
-            if edge is not None:
-                result = edits.resize(track, edge, t, self.studio.track_background())
-                self.commit(
-                    result, "調整長度", {j + int(edge == 0) for j in self.selected}
-                )
-            else:
-                copying = event.modifiers() & Qt.KeyboardModifier.ControlModifier
-                clips = [track[j] for j in sorted(self.selected)]
-                self.place(clips, t, None if copying else self.selected)
+            copying = event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            clips = [track[j] for j in sorted(self.selected)]
+            self.place(clips, t, None if copying else self.selected)
         except ValueError as exc:
             self.warn(str(exc))
 
@@ -700,6 +744,9 @@ class VideoLane(QWidget):
         start = int(tl._track_x0())
         p.setClipRect(start, 0, int(tl._track_w()), self.height())
         track, selected = self.order_preview or (self.track(), self.selected)
+        if self.adjust_preview:
+            track, index = self.adjust_preview
+            selected = {index}
         floor = self.floor()
         if not track:
             title = (
@@ -711,7 +758,7 @@ class VideoLane(QWidget):
         for i, shot in enumerate(track):
             active = not shot.get("fill") and shot["end_sec"] > floor
             rank += int(active)
-            x = tl._sec_to_x(shot["start_sec"])
+            x = tl._sec_to_x(max(floor, shot["start_sec"]))
             width = tl._sec_to_x(shot["end_sec"]) - x
             if shot["end_sec"] <= floor or width <= 1 or x + width < start or x >= self.width():
                 continue
@@ -723,15 +770,19 @@ class VideoLane(QWidget):
                 p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
             if shot.get("group"):
                 p.fillRect(QRectF(x, 3, width - 1, 3), QColor("#45C8D6"))
+            if active and not shot.get("locked") and width >= 12:
+                handle = QColor("#FFF4BF" if i in selected else "#B0C1D9")
+                for px in (x + 2, x + width - 6):
+                    p.fillRect(QRectF(px, 11, 3, 20), handle)
             p.setPen(QColor("#F1F2F5"))
             label = ("鎖定 " if shot.get("locked") else "") + (
                 "底圖 " if shot.get("fill") else ""
             )
             label += (f"{rank:02d}  " if active else "") + os.path.basename(shot["path"])
-            if width > 14:
+            if width > 22:
                 p.drawText(
-                    r.adjusted(6, 0, -4, 0), Qt.AlignmentFlag.AlignVCenter,
-                    p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideMiddle, int(width - 12))
+                    r.adjusted(9, 0, -9, 0), Qt.AlignmentFlag.AlignVCenter,
+                    p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideMiddle, int(width - 20))
                 )
         if floor > 0:
             boundary = int(tl._sec_to_x(floor))
@@ -759,6 +810,9 @@ class VideoLane(QWidget):
                 p.fillRect(x - 4, 39, 10, 4, QColor("#F8DE97"))
             else:
                 text = f"{self.marker:.2f}s"
+                if self.adjust_preview:
+                    a, b = self.ghosts[0]
+                    text = f"{a:.2f} – {b:.2f} 秒"
                 if self.drop_x is not None:
                     replace = any(s["start_sec"] == self.marker and not s.get("fill") for s in track)
                     text = ("替換 " if replace else "新增 ") + text
