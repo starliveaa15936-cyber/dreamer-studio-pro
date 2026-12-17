@@ -502,9 +502,12 @@ class PreviewMixin:
         )
         return img
 
-    def _close_storyboard_preview_videos(self) -> None:
+    def _close_storyboard_preview_videos(self, keep=()) -> None:
         cache = getattr(self, "_sb_preview_vids", None) or {}
-        for reader in cache.values():
+        for key, reader in list(cache.items()):
+            if (key[0] if isinstance(key, tuple) else key) in keep:
+                continue
+            cache.pop(key, None)
             try:
                 if isinstance(reader, dict) and reader.get("clip") is not None:
                     reader["clip"].close()
@@ -512,7 +515,7 @@ class PreviewMixin:
                     reader.close()
             except Exception:
                 pass
-        self._sb_preview_vids = {}
+        self._sb_preview_vids = cache
 
     def _render_preview_storyboard_cpu(
         self,

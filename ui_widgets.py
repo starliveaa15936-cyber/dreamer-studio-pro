@@ -1425,7 +1425,8 @@ class StudioTimelineWidget(QWidget):
     def set_current_time(self, cur_time: float):
         self._cur_time = max(0.0, float(cur_time))
         # 放大檢視時若播頭快超出畫面，自動平滑捲動跟隨
-        if self._duration > 0 and self._zoom > 1.01 and self._drag_mode is None:
+        if (self._duration > 0 and self._zoom > 1.01 and self._drag_mode is None
+                and not getattr(self, "_video_drag_active", False)):
             vis = self._view_span()
             if self._cur_time < self._view_start or self._cur_time > self._view_start + vis * 0.94:
                 self._view_start = max(0.0, min(self._duration - vis, self._cur_time - vis * 0.15))

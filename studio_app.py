@@ -1982,6 +1982,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         l_te.setObjectName("FieldLabel")
         self.ent_main_trim_end = QLineEdit("")
         self.ent_main_trim_start.editingFinished.connect(self._sync_main_trim_start)
+        self.ent_main_trim_start.textChanged.connect(lambda: self.video_lane.update() if hasattr(self, "video_lane") else None)
         self.ent_main_trim_end.setPlaceholderText("留空＝完整結尾")
         self.ent_main_trim_end.setStyleSheet("font-family: Consolas; font-weight: 700; color: #38BDF8;")
         b_te_now = QPushButton("設為目前")
@@ -2862,6 +2863,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             return
         self._snippet_stop_at = None
         self.seek_to(self._get_main_trim_range()[0])
+        self.video_lane.refresh()
 
     def _reset_main_trim(self):
         self.ent_main_trim_start.setText("00:00.0")
@@ -3018,6 +3020,11 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if not os.path.isfile(path):
             self._set_status("素材已遺失，請重新匯入", "#F5B942")
             return
+        floor = self.video_lane.floor()
+        second = max(second, floor)
+        if floor and not self.video_lane.drop_span(second):
+            self.video_lane.warn("該位置太靠近主片起點前的切點，已保留原分鏡")
+            return
         if second >= .5 and self.audio_duration >= .5 and not self.storyboard_items and not os.path.isfile(background):
             background = self.track_background()
         try:
@@ -3057,8 +3064,9 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             self._auto_background = False
         if cuts and (not background or getattr(self, "_auto_background", False)):
             self._auto_background = True
-            self.ent_visual.setText(cuts[0]["path"])
-            self.load_visual_cache(cuts[0]["path"])
+            if background != cuts[0]["path"] or self.cached_bg_raw is None:
+                self.ent_visual.setText(cuts[0]["path"])
+                self.load_visual_cache(cuts[0]["path"])
         self.session_rendered = False
         self.cached_bg_treated_key = None
         self._refresh_storyboard_schedule()
@@ -3114,7 +3122,6 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         return False
 
     def _reload_storyboard_cache(self):
-        self._close_storyboard_preview_videos()
         self.cached_storyboard_raws = []
         self.cached_storyboard_treated = []
         self.cached_storyboard_key = None
@@ -3152,6 +3159,9 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                     valid_items.append(it if isinstance(it, dict) else {"path": p, "start_sec": None})
                 except Exception:
                     logger.warning("讀取分鏡素材失敗：%s", p, exc_info=True)
+        # Moving an unchanged clip should not tear down its preview decoder.
+        reused = {key[0] for key in new_frames if key in old_frames}
+        self._close_storyboard_preview_videos(keep=reused)
         self._source_frames = new_frames
         self.storyboard_items = valid_items
         self.storyboard_paths = [it["path"] for it in valid_items]

@@ -137,6 +137,30 @@ def overwrite(track, shot):
     return sorted(result + [shot], key=lambda s: s["start_sec"])
 
 
+def reorder(track, chosen, gap, floor=0.0):
+    """Insert selected sources at a gap, preserving song-time slots and filler."""
+    slots = [i for i, s in enumerate(track)
+             if not s.get("fill") and s["end_sec"] > floor]
+    if not chosen or not chosen.issubset(slots):
+        raise ValueError("請選取主片範圍內的素材")
+    unlocked(track, chosen)
+    before = [i for i in slots if i < gap and i not in chosen]
+    after = [i for i in slots if i >= gap and i not in chosen]
+    order = before + sorted(chosen) + after
+    result = list(track)
+    selected = set()
+    for dst, src in zip(slots, order):
+        if src in chosen:
+            selected.add(dst)
+        if src == dst:
+            continue
+        if track[dst].get("locked"):
+            raise ValueError("排序會移動鎖定片段，請先解除鎖定")
+        result[dst] = dict(track[src], start_sec=track[dst]["start_sec"],
+                           end_sec=track[dst]["end_sec"])
+    return result, selected
+
+
 def paste(track, clips, target, duration, background, moving=None):
     if not clips:
         raise ValueError("請先複製片段")
