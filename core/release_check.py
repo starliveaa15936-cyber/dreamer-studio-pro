@@ -42,8 +42,17 @@ def _exercise_release(win, work, results):
     win.load_session_state(previous)
     results["upgrade"] = (win.storyboard_paths == [image, image]
                           and win.ent_song_title.text() == previous["song_title"]
-                          and is_newer_version("4.0.0-rc.2", "4.0.0-rc.1")
-                          and is_newer_version("4.0.0", "4.0.0-rc.2"))
+                          and is_newer_version("4.0.0-rc.3", "4.0.0-rc.2")
+                          and is_newer_version("4.0.0", "4.0.0-rc.3"))
+    original_duration = win.audio_duration
+    try:
+        win.audio_duration = 20
+        win.ent_main_trim_start.setText("00:17")
+        win.ent_main_trim_start.editingFinished.emit()
+        results["trim_preview"] = (win.preview_time == 17 and win._get_main_trim_range() == (17, None))
+    finally:
+        win._reset_main_trim()
+        win.audio_duration = original_duration
     win.is_aligning = True
     win._set_busy(True)
     results["exclusive"] = not win.btn_ai_align.isEnabled() and not win.btn_missing_lyrics.isEnabled()
@@ -57,7 +66,7 @@ def _exercise_release(win, work, results):
                            all(Path(item["path"]).is_file() for item in restored["session"]["storyboard_items"]))
     cfg = {**win._collect_render_style_cfg(), "storyboard_items": [], "width": 640, "height": 360, "fps": 24, "enable_wave": False, "enable_cd": False,
            "enable_intro_card": False, "enable_subtitles": False, "enable_gpu": False}
-    common = dict(audio_path=audio, visual_path=image, song_title="RC1", full_subtitles=[], style_cfg=cfg)
+    common = dict(audio_path=audio, visual_path=image, song_title="RC3", full_subtitles=[], style_cfg=cfg)
     video = str(work / "render.mp4")
     render_mv_video(**common, cd_cover_path="", output_path=video, enable_parallel=False)
     results["encode_decode"] = subprocess.run(

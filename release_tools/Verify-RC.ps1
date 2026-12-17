@@ -35,8 +35,8 @@ if (-not (Test-Path -LiteralPath $path)) {
 }
 $result = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
 Write-Output "Report $path"
-foreach($name in 'modules','remotion','fonts','ffmpeg','workspace','image_default','upgrade','exclusive','recovery','portable','encode_decode','remotion_still','personal_key') {
+foreach($name in 'modules','remotion','fonts','ffmpeg','workspace','image_default','upgrade','exclusive','recovery','portable','encode_decode','remotion_still','personal_key','trim_preview') {
     if($result.$name -ne $true) { throw "Failed $name. See $path." }
 }
-if($result.version -ne '4.0.0-rc.2' -or $proc.ExitCode -ne 0) { throw 'Unexpected version or exit status' }
-Write-Output "PASS $($result.version) 13 checks"
+if($result.version -ne '4.0.0-rc.3' -or $proc.ExitCode -ne 0) { throw 'Unexpected version or exit status' }
+Write-Output "PASS $($result.version) 14 checks"

@@ -713,6 +713,9 @@ def _build_frame_renderer(
     active_schedule = storyboard_schedule if (storyboard_schedule and media_entries) else None
     sb_time_offset = max(0.0, float(storyboard_time_offset or 0.0))
 
+    # A standalone short background starts at clip zero. Storyboards use song time.
+    single_start = 0.0 if style_cfg.get("clip_relative_background") else -sb_time_offset
+
     def _sample_storyboard(t_local: float):
         """以整首歌時間查詢分鏡，再把各鏡位起點換回本片段的區域時間（影片鏡位的播放位置因此與主片一致）。"""
         ia, sa, ib, sb, alpha = sample_storyboard_blend_ex(active_schedule, t_local + sb_time_offset, crossfade_sec=0.95, shots=raw_sb_items)
@@ -938,7 +941,7 @@ def _build_frame_renderer(
                 img_b = _render_bg_index(idx_b, t_audio, start_b, bass_e, beat_pulse, is_chorus)
                 img = blend_storyboard_frames(img, img_b, blend_a, transition=storyboard_transition_key)
         else:
-            img = _render_bg_index(0, t_audio, 0.0, bass_e, beat_pulse, is_chorus)
+            img = _render_bg_index(0, t_audio, single_start, bass_e, beat_pulse, is_chorus)
 
         # 副歌重拍瞬間給予極柔和的氛圍閃光提亮（純 RGB 快速混合，零多餘分配）
         if img is not None and bg_motion == "beat_pulse" and is_chorus and beat_pulse > 0.65 and not is_static:
@@ -1035,7 +1038,7 @@ def _build_frame_renderer(
             if active_schedule is not None:
                 idx_a, start_a, idx_b, start_b, blend_a = _sample_storyboard(t_audio)
             else:
-                idx_a, start_a, idx_b, start_b, blend_a = 0, 0.0, None, 0.0, 0.0
+                idx_a, start_a, idx_b, start_b, blend_a = 0, single_start, None, 0.0, 0.0
             mot_a, atmo_a = _upload_bg_entry_to_gpu(idx_a, t_audio, start_a, "a")
             mot_b = mot_a
             if idx_b is not None and blend_a > 0.01:

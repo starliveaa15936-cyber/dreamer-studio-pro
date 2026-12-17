@@ -555,6 +555,7 @@ class RenderMixin:
     def _build_short_style_cfg(self, base_cfg: dict, spec: dict) -> dict:
         sc = dict(base_cfg)
         sc["aspect_ratio"] = "9:16"
+        sc["clip_relative_background"] = True
         sc["font_size"] = spec["font_size"]
         sc["sub_backdrop"] = normalize_sub_backdrop_key(spec["sub_backdrop"])
         sc["enable_cd"] = spec["enable_cd"]
@@ -992,6 +993,7 @@ class RenderMixin:
                         bg_dim_pct=bg_dim,
                         bg_motion=bg_motion,
                         start_sec=sj["start_sec"],
+                        clip_relative_background=True,
                         clip_dur=sj["clip_dur"],
                         fade_sec=sj.get("fade_sec", 0.0),
                         enable_loudnorm=enable_loudnorm,

@@ -341,3 +341,109 @@ class WindowTests(unittest.TestCase):
                 )
                 self.assertEqual(channel(preview), color, t)
                 self.assertEqual(channel(result.get_frame(t - 7)), color, t)
+
+    def test_export_at_17(self):
+        import cli
+        import lyrics_aligner
+        import numpy as np
+        from moviepy import VideoFileClip, ColorClip, concatenate_videoclips
+        from PIL import Image
+        from core.render_engine import render_mv_video
+
+        w = self.w
+        import subprocess
+        root = self.folder
+        wav, red, blue, video, normal, fast = [
+            str(root / name) for name in ("tone.wav", "before.png", "after.png",
+                                          "source.mp4", "normal.mp4", "fast.mp4")]
+        sr = 44100
+        t = np.arange(sr * 20) / sr
+        tone = np.sin(2 * np.pi * t * np.where(t < 17, 440, 880))
+        with wave.open(wav, "wb") as f:
+            f.setparams((1, 2, sr, 0, "NONE", ""))
+            f.writeframes((tone * 16000).astype("<i2").tobytes())
+        colors = [(200, 0, 0), (0, 0, 200)]
+        for img, color in zip((red, blue), colors):
+            Image.new("RGB", (320, 180), color).save(img)
+        with concatenate_videoclips([
+            ColorClip((320, 180), color, duration=dur)
+            for color, dur in zip(colors, (17, 3))
+        ]) as seq:
+            seq.write_videofile(video, fps=5, audio=False, logger=None)
+        w.audio_duration = 20
+        w.ent_main_trim_start.setText("00:17")
+        w.ent_main_trim_end.clear()
+        start, end = w._get_main_trim_range()
+        self.assertEqual((start, end), (17, None))
+        from unittest.mock import patch
+        w.ent_visual.setText(video)
+        w.ent_short_visual.setText(video)
+        with patch.object(w, "_get_active_short_time_range", return_value=(17, 20)):
+            for is_short, dominant in [(False, 2), (True, 0)]:
+                preview = w._render_preview_background(
+                    is_short, start, 320, 180, 0.25, 0, 0.0, (255, 255, 255))
+                self.assertEqual(np.asarray(preview)[:, :, :3].mean(axis=(0, 1)).argmax(), dominant)
+        w._close_preview_video()
+        cfg = cli.build_default_style_cfg(aspect_ratio="16:9", fps=5,
+            quality_mode="fast", enable_gpu=False, enable_subtitles=True)
+        cfg.update(storyboard_items=[dict(path=p, start_sec=s, hard_cut=True)
+                                     for p, s in [(red, 0), (blue, 17)]],
+                   enable_wave=False, enable_cd=False, enable_pb=False,
+                   enable_vignette=False, enable_scrim=False, bg_dim=0,
+                   bg_motion="static", enable_intro_card=False)
+        lines = [(1, 2, "BEFORE"), (17.4, 18.6, "AFTER")]
+        render_mv_video(wav, red, "", "", normal, lines, cfg, start_sec=start,
+                        end_sec=end, enable_parallel=False)
+        sliced = w._slice_export_lines_for_range(
+            [dict(start=a, end=b, text=c) for a, b, c in lines], start, 20)
+        self.assertEqual([row["text"] for row in sliced], ["AFTER"])
+        self.assertAlmostEqual(sliced[0]["start"], 0.4)
+        ass = lyrics_aligner.format_ass(sliced, width=640, height=360, font_size=36)
+        lyrics_aligner.fast_burn_subtitles_ffmpeg(
+            wav, video, fast, ass, width=640, height=360, fps=5, use_gpu=False,
+            bg_motion="static", start_sec=start, clip_dur=w.audio_duration-start)
+        single = str(root / "single.mp4")
+        cfg.update(storyboard_items=[], video_loop_mode="loop")
+        render_mv_video(wav, video, "", "", single, lines, cfg, start_sec=start,
+                        end_sec=end, enable_parallel=False)
+        short = str(root / "short.mp4")
+        loop = str(root / "loop.mp4")
+        with concatenate_videoclips([
+            ColorClip((320, 180), color, duration=dur)
+            for color, dur in zip(colors, (1, 3))
+        ]) as seq:
+            seq.write_videofile(short, fps=5, audio=False, logger=None)
+        lyrics_aligner.fast_burn_subtitles_ffmpeg(
+            wav, short, loop, ass, width=640, height=360, fps=5, use_gpu=False,
+            bg_motion="static", start_sec=start, clip_dur=w.audio_duration-start)
+        vertical = str(root / "vertical.mp4")
+        vertical_fast = str(root / "vertical_fast.mp4")
+        spec = w._build_short_job_spec(video, str(root), "test", suffix="short")
+        short_cfg = w._build_short_style_cfg(cfg, spec)
+        self.assertTrue(short_cfg["clip_relative_background"])
+        short_cfg.update(enable_cd=False, enable_wave=False, enable_pb=False,
+                         enable_short_cta=False, fade_sec=0)
+        render_mv_video(wav, video, "", "", vertical, lines, short_cfg, start_sec=start,
+                        end_sec=end, enable_parallel=False)
+        lyrics_aligner.fast_burn_subtitles_ffmpeg(
+            wav, video, vertical_fast, lyrics_aligner.format_ass(
+                sliced, width=360, height=640, font_size=36),
+            width=360, height=640, fps=5, use_gpu=False, bg_motion="static",
+            start_sec=start, clip_dur=w.audio_duration-start, clip_relative_background=True)
+        for output in (normal, fast, single, loop, vertical, vertical_fast):
+            with self.subTest(output=output), VideoFileClip(output, audio=False) as result:
+                self.assertAlmostEqual(result.duration, 3, delta=0.1)
+                pcm = subprocess.check_output([
+                    lyrics_aligner.get_ffmpeg_exe(), "-v", "error", "-i", output,
+                    "-t", "0.25", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"
+                ])
+                samples = np.frombuffer(pcm, dtype="<i2")
+                self.assertEqual(len(samples), sr // 4)
+                freq = np.argmax(abs(np.fft.rfft(samples))) * 4
+                self.assertAlmostEqual(freq, 880, delta=4)
+                frame = result.get_frame(0)
+                expected = 0 if output in (vertical, vertical_fast) else 2
+                self.assertEqual(np.argmax(frame.mean(axis=(0, 1))), expected)
+                def white(time):
+                    return (result.get_frame(time).min(axis=2) > 190).sum()
+                self.assertGreater(white(1), max(white(0), white(2.6)) + 20)

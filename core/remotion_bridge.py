@@ -545,12 +545,13 @@ def render_mv_with_remotion(
         # 2. 暫存背景圖/影片與多分鏡腳本素材
         media_rel = ""
         media_is_video = False
-        if (not cfg.get("storyboard_items") and not cfg.get("storyboard_paths")
-                and visual_path and Path(visual_path).suffix.lower() in VIDEO_EXTS
-                and cfg.get("video_loop_mode") in ("freeze","pingpong","crossfade")):
+        single_bg = not cfg.get("storyboard_items") and not cfg.get("storyboard_paths")
+        visual_start = 0.0 if single_bg and cfg.get("clip_relative_background") else start_sec
+        if (single_bg and visual_path and Path(visual_path).suffix.lower() in VIDEO_EXTS
+                and (visual_start > 0 or cfg.get("video_loop_mode") in ("freeze", "pingpong", "crossfade"))):
             cfg["storyboard_items"] = [dict(path=visual_path,start_sec=0)]
         storyboard_clips = _stage_storyboard_clips(
-            cfg, public_job_dir, job_id, start_sec=start_sec, duration_sec=duration_sec, cancel_event=cancel_event
+            cfg, public_job_dir, job_id, start_sec=visual_start, duration_sec=duration_sec, cancel_event=cancel_event
         )
         if not storyboard_clips and visual_path and os.path.isfile(visual_path):
             ext = Path(visual_path).suffix.lower() or ".png"

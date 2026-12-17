@@ -840,6 +840,7 @@ def fast_burn_subtitles_ffmpeg(
     enable_loudnorm: bool = False,
     cancel_event=None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    clip_relative_background: bool = False,
 ) -> str:
     """
     使用 FFmpeg 直接將 ASS 字幕燒錄到影片/圖片並合併音軌（支援整首或指定時間軸區間切片與靜態圖循環運鏡）。
@@ -907,7 +908,11 @@ def fast_burn_subtitles_ffmpeg(
 
     if clip_dur is not None and clip_dur > 0:
         if is_bg_video:
-            input_args = ["-stream_loop", "-1", "-t", f"{clip_dur:.3f}", "-i", abs_visual_path]
+            # Trim the looped video clock before drawing clip-relative ASS cues.
+            offset = 0.0 if clip_relative_background else max(0.0, start_sec)
+            if offset:
+                vf_chain = f"trim=start={offset:.4f},setpts=PTS-STARTPTS," + vf_chain
+            input_args = ["-stream_loop", "-1", "-t", f"{offset + clip_dur:.3f}", "-i", abs_visual_path]
         else:
             input_args = ["-loop", "1", "-framerate", str(fps), "-t", f"{clip_dur:.3f}", "-i", abs_visual_path]
         input_args += ["-i", abs_audio_path]
@@ -958,23 +963,23 @@ def fast_burn_subtitles_ffmpeg(
         err_tail = []
         time_re = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
         assert proc.stderr is not None
-        for line in proc.stderr:
-            if cancel_event is not None and cancel_event.is_set():
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                proc.wait()
-                raise InterruptedError("使用者已取消極速壓製。")
-            err_tail.append(line.strip())
-            if len(err_tail) > 20:
-                err_tail.pop(0)
-            m = time_re.search(line)
-            if m and duration > 0 and progress_callback:
-                cur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                pct = min(99.0, max(1.0, (cur / duration) * 100.0))
-                progress_callback(pct, f"⚡ FFmpeg 極速燒錄字幕中... {pct:.1f}%")
-        proc.wait()
+        with proc:
+            for line in proc.stderr:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    proc.wait()
+                    raise InterruptedError("使用者已取消極速壓製。")
+                err_tail.append(line.strip())
+                if len(err_tail) > 20:
+                    err_tail.pop(0)
+                m = time_re.search(line)
+                if m and duration > 0 and progress_callback:
+                    cur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    pct = min(99.0, max(1.0, (cur / duration) * 100.0))
+                    progress_callback(pct, f"⚡ FFmpeg 極速燒錄字幕中... {pct:.1f}%")
         return proc.returncode, "\n".join(err_tail)
 
     try:
