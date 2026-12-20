@@ -3072,20 +3072,28 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         background = self.ent_visual.text().strip()
         if cuts == self.storyboard_items:
             return True
-        self._push_undo_snapshot(label)
+        prev_items = [dict(it) for it in self.storyboard_items]
         self.storyboard_items = cuts
         self._reload_storyboard_cache()
         if len(self.storyboard_items) != len(cuts):
-            self.perform_undo()
+            self.storyboard_items = prev_items
+            self._reload_storyboard_cache()
+            self._refresh_storyboard_schedule()
             self.video_lane.warn("無法解碼素材，已取消操作")
             return False
+        new_items = self.storyboard_items
+        self.storyboard_items = prev_items
+        self._push_undo_snapshot(label)
+        self.storyboard_items = new_items
         if not cuts and getattr(self, "_auto_background", False):
+            self._close_preview_video()
             self.ent_visual.clear()
             self.cached_bg_orig = self.cached_bg_raw = self.cached_bg_size = None
             self._auto_background = False
         if cuts and (not background or getattr(self, "_auto_background", False)):
             self._auto_background = True
             if background != cuts[0]["path"] or self.cached_bg_raw is None:
+                self._close_preview_video()
                 self.ent_visual.setText(cuts[0]["path"])
                 self.load_visual_cache(cuts[0]["path"])
         self.session_rendered = False

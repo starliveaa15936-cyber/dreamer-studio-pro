@@ -1754,7 +1754,9 @@ class RenderMixin:
         try:
             dlg = QDialog(self)
             dlg.setWindowTitle("✨ Remotion 商業海報單幀實拍預覽")
-            height = min(920, dlg.screen().availableGeometry().height() - 90)
+            scr = dlg.screen() or self.screen()
+            avail_h = scr.availableGeometry().height() if scr is not None else 900
+            height = min(920, avail_h - 90)
             dlg.resize(620, max(360, height))
             v = tool_layout(dlg, "匯出", "Remotion 單幀預覽")
             lbl = QLabel()

@@ -170,3 +170,68 @@ class MediaTests(unittest.TestCase):
                 shelf.pool.waitForDone()
                 shelf.close()
                 sip.delete(shelf)
+
+    def test_windows_slash_mismatch_relink(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6 import sip
+        from PyQt6.QtWidgets import QApplication, QLineEdit
+        from studio.media_bin import MediaBin
+        from types import SimpleNamespace
+
+        global _app
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            old_dir = os.path.join(folder, "old")
+            new_dir = os.path.join(folder, "new")
+            os.makedirs(old_dir)
+            os.makedirs(new_dir)
+            old_img = os.path.join(old_dir, "cover.png")
+            new_img = os.path.join(new_dir, "cover.png")
+            Image.new("RGB", (8, 8), "red").save(new_img)
+
+            ent_visual = QLineEdit(old_img.replace("\\", "/"))
+            ent_audio = QLineEdit("")
+            studio = SimpleNamespace(
+                is_rendering=False,
+                is_aligning=False,
+                ent_audio=ent_audio,
+                ent_visual=ent_visual,
+                storyboard_items=[{"path": old_img.replace("\\", "/")}],
+                storyboard_paths=[old_img.replace("\\", "/")],
+                cached_bg_treated_key="stale",
+                cached_cd_key="stale",
+                _watermark_preview_cache_key="stale",
+                session_rendered=True,
+                stop_preview_playback=lambda: None,
+                _close_preview_video=lambda: None,
+                load_audio_cache=lambda p: None,
+                load_visual_cache=lambda p: None,
+                load_short_visual_cache=lambda p: None,
+                _get_normalized_extra_shorts=lambda: [],
+                _refresh_multi_shorts_label=lambda **kw: None,
+                _reload_storyboard_cache=lambda: None,
+                _refresh_storyboard_schedule=lambda: None,
+                update_live_preview=lambda: None,
+                save_session_state=lambda: None,
+                _set_status=lambda *a: None,
+            )
+            shelf = MediaBin(studio)
+            try:
+                shelf.paths = [os.path.abspath(old_img)]
+                missing = shelf.missing_paths()
+                # Must deduplicate slash variants into a single missing entry
+                self.assertEqual(len(missing), 1)
+                matches = shelf.match_paths(missing, new_dir)
+                self.assertEqual(len(matches), 1)
+                shelf.replace_paths(matches)
+                self.assertEqual(os.path.normpath(ent_visual.text()), os.path.normpath(new_img))
+                self.assertEqual(
+                    os.path.normpath(studio.storyboard_items[0]["path"]),
+                    os.path.normpath(new_img),
+                )
+                self.assertIsNone(studio.cached_bg_treated_key)
+                self.assertEqual(shelf.missing_paths(), [])
+            finally:
+                shelf.pool.waitForDone()
+                shelf.close()
+                sip.delete(shelf)

@@ -325,8 +325,10 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
         if sess.get(k):
             sess[k] = _pack_path(sess[k])
     for pattern in (sess.get("shot_patterns") or {}).values():
-        for shot in pattern:
-            shot["path"] = _pack_path(shot["path"])
+        if isinstance(pattern, list):
+            for shot in pattern:
+                if isinstance(shot, dict) and shot.get("path"):
+                    shot["path"] = _pack_path(shot["path"])
     if sess.get("media_paths"):
         sess["media_paths"] = [_pack_path(p) for p in sess["media_paths"]]
     if sess.get("storyboard_paths"):
@@ -395,8 +397,10 @@ def import_project_bundle_zip(zip_path: str, extract_dir: str) -> Dict:
         if sess.get(k):
             sess[k] = _resolve_rel(sess[k])
     for pattern in (sess.get("shot_patterns") or {}).values():
-        for shot in pattern:
-            shot["path"] = _resolve_rel(shot["path"])
+        if isinstance(pattern, list):
+            for shot in pattern:
+                if isinstance(shot, dict) and shot.get("path"):
+                    shot["path"] = _resolve_rel(shot["path"])
     if sess.get("media_paths"):
         sess["media_paths"] = [_resolve_rel(p) for p in sess["media_paths"]]
     if sess.get("storyboard_paths"):

@@ -103,6 +103,9 @@ class ProjectMixin:
             self._restore_trim(snap.get("trim", self._accepted_trim))
             if "shots" in snap and (snap["shots"] != self.storyboard_items or snap["background"] != self.ent_visual.text()):
                 self._auto_background = snap.get("auto_background", False)
+                if snap["background"] != self.ent_visual.text():
+                    self._close_preview_video()
+                    self.cached_bg_treated_key = None
                 self.ent_visual.setText(snap["background"])
                 self.load_visual_cache(snap["background"])
                 self.storyboard_items = [dict(it) for it in snap["shots"]]

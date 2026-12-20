@@ -126,7 +126,7 @@ def exclude_local_data(directory, entries):
 
 
 for name in ("src", "node_modules"):
-    shutil.copytree(renderer / name, target / name, ignore=exclude_local_data)
+    shutil.copytree(renderer / name, target / name, ignore=exclude_local_data, dirs_exist_ok=True)
 (target / "public").mkdir(exist_ok=True)
 for doc in ("LICENSE", "MANUAL.md", "SECURITY.md", "release_tools/Verify-RC.ps1"):
     shutil.copy2(root / doc, Path(DISTPATH) / "DreamerStudioPro")

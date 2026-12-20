@@ -159,8 +159,9 @@ class PreviewDialog(QDialog):
 
 class RepeatDialog(PreviewDialog):
     def __init__(self, lane, parts=None):
+        resolved_parts = parts or pattern(lane.track(), lane.selected)
         super().__init__(lane, "片段與群組循環")
-        self.parts = parts or pattern(lane.track(), lane.selected)
+        self.parts = resolved_parts
         span = self.parts[-1]["end_sec"]
         self.left.addWidget(QLabel(f"每輪 {len(self.parts)} 鏡  ·  {span:.2f} 秒"))
         self.mode = combo({"fill": "循環填滿指定範圍", "count": "指定重複次數"})
@@ -170,7 +171,8 @@ class RepeatDialog(PreviewDialog):
             if parts
             else lane.track()[max(lane.selected)]["end_sec"]
         )
-        floor, ceiling = lane.floor(), lane.ceiling()
+        floor = round(lane.floor(), 2)
+        ceiling = min(self.duration, round(lane.ceiling(), 2))
         self.start = seconds(default if floor <= default < ceiling else floor, floor, ceiling)
         self.end = seconds(ceiling, floor, ceiling)
         self.count = QSpinBox()
@@ -193,7 +195,8 @@ class RepeatDialog(PreviewDialog):
         self.watch()
 
     def plan(self):
-        if self.mode.currentIndex() and self.start.value() + self.count.value() * self.parts[-1]["end_sec"] > self.lane.ceiling() + .001:
+        ceiling = min(self.duration, round(self.lane.ceiling(), 2))
+        if self.mode.currentIndex() and self.start.value() + self.count.value() * self.parts[-1]["end_sec"] > ceiling + .001:
             raise ValueError("重複後將超出主片終點，請減少次數")
         return repeat(
             self.lane.track(),
@@ -348,13 +351,14 @@ class ArrangeDialog(PreviewDialog):
             raise ValueError("請以秒數填寫副歌，例如 30-45, 80-95")
         rhythm = self.w.rhythm_data or {}
         track = self.lane.track()
-        floor, ceiling = self.lane.floor(), self.lane.ceiling()
-        if not track and (floor or ceiling < self.duration):
+        floor = round(self.lane.floor(), 2)
+        ceiling = min(self.duration, round(self.lane.ceiling(), 2))
+        if not track and (floor > 0 or ceiling < self.duration):
             from core.clip_track import isolate_range
             track = isolate_range([dict(path=self.w.track_background(), start_sec=0,
                                         end_sec=self.duration, fill=True)], floor, ceiling)
         outside = {s["start_sec"]: s for s in track
-                   if s["start_sec"] < floor or s["end_sec"] > ceiling}
+                   if s["start_sec"] < floor - 1e-3 or s["end_sec"] > ceiling + 1e-3}
         result = arrange(
             [dict(s, locked=True) if s["start_sec"] in outside else s for s in track],
             self.duration,

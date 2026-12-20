@@ -8,8 +8,12 @@ class ToolCanvas(QScrollArea):
     """Keep every tool reachable on a small display or at high display scaling."""
 
     def sizeHint(self):
-        hint = self.widget().sizeHint() + QSize(4, 4)
-        screen = self.screen().availableGeometry()
+        w = self.widget()
+        hint = (w.sizeHint() if w is not None else super().sizeHint()) + QSize(4, 4)
+        scr = self.screen()
+        if scr is None:
+            return hint
+        screen = scr.availableGeometry()
         return hint.boundedTo(
             QSize(max(320, screen.width() - 72), max(180, screen.height() - 140))
         )

@@ -609,22 +609,57 @@ def anchor_subtitles(result, subtitles):
     """Keep the supplied line times and scale the estimated word positions."""
     from copy import deepcopy
     anchored = deepcopy(result)
-    suspect = set(result.get("unmatched_indices", []))
-    for i, (row, (start, end, _)) in enumerate(zip(anchored["lines"], subtitles, strict=True), 1):
-        if abs(start - row["start"]) > 1.5 or abs(end - row["end"]) > 1.5:
-            suspect.add(i)
-            row["unmatched"] = True
-    anchored["unmatched_indices"] = sorted(suspect)
-    for row, (start, end, text) in zip(anchored["lines"], subtitles, strict=True):
-        old = row["start"]
-        if text.strip() != row["text"].strip() or end <= start or row["end"] <= old:
+    src_lines = anchored.get("lines") or []
+    old_unmatched = set(result.get("unmatched_indices", []))
+    suspect = set()
+    out_lines = []
+    idx = 0
+
+    for start, end, text in subtitles:
+        if end <= start:
             raise ValueError("SRT and alignment must have matching text and positive durations")
-        scale = (end - start) / (row["end"] - old)
-        for word in row["words"]:
+        cleaned = clean_lyrics_for_alignment(text)
+        if not cleaned:
+            out_lines.append({
+                "text": text,
+                "start": start,
+                "end": end,
+                "words": [],
+                "srt_anchor": True,
+            })
+            continue
+        if idx + len(cleaned) > len(src_lines):
+            raise ValueError("SRT and alignment must have matching text and positive durations")
+        matched_rows = src_lines[idx:idx + len(cleaned)]
+        for k, (row, expected) in enumerate(zip(matched_rows, cleaned)):
+            if expected.strip() != row["text"].strip():
+                raise ValueError("SRT and alignment must have matching text and positive durations")
+            if (idx + k + 1) in old_unmatched:
+                suspect.add(len(out_lines) + 1)
+        old_start = matched_rows[0]["start"]
+        old_end = matched_rows[-1]["end"]
+        if old_end <= old_start:
+            raise ValueError("SRT and alignment must have matching text and positive durations")
+        combined = deepcopy(matched_rows[0])
+        if len(matched_rows) > 1:
+            combined["words"] = [w for r in matched_rows for w in (r.get("words") or [])]
+        if abs(start - old_start) > 1.5 or abs(end - old_end) > 1.5:
+            suspect.add(len(out_lines) + 1)
+            combined["unmatched"] = True
+        scale = (end - start) / (old_end - old_start)
+        for word in combined.get("words") or []:
             for key in ("start", "end"):
-                stamp = start + (word[key] - old) * scale
+                stamp = start + (word[key] - old_start) * scale
                 word[key] = round(max(start, min(end, stamp)), 3)
-        row.update(start=start, end=end, srt_anchor=True)
+        combined.update(text=text, start=start, end=end, srt_anchor=True)
+        out_lines.append(combined)
+        idx += len(cleaned)
+
+    if idx != len(src_lines):
+        raise ValueError("SRT and alignment must have matching text and positive durations")
+
+    anchored["lines"] = out_lines
+    anchored["unmatched_indices"] = sorted(suspect)
     return anchored
 
 

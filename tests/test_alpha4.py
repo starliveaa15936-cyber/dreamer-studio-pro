@@ -374,3 +374,52 @@ class StudioIntegration(unittest.TestCase):
             self.assertTrue(clip["baked"])
             with VideoFileClip(str(self.root / clip["file"]), audio=False) as vc:
                 self.assertEqual(channel(vc.get_frame(2.4)), points[i][1])
+
+    def test_arrange_dialog_rounding_up_duration(self):
+        from studio.arrange_dialog import ArrangeDialog
+
+        w = self.w
+        a = str(self.root / "a.png")
+        b = str(self.root / "b.png")
+        c = str(self.root / "c.png")
+        Image.new("RGB", (64, 64), (200, 40, 40)).save(a)
+        Image.new("RGB", (64, 64), (40, 200, 40)).save(b)
+        Image.new("RGB", (64, 64), (40, 40, 200)).save(c)
+        w.media_bin.add([a, b, c])
+        # audio_duration where round(d, 2) > d (18.13 > 18.126)
+        w.audio_duration = 18.126
+        w.storyboard_items = []
+        w.storyboard_schedule = []
+
+        dlg = ArrangeDialog(self.lane)
+        try:
+            res = dlg.plan()
+            self.assertGreater(len(res), 1)
+            self.assertTrue(any(s["path"] in (a, b, c) for s in res))
+            self.assertFalse(all(s.get("locked") for s in res))
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        # Non-empty track: last clip must not be silently locked as outside
+        w.storyboard_items = [
+            dict(path=a, start_sec=0.0),
+            dict(path=a, start_sec=9.0),
+        ]
+        w._refresh_storyboard_schedule()
+        dlg2 = ArrangeDialog(self.lane)
+        try:
+            # Uncheck a, check b and c so all unlocked slots should become b or c
+            for i in range(dlg2.assets.topLevelItemCount()):
+                row = dlg2.assets.topLevelItem(i)
+                from PyQt6.QtCore import Qt
+                row.setCheckState(
+                    1,
+                    Qt.CheckState.Checked if row.toolTip(0) in (b, c) else Qt.CheckState.Unchecked,
+                )
+            res2 = dlg2.plan()
+            self.assertGreater(len(res2), 1)
+            self.assertIn(res2[-1]["path"], (b, c))
+        finally:
+            dlg2.close()
+            dlg2.deleteLater()

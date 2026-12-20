@@ -300,6 +300,7 @@ class Library:
             self.db.execute("INSERT OR REPLACE INTO prompts VALUES (?,?)", (name, text))
 
     def delete_prompt(self, name):
+        self.db.execute("CREATE TABLE IF NOT EXISTS prompts (name TEXT PRIMARY KEY, text TEXT NOT NULL)")
         with self.db:
             self.db.execute("DELETE FROM prompts WHERE name=?", (name,))
 

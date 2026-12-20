@@ -804,3 +804,25 @@ class WindowTests(unittest.TestCase):
                 def white(time):
                     return (result.get_frame(time).min(axis=2) > 190).sum()
                 self.assertGreater(white(1), max(white(0), white(2.6)) + 20)
+
+    def test_ctrl_a_excludes_fill_slots(self):
+        import tempfile
+        from PIL import Image
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QKeyEvent
+
+        w, lane = self.w, self.lane
+        w.audio_duration = 12.0
+        with tempfile.TemporaryDirectory() as tmp:
+            img = str(Path(tmp) / "shot.png")
+            Image.new("RGB", (32, 32), "blue").save(img)
+            w.apply_shots([
+                {"path": w.track_background(), "start_sec": 0.0, "end_sec": 4.0, "fill": True},
+                {"path": img, "start_sec": 4.0, "end_sec": 8.0},
+                {"path": w.track_background(), "start_sec": 8.0, "end_sec": 12.0, "fill": True},
+            ], "test")
+            ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+            lane.keyPressEvent(ev)
+            self.assertEqual(lane.selected, {1})
+            for idx in lane.selected:
+                self.assertFalse(lane.track()[idx].get("fill"))

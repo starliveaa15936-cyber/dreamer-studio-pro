@@ -21,6 +21,26 @@ class Beta3(unittest.TestCase):
             with self.assertRaises(ValueError):
                 anchor_subtitles(source, ref)
 
+        # SRT cues with tags, instrumental notes, and numeric lines must not crash
+        aligned_cleaned = {
+            "lines": [
+                {"text": "Hello", "start": 4.0, "end": 6.0, "words": [{"start": 4.5, "end": 5.5}]},
+                {"text": "Good night", "start": 10.0, "end": 12.0, "words": [{"start": 10.5, "end": 11.5}]},
+            ],
+            "unmatched_indices": [],
+        }
+        srt_cues = [
+            (1.0, 3.0, "[Music]"),
+            (4.0, 6.0, "[Chorus] Hello"),
+            (7.0, 9.0, "1999"),
+            (10.0, 12.0, "Good night"),
+        ]
+        res_tags = anchor_subtitles(aligned_cleaned, srt_cues)
+        self.assertEqual([r["text"] for r in res_tags["lines"]], ["[Music]", "[Chorus] Hello", "1999", "Good night"])
+        self.assertEqual((res_tags["lines"][0]["start"], res_tags["lines"][0]["end"]), (1.0, 3.0))
+        self.assertEqual(res_tags["lines"][1]["words"], [{"start": 4.5, "end": 5.5}])
+        self.assertTrue(all(r.get("srt_anchor") for r in res_tags["lines"]))
+
     def test_prompt_store(self):
         from core.gen_media import Library, Problem
         with tempfile.TemporaryDirectory() as tmp:

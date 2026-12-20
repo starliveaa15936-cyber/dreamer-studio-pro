@@ -347,12 +347,14 @@ class VideoLane(QWidget):
         return False
 
     def refresh(self):
-        self.selected.intersection_update(i for i, s in enumerate(self.track())
-                                          if s["end_sec"] > self.floor() and s["start_sec"] < self.ceiling())
-        self.inspector.refresh()
         track = self.track()
-        floor = self.floor()
-        count = sum(1 for s in track if not s.get("fill") and s["end_sec"] > floor and s["start_sec"] < self.ceiling())
+        floor, ceiling = self.floor(), self.ceiling()
+        self.selected.intersection_update(
+            i for i, s in enumerate(track)
+            if not s.get("fill") and s["end_sec"] > floor and s["start_sec"] < ceiling
+        )
+        self.inspector.refresh()
+        count = sum(1 for s in track if not s.get("fill") and s["end_sec"] > floor and s["start_sec"] < ceiling)
         self.info.setText(f"{count} 鏡   ·   已選 {len(self.selected)}")
         self.update()
 
@@ -501,7 +503,11 @@ class VideoLane(QWidget):
             self.move_one(-1 if event.key() == Qt.Key.Key_Left else 1)
             return
         if event.key() == Qt.Key.Key_A and event.modifiers() == Qt.KeyboardModifier.ControlModifier:
-            self.selected = set(range(len(self.track())))
+            floor, ceiling = self.floor(), self.ceiling()
+            self.selected = {
+                i for i, s in enumerate(self.track())
+                if not s.get("fill") and s["end_sec"] > floor and s["start_sec"] < ceiling
+            }
             self.refresh()
             return
         if event.key() == Qt.Key.Key_Escape:

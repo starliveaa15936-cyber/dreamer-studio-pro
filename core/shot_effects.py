@@ -23,12 +23,17 @@ CAMERAS = {
 }
 
 
+def _num(shot, key, default):
+    val = shot.get(key)
+    return float(default if val is None else val)
+
+
 def has_camera(shot):
     return bool(
         shot.get("camera")
         or shot.get("mirror_x")
         or shot.get("mirror_y")
-        or shot.get("zoom", 1) != 1
+        or _num(shot, "zoom", 1) != 1
     )
 
 
@@ -39,12 +44,12 @@ def transform(image, shot, t):
     if shot.get("mirror_y"):
         image = ImageOps.flip(image)
     camera = shot.get("camera")
-    zoom = max(1.0, float(shot.get("zoom", 1)))
-    duration = max(0.1, float(shot.get("camera_seconds", 5)))
+    zoom = max(1.0, _num(shot, "zoom", 1))
+    duration = max(0.1, _num(shot, "camera_seconds", 5))
     u = max(0, t) / duration
     v = 0.5 - 0.5 * cos(pi * min(1.0, u))
     x = y = 0.5
-    amount = float(shot.get("travel", 0.15))
+    amount = _num(shot, "travel", 0.15)
     if camera in ("in", "out", "breathe"):
         factor = (
             v
@@ -74,7 +79,7 @@ def playback(shot, default_mode):
     return dict(
         loop_mode=shot.get("loop_mode") or default_mode,
         reverse=bool(shot.get("reverse")),
-        fade_sec=float(shot.get("loop_fade", 0.6)),
+        fade_sec=_num(shot, "loop_fade", 0.6),
         clip_in=float(shot.get("clip_in") or 0),
         clip_out=shot.get("clip_out"),
         speed=float(shot.get("speed") or 1),

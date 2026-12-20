@@ -279,14 +279,14 @@ def _stage_storyboard_clips(
         duration = max(float(style_cfg.get("storyboard_duration") or 0),s0+total_dur)
         schedule = plan_storyboard_schedule(n,duration,style_cfg.get("storyboard_rhythm"),
                                              manual_starts=[t for _,t in entries])
-        valid = [s for s in raw_items if isinstance(s,dict) and os.path.isfile(s.get("path") or "")]
-        raw_items = [dict(valid[i],start_sec=a) for a,b,i in schedule]
-        entries = [(s["path"],s["start_sec"]) for s in raw_items]
+        valid = [s for s in raw_items if isinstance(s, dict) and os.path.isfile(str(s.get("path") or "").strip())]
+        raw_items = [dict(valid[i], start_sec=a) for a, b, i in schedule]
+        entries = [(str(s["path"]).strip(), s["start_sec"]) for s in raw_items]
 
     clips: List[Dict[str, Any]] = []
     if has_explicit_times:
         # 依時間點排序，切分出落在 [s0, s0 + total_dur] 內的片段
-        source = [it for it in raw_items if isinstance(it, dict) and os.path.isfile(str(it.get("path") or ""))]
+        source = [it for it in raw_items if isinstance(it, dict) and os.path.isfile(str(it.get("path") or "").strip())]
         timed = [(p, float(t) if t is not None else 0.0, source[i] if i < len(source) else {})
                  for i, (p, t) in enumerate(entries)]
         timed.sort(key=lambda x: x[1])

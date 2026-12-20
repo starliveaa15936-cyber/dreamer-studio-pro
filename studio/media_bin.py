@@ -77,6 +77,11 @@ def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
     return result, (t, end)
 
 
+def _norm_path(path):
+    text = str(path or "").strip()
+    return os.path.normcase(os.path.normpath(text)) if text else ""
+
+
 def kind(path):
     return (
         "影片"
@@ -93,8 +98,9 @@ def thumbnail(path, modified):
         with VideoFileClip(path, audio=False, target_resolution=(None, 200)) as clip:
             rgb = clip.get_frame(min(0.4, clip.duration / 3))
             h, w = rgb.shape[:2]
+            raw = rgb.tobytes()
             image = QImage(
-                rgb.tobytes(), w, h, 3 * w, QImage.Format.Format_RGB888
+                raw, w, h, 3 * w, QImage.Format.Format_RGB888
             ).copy()
     else:
         image = QImage(path)
@@ -459,12 +465,15 @@ class MediaBin(QWidget):
         elif choice == link:
             self.relink(path)
         elif choice == remove:
-            if any(
-                s["path"] == path for parts in self.patterns.values() for s in parts
-            ) or path in self.studio.storyboard_paths + [
-                self.studio.ent_audio.text(),
-                self.studio.ent_visual.text(),
-            ]:
+            target_key = _norm_path(path)
+            in_use_keys = {
+                _norm_path(s.get("path"))
+                for parts in self.patterns.values()
+                for s in parts
+            }
+            in_use_keys.update(_norm_path(p) for p in self.studio.storyboard_paths)
+            in_use_keys.update(_norm_path(f.text()) for f in self.path_fields())
+            if target_key and target_key in in_use_keys:
                 self.help.setText("使用中的素材請先從專案解除。")
                 return
             self.listing.takeItem(self.paths.index(path))
@@ -501,11 +510,25 @@ class MediaBin(QWidget):
             yield from parts
 
     def missing_paths(self):
-        paths = set(self.paths)
-        paths.update(field.text().strip() for field in self.path_fields())
-        paths.update(item.get("path") for item in self.references())
-        paths.update(item["visual_path"] for item in self.studio._get_normalized_extra_shorts())
-        return sorted(p for p in paths if p and not os.path.isfile(p))
+        by_key = {}
+
+        def _collect(p):
+            text = str(p or "").strip()
+            if not text or os.path.isfile(text):
+                return
+            key = _norm_path(text)
+            if key not in by_key:
+                by_key[key] = text
+
+        for p in self.paths:
+            _collect(p)
+        for field in self.path_fields():
+            _collect(field.text())
+        for item in self.references():
+            _collect(item.get("path"))
+        for item in self.studio._get_normalized_extra_shorts():
+            _collect(item.get("visual_path"))
+        return sorted(by_key.values())
 
     def relink_folder(self):
         missing = self.missing_paths()
@@ -542,23 +565,33 @@ class MediaBin(QWidget):
             w._set_status("請等待目前工作結束後再重新連結", "#F5B942")
             return
         w.stop_preview_playback()
-        paths = [replacements.get(p, p) for p in self.paths]
+        norm_map = {_norm_path(old): new for old, new in replacements.items() if _norm_path(old)}
+
+        def _mapped(p):
+            return norm_map.get(_norm_path(p))
+
+        paths = [_mapped(p) or p for p in self.paths]
         self.reset(paths, [self.meta.get(p, {}) for p in self.paths])
         for field in self.path_fields():
-            new = replacements.get(field.text().strip())
+            new = _mapped(field.text())
             if new:
                 field.setText(new)
                 if field is w.ent_audio:
                     w.load_audio_cache(new)
                 elif field is w.ent_visual:
+                    w._close_preview_video()
+                    w.cached_bg_treated_key = None
                     w.load_visual_cache(new)
                 elif field is w.ent_short_visual:
                     w.load_short_visual_cache(new)
         for shot in self.references():
-            if shot.get("path") in replacements:
-                shot["path"] = replacements[shot["path"]]
+            new = _mapped(shot.get("path"))
+            if new:
+                shot["path"] = new
         for item in w._get_normalized_extra_shorts():
-            item["visual_path"] = replacements.get(item["visual_path"], item["visual_path"])
+            new = _mapped(item.get("visual_path"))
+            if new:
+                item["visual_path"] = new
         w._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
         w.cached_cd_key = w._watermark_preview_cache_key = None
         w.session_rendered = False
