@@ -44,6 +44,12 @@ def _show_fatal_dialog(title: str, message: str):
 
 def main():
     multiprocessing.freeze_support()
+    if sys.argv[1:2] == ["--cine-worker"]:
+        from core.cinematic.worker import main as run_song
+        sys.exit(run_song(sys.argv[2:]))
+    if sys.argv[1:2] == ["--cine-folder"]:
+        from studio.cinematic_dialog import standalone
+        sys.exit(standalone(sys.argv[2] if len(sys.argv) > 2 else ""))
     if sys.argv[1:] in (["--rc-model-download"], ["--rc-model-offline"]):
         from core.release_check import check_model
         sys.exit(check_model(download=sys.argv[1] == "--rc-model-download"))

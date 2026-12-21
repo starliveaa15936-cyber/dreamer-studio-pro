@@ -729,6 +729,12 @@ def render_mv_with_remotion(
             err_tail = "\n".join(tail_logs[-12:])
             raise RuntimeError(f"Remotion 渲染失敗（exit={ret}）：\n{err_tail}")
 
+        if still_frame is None and style_cfg.get("enable_prelude"):
+            from core.cinematic.prelude import apply_external
+            apply_external(out_abs, style_cfg, audio_path, visual_path, song_title,
+                           full_subtitles, start_sec, end_sec,
+                           lambda pct, msg: progress_callback(msg, 98) if progress_callback else None,
+                           cancel_event)
         if progress_callback:
             progress_callback("✅ Remotion 商業排版渲染完成！", 100)
 

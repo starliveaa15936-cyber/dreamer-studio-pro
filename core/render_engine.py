@@ -913,7 +913,11 @@ def _build_frame_renderer(
             )
         return ent["asset"].copy()
 
+    prelude_clip = None
+    prelude_frames = int(style_cfg.get("_prelude_frames", 0))
+
     def make_frame(t: float):
+        nonlocal prelude_clip
         if cancel_check():
             raise InterruptedError("使用者已取消合成。")
 
@@ -931,6 +935,14 @@ def _build_frame_renderer(
             target_heights = np.clip(target_heights * (1.16 + 0.06 * beat_pulse), 0.0, 100.0)
         current_heights, current_peaks = peak_tracker.update(target_heights, gravity=0.95)
         bass_e = float(np.mean(current_heights[: max(3, num_bars // 8)]))
+
+        # Preserve the original song clock and spectrum history. The normal
+        # storyboard, effects and subtitles resume at exactly the same time.
+        if prelude_frames and round(t * fps) < prelude_frames:
+            if prelude_clip is None:
+                prelude_clip = VideoFileClip(style_cfg["_prelude_path"], audio=False)
+                open_video_clips.append(prelude_clip)
+            return prelude_clip.get_frame(t + 0.001 / fps)
 
         if gpu_comp is not None:
             img = None
@@ -1747,6 +1759,7 @@ def render_mv_video(
     def _emit_prog(pct_local: float, msg: str, color: str = "#34D399"):
         if progress_callback:
             p0, p1 = prog_range
+            pct_local = prelude_share + pct_local * (1.0 - prelude_share / 100.0)
             mapped = p0 + (max(0.0, min(100.0, pct_local)) / 100.0) * (p1 - p0)
             progress_callback(mapped, msg, color)
 
@@ -1759,6 +1772,8 @@ def render_mv_video(
     temp_sfx_path: Optional[str] = None
     sdr_temp_paths: List[str] = []
     work_dir = None
+    prelude_dir = None
+    prelude_share = 0.0
 
     try:
         out_parent = os.path.dirname(os.path.abspath(output_path))
@@ -1788,6 +1803,19 @@ def render_mv_video(
             word_timing_map = full_word_map
             duration = full_dur
             y_vis = y_full
+
+        if style_cfg.get("enable_prelude"):
+            from core.cinematic.prelude import prepare
+            style_cfg = dict(style_cfg, intro_video_path="")
+            prelude_dir = tempfile.TemporaryDirectory(prefix="dreamer_prelude_")
+            clip_path, count = prepare(
+                style_cfg, audio_path, visual_path, song_title, full_subtitles,
+                s_t, s_t + duration, prelude_dir.name,
+                lambda pct, msg: _emit_prog(pct * 0.18, msg), cancel_event,
+            )
+            if count:
+                prelude_share = 18.0
+                style_cfg.update(_prelude_path=clip_path, _prelude_frames=count)
 
         fade_sec = float(style_cfg.get("fade_sec", 0.0) or 0.0)
         if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:
@@ -2142,6 +2170,8 @@ def render_mv_video(
     finally:
         for res in [audio_clip, raw_audio_clip, parent_video_clip] + list(open_video_clips):
             _safe_close_clip(res)
+        if prelude_dir is not None:
+            prelude_dir.cleanup()
         for tmp_p in [temp_audio_path, temp_video_path, temp_sfx_path] + sdr_temp_paths:
             if tmp_p and os.path.exists(tmp_p):
                 try:

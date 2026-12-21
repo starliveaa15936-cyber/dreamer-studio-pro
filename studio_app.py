@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QLineEdit, QAbstractSpinBox,
+    QLineEdit, QAbstractSpinBox, QDoubleSpinBox,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -660,6 +660,9 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             "QMenu::item:selected { background-color: #1E293B; color: #38BDF8; }"
             "QMenu::separator { height: 1px; background: #25304A; margin: 4px 8px; }"
         )
+        from studio.cinematic_dialog import show_dialog
+        proj_menu.addAction("🎬 單獨輸出無聲前奏（資料夾監看）…", lambda: show_dialog(self))
+        proj_menu.addSeparator()
         proj_menu.addAction("📁 多歌曲專案庫 (.dsp.json)", self.open_project_manager_dialog)
         proj_menu.addAction("📦 打包專案與素材搬家 (.zip)...", self.export_project_bundle_action)
         proj_menu.addAction("📥 匯入專案搬家包 (.zip)...", self.import_project_bundle_action)
@@ -788,6 +791,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                 self._toggle_media(False)
             self.inspector_pane.show()
         self.tab_stack.setCurrentIndex(index)
+        if tab_id == "visual" and hasattr(self, "_refresh_prelude"):
+            self._refresh_prelude()
         for tid, btn in self._tab_btns.items():
             btn.setChecked(tid == tab_id)
             btn.style().unpolish(btn)
@@ -1416,6 +1421,85 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         tpl_lay.addLayout(tpl_grid)
         lay.addWidget(c_tpl)
 
+        prelude, pl = make_card("電影前奏動畫", "只覆蓋主片開頭，保留原曲和分鏡時間。啟用後不另拼固定片頭。")
+        self.sw_prelude = ToggleSwitch("啟用《榜首》風格前奏", accent="#E5AF5B")
+        self.sw_prelude.setChecked(False)
+        pl.addWidget(self.sw_prelude)
+        art = QHBoxLayout()
+        self.ent_prelude = QLineEdit()
+        self.ent_prelude.setClearButtonEnabled(True)
+        self.ent_prelude.setPlaceholderText("留空用歌曲旁的「圖片」資料夾或現有分鏡圖")
+        art.addWidget(self.ent_prelude, 1)
+        browse = QPushButton("選圖片資料夾")
+        def choose_prelude():
+            folder = QFileDialog.getExistingDirectory(self, "選擇前奏圖片資料夾", self.ent_prelude.text())
+            if folder:
+                self.ent_prelude.setText(folder)
+                self.sw_prelude.setChecked(True)
+        browse.clicked.connect(choose_prelude)
+        art.addWidget(browse)
+        pl.addLayout(art)
+        gap_row = QHBoxLayout()
+        gap_row.addWidget(QLabel("首句歌詞前，先回到 MV"))
+        self.sp_prelude_gap = QDoubleSpinBox()
+        self.sp_prelude_gap.setRange(0.0, 60.0)
+        self.sp_prelude_gap.setDecimals(2)
+        self.sp_prelude_gap.setSingleStep(0.25)
+        self.sp_prelude_gap.setValue(1.0)
+        self.sp_prelude_gap.setSuffix(" 秒")
+        self.sp_prelude_gap.setMinimumWidth(110)
+        gap_row.addWidget(self.sp_prelude_gap)
+        gap_row.addStretch()
+        pl.addLayout(gap_row)
+        self.prelude_recommendation = QLabel()
+        self.prelude_recommendation.setWordWrap(True)
+        self.prelude_recommendation.setStyleSheet(
+            "color: #F2C782; background: #30291F; border-radius: 5px; "
+            "padding: 7px 10px; font-size: 14px; font-weight: 600;"
+        )
+        self.prelude_recommendation.setToolTip("依可用前奏長度建議張數，最多 20 張。建議不會更改選圖或分鏡。")
+        pl.addWidget(self.prelude_recommendation)
+        self.prelude_tip = QLabel()
+        self.prelude_tip.setWordWrap(True)
+        self.prelude_tip.setStyleSheet("color: #9AACBF; font-size: 12px;")
+        pl.addWidget(self.prelude_tip)
+        self.prelude_start_zero = QPushButton("從歌曲開頭播放（保留結尾裁切）")
+        def reset_prelude_start():
+            self.ent_main_trim_start.setText("00:00.0")
+            self._accept_trim()
+        self.prelude_start_zero.clicked.connect(reset_prelude_start)
+        pl.addWidget(self.prelude_start_zero)
+        def refresh_prelude(*_):
+            from core.cinematic.prelude import first_lyric_time, frames_before_lyrics, recommended_images
+            subs = self.parse_lyrics_text(self.txt_lyrics.toPlainText())
+            first = first_lyric_time(subs)
+            start, end = self._get_main_trim_range() if hasattr(self, "ent_main_trim_start") else (0., None)
+            fps = parse_fps_value(self.cb_fps.currentText(), 30) if hasattr(self, "cb_fps") else 30
+            gap = self.sp_prelude_gap.value()
+            frames = frames_before_lyrics(subs, gap, fps, start, end)
+            self.prelude_start_zero.setVisible(start > 0 and self.sw_prelude.isChecked())
+            if start > 0:
+                self.prelude_start_zero.setEnabled(not self.trim_lock.isChecked())
+            note = f"主片從第 {start:g} 秒開始。 " if start > 0 else ""
+            if first is None:
+                label = "推薦張數待計算"
+                detail = "請匯入帶時間碼的歌詞，或先完成歌詞對齊。"
+            elif not frames:
+                label = "無可用前奏 · 不需準備圖片"
+                detail = f"首句在第 {first:.2f} 秒。請檢查主片範圍及預留間隔。"
+            else:
+                n = recommended_images(frames, fps)
+                label = f"推薦準備 {n} 張圖片"
+                detail = f"首句在第 {first:.2f} 秒，扣除 {gap:g} 秒間隔後，前奏約 {first-start-gap:.2f} 秒。"
+            self.prelude_recommendation.setText(label)
+            self.prelude_tip.setText(note + detail)
+        self.sw_prelude.toggled.connect(refresh_prelude)
+        self.sp_prelude_gap.valueChanged.connect(refresh_prelude)
+        self.txt_lyrics.textChanged.connect(refresh_prelude)
+        self._refresh_prelude = refresh_prelude
+        refresh_prelude()
+        lay.addWidget(prelude)
+
         # 2. 畫布、主題色彩與聲浪
         c_th, th_lay = make_card("畫布比例、雙色主題與聲浪樣式")
         g1 = QGridLayout()
@@ -1966,6 +2050,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         row.setSpacing(6)
         self.ent_main_trim_start = QLineEdit("00:00.0")
         self.ent_main_trim_end = QLineEdit()
+        self.ent_main_trim_start.editingFinished.connect(self._refresh_prelude)
+        self.ent_main_trim_end.editingFinished.connect(self._refresh_prelude)
         self.ent_main_trim_end.setPlaceholderText("歌曲結尾")
         self.trim_controls = []
         self._accepted_trim = ("00:00.0", "", False)
@@ -2656,6 +2742,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.cb_fps = QComboBox()
         self.cb_fps.addItems(["24fps (輕量)", "30fps (推薦)", "60fps (超順)"])
         self.cb_fps.setCurrentText("30fps (推薦)")
+        self.cb_fps.currentTextChanged.connect(self._refresh_prelude)
         self.cb_fps.setFixedWidth(132)
         cfg_row.addWidget(self.cb_fps)
 
@@ -2862,6 +2949,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.ent_main_trim_start.setText(start)
         self.ent_main_trim_end.setText(end)
         self.trim_lock.setChecked(locked)
+        if hasattr(self, "_refresh_prelude"):
+            self._refresh_prelude()
         self.trim_lock.setText("已鎖定" if locked else "鎖定範圍")
         for control in self.trim_controls:
             control.setEnabled(not locked)
@@ -5932,6 +6021,12 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
 
     def closeEvent(self, event):
+        dialog = getattr(self, "cinema_dialog", None)
+        if dialog and dialog.proc:
+            dialog.showNormal()
+            dialog.log.appendPlainText("歌曲正在製作中，完成後再關閉工作室。")
+            event.ignore()
+            return
         self.cancel_render_event.set()
         self.cancel_align_event.set()
         self.media_bin.pool.clear()

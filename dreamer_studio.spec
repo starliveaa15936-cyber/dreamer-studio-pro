@@ -20,7 +20,8 @@ node_version = subprocess.check_output([str(node_exe), "--version"], text=True).
 node_license = root / "third_party" / "node" / f"LICENSE-{node_version}.txt"
 if not node_license.is_file():
     raise SystemExit(f"Provide the matching Node.js license at {node_license}")
-datas = [(str(root / "assets/fonts"), "assets/fonts"), (str(node_exe), "node"),
+datas = [(str(root / "assets/cinematic"), "assets/cinematic"),
+         (str(root / "assets/fonts"), "assets/fonts"), (str(node_exe), "node"),
          (str(node_license), "node")]
 import sys
 tbb_paths = [Path(base) / "Library/bin/tbb12.dll" for base in [sys.prefix, *sys.path]]

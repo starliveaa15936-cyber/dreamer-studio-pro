@@ -248,8 +248,24 @@ class ProjectMixin:
         self._refresh_undo_buttons()
         self._set_status(f"↷ 已重做：{label}", "#38BDF8")
 
+    def _prelude_settings(self):
+        if not hasattr(self, "sw_prelude"):
+            return {}
+        return {
+            "enable_prelude": self.sw_prelude.isChecked(),
+            "prelude_gap": self.sp_prelude_gap.value(),
+            "prelude_dir": self.ent_prelude.text().strip(),
+        }
+
+    def _restore_prelude(self, data):
+        if hasattr(self, "sw_prelude"):
+            self.ent_prelude.setText(str(data.get("prelude_dir") or ""))
+            self.sp_prelude_gap.setValue(float(data.get("prelude_gap", 1.0)))
+            self.sw_prelude.setChecked(bool(data.get("enable_prelude", False)))
+
     def _build_session_snapshot_dict(self) -> dict:
         return {
+            **self._prelude_settings(),
             "audio_path": self.ent_audio.text().strip(),
             "visual_path": self.ent_visual.text().strip(),
             "cd_cover_path": self.ent_cd_cover.text().strip(),
@@ -1001,6 +1017,7 @@ class ProjectMixin:
 
         self._suppress_ui_events = True
         try:
+            self._restore_prelude({})
             self.ent_audio.clear()
             self.ent_visual.clear()
             self.ent_short_visual.clear()
@@ -1084,6 +1101,7 @@ class ProjectMixin:
 
     def save_session_state(self):
         payload = {
+            **self._prelude_settings(),
             "audio_path": self.ent_audio.text().strip(),
             "visual_path": self.ent_visual.text().strip(),
             "cd_cover_path": self.ent_cd_cover.text().strip(),
@@ -1125,6 +1143,7 @@ class ProjectMixin:
                 self._auto_background = bool(data.get("auto_background"))
                 self.ent_visual.setText(str(data.get("visual_path") or ""))
                 self.ent_audio.setText(str(data.get("audio_path") or ""))
+                self._restore_prelude(data)
                 self.cached_bg_orig = self.cached_bg_raw = self.cached_bg_size = None
                 self.cached_bg_treated_key = self.cached_bg_treated_prev = None
                 self.cached_audio_data = self.cached_wave_envelope = self.rhythm_data = None
@@ -1231,6 +1250,7 @@ class ProjectMixin:
             "settings": self._collect_settings_dict(),
             "session": {
                 "song_title": s_title,
+                **self._prelude_settings(),
                 "audio_path": self.ent_audio.text().strip(),
                 "visual_path": self.ent_visual.text().strip(),
                 "cd_cover_path": self.ent_cd_cover.text().strip(),

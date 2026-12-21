@@ -217,6 +217,9 @@ class RenderMixin:
         s_title = str(sess.get("song_title") or doc.get("name") or "MV_Rendered").strip()
         clean_title = self._clean_filename(s_title)
         base_cfg = self._style_cfg_from_project_settings(proj_cfg, self._collect_render_style_cfg())
+        base_cfg.update(enable_prelude=bool(sess.get("enable_prelude", False)),
+                        prelude_dir=str(sess.get("prelude_dir") or ""),
+                        prelude_gap=float(sess.get("prelude_gap", 1.0)))
         base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
         base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
         base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
@@ -466,6 +469,7 @@ class RenderMixin:
     def _collect_render_style_cfg(self) -> dict:
         fps = parse_fps_value(self.cb_fps.currentText(), 30)
         return {
+            **self._prelude_settings(),
             "aspect_ratio": normalize_aspect_key(self.cb_aspect.currentText()),
             "wave_style": normalize_wave_style_key(self.cb_wave_style.currentText()),
             "wave_color": normalize_color_key(self.cb_color.currentText()),
@@ -595,6 +599,7 @@ class RenderMixin:
             sc["poster_subtitle"] = str(spec.get("short_subtitle") or "").strip()
         sc["brand_right_logo_path"] = str(spec.get("short_brand_logo_path") or "").strip()
         sc["remotion_bg_blur"] = int(spec.get("short_remotion_bg_blur", 18))
+        sc["enable_prelude"] = False
         sc["intro_video_path"] = ""
         sc["outro_video_path"] = ""
         if spec.get("has_dedicated_visual"):
@@ -740,6 +745,7 @@ class RenderMixin:
             cfg = dict(base_cfg)
             mode_tag = "主片副歌"
 
+        cfg["enable_prelude"] = False
         cfg["quality_mode"] = "fast"
         cfg["enable_end_black_tail"] = False
         out_path = os.path.join(tempfile.gettempdir(), f"Dreamer_10s試看_{clean_title}.mp4")
@@ -916,11 +922,12 @@ class RenderMixin:
                 self.sw_loudnorm.isChecked(),
                 trim_s,
                 main_clip_dur,
+                (self._collect_render_style_cfg(), self.ent_song_title.text().strip(), self.parse_lyrics_text(self.txt_lyrics.toPlainText())),
             ),
             daemon=True,
         ).start()
 
-    def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None, enable_loudnorm=False, main_start_sec=0.0, main_clip_dur=None):
+    def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None, enable_loudnorm=False, main_start_sec=0.0, main_clip_dur=None, prelude=None):
         if isinstance(short_fast_job, list):
             short_jobs_list = [j for j in short_fast_job if j]
         elif isinstance(short_fast_job, dict):
@@ -977,6 +984,12 @@ class RenderMixin:
                 cancel_event=self.cancel_render_event,
                 progress_callback=_on_main,
             )
+            if prelude and prelude[0].get("enable_prelude"):
+                from core.cinematic.prelude import apply_external
+                cfg, title, subs = prelude
+                apply_external(output_path, cfg, a_path, v_path, title, subs, main_start_sec,
+                               main_start_sec + main_clip_dur if main_clip_dur else None,
+                               lambda pct, msg: _on_main(99, msg), self.cancel_render_event)
             outputs = [output_path]
             if short_jobs_list:
                 n_sh = len(short_jobs_list)
@@ -1230,7 +1243,7 @@ class RenderMixin:
                     song_title=song_title,
                     output_path=job["output_path"],
                     full_subtitles=full_subtitles,
-                    style_cfg=job["style_cfg"],
+                    style_cfg=dict(job["style_cfg"], prelude_source=audio_path),
                     start_sec=job["start_sec"],
                     end_sec=job["end_sec"],
                     stage_label=job["label"],
@@ -1336,7 +1349,7 @@ class RenderMixin:
                                     if ms_t > 0.0 or me_t is not None:
                                         eff_end = me_t if me_t is not None else float(self.audio_duration or 1e9)
                                         main_lines = self._slice_export_lines_for_range(main_lines, ms_t, eff_end)
-                                if not is_fast_burn and hasattr(self, "ent_intro_video"):
+                                if not is_fast_burn and hasattr(self, "ent_intro_video") and not self.sw_prelude.isChecked():
                                     intro_vp = self.ent_intro_video.text().strip()
                                     if intro_vp and os.path.isfile(intro_vp):
                                         intro_dur = float(lyrics_aligner._probe_media_duration(intro_vp) or 0.0)

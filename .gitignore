@@ -73,3 +73,6 @@ projects.json
 *.zip
 .dreamer_tmp_*
 .gcloud/
+
+!assets/cinematic/original.png
+!assets/cinematic/smoke.png
