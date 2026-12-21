@@ -225,8 +225,10 @@ class Cinema(unittest.TestCase):
             returncode = 1
 
             def __init__(self, cmd, **kwargs):
+                import io
+
                 captured_cmd["cmd"] = cmd
-                self.stderr = type("S", (), {"read": lambda self: b"fake ffmpeg failure"})()
+                self.stderr = io.BytesIO(b"x" * 200_000 + b"\nfake ffmpeg failure")
 
             def __enter__(self):
                 return self
@@ -317,3 +319,68 @@ class Cinema(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "OpenGL 3.3"),
         ):
             create_renderer([], "測試")
+
+    def test_worker_rename_race_already_done(self):
+        from core.cinematic.worker import produce
+
+        self.touch("A.wav", "A.lrc", "a.jpg")
+        job = scan(self.root)[0][0]
+        job.lyrics.write_text("[00:07.00]歌詞", encoding="utf-8")
+        target = job.destination("1.00")
+
+        def fake_opener(selected, name, out, count, fps, report):
+            out.touch()
+            return selected
+
+        orig_rename = Path.rename
+
+        def racing_rename(self_path, dst):
+            if dst == target:
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "A_無聲前奏.mp4").touch()
+                (target / "製作紀錄.json").write_text("{}", encoding="utf-8")
+                raise FileExistsError("already created by sibling")
+            return orig_rename(self_path, dst)
+
+        with (
+            patch(
+                "core.render_engine.probe_media_info",
+                side_effect=[
+                    {"duration": 30.0, "has_audio": True},
+                    {"duration": 6.0, "has_video": True, "has_audio": False},
+                ],
+            ),
+            patch("core.cinematic.opener.opener", side_effect=fake_opener),
+            patch.object(Path, "rename", racing_rename),
+        ):
+            res = produce(job, "1.00")
+        self.assertEqual(res, target)
+
+    def test_probe_media_duration_timeout_returns_zero(self):
+        import subprocess
+        import lyrics_aligner
+
+        with patch(
+            "subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["ffmpeg"], timeout=30),
+        ):
+            self.assertEqual(lyrics_aligner._probe_media_duration("fake.mp3"), 0.0)
+
+    def test_render_mixin_bg_thread_tracking_and_join(self):
+        import threading
+        from studio.render_mixin import RenderMixin
+
+        class Dummy(RenderMixin):
+            pass
+
+        d = Dummy()
+        finished = threading.Event()
+
+        def work():
+            finished.wait(0.05)
+            finished.set()
+
+        d._start_bg_thread(work, name="test-worker")
+        d._join_bg_threads(timeout_sec=2.0)
+        self.assertTrue(finished.is_set())
+        self.assertEqual(len(d._active_bg_threads), 0)

@@ -42,36 +42,51 @@ hiddenimports = [
     "PIL.ImageFont",
 ]
 
-for pkg in (
+_REQUIRED_PACKAGES = (
     "opencc",
     "pypinyin",
     "glcontext",
     "moderngl",
     "imageio_ffmpeg",
+)
+_OPTIONAL_PACKAGES = (
     "_sounddevice_data",
     "ctranslate2",
     "nvidia.cublas",
     "nvidia.cudnn",
-):
+)
+
+for pkg in _REQUIRED_PACKAGES:
     try:
         d, b, h = collect_all(pkg)
         datas += d
         binaries += b
         hiddenimports += h
-    except Exception:
-        pass
+    except Exception as exc:
+        raise SystemExit(f"Required package collection failed for '{pkg}': {exc}") from exc
+
+for pkg in _OPTIONAL_PACKAGES:
+    try:
+        d, b, h = collect_all(pkg)
+        datas += d
+        binaries += b
+        hiddenimports += h
+    except Exception as exc:
+        print(f"[WARN] Optional package '{pkg}' not bundled: {exc}")
 
 for sub_pkg in ("core", "studio", "faster_whisper", "ctranslate2", "stable_whisper", "demucs"):
     try:
         hiddenimports += collect_submodules(sub_pkg)
-    except Exception:
-        pass
+    except Exception as exc:
+        if sub_pkg in ("core", "studio"):
+            raise SystemExit(f"Required submodule collection failed for '{sub_pkg}': {exc}") from exc
+        print(f"[WARN] Optional submodules '{sub_pkg}' skipped: {exc}")
 
 for data_pkg in ("faster_whisper", "stable_whisper", "demucs"):
     try:
         datas += collect_data_files(data_pkg)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] Optional data files '{data_pkg}' skipped: {exc}")
 
 block_cipher = None
 

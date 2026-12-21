@@ -6029,6 +6029,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             return
         self.cancel_render_event.set()
         self.cancel_align_event.set()
+        if hasattr(self, "_join_bg_threads"):
+            self._join_bg_threads(timeout_sec=3.0)
         self.media_bin.pool.clear()
         self.media_bin.pool.waitForDone()
         self._close_storyboard_preview_videos()

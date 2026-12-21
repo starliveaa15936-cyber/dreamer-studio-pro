@@ -101,12 +101,16 @@ def load_audio_pcm(media_path: str, sr: int = 16000, mono: bool = True) -> np.nd
     ]
 
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    proc = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=creationflags,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("FFmpeg 音訊解碼逾時（超過 180 秒），請確認音檔未損毀。") from exc
     if proc.returncode != 0 or not proc.stdout:
         err_msg = proc.stderr.decode("utf-8", errors="ignore")[-400:]
         raise RuntimeError(f"FFmpeg 音訊解碼失敗：{err_msg}")
@@ -849,12 +853,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def _probe_media_duration(media_path: str) -> float:
     ffmpeg_exe = get_ffmpeg_exe()
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    proc = subprocess.run(
-        [ffmpeg_exe, "-hide_banner", "-i", media_path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=creationflags,
-    )
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", media_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return 0.0
     stderr_txt = proc.stderr.decode("utf-8", errors="ignore")
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr_txt)
     if m:

@@ -112,7 +112,13 @@ def produce(job, mode, expected=""):
             j.audio == job.audio and j.fingerprint(mode) == fingerprint for j in current
         ):
             raise RuntimeError("製作期間素材有變更，請重新產出")
-        folder.rename(target)
+        try:
+            folder.rename(target)
+        except FileExistsError:
+            if job.done(mode):
+                report(100, "已完成，略過相同素材 " + str(target))
+                return target
+            raise ValueError(f"目標資料夾已存在且缺檔，請先改名後重試 {target}")
     report(100, "完成 " + str(target))
     return target
 

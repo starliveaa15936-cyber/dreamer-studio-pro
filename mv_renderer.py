@@ -4149,12 +4149,21 @@ class AudioPreviewPlayer:
         tmp_wav = os.path.join(tempfile.gettempdir(), f"dreamer_prev_{uuid.uuid4().hex[:8]}.wav")
         ffmpeg_exe = get_ffmpeg_exe()
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        proc = subprocess.run(
-            [ffmpeg_exe, "-y", "-nostdin", "-i", self._mci_loaded_source, "-ac", "2", "-ar", "22050", "-acodec", "pcm_s16le", tmp_wav],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=creationflags,
-        )
+        try:
+            proc = subprocess.run(
+                [ffmpeg_exe, "-y", "-nostdin", "-i", self._mci_loaded_source, "-ac", "2", "-ar", "22050", "-acodec", "pcm_s16le", tmp_wav],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=creationflags,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            try:
+                if os.path.exists(tmp_wav):
+                    os.remove(tmp_wav)
+            except OSError:
+                pass
+            return False
         if proc.returncode != 0 or not os.path.exists(tmp_wav):
             return False
 

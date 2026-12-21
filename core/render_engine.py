@@ -938,11 +938,14 @@ def _build_frame_renderer(
 
         # Preserve the original song clock and spectrum history. The normal
         # storyboard, effects and subtitles resume at exactly the same time.
-        if prelude_frames and round(t * fps) < prelude_frames:
+        if prelude_frames and int(round(t * fps)) < prelude_frames:
             if prelude_clip is None:
                 prelude_clip = VideoFileClip(style_cfg["_prelude_path"], audio=False)
                 open_video_clips.append(prelude_clip)
-            return prelude_clip.get_frame(t + 0.001 / fps)
+            clip_dur = float(getattr(prelude_clip, "duration", 0.0) or (prelude_frames / float(fps)))
+            max_t = max(0.0, clip_dur - 0.5 / float(fps))
+            t_sample = max(0.0, min(t + 0.001 / float(fps), max_t))
+            return prelude_clip.get_frame(t_sample)
 
         if gpu_comp is not None:
             img = None

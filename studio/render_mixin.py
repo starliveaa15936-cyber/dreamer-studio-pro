@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import List, Optional, Tuple
 
 from PIL import ImageFont
@@ -729,6 +730,46 @@ class RenderMixin:
             return "cancel"
         return "proceed" if dlg.result_action == "proceed" else "cancel"
 
+    def _start_bg_thread(self, target, args=(), name=None):
+        """啟動並追蹤背景工作執行緒，便於關閉視窗時安全等待退出。"""
+        lock = getattr(self, "_bg_threads_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._bg_threads_lock = lock
+        active = getattr(self, "_active_bg_threads", None)
+        if active is None:
+            active = set()
+            self._active_bg_threads = active
+
+        def _wrapped():
+            me = threading.current_thread()
+            try:
+                target(*args)
+            finally:
+                with lock:
+                    active.discard(me)
+
+        t = threading.Thread(target=_wrapped, name=name, daemon=True)
+        with lock:
+            active.add(t)
+        t.start()
+        return t
+
+    def _join_bg_threads(self, timeout_sec: float = 3.0):
+        """關閉視窗前在有限時間內等待已取消的背景執行緒收尾。"""
+        lock = getattr(self, "_bg_threads_lock", None)
+        active = getattr(self, "_active_bg_threads", None)
+        if not lock or not active:
+            return
+        with lock:
+            threads = [t for t in active if t.is_alive() and t is not threading.current_thread()]
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        for t in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(timeout=remaining)
+
     def start_preview_10s_thread(self, force_short: Optional[bool] = None):
         """自動挑選第一段副歌 10 秒精華，快速渲染試看檔並直接開啟播放！"""
         if self.is_aligning or self.is_rendering:
@@ -775,7 +816,7 @@ class RenderMixin:
             f"🎬 正在快速渲染 10 秒{mode_tag}試看（{self._format_mmss_short(ps)} ~ {self._format_mmss_short(pe)}）...",
             "#22D3EE",
         )
-        threading.Thread(
+        self._start_bg_thread(
             target=self._process_jobs_worker,
             args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), [
                 {
@@ -789,8 +830,8 @@ class RenderMixin:
                     "is_preview_10s": True,
                 }
             ]),
-            daemon=True,
-        ).start()
+            name="dreamer-preview-10s",
+        )
 
     def _parse_range(self, start, end):
         from core.clip_track import parse_clock
@@ -925,7 +966,7 @@ class RenderMixin:
         else:
             self._set_status("🚀 啟動 FFmpeg 極速燒錄引擎...", "#F59E0B")
 
-        threading.Thread(
+        self._start_bg_thread(
             target=self._run_fast_burn,
             args=(
                 a_path,
@@ -945,8 +986,8 @@ class RenderMixin:
                 main_clip_dur,
                 (self._collect_render_style_cfg(), self.ent_song_title.text().strip(), self.parse_lyrics_text(self.txt_lyrics.toPlainText())),
             ),
-            daemon=True,
-        ).start()
+            name="dreamer-fast-burn",
+        )
 
     def _run_fast_burn(self, a_path, v_path, output_path, ass_content, W, H, fps, quality_mode, use_gpu, bg_dim, bg_motion="呼吸微縮放 (推薦)", short_fast_job=None, enable_loudnorm=False, main_start_sec=0.0, main_clip_dur=None, prelude=None):
         if isinstance(short_fast_job, list):
@@ -1159,11 +1200,11 @@ class RenderMixin:
         if len(short_jobs) > 1:
             self._set_status(f"📱 啟動 {len(short_jobs)} 支 9:16 直式短影音切片渲染...", "#38BDF8")
 
-        threading.Thread(
+        self._start_bg_thread(
             target=self._process_jobs_worker,
             args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), short_jobs),
-            daemon=True,
-        ).start()
+            name="dreamer-short-render",
+        )
 
     def start_processing_thread(self):
         if self.is_aligning or self.is_rendering:
@@ -1222,11 +1263,11 @@ class RenderMixin:
             })
 
         self._set_status("⚡ 啟動雙重高畫質渲染（整首主片 + 9:16 短片）..." if dual_on else "⚡ 啟動高畫質渲染引擎中...", "#F59E0B")
-        threading.Thread(
+        self._start_bg_thread(
             target=self._process_jobs_worker,
             args=(a_path, cd_path, s_title, lyrics_text, jobs),
-            daemon=True,
-        ).start()
+            name="dreamer-main-render",
+        )
 
     def _process_jobs_worker(self, audio_path, cd_cover_path, song_title, lyrics_text, jobs):
         full_subtitles = self.parse_lyrics_text(lyrics_text)
@@ -1791,7 +1832,7 @@ class RenderMixin:
             except Exception as exc:
                 self._signals.remotionPreviewError.emit(str(exc))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._start_bg_thread(target=_worker, name="dreamer-remotion-preview")
 
     def _on_remotion_preview_done(self, png_path: str):
         self._remotion_preview_busy = False
