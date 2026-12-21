@@ -249,9 +249,14 @@ class CinemaDialog(QDialog):
             self.detail = self.proc.errorString()
             self.finished_job(1)
 
-    def read_progress(self):
-        self.buf += bytes(self.proc.readAllStandardOutput())
-        *lines, self.buf = self.buf.split(b"\n")
+    def read_progress(self, flush=False):
+        if self.proc is not None:
+            self.buf += bytes(self.proc.readAllStandardOutput())
+        if flush:
+            lines = self.buf.split(b"\n")
+            self.buf = b""
+        else:
+            *lines, self.buf = self.buf.split(b"\n")
         for line in lines:
             s = line.decode("utf-8", "replace").strip()
             if s.startswith("CINE "):
@@ -268,7 +273,7 @@ class CinemaDialog(QDialog):
                 self.detail = s[-300:]
 
     def finished_job(self, code, *_):
-        self.read_progress()
+        self.read_progress(flush=True)
         self.proc.deleteLater()
         self.proc = None
         if code == 0 and not self.current.is_dir():

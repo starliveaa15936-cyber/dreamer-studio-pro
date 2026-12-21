@@ -700,6 +700,27 @@ class RenderMixin:
                     ),
                 )
 
+        if include_main and bool(style_cfg.get("enable_prelude")):
+            from core.cinematic.prelude import frames_before_lyrics, images_for
+
+            ms_t, me_t = self._get_main_trim_range() if hasattr(self, "_get_main_trim_range") else (0.0, None)
+            fps_val = int(style_cfg.get("fps") or 30)
+            gap_val = float(style_cfg.get("prelude_gap", 1.0))
+            subs_raw = [(s, e, t) for s, e, t, *_ in (self._cached_subs_with_ln or [])]
+            if frames_before_lyrics(subs_raw, gap_val, fps_val, ms_t, me_t) > 0:
+                try:
+                    images_for(style_cfg, a_path, v_path)
+                except ValueError as exc:
+                    report.issues.insert(
+                        0,
+                        PreflightIssue(
+                            severity="error",
+                            code="prelude_images_missing",
+                            title="前奏動畫圖片設定無效",
+                            detail=str(exc),
+                        ),
+                    )
+
         dlg = PreflightDialog(report, allow_10s_preview=False, parent=self)
         if dlg.exec() != PreflightDialog.DialogCode.Accepted:
             return "cancel"
@@ -987,9 +1008,18 @@ class RenderMixin:
             if prelude and prelude[0].get("enable_prelude"):
                 from core.cinematic.prelude import apply_external
                 cfg, title, subs = prelude
-                apply_external(output_path, cfg, a_path, v_path, title, subs, main_start_sec,
-                               main_start_sec + main_clip_dur if main_clip_dur else None,
-                               lambda pct, msg: _on_main(99, msg), self.cancel_render_event)
+                apply_external(
+                    output_path,
+                    dict(cfg, width=W, height=H, fps=fps),
+                    a_path,
+                    v_path,
+                    title,
+                    subs,
+                    main_start_sec,
+                    main_start_sec + main_clip_dur if main_clip_dur else None,
+                    lambda pct, msg: _on_main(99, msg),
+                    self.cancel_render_event,
+                )
             outputs = [output_path]
             if short_jobs_list:
                 n_sh = len(short_jobs_list)
@@ -1349,7 +1379,15 @@ class RenderMixin:
                                     if ms_t > 0.0 or me_t is not None:
                                         eff_end = me_t if me_t is not None else float(self.audio_duration or 1e9)
                                         main_lines = self._slice_export_lines_for_range(main_lines, ms_t, eff_end)
-                                if not is_fast_burn and hasattr(self, "ent_intro_video") and not self.sw_prelude.isChecked():
+                                prelude_applied = False
+                                if hasattr(self, "sw_prelude") and self.sw_prelude.isChecked():
+                                    from core.cinematic.prelude import frames_before_lyrics
+                                    ms_p, me_p = self._get_main_trim_range() if hasattr(self, "_get_main_trim_range") else (0.0, None)
+                                    fps_p = parse_fps_value(self.cb_fps.currentText(), 30) if hasattr(self, "cb_fps") else 30
+                                    gap_p = self.sp_prelude_gap.value() if hasattr(self, "sp_prelude_gap") else 1.0
+                                    subs_p = self.parse_lyrics_text(self.txt_lyrics.toPlainText()) if hasattr(self, "txt_lyrics") else []
+                                    prelude_applied = frames_before_lyrics(subs_p, gap_p, fps_p, ms_p, me_p) > 0
+                                if not is_fast_burn and hasattr(self, "ent_intro_video") and not prelude_applied:
                                     intro_vp = self.ent_intro_video.text().strip()
                                     if intro_vp and os.path.isfile(intro_vp):
                                         intro_dur = float(lyrics_aligner._probe_media_duration(intro_vp) or 0.0)

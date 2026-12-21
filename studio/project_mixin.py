@@ -43,6 +43,7 @@ class ProjectMixin:
     def _capture_undo_state(self) -> dict:
         return {
             "auto_background": getattr(self, "_auto_background", False),
+            "prelude": self._prelude_settings(),
             "trim": self._accepted_trim,
             "shots": [dict(it) for it in self.storyboard_items],
             "background": self.ent_visual.text(),
@@ -198,10 +199,14 @@ class ProjectMixin:
                 self.ent_poster_brand_right.setText(str(st["poster_right"] or ""))
             if hasattr(self, "ent_poster_subtitle") and "poster_sub" in st:
                 self.ent_poster_subtitle.setText(str(st["poster_sub"] or ""))
+            if "prelude" in snap:
+                self._restore_prelude(snap["prelude"])
             self._watermark_preview_cache_key = None
         finally:
             self._suppress_ui_events = False
             self._undo_applying = False
+        if hasattr(self, "_refresh_prelude"):
+            self._refresh_prelude()
         self._cached_subs_text = None
         self.cached_cd_key = None
         self.cached_atmo_key = None

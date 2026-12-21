@@ -7,7 +7,7 @@ import traceback
 from pathlib import Path
 
 from .jobs import pick_images, scan
-from .prelude import frames_before_lyrics, recommended_images
+from .prelude import first_lyric_time, frames_before_lyrics, recommended_images
 
 
 def report(pct, message):
@@ -99,7 +99,7 @@ def produce(job, mode, expected=""):
             "title": job.name,
             "input_id": fingerprint,
             "images": [p.name for p in selected],
-            "first_lyric": subs[0][0],
+            "first_lyric": first_lyric_time(subs),
             "gap_seconds": gap,
             "intro_seconds": length,
             "recommended_images": recommended,

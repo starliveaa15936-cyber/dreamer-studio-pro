@@ -152,7 +152,9 @@ def prepare(cfg, audio, visual, title, subs, start, end, directory, report, canc
     source = cfg.get("prelude_source") or audio
     paths = images_for(cfg, source, visual)
     path = Path(directory) / "prelude.mp4"
-    size = get_canvas_size(cfg.get("aspect_ratio", "16:9"))
+    w_cfg = int(cfg.get("width") or 0)
+    h_cfg = int(cfg.get("height") or 0)
+    size = (w_cfg, h_cfg) if (w_cfg > 0 and h_cfg > 0) else get_canvas_size(cfg.get("aspect_ratio", "16:9"))
     opener(paths, title or Path(source).stem, path, n, fps, report, cancel, size)
     return str(path), n
 
@@ -181,7 +183,7 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
             "-i",
             path,
             "-filter_complex",
-            f"[0:v][1:v]overlay=enable='lt(n,{n})':eof_action=pass:repeatlast=0[v]",
+            f"[1:v][0:v]scale2ref[pre][base];[base][pre]overlay=enable='lt(n,{n})':eof_action=pass:repeatlast=0[v]",
             "-map",
             "[v]",
             "-map",
@@ -201,7 +203,9 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
             str(temp),
         ]
         with subprocess.Popen(
-            cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            cmd,
+            stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as p:
             while p.poll() is None:
                 try:
@@ -209,9 +213,12 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
                 except subprocess.TimeoutExpired:
                     if cancel and cancel.is_set():
                         p.kill()
+                        p.wait()
                         raise InterruptedError("取消合成")
+            err_msg = (p.stderr.read() if p.stderr else b"").decode("utf-8", "replace").strip()
             if p.returncode:
-                raise RuntimeError("無法合成前奏畫面")
+                detail = f"：{err_msg[-300:]}" if err_msg else ""
+                raise RuntimeError(f"無法合成前奏畫面{detail}")
         verify_rendered_mp4(
             str(temp),
             expected_duration=probe_media_info(str(output))["duration"],

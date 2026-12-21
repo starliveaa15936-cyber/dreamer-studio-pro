@@ -1806,7 +1806,6 @@ def render_mv_video(
 
         if style_cfg.get("enable_prelude"):
             from core.cinematic.prelude import prepare
-            style_cfg = dict(style_cfg, intro_video_path="")
             prelude_dir = tempfile.TemporaryDirectory(prefix="dreamer_prelude_")
             clip_path, count = prepare(
                 style_cfg, audio_path, visual_path, song_title, full_subtitles,
@@ -1815,7 +1814,12 @@ def render_mv_video(
             )
             if count:
                 prelude_share = 18.0
-                style_cfg.update(_prelude_path=clip_path, _prelude_frames=count)
+                style_cfg = dict(
+                    style_cfg,
+                    intro_video_path="",
+                    _prelude_path=clip_path,
+                    _prelude_frames=count,
+                )
 
         fade_sec = float(style_cfg.get("fade_sec", 0.0) or 0.0)
         if fade_sec > 0.05 and duration > fade_sec * 2.0 + 0.4:

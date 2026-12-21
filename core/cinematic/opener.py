@@ -72,17 +72,32 @@ def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 108
         with subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as p:
+            broken_pipe = False
             for j in range(count):
                 if cancel and cancel.is_set():
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
                     raise InterruptedError("使用者已取消前奏")
-                p.stdin.write(render(clock[j]))
+                try:
+                    p.stdin.write(render(clock[j]))
+                except BrokenPipeError:
+                    broken_pipe = True
+                    break
                 if j % max(1, fps // 2) == 0:
                     report(100 * j / count, "前奏動畫 · 漫畫翻頁與金屬歌名")
-            p.stdin.close()
-            if p.wait():
-                raise RuntimeError("前奏動畫編碼失敗，請確認 FFmpeg 及可用空間")
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+            err_msg = (p.stderr.read() if p.stderr else b"").decode("utf-8", "replace").strip()
+            if p.wait() or broken_pipe:
+                detail = f"（{err_msg[-300:]}）" if err_msg else ""
+                raise RuntimeError(f"前奏動畫編碼失敗，請確認 FFmpeg 及可用空間{detail}")
         if ctx.error != "GL_NO_ERROR":
             raise RuntimeError("前奏動畫 GPU 渲染出錯")
     finally:

@@ -12,7 +12,12 @@ from .lettering import ART, bitmap, build
 
 
 def create_renderer(paths, song_name, width=1920, original=False):
-    ctx = gl.create_standalone_context(require=330)
+    try:
+        ctx = gl.create_standalone_context(require=330)
+    except Exception as exc:
+        raise RuntimeError(
+            f"無法初始化 OpenGL 3.3 GPU 環境，請確認顯示卡驅動程式支援 OpenGL 3.3（{exc}）"
+        ) from exc
     print(ctx.info["GL_RENDERER"], flush=True)
     W = width
     H = W * 9 // 16

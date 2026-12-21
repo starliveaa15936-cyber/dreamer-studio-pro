@@ -337,6 +337,18 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
         for it in sess["storyboard_items"]:
             if isinstance(it, dict) and it.get("path"):
                 it["path"] = _pack_path(it["path"])
+    prelude_dir_raw = str(sess.get("prelude_dir") or "").strip()
+    prelude_files: list = []
+    if prelude_dir_raw and os.path.isdir(prelude_dir_raw):
+        img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+        for fname in sorted(os.listdir(prelude_dir_raw)):
+            if fname.startswith("."):
+                continue
+            fpath = os.path.join(prelude_dir_raw, fname)
+            if os.path.isfile(fpath) and os.path.splitext(fname)[1].lower() in img_exts:
+                prelude_files.append((fpath, f"assets/prelude_dir/{fname}"))
+        if prelude_files:
+            sess["prelude_dir"] = "assets/prelude_dir"
     for k in _SETTINGS_ASSET_KEYS:
         if cfg.get(k):
             cfg[k] = _pack_path(cfg[k])
@@ -351,8 +363,11 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
             # 找回原始大小寫路徑寫入
             if os.path.isfile(abs_p):
                 zf.write(abs_p, arcname=rel_p)
+        for abs_p, rel_p in prelude_files:
+            if os.path.isfile(abs_p):
+                zf.write(abs_p, arcname=rel_p)
 
-    return {"zip_path": output_zip_path, "asset_count": len(packed_map)}
+    return {"zip_path": output_zip_path, "asset_count": len(packed_map) + len(prelude_files)}
 
 
 def import_project_bundle_zip(zip_path: str, extract_dir: str) -> Dict:
@@ -409,6 +424,11 @@ def import_project_bundle_zip(zip_path: str, extract_dir: str) -> Dict:
         for it in sess["storyboard_items"]:
             if isinstance(it, dict) and it.get("path"):
                 it["path"] = _resolve_rel(it["path"])
+    if sess.get("prelude_dir"):
+        p_dir = str(sess.get("prelude_dir") or "").strip()
+        cand_dir = os.path.abspath(os.path.join(root_abs, p_dir))
+        if p_dir and os.path.isdir(cand_dir):
+            sess["prelude_dir"] = cand_dir
     for k in _SETTINGS_ASSET_KEYS:
         if cfg.get(k):
             cfg[k] = _resolve_rel(cfg[k])

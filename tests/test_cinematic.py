@@ -182,3 +182,138 @@ class Cinema(unittest.TestCase):
             (dest / name).touch()
         self.assertTrue(job.done("1.00"))
         self.assertEqual(produce(job, "1.00"), dest)
+
+    def test_prepare_respects_explicit_width_height(self):
+        from core.cinematic.prelude import prepare
+
+        self.touch("song.mp3", "pics/01.png")
+        captured = {}
+
+        def fake_opener(paths, name, out, count, fps, report, cancel, size):
+            captured["size"] = size
+
+        with patch("core.cinematic.opener.opener", side_effect=fake_opener):
+            prepare(
+                {
+                    "aspect_ratio": "1:1",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30,
+                    "prelude_dir": str(self.root / "pics"),
+                    "prelude_gap": 1.0,
+                },
+                str(self.root / "song.mp3"),
+                "",
+                "Test",
+                [(6.0, 8.0, "第一句")],
+                0.0,
+                30.0,
+                str(self.root),
+                lambda *_: None,
+                None,
+            )
+        self.assertEqual(captured["size"], (1920, 1080))
+
+    def test_apply_external_uses_scale2ref_and_reports_stderr(self):
+        from core.cinematic.prelude import apply_external
+
+        out_mp4 = self.root / "out.mp4"
+        out_mp4.touch()
+        captured_cmd = {}
+
+        class FakeProc:
+            returncode = 1
+
+            def __init__(self, cmd, **kwargs):
+                captured_cmd["cmd"] = cmd
+                self.stderr = type("S", (), {"read": lambda self: b"fake ffmpeg failure"})()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def poll(self):
+                return 1
+
+        with (
+            patch("core.cinematic.prelude.prepare", return_value=(str(self.root / "p.mp4"), 30)),
+            patch("subprocess.Popen", FakeProc),
+            self.assertRaisesRegex(RuntimeError, "fake ffmpeg failure"),
+        ):
+            apply_external(
+                str(out_mp4),
+                {"enable_prelude": True},
+                str(self.root / "a.mp3"),
+                "",
+                "T",
+                [(5.0, 7.0, "hi")],
+                0.0,
+                20.0,
+                lambda *_: None,
+                None,
+            )
+        fc_idx = captured_cmd["cmd"].index("-filter_complex") + 1
+        self.assertIn("scale2ref", captured_cmd["cmd"][fc_idx])
+
+    def test_worker_records_first_non_empty_lyric(self):
+        import json
+        from core.cinematic.worker import produce
+
+        self.touch("A.wav", "A.lrc", "a.jpg")
+        job = scan(self.root)[0][0]
+        job.lyrics.write_text("[00:01.00]   \n[00:07.50]真正第一句", encoding="utf-8")
+
+        def fake_opener(selected, name, out, count, fps, report):
+            out.touch()
+            return selected
+
+        with (
+            patch(
+                "core.render_engine.probe_media_info",
+                side_effect=[
+                    {"duration": 30.0, "has_audio": True},
+                    {"duration": 6.5, "has_video": True, "has_audio": False},
+                ],
+            ),
+            patch("core.cinematic.opener.opener", side_effect=fake_opener),
+        ):
+            dest = produce(job, "1.00")
+        meta = json.loads((dest / "製作紀錄.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(meta["first_lyric"], 7.5, places=2)
+
+    def test_project_bundle_packs_and_restores_prelude_dir(self):
+        from core.projects import export_project_bundle_zip, import_project_bundle_zip
+
+        self.touch("song.mp3", "prelude_pics/01.png", "prelude_pics/02.jpg")
+        shared_img = str(self.root / "prelude_pics/01.png")
+        doc = {
+            "name": "BundleTest",
+            "session": {
+                "audio_path": str(self.root / "song.mp3"),
+                "visual_path": shared_img,
+                "prelude_dir": str(self.root / "prelude_pics"),
+                "enable_prelude": True,
+                "prelude_gap": 1.25,
+            },
+            "settings": {},
+        }
+        zip_path = str(self.root / "bundle.zip")
+        res = export_project_bundle_zip(doc, zip_path)
+        self.assertGreaterEqual(res["asset_count"], 4)
+        extract_dir = str(self.root / "extracted")
+        restored = import_project_bundle_zip(zip_path, extract_dir)
+        restored_dir = Path(restored["session"]["prelude_dir"])
+        self.assertTrue(restored_dir.is_dir())
+        self.assertEqual(sorted(p.name for p in restored_dir.iterdir()), ["01.png", "02.jpg"])
+        self.assertTrue(Path(restored["session"]["visual_path"]).is_file())
+
+    def test_graphics_gl_context_friendly_error(self):
+        from core.cinematic.graphics import create_renderer
+
+        with (
+            patch("moderngl.create_standalone_context", side_effect=RuntimeError("no gl")),
+            self.assertRaisesRegex(RuntimeError, "OpenGL 3.3"),
+        ):
+            create_renderer([], "測試")
