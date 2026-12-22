@@ -1,3 +1,4 @@
+import { transitionFrame } from "./transitionFrame";
 import React, { useMemo } from "react";
 import {
   AbsoluteFill,
@@ -130,39 +131,16 @@ const ArtworkMedia: React.FC<{
   };
 
   if (storyboardClips && storyboardClips.length > 0) {
-    const transFrames = transitionStyle === "none" ? 0 : Math.max(4, Math.round(0.5 * fps));
-    let flashPeak = 0;
-    if (!blurredBackdrop && transitionStyle === "prism_flash") {
-      for (let i = 1; i < storyboardClips.length; i++) {
-        if (storyboardClips[i].hardCut) continue;
-        const cutF = Math.round(storyboardClips[i].startSec * fps);
-        const d = Math.abs(frame - cutF);
-        if (d < transFrames) {
-          const p = 1 - d / transFrames;
-          flashPeak = Math.max(flashPeak, p * p);
-        }
-      }
-    }
+    const layers = transitionFrame(storyboardClips, transitionStyle, frame, fps);
     return (
       <AbsoluteFill style={{ overflow: "hidden", backgroundColor: "#14111A" }}>
         {storyboardClips.map((clip, idx) => {
-          const fromF = Math.max(0, Math.round(clip.startSec * fps));
-          const rawDurF = Math.max(1, Math.round(clip.durationSec * fps));
-          const durF = Math.min(
-            durationInFrames - fromF,
-            rawDurF + (idx < storyboardClips.length - 1 ? transFrames : 0)
-          );
+          const {fromF, endF, style} = layers[idx];
+          const durF = Math.min(durationInFrames, endF) - fromF;
           if (durF <= 0) return null;
-          const fadeIn =
-            idx === 0 || clip.hardCut || transFrames === 0
-              ? 1
-              : interpolate(frame - fromF, [0, transFrames], [0, 1], {
-                  extrapolateLeft: "clamp",
-                  extrapolateRight: "clamp",
-                });
           return (
             <Sequence key={`${clip.file}-${idx}`} from={fromF} durationInFrames={durF}>
-              <AbsoluteFill style={{ opacity: fadeIn }}>
+              <AbsoluteFill style={style}>
                 {clip.isVideo ? (
                   <Sequence from={-Math.round((clip.phase ?? 0) * fps)} layout="none">
                     <Video src={staticFile(clip.file)} loop muted
@@ -178,17 +156,9 @@ const ArtworkMedia: React.FC<{
             </Sequence>
           );
         })}
-        {flashPeak > 0.01 ? (
-          <AbsoluteFill
-            style={{
-              pointerEvents: "none",
-              mixBlendMode: "screen",
-              opacity: flashPeak * 0.48,
-              background:
-                "radial-gradient(circle at 50% 45%, rgba(255,250,240,0.92) 0%, rgba(255,228,196,0.38) 55%, rgba(255,255,255,0) 90%)",
-            }}
-          />
-        ) : null}
+        {layers.map(({flash}, i) => flash && (
+          <AbsoluteFill key={i} style={flash} />
+        ))}
       </AbsoluteFill>
     );
   }

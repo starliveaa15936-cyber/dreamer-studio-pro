@@ -236,6 +236,70 @@ class StudioIntegration(unittest.TestCase):
         )
         self.assertEqual(w.storyboard_items[2]["group"], w.storyboard_items[3]["group"])
 
+    def test_five_transitions_in_live_canvas_and_export(self):
+        from unittest.mock import patch
+        from core.render_engine import _build_frame_renderer, _safe_close_clip
+        from core.remotion_bridge import _map_transition_style
+        from core.config import STORYBOARD_TRANSITION_KEY_TO_LABEL
+
+        w = self.w
+        shots = []
+        for i, color in enumerate(("red", "blue")):
+            path = self.root / f"{i}.jpeg"
+            im = Image.new("RGB", (320, 180), color)
+            im.paste("yellow", (30, 30, 90, 120))
+            im.save(path)
+            shots.append(dict(path=str(path), start_sec=4*i, hard_cut=True))
+        wav = str(self.root / "test.wav")
+        with wave.open(wav, "wb") as f:
+            f.setparams((1, 2, 22050, 0, "NONE", ""))
+            f.writeframes(bytes(22050 * 2 * 8))
+        w.load_session_state(dict(audio_path=wav, visual_path=shots[0]["path"],
+                                  storyboard_items=shots))
+        self.assertTrue(shots[1]["hard_cut"])
+        self.assertFalse(w.storyboard_items[1]["hard_cut"])
+        w.btn_preview_transition.click()
+        self.assertAlmostEqual(w.preview_time, 3.525)
+        for gpu in (False, True):
+            w.sw_gpu.setChecked(gpu)
+            seen_preview, seen_export = set(), set()
+            self.lane.selected = {1}
+            self.lane.refresh()
+            editor = self.lane.inspector
+            w.cb_storyboard_transition.setCurrentIndex(0)
+            for key, label in STORYBOARD_TRANSITION_KEY_TO_LABEL.items():
+                editor.transition.setCurrentIndex(editor.transition.findData(key))
+                editor.apply_btn.click()
+                self.assertEqual(w.storyboard_items[1]["transition"], key)
+                self.assertNotIn("transition", w.storyboard_items[0])
+                with patch.object(w.canvas, "set_frame_pil") as canvas:
+                    w.update_live_preview()
+                    seen_preview.add(canvas.call_args.args[0].tobytes())
+                cfg = w._collect_render_style_cfg()
+                self.assertEqual(cfg["storyboard_transition"], "crossfade")
+                self.assertEqual(_map_transition_style({"storyboard_transition": label}), key)
+                cfg.update(enable_wave=False, enable_cd=False, enable_pb=False,
+                           enable_gpu=gpu, particle_style="none", enable_intro_card=False)
+                with patch("core.render_engine.get_canvas_size", return_value=(320, 180)):
+                    frame, resources = _build_frame_renderer(
+                        np.zeros(22050 * 8), 22050, 8, shots[0]["path"], "", "test",
+                        [], {}, cfg, 0, lambda: False, storyboard_schedule=w.storyboard_schedule)
+                    try:
+                        seen_export.add(frame(w.preview_time).tobytes())
+                    finally:
+                        for resource in resources:
+                            _safe_close_clip(resource)
+            self.assertEqual(len(seen_preview), 5)
+            self.assertEqual(len(seen_export), 5)
+        w.cb_storyboard_transition.setCurrentText(label)
+        self.lane.selected = {1}
+        self.lane.batch_set("hard_cut", True)
+        saved = w._build_session_snapshot_dict()
+        w.cb_storyboard_transition.setCurrentIndex(0)
+        w.load_session_state(saved)
+        self.assertEqual(w.cb_storyboard_transition.currentText(), label)
+        self.assertTrue(w.storyboard_items[1]["hard_cut"])
+
     def test_preview_cpu_gpu_remotion_and_mp4(self):
         import cli
         from moviepy import ColorClip, concatenate_videoclips, VideoFileClip

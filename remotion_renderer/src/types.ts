@@ -15,6 +15,7 @@ export interface StoryboardClip {
   speed?: number;
   phase?: number;
   hardCut?: boolean;
+  transition?: EditorialMVProps["transitionStyle"];
   baked?: boolean;
 }
 
@@ -30,7 +31,7 @@ export type EditorialMVProps = {
   mediaFile: string;
   mediaIsVideo: boolean;
   storyboardClips: StoryboardClip[];
-  transitionStyle: "prism_flash" | "crossfade" | "none";
+  transitionStyle: "prism_flash" | "crossfade" | "flash_white" | "zoom_cut" | "slide_pan" | "none";
   particleStyle: "none" | "bokeh" | "petals" | "snow";
   localFontFile: string;
   fallbackFontFile: string;

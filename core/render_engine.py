@@ -958,7 +958,8 @@ def _build_frame_renderer(
             img = _render_bg_index(idx_a, t_audio, start_a, bass_e, beat_pulse, is_chorus)
             if idx_b is not None and blend_a > 0.01:
                 img_b = _render_bg_index(idx_b, t_audio, start_b, bass_e, beat_pulse, is_chorus)
-                img = blend_storyboard_frames(img, img_b, blend_a, transition=storyboard_transition_key)
+                transition = media_entries[idx_b].get("shot", {}).get("transition") or storyboard_transition_key
+                img = blend_storyboard_frames(img, img_b, blend_a, transition=transition)
         else:
             img = _render_bg_index(0, t_audio, single_start, bass_e, beat_pulse, is_chorus)
 
@@ -1062,8 +1063,10 @@ def _build_frame_renderer(
             else:
                 idx_a, start_a, idx_b, start_b, blend_a = 0, single_start, None, 0.0, 0.0
             mot_a, atmo_a = _upload_bg_entry_to_gpu(idx_a, t_audio, start_a, "a")
+            transition = storyboard_transition_key
             mot_b = mot_a
             if idx_b is not None and blend_a > 0.01:
+                transition = media_entries[idx_b].get("shot", {}).get("transition") or transition
                 mot_b, atmo_b = _upload_bg_entry_to_gpu(idx_b, t_audio, start_b, "b")
                 atmo_a = atmo_a or atmo_b
             else:
@@ -1093,7 +1096,7 @@ def _build_frame_renderer(
                 pan_x_b=px_b,
                 pan_y_b=py_b,
                 blend_ratio=blend_a,
-                transition=storyboard_transition_key,
+                transition=transition,
                 bg_dim_pct=(style_cfg.get("bg_dim", 20) if atmo_a else 0),
                 enable_vignette=(bool(style_cfg.get("enable_vignette", True)) if atmo_a else False),
                 enable_scrim=(bool(style_cfg.get("enable_scrim", True)) if atmo_a else False),

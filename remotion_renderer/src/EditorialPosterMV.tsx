@@ -1,3 +1,4 @@
+import { transitionFrame } from "./transitionFrame";
 import React, { useMemo } from "react";
 import {
   AbsoluteFill,
@@ -118,42 +119,16 @@ const AnimatedBackdrop: React.FC<{
   };
 
   if (storyboardClips && storyboardClips.length > 0) {
-    const transFrames = transitionStyle === "none" ? 0 : Math.max(4, Math.round(0.55 * fps));
-    // 計算轉場瞬間の稜鏡柔光閃白強度
-    let flashPeak = 0;
-    if (transitionStyle === "prism_flash") {
-      for (let idx = 1; idx < storyboardClips.length; idx++) {
-        if (storyboardClips[idx].hardCut) continue;
-        const cutFrame = Math.round(storyboardClips[idx].startSec * fps);
-        const dist = Math.abs(frame - cutFrame);
-        if (dist < transFrames) {
-          const p = 1 - dist / transFrames;
-          flashPeak = Math.max(flashPeak, p * p);
-        }
-      }
-    }
-
+    const layers = transitionFrame(storyboardClips, transitionStyle, frame, fps);
     return (
       <AbsoluteFill style={{ overflow: "hidden", backgroundColor: "#141622" }}>
         {storyboardClips.map((clip, idx) => {
-          const fromF = Math.max(0, Math.round(clip.startSec * fps));
-          const rawDurF = Math.max(1, Math.round(clip.durationSec * fps));
-          const overlapEnd = idx < storyboardClips.length - 1 ? transFrames : 0;
-          const durF = Math.min(durationInFrames - fromF, rawDurF + overlapEnd);
+          const {fromF, endF, style} = layers[idx];
+          const durF = Math.min(durationInFrames, endF) - fromF;
           if (durF <= 0) return null;
-
-          const localF = frame - fromF;
-          const fadeIn =
-            idx === 0 || clip.hardCut || transFrames === 0
-              ? 1
-              : interpolate(localF, [0, transFrames], [0, 1], {
-                  extrapolateLeft: "clamp",
-                  extrapolateRight: "clamp",
-                });
-
           return (
             <Sequence key={`${clip.file}-${idx}`} from={fromF} durationInFrames={durF}>
-              <AbsoluteFill style={{ opacity: fadeIn }}>
+              <AbsoluteFill style={style}>
                 {clip.isVideo ? (
                   <Sequence from={-Math.round((clip.phase ?? 0) * fps)} layout="none">
                     <Video src={staticFile(clip.file)} loop muted
@@ -170,17 +145,9 @@ const AnimatedBackdrop: React.FC<{
           );
         })}
 
-        {flashPeak > 0.01 ? (
-          <AbsoluteFill
-            style={{
-              pointerEvents: "none",
-              mixBlendMode: "screen",
-              opacity: flashPeak * 0.58,
-              background:
-                "radial-gradient(circle at 50% 45%, rgba(255,255,255,0.95) 0%, rgba(255,232,248,0.52) 45%, rgba(186,230,253,0.22) 85%)",
-            }}
-          />
-        ) : null}
+        {layers.map(({flash}, i) => flash && (
+          <AbsoluteFill key={i} style={flash} />
+        ))}
       </AbsoluteFill>
     );
   }

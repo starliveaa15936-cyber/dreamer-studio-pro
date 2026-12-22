@@ -53,6 +53,19 @@ def can_transition(left, right):
             and right["path"].lower().endswith(IMAGES + VIDEOS))
 
 
+def restore_legacy_transitions(shots):
+    """Old timeline drops marked every clip as a cut, even after choosing an effect."""
+    pairs = [(left, right) for left, right in zip(shots, shots[1:])
+             if can_transition(left, right) and left["path"] != right["path"]]
+    # Mixed projects may contain deliberate cuts. Preserve their existing choices.
+    if not all(right.get("hard_cut") and "auto_transition" not in right
+               and not right.get("transition") for _, right in pairs):
+        return
+    for left, right in pairs:
+        if not left.get("locked") and not right.get("locked"):
+            right.update(hard_cut=False, auto_transition=True)
+
+
 def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
     """Calculate the same complete edit for the drag preview and the drop."""
     from core import clip_track as edits

@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
 )
 from core import clip_track as edits
+from core.config import STORYBOARD_TRANSITION_KEY_TO_LABEL
 from core.shot_effects import LOOPS, CAMERAS
 from core.arrangement import pattern
 from studio.arrange_dialog import combo, seconds, ArrangeDialog, RepeatDialog
@@ -117,8 +118,10 @@ class ClipInspector(QScrollArea):
         self.loop.currentIndexChanged.connect(self.update_enabled)
         self.camera.currentIndexChanged.connect(self.update_enabled)
         layout.addLayout(form)
-        self.hard = QCheckBox("直接切入，不套用轉場")
-        layout.addWidget(self.hard)
+        self.transition = combo({"": "跟隨專案", "cut": "直接切入（硬切）",
+                                 **STORYBOARD_TRANSITION_KEY_TO_LABEL})
+        self.transition.setToolTip("選擇從上一鏡進入本鏡的效果。暫停時按「套用片段設定」會定位到轉場中點。")
+        form.addRow("本鏡進場轉場", self.transition)
         self.apply_btn = QPushButton("套用片段設定")
         self.apply_btn.setProperty("variant", "primary")
         self.apply_btn.clicked.connect(self.apply)
@@ -194,9 +197,10 @@ class ClipInspector(QScrollArea):
         self.my.setChecked(bool(shot.get("mirror_y")))
         self.reverse.setChecked(bool(shot.get("reverse")))
         self.update_enabled()
-        self.hard.setChecked(bool(shot.get("hard_cut")))
-        self.hard.setText("直接切入，不套用轉場" + ("（自動判斷）" if shot.get("auto_transition") else ""))
-        self.hard.setEnabled(bool(editable))
+        self._transition_value = ("cut" if shot.get("hard_cut") and not shot.get("auto_transition")
+                                  else shot.get("transition") or "")
+        self.transition.setCurrentIndex(max(0, self.transition.findData(self._transition_value)))
+        self.transition.setEnabled(bool(editable))
         self.apply_btn.setEnabled(bool(editable))
 
     def apply(self):
@@ -245,13 +249,20 @@ class ClipInspector(QScrollArea):
                 mirror_y=self.my.isChecked(),
             )
             before, after = track[i]["start_sec"], track[i]["end_sec"]
-            if bool(track[i].get("hard_cut")) != self.hard.isChecked():
-                track[i].pop("auto_transition", None)
-            track[i].update(values, hard_cut=self.hard.isChecked())
+            mode = self.transition.currentData()
+            changed = mode != self._transition_value
+            if changed:
+                track[i].update(auto_transition=mode != "cut", hard_cut=mode == "cut")
+                track[i].pop("transition", None)
+                if mode and mode != "cut":
+                    track[i]["transition"] = mode
+            track[i].update(values)
             if (start, end) != (before, after):
                 track, i = edits.adjust_clip(track, i, None, start, lane.floor(), lane.ceiling(),
                                              bounds=(start, end))
-            lane.commit(track, "片段設定", {i})
+            if lane.commit(track, "片段設定", {i}) and changed and mode != "cut":
+                if not lane.studio.audio_player.is_playing:
+                    lane.preview_transition(i)
         except (ValueError, OSError) as exc:
             lane.warn(str(exc))
 
@@ -489,7 +500,8 @@ class VideoLane(QWidget):
                     raise ValueError("播放速度與循環模式請只選影片")
             for i in self.selected:
                 if key == "hard_cut":
-                    track[i].pop("auto_transition", None)
+                    track[i]["auto_transition"] = not value
+                    track[i].pop("transition", None)
                 track[i][key] = value
             self.commit(track, "批次調整片段", self.selected.copy())
         except ValueError as exc:
@@ -539,6 +551,27 @@ class VideoLane(QWidget):
                 self.run(action)
                 return
         super().keyPressEvent(event)
+
+    def preview_transition(self, index=None):
+        from studio.media_bin import can_transition
+
+        track = self.track()
+        points = []
+        for i, (left, right) in enumerate(zip(track, track[1:]), 1):
+            if index is not None and i != index:
+                continue
+            cut = right["start_sec"]
+            if (self.floor() < cut < self.ceiling() and not right.get("hard_cut")
+                    and can_transition(left, right)):
+                points.append(cut - min(.95, .35 * (cut - left["start_sec"])) / 2)
+        if not points:
+            self.warn("沒有可預覽的轉場，請確認前方有相接的片段且未設為硬切")
+            return
+        w = self.studio
+        if w.audio_player.is_playing:
+            w.stop_preview_playback()
+        w.seek_to(min(points, key=lambda t: abs(t - w.preview_time)))
+        w._set_status("已定位至轉場中點", "#45C8D6")
 
     def enable_clip_transitions(self):
         from studio.media_bin import can_transition
@@ -881,6 +914,11 @@ class VideoLane(QWidget):
                 p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
             if shot.get("group"):
                 p.fillRect(QRectF(x, 3, width - 1, 3), QColor("#45C8D6"))
+            if (active and i and not shot.get("hard_cut") and not track[i - 1].get("fill")
+                    and shot["start_sec"] > floor):
+                span = min(.95, .35 * (shot["start_sec"] - track[i - 1]["start_sec"]))
+                left = tl._sec_to_x(shot["start_sec"] - span)
+                p.fillRect(QRectF(left, 35, max(1, x - left), 4), QColor("#F5B942"))
             if active and not shot.get("locked") and width >= 12:
                 handle = QColor("#FFF4BF" if i in selected else "#B0C1D9")
                 for px in (x + 2, x + width - 6):

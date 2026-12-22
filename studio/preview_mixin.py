@@ -581,7 +581,8 @@ class PreviewMixin:
             img_b = _one(idx_b, start_b)
             img = blend_storyboard_frames(
                 img, img_b, blend_a,
-                transition=normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()),
+                transition=normalize_storyboard_transition_key(
+                    self.storyboard_items[idx_b].get("transition") or self.cb_storyboard_transition.currentText()),
             )
         return img
 
@@ -743,6 +744,14 @@ class PreviewMixin:
         comp = getattr(self, "_preview_gpu_comp", None)
         size = getattr(self, "_preview_gpu_size", None)
         if comp is not None and size == (PW, PH):
+            # Other renderers may have replaced the current GL context on this
+            # thread. Rebind before uploading either slot or reading the frame.
+            try:
+                comp.ctx.__enter__()
+            except Exception:
+                logger.warning("無法重新啟用預覽 GPU，改用 CPU", exc_info=True)
+                self._preview_gpu_disabled = True
+                return None
             return comp
         self._release_preview_gpu_compositor()
         comp = create_gpu_compositor(PW, PH)
@@ -1379,6 +1388,7 @@ class PreviewMixin:
                     mot_a = self._upload_preview_storyboard_slot(gpu_comp, idx_a, start_a, t, PW, PH, blur_scaled, "a")
                     mot_b = mot_a
                     if idx_b is not None and blend_ratio > 0.005:
+                        trans_key = self.storyboard_items[idx_b].get("transition") or trans_key
                         mot_b = self._upload_preview_storyboard_slot(gpu_comp, idx_b, start_b, t, PW, PH, blur_scaled, "b")
                     else:
                         blend_ratio = 0.0

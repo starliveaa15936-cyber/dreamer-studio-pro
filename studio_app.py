@@ -1789,7 +1789,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.cb_storyboard_transition = QComboBox()
         self.cb_storyboard_transition.addItems(STORYBOARD_TRANSITIONS)
         self.cb_storyboard_transition.setCurrentText("柔和淡入淡出")
-        self.cb_storyboard_transition.setToolTip("多張分鏡圖片／影片切換時的卡點轉場效果（淡入淡出／閃白／縮放／橫移推鏡）")
+        self.cb_storyboard_transition.setToolTip("控制「跟隨專案」的分鏡。影像軌底部金色短線為轉場區間，個別效果請在下一鏡的片段屬性選擇。")
         self.cb_storyboard_transition.currentTextChanged.connect(lambda: self.update_live_preview())
 
         fx2_grid.addWidget(lp_fx, 0, 0)
@@ -1800,6 +1800,10 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.btn_clip_transitions.setToolTip("將相鄰圖片與影片之間的硬切改成專案轉場，略過鎖定片段。可用 Ctrl+Z 復原。")
         self.btn_clip_transitions.clicked.connect(lambda: self.video_lane.enable_clip_transitions())
         fx2_grid.addWidget(self.btn_clip_transitions, 2, 1)
+        self.btn_preview_transition = QPushButton("預覽轉場")
+        self.btn_preview_transition.setToolTip("暫停並定位到最近的轉場中點，切換效果即可比較畫面。")
+        self.btn_preview_transition.clicked.connect(lambda: self.video_lane.preview_transition())
+        fx2_grid.addWidget(self.btn_preview_transition, 2, 0)
         a_lay.addLayout(fx2_grid)
 
         sl_grid = QGridLayout()

@@ -270,6 +270,7 @@ class ProjectMixin:
 
     def _build_session_snapshot_dict(self) -> dict:
         return {
+            "storyboard_transition": self.cb_storyboard_transition.currentText(),
             **self._prelude_settings(),
             "audio_path": self.ent_audio.text().strip(),
             "visual_path": self.ent_visual.text().strip(),
@@ -1106,6 +1107,7 @@ class ProjectMixin:
 
     def save_session_state(self):
         payload = {
+            "storyboard_transition": self.cb_storyboard_transition.currentText(),
             **self._prelude_settings(),
             "audio_path": self.ent_audio.text().strip(),
             "visual_path": self.ent_visual.text().strip(),
@@ -1146,6 +1148,8 @@ class ProjectMixin:
                 if "main_range" in data:
                     self._restore_trim(data["main_range"])
                 self._auto_background = bool(data.get("auto_background"))
+                if data.get("storyboard_transition"):
+                    self.cb_storyboard_transition.setCurrentText(data["storyboard_transition"])
                 self.ent_visual.setText(str(data.get("visual_path") or ""))
                 self.ent_audio.setText(str(data.get("audio_path") or ""))
                 self._restore_prelude(data)
@@ -1195,9 +1199,12 @@ class ProjectMixin:
                 sb_saved = data.get("storyboard_paths") or []
                 if sb_items_saved:
                     self.storyboard_items = [
-                        it for it in sb_items_saved
+                        dict(it) for it in sb_items_saved
                         if isinstance(it, dict) and it.get("path")
                     ]
+                    if "storyboard_transition" not in data:
+                        from studio.media_bin import restore_legacy_transitions
+                        restore_legacy_transitions(self.storyboard_items)
                     self.storyboard_paths = [it["path"] for it in self.storyboard_items]
                     self._reload_storyboard_cache()
                     self._refresh_storyboard_schedule()
@@ -1255,6 +1262,7 @@ class ProjectMixin:
             "settings": self._collect_settings_dict(),
             "session": {
                 "song_title": s_title,
+                "storyboard_transition": self.cb_storyboard_transition.currentText(),
                 **self._prelude_settings(),
                 "audio_path": self.ent_audio.text().strip(),
                 "visual_path": self.ent_visual.text().strip(),

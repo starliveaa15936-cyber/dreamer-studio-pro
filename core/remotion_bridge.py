@@ -158,9 +158,8 @@ def _map_transition_style(style_cfg: Dict[str, Any]) -> str:
     raw = str(style_cfg.get("storyboard_transition", "prism_flash") or "prism_flash").strip().lower()
     if "none" in raw or "硬切" in raw:
         return "none"
-    if "prism" in raw or "稜鏡" in raw or "閃白" in raw:
-        return "prism_flash"
-    return "crossfade"
+    from core.config import normalize_storyboard_transition_key
+    return normalize_storyboard_transition_key(raw)
 
 
 def _map_particle_style(style_cfg: Dict[str, Any]) -> str:
@@ -301,11 +300,14 @@ def _stage_storyboard_clips(
             ext = Path(p).suffix.lower() or ".png"
             fname = f"clip_{idx:02d}{ext}"
             phase = float(shot.get("phase") or 0) + max(0, s0 - st_abs)
+            transition = shot.get("transition") or _map_transition_style(style_cfg)
             baked = has_camera(shot) or (ext in VIDEO_EXTS and (
                 shot.get("reverse") or shot.get("loop_mode") or style_cfg.get("video_loop_mode") in ("pingpong","crossfade","freeze")))
             if baked:
                 fname = f"clip_{idx:02d}_fx.mp4"
-                overlap = .6 if ed_abs < win_end else 0
+                overlap = 0.0
+                if clips and not shot.get("hard_cut") and transition != "none":
+                    overlap = min(.95, .35 * clips[-1]["durationSec"])
                 _stage_effect_clip(shot, public_job_dir / fname, rel_e - rel_s, phase,
                                    style_cfg, cancel_event, overlap=overlap)
                 phase = 0
@@ -323,6 +325,7 @@ def _stage_storyboard_clips(
                     "speed": float(shot.get("speed") or 1),
                     "phase": phase,
                     "hardCut": bool(shot.get("hard_cut")),
+                    "transition": transition,
                     "durationSec": round(rel_e - rel_s, 3),
                 }
             )
