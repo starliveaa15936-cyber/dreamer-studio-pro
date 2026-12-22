@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -180,8 +181,20 @@ class Cinema(unittest.TestCase):
             "製作紀錄.json",
         ):
             (dest / name).touch()
+        self.assertFalse(job.done("1.00"))
+        with self.assertRaises(ValueError):
+            produce(job, "1.00")
+        video = dest / "A_無聲前奏.mp4"
+        video.write_bytes(b"video")
+        self.assertFalse(job.done("1.00"))
+        (dest / "製作紀錄.json").write_text(json.dumps({
+            "title": "A", "input_id": job.fingerprint("1.00"),
+            "gap_seconds": 1, "video_bytes": 5,
+        }), encoding="utf-8")
         self.assertTrue(job.done("1.00"))
         self.assertEqual(produce(job, "1.00"), dest)
+        video.write_bytes(b"vid")
+        self.assertFalse(job.done("1.00"))
 
     def test_prepare_respects_explicit_width_height(self):
         from core.cinematic.prelude import prepare
@@ -268,7 +281,7 @@ class Cinema(unittest.TestCase):
         job.lyrics.write_text("[00:01.00]   \n[00:07.50]真正第一句", encoding="utf-8")
 
         def fake_opener(selected, name, out, count, fps, report):
-            out.touch()
+            out.write_bytes(b"video")
             return selected
 
         with (
@@ -329,7 +342,7 @@ class Cinema(unittest.TestCase):
         target = job.destination("1.00")
 
         def fake_opener(selected, name, out, count, fps, report):
-            out.touch()
+            out.write_bytes(b"video")
             return selected
 
         orig_rename = Path.rename
@@ -337,8 +350,8 @@ class Cinema(unittest.TestCase):
         def racing_rename(self_path, dst):
             if dst == target:
                 target.mkdir(parents=True, exist_ok=True)
-                (target / "A_無聲前奏.mp4").touch()
-                (target / "製作紀錄.json").write_text("{}", encoding="utf-8")
+                for file in self_path.iterdir():
+                    (target / file.name).write_bytes(file.read_bytes())
                 raise FileExistsError("already created by sibling")
             return orig_rename(self_path, dst)
 
@@ -347,6 +360,7 @@ class Cinema(unittest.TestCase):
                 "core.render_engine.probe_media_info",
                 side_effect=[
                     {"duration": 30.0, "has_audio": True},
+                    {"duration": 6.0, "has_video": True, "has_audio": False},
                     {"duration": 6.0, "has_video": True, "has_audio": False},
                 ],
             ),

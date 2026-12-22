@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import os
-import threading
 from typing import List, Optional, Set, Tuple
 
 from PyQt6.QtWidgets import QMessageBox
@@ -57,11 +56,10 @@ class AlignMixin:
         self.progress_bar.setValue(0)
         self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「⏹ 取消」）...", "#F59E0B")
 
-        threading.Thread(
+        self._start_bg_thread(
             target=self._run_ai_align,
             args=(a_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep),
-            daemon=True,
-        ).start()
+        )
 
     def _run_ai_align(self, audio_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep):
         def _on_prog(pct, msg):
@@ -242,11 +240,10 @@ class AlignMixin:
         else:
             self._set_status("🎙️ 歌詞欄空白，啟動全曲 AI 人聲聽寫模式（可隨時按取消）...", "#38BDF8")
 
-        threading.Thread(
+        self._start_bg_thread(
             target=self._run_missing_lyrics_detect,
             args=(a_path, list(existing_subs), language, model_size, vocal_sep, time_window),
-            daemon=True,
-        ).start()
+        )
 
     def _run_missing_lyrics_detect(self, audio_path, existing_subs, language, model_size, vocal_sep, time_window):
         def _on_prog(pct, msg):
@@ -484,11 +481,10 @@ class AlignMixin:
         self.progress_bar.setValue(0)
         self._set_status(f"🎯 正在局部重對齊第 {line_no} 行（{lyrics_aligner.format_timestamp_mmss(ws, False)}~{lyrics_aligner.format_timestamp_mmss(we, False)}）...", "#38BDF8")
 
-        threading.Thread(
+        self._start_bg_thread(
             target=self._run_realign_single_line,
             args=(line_no, a_path, clean_txt, ws, we, language, model_size, only_voice_freq),
-            daemon=True,
-        ).start()
+        )
 
     def _run_realign_single_line(self, line_no, audio_path, clean_txt, ws, we, language, model_size, only_voice_freq):
         def _on_prog(pct, msg):

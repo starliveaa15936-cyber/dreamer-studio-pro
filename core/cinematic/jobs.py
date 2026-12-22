@@ -51,14 +51,23 @@ class Song:
         )
 
     def done(self, mode):
-        folder = self.destination(mode)
-        return all(
-            (folder / f).is_file()
-            for f in [
-                "製作紀錄.json",
-                self.name + "_無聲前奏.mp4",
-            ]
-        )
+        signature = self.fingerprint(mode)
+        folder = self.destination(mode, signature)
+        video = folder / (self.name + "_無聲前奏.mp4")
+        try:
+            if not video.is_file():
+                return False
+            size = video.stat().st_size
+            meta = json.loads((folder / "製作紀錄.json").read_text(encoding="utf-8"))
+            return (
+                size > 0 and isinstance(meta, dict)
+                and meta.get("input_id") == signature
+                and meta.get("title") == self.name
+                and meta.get("gap_seconds") == float(mode)
+                and meta.get("video_bytes", size) == size
+            )
+        except (OSError, ValueError):
+            return False
 
 
 def scan(root):

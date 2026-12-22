@@ -6020,6 +6020,10 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
 
 
+    def _retry_close(self):
+        self._close_pending = False
+        self.close()
+
     def closeEvent(self, event):
         dialog = getattr(self, "cinema_dialog", None)
         if dialog and dialog.proc:
@@ -6029,10 +6033,15 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             return
         self.cancel_render_event.set()
         self.cancel_align_event.set()
-        if hasattr(self, "_join_bg_threads"):
-            self._join_bg_threads(timeout_sec=3.0)
         self.media_bin.pool.clear()
-        self.media_bin.pool.waitForDone()
+        if not self._join_bg_threads(timeout_sec=0) or not self.media_bin.pool.waitForDone(0):
+            event.ignore()
+            if not getattr(self, "_close_pending", False):
+                self._close_pending = True
+                self.setEnabled(False)
+                self._set_status("正在取消工作，完成後將自動關閉…", "#F59E0B")
+                QTimer.singleShot(150, self._retry_close)
+            return
         self._close_storyboard_preview_videos()
         self.stop_preview_playback()
         self._close_preview_video()

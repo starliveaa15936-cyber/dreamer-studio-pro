@@ -752,23 +752,30 @@ class RenderMixin:
         t = threading.Thread(target=_wrapped, name=name, daemon=True)
         with lock:
             active.add(t)
-        t.start()
+            try:
+                t.start()
+            except RuntimeError:
+                active.discard(t)
+                raise
         return t
 
     def _join_bg_threads(self, timeout_sec: float = 3.0):
         """關閉視窗前在有限時間內等待已取消的背景執行緒收尾。"""
         lock = getattr(self, "_bg_threads_lock", None)
         active = getattr(self, "_active_bg_threads", None)
-        if not lock or not active:
-            return
+        if lock is None:
+            return True
         with lock:
-            threads = [t for t in active if t.is_alive() and t is not threading.current_thread()]
+            threads = list(active)
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
         for t in threads:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            t.join(timeout=remaining)
+            if t is not threading.current_thread():
+                t.join(timeout=remaining)
+        with lock:
+            return not active
 
     def start_preview_10s_thread(self, force_short: Optional[bool] = None):
         """自動挑選第一段副歌 10 秒精華，快速渲染試看檔並直接開啟播放！"""

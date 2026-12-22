@@ -3,12 +3,10 @@
 import itertools
 import math
 import os
-import subprocess
 import tempfile
-import threading
-from collections import deque
 from pathlib import Path
 
+from .encoder import run_encoder
 from .jobs import IMAGES, natural, pick_images
 
 
@@ -204,44 +202,12 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
             "+faststart",
             str(temp),
         ]
-        with subprocess.Popen(
-            cmd,
-            stderr=subprocess.PIPE,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ) as p:
-            stderr_tail = deque(maxlen=64)
-
-            def _drain_stderr():
-                if not p.stderr:
-                    return
-                try:
-                    while True:
-                        chunk = p.stderr.read(4096)
-                        if not chunk:
-                            break
-                        stderr_tail.append(chunk)
-                except OSError:
-                    pass
-
-            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-            err_thread.start()
-            while p.poll() is None:
-                try:
-                    p.wait(0.3)
-                except subprocess.TimeoutExpired:
-                    if cancel and cancel.is_set():
-                        p.kill()
-                        p.wait()
-                        err_thread.join(timeout=2.0)
-                        raise InterruptedError("取消合成")
-            err_thread.join(timeout=5.0)
-            err_msg = b"".join(stderr_tail).decode("utf-8", "replace").strip()
-            if p.returncode:
-                detail = f"：{err_msg[-300:]}" if err_msg else ""
-                raise RuntimeError(f"無法合成前奏畫面{detail}")
+        run_encoder(cmd, cancel, "無法合成前奏畫面")
         verify_rendered_mp4(
             str(temp),
             expected_duration=probe_media_info(str(output))["duration"],
             require_audio=True,
         )
+        if cancel and cancel.is_set():
+            raise InterruptedError("取消合成")
         os.replace(temp, output)

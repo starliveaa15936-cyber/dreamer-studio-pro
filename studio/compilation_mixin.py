@@ -228,6 +228,22 @@ class CompilationMixin:
         row_tr.addWidget(self.lbl_comp_trans)
         o_lay.addLayout(row_tr)
 
+        row_lp = QHBoxLayout()
+        row_lp.setSpacing(6)
+        llp = QLabel("循環次數")
+        llp.setObjectName("FieldLabel")
+        llp.setFixedWidth(56)
+        self.cb_comp_loop = QComboBox()
+        self.cb_comp_loop.addItem("1 輪（不循環）", 1)
+        self.cb_comp_loop.addItem("2 輪（自動接 Loop (Repeat)）", 2)
+        self.cb_comp_loop.addItem("3 輪（循環 2 次）", 3)
+        self.cb_comp_loop.addItem("4 輪（循環 3 次）", 4)
+        self.cb_comp_loop.addItem("5 輪（循環 4 次）", 5)
+        self.cb_comp_loop.currentIndexChanged.connect(lambda: self._refresh_compilation_ui())
+        row_lp.addWidget(llp)
+        row_lp.addWidget(self.cb_comp_loop, 1)
+        o_lay.addLayout(row_lp)
+
         self.sw_comp_loudnorm = ToggleSwitch("統一各首音量 (-14 LUFS 響度標準化，需重編)", accent="#F59E0B")
         self.sw_comp_loudnorm.toggled.connect(lambda: self._refresh_compilation_ui())
         o_lay.addWidget(self.sw_comp_loudnorm)
@@ -236,10 +252,6 @@ class CompilationMixin:
         if hasattr(self, "sw_gpu"):
             self.sw_comp_gpu.setChecked(self.sw_gpu.isChecked())
         o_lay.addWidget(self.sw_comp_gpu)
-
-        self.sw_comp_merge_srt = ToggleSwitch("自動合併各 MV 同名 .srt 字幕檔", accent="#10B981")
-        self.sw_comp_merge_srt.setChecked(True)
-        o_lay.addWidget(self.sw_comp_merge_srt)
 
         self.sw_comp_write_chapters = ToggleSwitch("同步輸出 YouTube 時間軸章節 .txt", accent="#10B981")
         self.sw_comp_write_chapters.setChecked(True)
@@ -292,6 +304,14 @@ class CompilationMixin:
         if not hasattr(self, "sl_comp_trans"):
             return 1.0
         return round(self.sl_comp_trans.value() / 10.0, 1)
+
+    def _get_comp_loop_count(self) -> int:
+        if not hasattr(self, "cb_comp_loop"):
+            return 1
+        try:
+            return max(1, int(self.cb_comp_loop.currentData() or 1))
+        except Exception:
+            return 1
 
     def _on_comp_mode_changed(self):
         mode = self._get_comp_mode_key()
@@ -410,27 +430,22 @@ class CompilationMixin:
         clips = list(getattr(self, "compilation_clips", None) or ())
         mode = self._get_comp_mode_key()
         trans_sec = 0.0 if mode == "stream_copy" else self._get_comp_transition_sec()
+        loop_count = self._get_comp_loop_count()
         chapters, total_dur = build_compilation_chapters(
-            clips, transition_mode=mode, transition_sec=trans_sec
+            clips, transition_mode=mode, transition_sec=trans_sec, loop_count=loop_count
         )
         use_hours = total_dur >= 3600.0
 
         self.lst_comp_tracks.clear()
-        srt_count = 0
         for idx, (clip, (st_sec, _)) in enumerate(zip(clips, chapters), start=1):
             dur_str = format_chapter_timestamp(clip.get("duration", 0.0), use_hours=False)
             st_str = format_chapter_timestamp(st_sec, use_hours=use_hours)
             res_str = f"{clip.get('width', 0)}×{clip.get('height', 0)}"
-            has_srt = bool(clip.get("srt_path"))
-            if has_srt:
-                srt_count += 1
-            srt_tag = " · SRT" if has_srt else ""
-            label = f"{idx:02d}. [{st_str}] {clip.get('title', '')}  ({dur_str} · {res_str}{srt_tag})"
+            label = f"{idx:02d}. [{st_str}] {clip.get('title', '')}  ({dur_str} · {res_str})"
             it = QListWidgetItem(label)
             it.setToolTip(
                 f"檔案：{clip.get('path', '')}\n"
                 f"解析度：{res_str} · {clip.get('fps', 30):.1f}fps · {clip.get('vcodec', '')}/{clip.get('acodec', '')}\n"
-                f"字幕：{clip.get('srt_path') or '無同名 .srt'}\n"
                 "（雙擊可修改歌名）"
             )
             self.lst_comp_tracks.addItem(it)
@@ -445,8 +460,9 @@ class CompilationMixin:
             return
 
         total_str = format_chapter_timestamp(total_dur, use_hours=use_hours)
+        loop_str = f" × {loop_count} 輪循環" if loop_count > 1 else ""
         self.lbl_comp_summary.setText(
-            f"🎵 共 {len(clips)} 首 MV  ·  預估合輯總長 {total_str}  ·  偵測到 {srt_count} 份同名 .srt 字幕"
+            f"🎵 共 {len(clips)} 首 MV{loop_str}  ·  預估合輯總長 {total_str}"
         )
 
         ok_copy, reason = can_stream_copy(clips)
@@ -467,6 +483,7 @@ class CompilationMixin:
             compilation_title=comp_title,
             transition_mode=mode,
             transition_sec=trans_sec,
+            loop_count=loop_count,
         )
         self.txt_comp_chapters.setPlainText(ch_txt)
 
@@ -485,9 +502,9 @@ class CompilationMixin:
 
         mode = self._get_comp_mode_key()
         trans_sec = 0.0 if mode == "stream_copy" else self._get_comp_transition_sec()
+        loop_count = self._get_comp_loop_count()
         enable_loudnorm = self.sw_comp_loudnorm.isChecked()
         use_gpu = self.sw_comp_gpu.isChecked()
-        merge_srt = self.sw_comp_merge_srt.isChecked()
         write_ch = self.sw_comp_write_chapters.isChecked()
 
         if hasattr(self, "stop_preview_playback"):
@@ -496,7 +513,8 @@ class CompilationMixin:
         self.is_rendering = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
-        self._set_status(f"🎬 開始合成長合輯（共 {len(clips)} 首）...", "#38BDF8")
+        loop_hint = f" × {loop_count} 輪循環" if loop_count > 1 else ""
+        self._set_status(f"🎬 開始合成長合輯（共 {len(clips)} 首{loop_hint}）...", "#38BDF8")
 
         threading.Thread(
             target=self._run_compilation_worker,
@@ -506,10 +524,10 @@ class CompilationMixin:
                 comp_title,
                 mode,
                 trans_sec,
+                loop_count,
                 enable_loudnorm,
                 use_gpu,
                 write_ch,
-                merge_srt,
             ),
             daemon=True,
         ).start()
@@ -521,10 +539,10 @@ class CompilationMixin:
         comp_title: str,
         mode: str,
         trans_sec: float,
+        loop_count: int,
         enable_loudnorm: bool,
         use_gpu: bool,
         write_ch: bool,
-        merge_srt: bool,
     ):
         try:
             res = render_compilation_video(
@@ -533,19 +551,20 @@ class CompilationMixin:
                 compilation_title=comp_title,
                 transition_mode=mode,
                 transition_sec=trans_sec,
+                loop_count=loop_count,
                 enable_loudnorm=enable_loudnorm,
                 use_gpu=use_gpu,
                 write_chapters_txt=write_ch,
-                merge_subtitles_srt=merge_srt,
+                merge_subtitles_srt=False,
                 cancel_event=self.cancel_render_event,
                 progress_callback=lambda pct, msg: self._signals.progress.emit(pct, msg, "#38BDF8"),
             )
             outputs = [res["output_path"]]
             if res.get("chapters_path"):
                 outputs.append(res["chapters_path"])
-            if res.get("srt_path"):
-                outputs.append(res["srt_path"])
-            self._signals.renderDone.emit(f"🎬 長合輯合成完成（共 {res['track_count']} 首）", outputs)
+            lp = int(res.get("loop_count", 1) or 1)
+            done_hint = f"{res['track_count']} 首 × {lp} 輪循環" if lp > 1 else f"共 {res['track_count']} 首"
+            self._signals.renderDone.emit(f"🎬 長合輯合成完成（{done_hint}）", outputs)
         except InterruptedError:
             self._signals.renderCancelled.emit("已取消長合輯合成")
         except Exception as exc:

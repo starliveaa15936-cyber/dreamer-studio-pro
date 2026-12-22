@@ -4812,6 +4812,31 @@ class TestCompilationEngine(unittest.TestCase):
         self.assertIn("00:00 01. 第一首", txt)
         self.assertIn("03:20 02. 第二首", txt)
 
+        # 循環播放 (loop_count=2 / 3)：第一輪展開各曲目，後續輪次合併標註 Loop (Repeat)
+        ch_loop2, total_loop2 = build_compilation_chapters(clips, "stream_copy", 0.0, loop_count=2)
+        self.assertEqual(ch_loop2, [(0.0, "第一首"), (200.0, "第二首"), (380.0, "Loop (Repeat)")])
+        self.assertAlmostEqual(total_loop2, 760.0, places=2)
+
+        txt_loop2 = format_compilation_chapters_text(
+            clips, compilation_title="深夜精選", transition_mode="stream_copy", loop_count=2
+        )
+        self.assertIn("共 2 首 × 2 輪循環", txt_loop2)
+        self.assertIn("00:00 01. 第一首", txt_loop2)
+        self.assertIn("03:20 02. 第二首", txt_loop2)
+        self.assertIn("06:20 Loop (Repeat)", txt_loop2)
+        self.assertNotIn("03. Loop (Repeat)", txt_loop2)
+
+        ch_loop3, total_loop3 = build_compilation_chapters(clips, "stream_copy", 0.0, loop_count=3)
+        self.assertEqual(
+            ch_loop3,
+            [(0.0, "第一首"), (200.0, "第二首"), (380.0, "Loop (Repeat)"), (760.0, "Loop (Repeat) 2")],
+        )
+        self.assertAlmostEqual(total_loop3, 1140.0, places=2)
+
+        ch_xf_loop2, total_xf_loop2 = build_compilation_chapters(clips, "crossfade", 2.0, loop_count=2)
+        self.assertEqual(ch_xf_loop2, [(0.0, "第一首"), (198.0, "第二首"), (376.0, "Loop (Repeat)")])
+        self.assertAlmostEqual(total_xf_loop2, 754.0, places=2)
+
         # 不同解析度不可直拼
         clips_mismatch = [clips[0], dict(clips[1], width=1080, height=1920)]
         ok_m, reason = can_stream_copy(clips_mismatch)
@@ -4850,7 +4875,7 @@ class TestCompilationEngine(unittest.TestCase):
             self.assertEqual(c1["title"], "SongAlpha")
             self.assertTrue(c1["srt_path"].endswith("SongAlpha_MV.srt"))
 
-            # 1. 極速無損直拼 + 章節 .txt + 合併 .srt
+            # 1. 極速無損直拼 + 章節 .txt（預設不產出 .srt）
             out_copy = os.path.join(td, "comp_copy.mp4")
             r1 = render_compilation_video(
                 [c1, c2], out_copy, compilation_title="雙曲合輯",
@@ -4858,11 +4883,28 @@ class TestCompilationEngine(unittest.TestCase):
             )
             self.assertTrue(os.path.isfile(r1["output_path"]))
             self.assertTrue(os.path.isfile(r1["chapters_path"]))
-            self.assertTrue(os.path.isfile(r1["srt_path"]))
+            self.assertIsNone(r1["srt_path"])
             p1 = probe_compilation_clip(out_copy)
             self.assertTrue(p1["has_video"] and p1["has_audio"])
             self.assertGreaterEqual(p1["duration"], 3.5)
-            with open(r1["srt_path"], "r", encoding="utf-8") as f:
+
+            # 1b. 極速無損直拼 + 2 輪循環 (Loop (Repeat)) + 驗證明確開啟 merge_subtitles_srt 仍相容
+            out_loop = os.path.join(td, "comp_loop.mp4")
+            r1b = render_compilation_video(
+                [c1, c2], out_loop, compilation_title="雙曲循環合輯",
+                transition_mode="stream_copy", loop_count=2,
+                merge_subtitles_srt=True, use_gpu=False,
+            )
+            self.assertTrue(os.path.isfile(r1b["output_path"]))
+            self.assertTrue(os.path.isfile(r1b["chapters_path"]))
+            self.assertTrue(os.path.isfile(r1b["srt_path"]))
+            self.assertEqual(r1b["loop_count"], 2)
+            p1b = probe_compilation_clip(out_loop)
+            self.assertGreaterEqual(p1b["duration"], 7.2)
+            with open(r1b["chapters_path"], "r", encoding="utf-8") as f:
+                loop_ch_txt = f.read()
+            self.assertIn("Loop (Repeat)", loop_ch_txt)
+            with open(r1b["srt_path"], "r", encoding="utf-8") as f:
                 merged_srt = f.read()
             self.assertIn("第一首歌詞", merged_srt)
             self.assertIn("第二首歌詞", merged_srt)
@@ -5214,8 +5256,9 @@ class TestAutomatedProductionPipeline(unittest.TestCase):
             comp_kit_txt = os.path.join(out_dir, "深夜精選合輯_youtube_kit.txt")
             comp_kit_json = os.path.join(out_dir, "深夜精選合輯_youtube_kit.json")
 
-            for p in (comp_mp4, comp_srt, comp_ch, comp_thumb, comp_kit_txt, comp_kit_json):
+            for p in (comp_mp4, comp_ch, comp_thumb, comp_kit_txt, comp_kit_json):
                 self.assertTrue(os.path.isfile(p), f"缺少合輯產出檔案：{p}")
+            self.assertFalse(os.path.isfile(comp_srt), "長合輯預設不應產出合併 .srt 字幕檔")
 
             probed = probe_compilation_clip(comp_mp4)
             self.assertTrue(probed["has_video"] and probed["has_audio"])

@@ -217,29 +217,39 @@ def build_compilation_chapters(
     clips: List[Dict],
     transition_mode: str = "stream_copy",
     transition_sec: float = 0.0,
+    loop_count: int = 1,
 ) -> Tuple[List[Tuple[float, str]], float]:
     """
-    依曲目清單與銜接模式計算每首在合輯中的精準起始秒數與總時長。
+    依曲目清單、銜接模式與循環次數計算每首在合輯中的精準起始秒數與總時長。
+    第一輪列出每首歌獨立章節；第二輪起每輪僅於開頭標註一筆 "Loop (Repeat)"（第三輪起為 "Loop (Repeat) 2" 等）。
     回傳 ([(start_sec, title), ...], total_duration_sec)。
     """
     if not clips:
         return [], 0.0
 
+    loops = max(1, int(loop_count or 1))
     mode = str(transition_mode or "stream_copy").strip().lower()
     is_xfade = (mode == "crossfade") and (float(transition_sec or 0.0) > 0.05)
 
     chapters: List[Tuple[float, str]] = []
     cur = 0.0
     prev_dur = 0.0
-    for idx, c in enumerate(clips):
-        dur = max(0.0, float(c.get("duration") or 0.0))
-        title = str(c.get("title") or clean_track_title_from_filename(c.get("path", ""))).strip()
-        if idx > 0 and is_xfade:
-            overlap = compute_effective_crossfade(prev_dur, dur, transition_sec)
-            cur = max(0.0, cur - overlap)
-        chapters.append((round(cur, 3), title))
-        cur += dur
-        prev_dur = dur
+    global_idx = 0
+    for r in range(loops):
+        for idx, c in enumerate(clips):
+            dur = max(0.0, float(c.get("duration") or 0.0))
+            title = str(c.get("title") or clean_track_title_from_filename(c.get("path", ""))).strip()
+            if global_idx > 0 and is_xfade:
+                overlap = compute_effective_crossfade(prev_dur, dur, transition_sec)
+                cur = max(0.0, cur - overlap)
+            if r == 0:
+                chapters.append((round(cur, 3), title))
+            elif idx == 0:
+                loop_label = "Loop (Repeat)" if r == 1 else f"Loop (Repeat) {r}"
+                chapters.append((round(cur, 3), loop_label))
+            cur += dur
+            prev_dur = dur
+            global_idx += 1
 
     return chapters, round(cur, 3)
 
@@ -249,26 +259,40 @@ def format_compilation_chapters_text(
     compilation_title: str = "",
     transition_mode: str = "stream_copy",
     transition_sec: float = 0.0,
+    loop_count: int = 1,
 ) -> str:
     """產生可直接貼到 YouTube 說明欄的完整合輯歌單與時間軸章節文字。"""
+    loops = max(1, int(loop_count or 1))
     chapters, total_dur = build_compilation_chapters(
         clips,
         transition_mode=transition_mode,
         transition_sec=transition_sec,
+        loop_count=loops,
     )
     if not chapters:
         return ""
 
+    n_unique = len(clips)
     use_hours = total_dur >= 3600.0
     lines: List[str] = []
     if compilation_title and compilation_title.strip():
         lines.append(f"🎵 {compilation_title.strip()}")
-        lines.append(f"共 {len(chapters)} 首 · 總時長 {format_chapter_timestamp(total_dur, use_hours=use_hours)}")
+        if loops > 1:
+            lines.append(
+                f"共 {n_unique} 首 × {loops} 輪循環 · 總時長 {format_chapter_timestamp(total_dur, use_hours=use_hours)}"
+            )
+        else:
+            lines.append(
+                f"共 {n_unique} 首 · 總時長 {format_chapter_timestamp(total_dur, use_hours=use_hours)}"
+            )
         lines.append("")
     lines.append("⏱ 歌單時間軸 / Tracklist")
     for idx, (st, title) in enumerate(chapters, start=1):
         ts = format_chapter_timestamp(st, use_hours=use_hours)
-        lines.append(f"{ts} {idx:02d}. {title}")
+        if idx <= n_unique:
+            lines.append(f"{ts} {idx:02d}. {title}")
+        else:
+            lines.append(f"{ts} {title}")
     return "\n".join(lines) + "\n"
 
 
@@ -600,15 +624,16 @@ def render_compilation_video(
     compilation_title: str = "",
     transition_mode: str = "stream_copy",
     transition_sec: float = 1.0,
+    loop_count: int = 1,
     enable_loudnorm: bool = False,
     use_gpu: bool = False,
     write_chapters_txt: bool = True,
-    merge_subtitles_srt: bool = True,
+    merge_subtitles_srt: bool = False,
     cancel_event: Optional[threading.Event] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict:
     """
-    將多支已完成的 MV 合成單一長合輯影片，並產出 YouTube 時間軸章節 (.txt) 與合併字幕 (.srt)。
+    將多支已完成的 MV 合成單一長合輯影片（支援多輪循環），並產出 YouTube 時間軸章節 (.txt)。
     """
     def _emit(pct: float, msg: str):
         if progress_callback is not None:
@@ -635,6 +660,7 @@ def render_compilation_video(
         else:
             norm_clips.append(dict(raw))
 
+    loops = max(1, int(loop_count or 1))
     mode = str(transition_mode or "stream_copy").strip().lower()
     if mode not in ("stream_copy", "fade_black", "crossfade"):
         mode = "stream_copy"
@@ -658,15 +684,17 @@ def render_compilation_video(
 
     try:
         if mode == "stream_copy":
-            _emit(15.0, f"⚡ 極速無損直拼 {len(norm_clips)} 支 MV 中...")
+            expanded_paths = [c["path"] for c in norm_clips] * loops
+            loop_hint = f" × {loops} 輪循環" if loops > 1 else ""
+            _emit(15.0, f"⚡ 極速無損直拼 {len(norm_clips)} 支 MV{loop_hint} 中...")
             _concat_files_stream_copy(
                 ffmpeg_exe,
-                [c["path"] for c in norm_clips],
+                expanded_paths,
                 tmp_final,
                 work_dir,
                 cancel_event,
             )
-            _emit(90.0, "✅ 無損直拼完成，正在寫入章節與字幕檔...")
+            _emit(90.0, "✅ 無損直拼完成，正在寫入 YouTube 時間軸章節...")
         else:
             ref = norm_clips[0]
             target_w = int(ref.get("width") or 1920)
@@ -679,7 +707,7 @@ def render_compilation_video(
             seg_paths: List[str] = []
             seg_durs: List[float] = []
 
-            # 階段 1：逐首正規化（記憶體恆定，支援數十首超長合輯）
+            # 階段 1：逐首正規化（記憶體恆定，且每首歌只需正規化一次，後續循環直接複用）
             norm_span = 78.0 if mode == "fade_black" else 55.0
             for idx, clip in enumerate(norm_clips):
                 if cancel_event is not None and cancel_event.is_set():
@@ -689,8 +717,12 @@ def render_compilation_video(
 
                 seg_p = os.path.join(work_dir, f"seg_{idx:03d}.mp4")
                 if mode == "fade_black":
-                    fi = eff_transition_sec * 0.5 if idx > 0 else 0.0
-                    fo = eff_transition_sec * 0.5 if idx < (n_clips - 1) else 0.0
+                    if loops > 1:
+                        fi = eff_transition_sec * 0.5
+                        fo = eff_transition_sec * 0.5
+                    else:
+                        fi = eff_transition_sec * 0.5 if idx > 0 else 0.0
+                        fo = eff_transition_sec * 0.5 if idx < (n_clips - 1) else 0.0
                 else:
                     fi, fo = 0.0, 0.0
 
@@ -713,15 +745,19 @@ def render_compilation_video(
                     float(probed_seg.get("duration") or clip.get("duration") or 1.0)
                 )
 
+            expanded_seg_paths = seg_paths * loops
+            expanded_seg_durs = seg_durs * loops
+
             # 階段 2：依模式串接
-            if mode == "fade_black" or len(seg_paths) == 1:
-                _emit(86.0, f"🔗 正在無損串接 {n_clips} 段正規化曲目...")
-                _concat_files_stream_copy(ffmpeg_exe, seg_paths, tmp_final, work_dir, cancel_event)
+            if mode == "fade_black" or len(expanded_seg_paths) == 1:
+                loop_hint = f"（{n_clips} 首 × {loops} 輪）" if loops > 1 else f"（{n_clips} 首）"
+                _emit(86.0, f"🔗 正在無損串接正規化曲目{loop_hint}...")
+                _concat_files_stream_copy(ffmpeg_exe, expanded_seg_paths, tmp_final, work_dir, cancel_event)
             else:
                 # crossfade：成對疊加（每次只開 2 支輸入，絕不爆記憶體）
-                cur_path = seg_paths[0]
-                cur_dur = seg_durs[0]
-                total_joins = len(seg_paths) - 1
+                cur_path = expanded_seg_paths[0]
+                cur_dur = expanded_seg_durs[0]
+                total_joins = len(expanded_seg_paths) - 1
                 for j in range(total_joins):
                     if cancel_event is not None and cancel_event.is_set():
                         raise InterruptedError("使用者已取消合輯合成")
@@ -736,8 +772,8 @@ def render_compilation_video(
                         ffmpeg_exe=ffmpeg_exe,
                         path_a=cur_path,
                         dur_a=cur_dur,
-                        path_b=seg_paths[j + 1],
-                        dur_b=seg_durs[j + 1],
+                        path_b=expanded_seg_paths[j + 1],
+                        dur_b=expanded_seg_durs[j + 1],
                         out_path=next_out,
                         xfade_sec=eff_transition_sec,
                         use_gpu=use_gpu,
@@ -754,6 +790,7 @@ def render_compilation_video(
             compilation_title=compilation_title,
             transition_mode=mode,
             transition_sec=eff_transition_sec,
+            loop_count=loops,
         )
         chapters_path: Optional[str] = None
         if write_chapters_txt and chapters_text:
@@ -762,7 +799,7 @@ def render_compilation_video(
             with open(chapters_path, "w", encoding="utf-8") as f:
                 f.write(chapters_text)
 
-        # 合併同名 .srt 字幕檔
+        # 合併同名 .srt 字幕檔（長合輯預設關閉，僅於明確要求時產出）
         srt_path: Optional[str] = None
         if merge_subtitles_srt:
             base, _ = os.path.splitext(output_path)
@@ -777,8 +814,10 @@ def render_compilation_video(
             norm_clips,
             transition_mode=mode,
             transition_sec=eff_transition_sec,
+            loop_count=loops,
         )
-        _emit(100.0, f"🎉 長合輯合成完成（共 {len(norm_clips)} 首）！")
+        done_hint = f"{len(norm_clips)} 首 × {loops} 輪循環" if loops > 1 else f"共 {len(norm_clips)} 首"
+        _emit(100.0, f"🎉 長合輯合成完成（{done_hint}）！")
         return {
             "output_path": output_path,
             "chapters_path": chapters_path,
@@ -786,6 +825,7 @@ def render_compilation_video(
             "srt_path": srt_path,
             "total_duration": total_dur,
             "track_count": len(norm_clips),
+            "loop_count": loops,
             "mode_used": mode,
         }
     finally:

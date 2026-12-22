@@ -848,15 +848,17 @@ def compile_mv_collection(
     compilation_title: str = "",
     transition_mode: str = "stream_copy",
     transition_sec: float = 1.0,
+    loop_count: int = 1,
     enable_loudnorm: bool = False,
     use_gpu: bool = False,
+    merge_subtitles_srt: bool = False,
     make_thumb: bool = False,
     cover_visual_path: str = "",
     color_key: str = "cyber_blue_pink",
     make_yt_kit: bool = True,
     quiet: bool = False,
 ) -> Dict:
-    """將多支單曲主片組裝為長合輯 MP4，並同步產出合併 SRT、章節時間軸、縮圖與待審 YouTube 文案包。"""
+    """將多支單曲主片組裝為長合輯 MP4，並同步產出章節時間軸、縮圖與待審 YouTube 文案包。"""
     if not clip_paths:
         raise ValueError("沒有可用的單曲 MV 檔案可供組裝合輯。")
 
@@ -876,10 +878,11 @@ def compile_mv_collection(
         compilation_title=title,
         transition_mode=transition_mode,
         transition_sec=transition_sec,
+        loop_count=loop_count,
         enable_loudnorm=enable_loudnorm,
         use_gpu=use_gpu,
         write_chapters_txt=True,
-        merge_subtitles_srt=True,
+        merge_subtitles_srt=merge_subtitles_srt,
         progress_callback=_prog,
     )
 
@@ -906,12 +909,14 @@ def compile_mv_collection(
             probed_clips,
             transition_mode=comp_res["mode_used"],
             transition_sec=transition_sec,
+            loop_count=loop_count,
         )
         chapters_txt = comp_res.get("chapters_text") or format_compilation_chapters_text(
             probed_clips,
             compilation_title=title,
             transition_mode=comp_res["mode_used"],
             transition_sec=transition_sec,
+            loop_count=loop_count,
         )
         kit = build_compilation_youtube_kit(
             compilation_title=title,
@@ -921,10 +926,11 @@ def compile_mv_collection(
         )
         checklist = {
             "合輯主影片 (MP4)": comp_res["output_path"],
-            "合併總字幕 (.srt)": comp_res.get("srt_path"),
             "時間軸章節 (.txt)": comp_res.get("chapters_path"),
             "合輯封面縮圖 (.jpg)": thumb_out,
         }
+        if comp_res.get("srt_path"):
+            checklist["合併總字幕 (.srt)"] = comp_res.get("srt_path")
         txt_p = out_p.with_name(f"{out_p.stem}_youtube_kit.txt")
         json_p = out_p.with_name(f"{out_p.stem}_youtube_kit.json")
         txt_p.write_text(

@@ -1,13 +1,11 @@
 """Produce only silent picture frames using the local GL pipeline."""
 
 import hashlib
-import subprocess
-import threading
-from collections import deque
 
 from lyrics_aligner import get_ffmpeg_exe
 
 from .graphics import create_renderer
+from .encoder import run_encoder
 from .jobs import pick_images
 from .prelude import image_limit, timing
 
@@ -79,54 +77,15 @@ def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 108
         str(out),
     ]
     try:
-        with subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ) as p:
-            stderr_tail = deque(maxlen=64)
-
-            def _drain_stderr():
-                if not p.stderr:
-                    return
-                try:
-                    while True:
-                        chunk = p.stderr.read(4096)
-                        if not chunk:
-                            break
-                        stderr_tail.append(chunk)
-                except OSError:
-                    pass
-
-            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-            err_thread.start()
-            broken_pipe = False
+        def feed(stream):
             for j in range(count):
                 if cancel and cancel.is_set():
-                    try:
-                        p.kill()
-                    except OSError:
-                        pass
-                    err_thread.join(timeout=2.0)
                     raise InterruptedError("使用者已取消前奏")
-                try:
-                    p.stdin.write(render(clock[j]))
-                except BrokenPipeError:
-                    broken_pipe = True
-                    break
+                stream.write(render(clock[j]))
                 if j % max(1, fps // 2) == 0:
                     report(100 * j / count, "前奏動畫 · 漫畫翻頁與金屬歌名")
-            try:
-                p.stdin.close()
-            except OSError:
-                pass
-            ret = p.wait()
-            err_thread.join(timeout=5.0)
-            err_msg = b"".join(stderr_tail).decode("utf-8", "replace").strip()
-            if ret or broken_pipe:
-                detail = f"（{err_msg[-300:]}）" if err_msg else ""
-                raise RuntimeError(f"前奏動畫編碼失敗，請確認 FFmpeg 及可用空間{detail}")
+
+        run_encoder(cmd, cancel, "前奏動畫編碼失敗，請確認 FFmpeg 及可用空間", feed)
         if ctx.error != "GL_NO_ERROR":
             raise RuntimeError("前奏動畫 GPU 渲染出錯")
     finally:

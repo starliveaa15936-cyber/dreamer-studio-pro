@@ -59,11 +59,11 @@ def produce(job, mode, expected=""):
     if expected and expected != fingerprint:
         raise RuntimeError("素材在排隊時已變動，請重新掃描")
     target = job.destination(mode)
-    if job.done(mode):
-        report(100, "已完成，略過相同素材 " + str(target))
-        return target
     if target.exists():
-        raise ValueError(f"舊輸出缺檔，請先將此資料夾改名以保留舊檔 {target}")
+        if job.done(mode):
+            report(100, "已完成，略過相同素材 " + str(target))
+            return target
+        raise ValueError(f"舊輸出缺檔或紀錄不符，請先將此資料夾改名以保留舊檔 {target}")
     target.parent.mkdir(exist_ok=True)
     report(1, "檢查音檔及歌詞時間")
     info = probe_media_info(str(job.audio))
@@ -102,6 +102,7 @@ def produce(job, mode, expected=""):
             "first_lyric": first_lyric_time(subs),
             "gap_seconds": gap,
             "intro_seconds": length,
+            "video_bytes": intro.stat().st_size,
             "recommended_images": recommended,
         }
         (folder / "製作紀錄.json").write_text(
@@ -116,9 +117,13 @@ def produce(job, mode, expected=""):
             folder.rename(target)
         except FileExistsError:
             if job.done(mode):
+                existing = probe_media_info(str(target / intro.name))
+                if (not existing["has_video"] or existing["has_audio"]
+                        or abs(existing["duration"] - length) > 0.05):
+                    raise ValueError(f"既有前奏驗片失敗，請先改名後重試 {target}")
                 report(100, "已完成，略過相同素材 " + str(target))
                 return target
-            raise ValueError(f"目標資料夾已存在且缺檔，請先改名後重試 {target}")
+            raise ValueError(f"目標資料夾已存在且缺檔或紀錄不符，請先改名後重試 {target}")
     report(100, "完成 " + str(target))
     return target
 

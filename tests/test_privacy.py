@@ -61,7 +61,7 @@ class Privacy(unittest.TestCase):
         from studio import align_mixin as am
         win = Mock()
         win.is_aligning = True
-        with patch.object(am, "HAS_ALIGNER", True), patch.object(am.threading, "Thread") as worker:
+        with patch.object(am, "HAS_ALIGNER", True), patch.object(win, "_start_bg_thread") as worker:
             am.AlignMixin.start_missing_lyrics_thread(win)
             am.AlignMixin.start_ai_align_thread(win)
             worker.assert_not_called()
