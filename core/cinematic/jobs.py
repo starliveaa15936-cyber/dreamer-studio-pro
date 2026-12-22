@@ -41,7 +41,7 @@ class Song:
         for p in (self.audio, self.lyrics, *self.images):
             st = p.stat()
             files.append((str(p), st.st_size, st.st_mtime_ns))
-        return hashlib.sha256(json.dumps([1, mode, files]).encode()).hexdigest()
+        return hashlib.sha256(json.dumps([2, mode, files]).encode()).hexdigest()
 
     def destination(self, mode, signature=None):
         return (

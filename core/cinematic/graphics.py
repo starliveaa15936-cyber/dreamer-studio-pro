@@ -46,6 +46,7 @@ def create_renderer(paths, song_name, width=1920, original=False):
     front = prog("title", "title")
     back = prog("quad", "back")
     gilt_data, mesh, origin = build(song_name)
+    center = (mesh[:, :2].min(axis=0) + mesh[:, :2].max(axis=0)) * 0.5
     _gilt = arr_texture("gilt", 1)
     _fog = arr_texture("smoke", 2)
     vbo = ctx.buffer(mesh)
@@ -88,17 +89,20 @@ def create_renderer(paths, song_name, width=1920, original=False):
         d = max(0, t - 8.36) * 0.734
         k = 1.0 - math.exp(-0.78 * d**2.2)
         z = origin[2] + 3910 * (1 - math.exp(-0.38 * d**2.8)) + max(d - 2.0, 0) * 34.0
-        pitch = 0.31 * (1.0 - k) + 0.155
-        yaw = 0.915 * (1.0 - k) - 0.108
-        roll = -0.30 * (1.0 - k) - 0.032 + 0.005 * d
+        # Keep the angled close-up, then settle before the title hold.
+        u = max(0.0, min(1.0, (t - 9.55) / (11.35 - 9.55)))
+        remaining = 1.0 - u * u * (3.0 - 2.0 * u)
+        pitch = (0.31 * (1.0 - k) + 0.155) * remaining
+        yaw = (0.915 * (1.0 - k) - 0.108) * remaining
+        roll = (-0.30 * (1.0 - k) - 0.032 + 0.005 * d) * remaining
 
         def R(u):
             return np.array([[cos(u), -sin(u), 0], [sin(u), cos(u), 0], [0, 0, 1]])
 
         M = R(roll) @ np.roll(R(yaw), -1, (0, 1)) @ np.roll(R(pitch), 1, (0, 1))
         return (
-            origin[0] * (1 - k) + 1156 * k,
-            origin[1] * (1 - k) + 553 * k,
+            (origin[0] * (1 - k) + 1156 * k) * remaining + center[0] * (1 - remaining),
+            (origin[1] * (1 - k) + 553 * k) * remaining + center[1] * (1 - remaining),
             z,
         ), M.T.astype("f")
 
