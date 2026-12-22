@@ -469,7 +469,9 @@ class PreviewMixin:
             mode_text = self.cb_video_loop.currentText() if hasattr(self, "cb_video_loop") else "Loop"
             mode = loop_key(mode_text)
             t_bg, second, mix = compute_video_loop_sample(
-                max(0., t_local), reader.duration, **playback(shot or dict(clip_in=clip_in,clip_out=clip_out,speed=speed),mode),
+                max(0., t_local), reader.duration,
+                **playback(shot or dict(clip_in=clip_in, clip_out=clip_out, speed=speed),
+                           mode, reader.duration, getattr(self, "storyboard_schedule", None), channel),
             )
             frame, key = reader.get_frame_at_bg_time(t_bg, PW, PH, is_playing=is_playing)
             if second is not None and mix > .001 and frame is not None:

@@ -9,6 +9,21 @@ from core.beat_analyzer import sample_storyboard_blend_ex
 
 
 class EditTests(unittest.TestCase):
+    def test_prelude_to_image_does_not_restart_video_at_seam(self):
+        from core.shot_effects import playback
+        from core.render_engine import compute_video_loop_sample
+        from studio.media_bin import insert_cut
+
+        shots = [dict(path="intro.mp4", start_sec=0, end_sec=24.9),
+                 dict(path="", fill=True, start_sec=24.9, end_sec=34.9)]
+        shots, _ = insert_cut(shots, "01.jpeg", 24.9, 34.9, 0, 34.9)
+        schedule = [(s["start_sec"], s["end_sec"], i) for i, s in enumerate(shots)]
+        self.assertEqual(sample_storyboard_blend_ex(schedule, 24.6, shots=shots)[2], 1)
+        opts = playback(shots[0], "crossfade", 24.9, schedule, 0)
+        self.assertEqual(compute_video_loop_sample(24.6, 24.9, **opts), (24.6, None, 0))
+        opts = playback(shots[0], "crossfade", 24.9, [(0, 40, 0)], 0)
+        self.assertIsNotNone(compute_video_loop_sample(24.6, 24.9, **opts)[1])
+
     def setUp(self):
         self.track = [
             dict(path=p, start_sec=5 * i, end_sec=5 * i + 5)
@@ -388,7 +403,7 @@ class WindowTests(unittest.TestCase):
         w.perform_redo()
         self.assertEqual(lane.track(), [
             dict(before[0], end_sec=17),
-            dict(path=paths[3], start_sec=17, end_sec=27, hard_cut=False),
+            dict(path=paths[3], start_sec=17, end_sec=27, hard_cut=False, auto_transition=True),
             edits.tail(before[0], 27),
             before[1],
         ])
@@ -464,6 +479,7 @@ class WindowTests(unittest.TestCase):
                 verify()
             cuts = [s["start_sec"] for s in lane.track()]
             self.assertEqual(cuts, [0, 17, 27, 37, 51])
+            self.assertFalse(lane.track()[3]["hard_cut"])
             self.assertEqual(lane.mode.currentIndex(), 0)
             QTest.mouseClick(lane, left, no, pos(30))
             verify()
@@ -621,6 +637,32 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(lane.snap_time(11.02), 11)
         self.assertEqual(lane.snap_time(17.02), 17)
 
+    def test_closing_gap_rechecks_image_transition_unless_manual(self):
+        from PIL import Image
+
+        w, lane = self.w, self.lane
+        w.audio_duration = 32
+        for t, color in [(0, "red"), (15, "blue")]:
+            path = str(self.folder / (color + ".png"))
+            Image.new("RGB", (64, 36), color).save(path)
+            w.place_media(path, t)
+
+        def trim(end):
+            track, i = edits.adjust_clip(lane.track(), 0, 1, end, 0, 32)
+            lane.commit(track, "trim", {i})
+
+        self.assertTrue(lane.track()[2]["hard_cut"])
+        trim(15)
+        self.assertFalse(lane.track()[1]["hard_cut"])
+        trim(10)
+        self.assertTrue(lane.track()[2]["hard_cut"])
+        trim(15)
+        lane.selected = {1}
+        lane.batch_set("hard_cut", True)
+        trim(10)
+        trim(15)
+        self.assertTrue(lane.track()[1]["hard_cut"])
+
     def test_image_transition_sampling_and_legacy_undo(self):
         from PIL import Image
 
@@ -640,7 +682,7 @@ class WindowTests(unittest.TestCase):
         lane.selected = {1}
         lane.batch_set("hard_cut", True)
         self.assertIsNone(sample()[2])
-        lane.enable_image_transitions()
+        w.btn_clip_transitions.click()
         self.assertAlmostEqual(sample()[-1], .5)
         self.assertTrue(lane.track()[3]["hard_cut"])
         w.perform_undo()

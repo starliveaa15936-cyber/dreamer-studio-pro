@@ -855,7 +855,7 @@ def _build_frame_renderer(
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
             frame = _sample_video_loop_frame(
-                vc, max(0.0, t - seg_start), ent["dur"], **playback(shot, video_loop_mode),
+                vc, max(0.0, t - seg_start), ent["dur"], **playback(shot, video_loop_mode, ent["dur"], active_schedule, idx),
             )
             if has_camera(shot):
                 canvas = cover_resize(Image.fromarray(frame), W,H,resample=Image.BILINEAR)
@@ -889,7 +889,7 @@ def _build_frame_renderer(
             vc = _ensure_video_open(ent)
             # 分鏡影片從該鏡位切入點 (0.0s) 起播，套用片段 In/Out、播速與無縫循環模式！
             frame = _sample_video_loop_frame(
-                vc, max(0.0, t - seg_start), ent["dur"], **playback(shot, video_loop_mode),
+                vc, max(0.0, t - seg_start), ent["dur"], **playback(shot, video_loop_mode, ent["dur"], active_schedule, idx),
             )
             raw_bg = Image.fromarray(frame)
             if raw_bg.mode != "RGB":
@@ -915,6 +915,10 @@ def _build_frame_renderer(
 
     prelude_clip = None
     prelude_frames = int(style_cfg.get("_prelude_frames", 0))
+    return_fade = 0
+    if prelude_frames:
+        from core.cinematic.prelude import return_fade_frames
+        return_fade = return_fade_frames(style_cfg, fps)
 
     def make_frame(t: float):
         nonlocal prelude_clip
@@ -1048,6 +1052,9 @@ def _build_frame_renderer(
                 fade_mul = max(0.0, min(1.0, t / fd))
             elif ending_fx_dur <= 0.0 and t > duration - fd:
                 fade_mul = max(0.0, min(1.0, (duration - t) / fd))
+
+        if return_fade:
+            fade_mul *= min(1.0, (round(t * fps) - prelude_frames + 1) / return_fade)
 
         if gpu_comp is not None:
             if active_schedule is not None:

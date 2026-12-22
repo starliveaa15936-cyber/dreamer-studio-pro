@@ -75,8 +75,8 @@ def transform(image, shot, t):
     )
 
 
-def playback(shot, default_mode):
-    return dict(
+def playback(shot, default_mode, duration=None, schedule=None, index=None, *, local_end=None):
+    opts = dict(
         loop_mode=shot.get("loop_mode") or default_mode,
         reverse=bool(shot.get("reverse")),
         fade_sec=_num(shot, "loop_fade", 0.6),
@@ -84,6 +84,21 @@ def playback(shot, default_mode):
         clip_out=shot.get("clip_out"),
         speed=float(shot.get("speed") or 1),
     )
+    # A loop crossfade reads the beginning again before the source ends.
+    # Suppress it when the shot never actually reaches a second pass.
+    if opts["loop_mode"] == "crossfade" and duration:
+        if schedule and index is not None:
+            for i, (start, end, idx) in enumerate(schedule):
+                if idx == index:
+                    local_end = end - start + float(shot.get("phase") or 0)
+                    if i and not shot.get("hard_cut"):
+                        a, b, _ = schedule[i - 1]
+                        local_end += min(.95, .35 * max(.5, b - a))
+                    break
+        limit = min(duration, opts["clip_out"] or duration)
+        if local_end is not None and local_end * opts["speed"] <= limit - opts["clip_in"] + .005:
+            opts["loop_mode"] = "freeze"
+    return opts
 
 
 def loop_key(value):

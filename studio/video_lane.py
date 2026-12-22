@@ -195,6 +195,7 @@ class ClipInspector(QScrollArea):
         self.reverse.setChecked(bool(shot.get("reverse")))
         self.update_enabled()
         self.hard.setChecked(bool(shot.get("hard_cut")))
+        self.hard.setText("直接切入，不套用轉場" + ("（自動判斷）" if shot.get("auto_transition") else ""))
         self.hard.setEnabled(bool(editable))
         self.apply_btn.setEnabled(bool(editable))
 
@@ -244,6 +245,8 @@ class ClipInspector(QScrollArea):
                 mirror_y=self.my.isChecked(),
             )
             before, after = track[i]["start_sec"], track[i]["end_sec"]
+            if bool(track[i].get("hard_cut")) != self.hard.isChecked():
+                track[i].pop("auto_transition", None)
             track[i].update(values, hard_cut=self.hard.isChecked())
             if (start, end) != (before, after):
                 track, i = edits.adjust_clip(track, i, None, start, lane.floor(), lane.ceiling(),
@@ -363,8 +366,18 @@ class VideoLane(QWidget):
         QToolTip.showText(self.mapToGlobal(self.rect().center()), message, self)
 
     def commit(self, track, label, selected):
+        from studio.media_bin import can_transition
+
         edits.check(track, self.studio.audio_duration)
-        for shot in track:
+        for i, shot in enumerate(track):
+            if (shot.get("auto_transition") and not shot.get("locked")
+                    and self.floor() <= shot["start_sec"] < self.ceiling()):
+                # Resolve after trims, moves and gap fills, not only at drop time.
+                shot["hard_cut"] = not (
+                    i > 0 and shot["start_sec"] > self.floor()
+                    and can_transition(track[i - 1], shot)
+                    and (track[i - 1]["path"] != shot["path"] or not shot.get("phase"))
+                )
             if shot.get("fill") and not shot["path"]:
                 shot["path"] = self.studio.track_background()
         if self.studio.apply_shots(edits.serialize(track), label):
@@ -475,6 +488,8 @@ class VideoLane(QWidget):
                 if any(not track[i]["path"].lower().endswith(VIDEOS) for i in self.selected):
                     raise ValueError("播放速度與循環模式請只選影片")
             for i in self.selected:
+                if key == "hard_cut":
+                    track[i].pop("auto_transition", None)
                 track[i][key] = value
             self.commit(track, "批次調整片段", self.selected.copy())
         except ValueError as exc:
@@ -525,21 +540,21 @@ class VideoLane(QWidget):
                 return
         super().keyPressEvent(event)
 
-    def enable_image_transitions(self):
-        from studio.media_bin import image_pair
+    def enable_clip_transitions(self):
+        from studio.media_bin import can_transition
 
         track = self.track()
         changed = False
         for left, right in zip(track, track[1:]):
             if (self.floor() < right["start_sec"] < self.ceiling()
-                    and right.get("hard_cut") and image_pair(left, right)
+                    and right.get("hard_cut") and can_transition(left, right)
                     and not left.get("locked") and not right.get("locked")):
-                right["hard_cut"] = False
+                right.update(hard_cut=False, auto_transition=True)
                 changed = True
         if changed:
-            self.commit(track, "相鄰圖片套用專案轉場", self.selected.copy())
+            self.commit(track, "相鄰片段套用專案轉場", self.selected.copy())
         else:
-            self.warn("目前範圍沒有可改為轉場的未鎖定相鄰圖片")
+            self.warn("目前範圍沒有可改為轉場的未鎖定相鄰片段")
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
@@ -561,7 +576,7 @@ class VideoLane(QWidget):
             sub.setEnabled(bool(self.selected))
             for value, name in options.items():
                 sub.addAction(name, lambda _=False, k=key, v=value: self.batch_set(k, v))
-        menu.addAction("所有相鄰圖片套用專案轉場", self.enable_image_transitions)
+        menu.addAction("所有相鄰片段套用專案轉場", self.enable_clip_transitions)
         menu.addAction("循環填滿或重複指定次數", lambda: self.open_repeat())
         menu.addAction("將選取片段存為素材庫群組", self.save_group)
         menu.exec(event.globalPos())

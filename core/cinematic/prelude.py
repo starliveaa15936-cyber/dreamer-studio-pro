@@ -159,6 +159,11 @@ def prepare(cfg, audio, visual, title, subs, start, end, directory, report, canc
     return str(path), n
 
 
+def return_fade_frames(cfg, fps):
+    """Fade up from the opener's black ending within the reserved lyric gap."""
+    return max(0, int(min(.4, float(cfg.get("prelude_gap", 1.0))) * fps))
+
+
 def apply_external(output, cfg, audio, visual, title, subs, start, end, report, cancel):
     """For renderers without a Python frame callback, retain the rendered audio stream."""
     if not cfg.get("enable_prelude"):
@@ -173,6 +178,8 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
         if not n:
             return
         temp = Path(scratch) / "merged.mp4"
+        fade = return_fade_frames(cfg, int(cfg.get("fps") or 30))
+        fade_filter = f",fade=t=in:s={n - 1}:n={fade}" if fade else ""
         cmd = [
             get_ffmpeg_exe(),
             "-v",
@@ -183,7 +190,8 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
             "-i",
             path,
             "-filter_complex",
-            f"[1:v][0:v]scale2ref[pre][base];[base][pre]overlay=enable='lt(n,{n})':eof_action=pass:repeatlast=0[v]",
+            f"[1:v][0:v]scale2ref[pre][base];[base]null{fade_filter}[mv];"
+            f"[mv][pre]overlay=enable='lt(n,{n})':eof_action=pass:repeatlast=0[v]",
             "-map",
             "[v]",
             "-map",

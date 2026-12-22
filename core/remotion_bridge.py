@@ -205,7 +205,7 @@ def _normalize_remotion_offsets(style_cfg: Dict[str, Any], height: int) -> Tuple
     return tx, ty, wy, sy
 
 
-def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event):
+def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event, overlap=0):
     """Bake per-shot sampling that browser video elements cannot reproduce."""
     from contextlib import ExitStack
     from moviepy import VideoClip
@@ -215,12 +215,13 @@ def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event):
     from core.shot_effects import playback, transform
 
     fps = int(cfg.get("fps") or 30)
-    opts = playback(shot, cfg.get("video_loop_mode") or "crossfade")
     source = shot["path"]
     with ExitStack() as stack:
         video = None
         if Path(source).suffix.lower() in VIDEO_EXTS:
             video = stack.enter_context(VideoFileClip(source, audio=False))
+            opts = playback(shot, cfg.get("video_loop_mode") or "crossfade",
+                            video.duration, local_end=offset + seconds)
         else:
             raw = stack.enter_context(Image.open(source)).convert("RGB")
 
@@ -235,7 +236,7 @@ def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event):
                 result = result.resize((result.width + result.width % 2, result.height + result.height % 2))
             return np.asarray(result)
 
-        clip = stack.enter_context(VideoClip(frame, duration=seconds))
+        clip = stack.enter_context(VideoClip(frame, duration=seconds + overlap))
         clip.write_videofile(str(target), fps=fps, audio=False, codec="libx264",
                              preset="veryfast", ffmpeg_params=["-crf","15"],logger=None)
 
@@ -305,7 +306,8 @@ def _stage_storyboard_clips(
             if baked:
                 fname = f"clip_{idx:02d}_fx.mp4"
                 overlap = .6 if ed_abs < win_end else 0
-                _stage_effect_clip(shot,public_job_dir/fname,rel_e-rel_s+overlap,phase,style_cfg,cancel_event)
+                _stage_effect_clip(shot, public_job_dir / fname, rel_e - rel_s, phase,
+                                   style_cfg, cancel_event, overlap=overlap)
                 phase = 0
                 shot = {"hard_cut": shot.get("hard_cut")}
             else:

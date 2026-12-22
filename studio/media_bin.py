@@ -47,9 +47,10 @@ def _video_length(path, modified):
         return round(clip.duration, 2)
 
 
-def image_pair(left, right):
-    return all(not s.get("fill") and s["path"].lower().endswith(IMAGES)
-               for s in (left, right))
+def can_transition(left, right):
+    return (not left.get("fill") and not right.get("fill")
+            and left["path"].lower().endswith(IMAGES + VIDEOS)
+            and right["path"].lower().endswith(IMAGES + VIDEOS))
 
 
 def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
@@ -101,9 +102,10 @@ def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
                 end = slot["end_sec"]
             break
     shot = dict(path=path, start_sec=t, end_sec=end, hard_cut=True)
+    shot["auto_transition"] = True
     result = edits.overwrite(track, shot)
     pos = result.index(shot)
-    if pos and t > floor and image_pair(result[pos - 1], shot):
+    if pos and t > floor and can_transition(result[pos - 1], shot):
         shot["hard_cut"] = False
     edits.check(result, duration)
     return result, (t, end)

@@ -1796,6 +1796,10 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         fx2_grid.addWidget(self.cb_particle_style, 1, 0)
         fx2_grid.addWidget(lt_fx, 0, 1)
         fx2_grid.addWidget(self.cb_storyboard_transition, 1, 1)
+        self.btn_clip_transitions = QPushButton("套用至相鄰片段")
+        self.btn_clip_transitions.setToolTip("將相鄰圖片與影片之間的硬切改成專案轉場，略過鎖定片段。可用 Ctrl+Z 復原。")
+        self.btn_clip_transitions.clicked.connect(lambda: self.video_lane.enable_clip_transitions())
+        fx2_grid.addWidget(self.btn_clip_transitions, 2, 1)
         a_lay.addLayout(fx2_grid)
 
         sl_grid = QGridLayout()
