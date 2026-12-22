@@ -525,6 +525,22 @@ class VideoLane(QWidget):
                 return
         super().keyPressEvent(event)
 
+    def enable_image_transitions(self):
+        from studio.media_bin import image_pair
+
+        track = self.track()
+        changed = False
+        for left, right in zip(track, track[1:]):
+            if (self.floor() < right["start_sec"] < self.ceiling()
+                    and right.get("hard_cut") and image_pair(left, right)
+                    and not left.get("locked") and not right.get("locked")):
+                right["hard_cut"] = False
+                changed = True
+        if changed:
+            self.commit(track, "相鄰圖片套用專案轉場", self.selected.copy())
+        else:
+            self.warn("目前範圍沒有可改為轉場的未鎖定相鄰圖片")
+
     def contextMenuEvent(self, event):
         menu = QMenu(self)
         menu.addAction("往前一鏡\tAlt+←", lambda: self.move_one(-1))
@@ -545,6 +561,7 @@ class VideoLane(QWidget):
             sub.setEnabled(bool(self.selected))
             for value, name in options.items():
                 sub.addAction(name, lambda _=False, k=key, v=value: self.batch_set(k, v))
+        menu.addAction("所有相鄰圖片套用專案轉場", self.enable_image_transitions)
         menu.addAction("循環填滿或重複指定次數", lambda: self.open_repeat())
         menu.addAction("將選取片段存為素材庫群組", self.save_group)
         menu.exec(event.globalPos())

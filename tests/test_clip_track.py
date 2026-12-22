@@ -335,7 +335,7 @@ class WindowTests(unittest.TestCase):
             def source(self):
                 return listing
 
-        def drop(at, stop):
+        def drop(at, stop, hard=True):
             ev = Drop(QPointF(w.timeline._sec_to_x(at), 17), Qt.DropAction.CopyAction,
                       mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
             before = lane.track()
@@ -346,7 +346,7 @@ class WindowTests(unittest.TestCase):
             shot = lane.track()[min(lane.selected)]
             self.assertEqual((shot["path"], shot["start_sec"], shot["end_sec"]),
                              (paths[3], at, stop))
-            self.assertTrue(shot["hard_cut"])
+            self.assertEqual(shot["hard_cut"], hard)
             self.assertEqual(w.preview_time, 6)
             w.perform_undo()
             self.assertEqual(lane.track(), before)
@@ -355,11 +355,11 @@ class WindowTests(unittest.TestCase):
         w.apply_shots([dict(path=paths[0], start_sec=0),
                        dict(path=paths[1], start_sec=30, fill=True)], "原鏡止於 30 秒")
         before = lane.track()
-        drop(17, 27)
+        drop(17, 27, hard=False)
         w.perform_redo()
         self.assertEqual(lane.track(), [
             dict(before[0], end_sec=17),
-            dict(path=paths[3], start_sec=17, end_sec=27, hard_cut=True),
+            dict(path=paths[3], start_sec=17, end_sec=27, hard_cut=False),
             edits.tail(before[0], 27),
             before[1],
         ])
@@ -378,7 +378,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(result[1], dict(original[1], end_sec=17))
         self.assertEqual(result[-1], original[-1])
         w.perform_undo()
-        drop(8, 10)
+        drop(8, 10, hard=False)
         self.assertFalse(lane.drop_span(9.8))
         lane.selected = {2}
         lane.run("lock")
@@ -591,6 +591,31 @@ class WindowTests(unittest.TestCase):
         w.timeline._subtitles = [(17.0, 18.0, "test", 1)]
         self.assertEqual(lane.snap_time(11.02), 11)
         self.assertEqual(lane.snap_time(17.02), 17)
+
+    def test_image_transition_sampling_and_legacy_undo(self):
+        from PIL import Image
+
+        w, lane = self.w, self.lane
+        w.audio_duration = 35
+        for t, color in [(0, "red"), (10, "blue"), (25, "green")]:
+            path = str(self.folder / (color + ".png"))
+            Image.new("RGB", (64, 36), color).save(path)
+            w.place_media(path, t)
+
+        def sample():
+            return sample_storyboard_blend_ex(w.storyboard_schedule, 9.525,
+                                              shots=w.storyboard_items)
+
+        self.assertAlmostEqual(sample()[-1], .5)
+        self.assertTrue(lane.track()[3]["hard_cut"])
+        lane.selected = {1}
+        lane.batch_set("hard_cut", True)
+        self.assertIsNone(sample()[2])
+        lane.enable_image_transitions()
+        self.assertAlmostEqual(sample()[-1], .5)
+        self.assertTrue(lane.track()[3]["hard_cut"])
+        w.perform_undo()
+        self.assertIsNone(sample()[2])
 
     def test_first_drop_at_nonzero_and_both_outer_edges(self):
         from PIL import Image

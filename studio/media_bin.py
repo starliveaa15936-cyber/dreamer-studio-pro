@@ -47,6 +47,11 @@ def _video_length(path, modified):
         return round(clip.duration, 2)
 
 
+def image_pair(left, right):
+    return all(not s.get("fill") and s["path"].lower().endswith(IMAGES)
+               for s in (left, right))
+
+
 def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
     """Calculate the same complete edit for the drag preview and the drop."""
     from core import clip_track as edits
@@ -95,7 +100,11 @@ def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
             if round(slot["end_sec"] - end, 2) < edits.MIN and slot["end_sec"] <= ceiling:
                 end = slot["end_sec"]
             break
-    result = edits.overwrite(track, dict(path=path, start_sec=t, end_sec=end, hard_cut=True))
+    shot = dict(path=path, start_sec=t, end_sec=end, hard_cut=True)
+    result = edits.overwrite(track, shot)
+    pos = result.index(shot)
+    if pos and t > floor and image_pair(result[pos - 1], shot):
+        shot["hard_cut"] = False
     edits.check(result, duration)
     return result, (t, end)
 
