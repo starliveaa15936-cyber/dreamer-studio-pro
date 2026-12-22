@@ -3309,6 +3309,7 @@ class PreflightDialog(QDialog):
             hdr_col = "#34D399"
 
         lbl_h = QLabel(hdr_txt)
+        lbl_h.setWordWrap(True)
         lbl_h.setStyleSheet(f"color: {hdr_col}; font-size: 14px; font-weight: 800;")
         lay.addWidget(lbl_h)
 
@@ -3316,7 +3317,7 @@ class PreflightDialog(QDialog):
         from core.preflight import format_duration_zh
         est_card = QFrame()
         est_card.setObjectName("StudioCardAlt")
-        el = QHBoxLayout(est_card)
+        el = QGridLayout(est_card)
         el.setContentsMargins(12, 9, 12, 9)
         el.setSpacing(14)
 
@@ -3324,20 +3325,21 @@ class PreflightDialog(QDialog):
         t_txt = f"{format_duration_zh(report.est_time_low_sec)} ～ {format_duration_zh(report.est_time_high_sec)}"
         sz_txt = f"{report.est_size_low_mb:.1f} ～ {report.est_size_high_mb:.1f} MB"
 
-        for title_m, val_m, col_m in [
-            ("📦 輸出內容", job_txt, "#E2E8F0"),
-            ("⏱️ 預估耗時", t_txt, "#38BDF8"),
-            ("💾 預估大小", sz_txt, "#34D399"),
+        for row, col, span, title_m, val_m, col_m in [
+            (0, 0, 2, "📦 輸出內容", job_txt, "#E2E8F0"),
+            (1, 0, 1, "⏱️ 預估耗時", t_txt, "#38BDF8"),
+            (1, 1, 1, "💾 預估大小", sz_txt, "#34D399"),
         ]:
             box = QVBoxLayout()
             box.setSpacing(2)
             lt = QLabel(title_m)
             lt.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
             lv = QLabel(val_m)
+            lv.setWordWrap(True)
             lv.setStyleSheet(f"color: {col_m}; font-size: 12.5px; font-weight: 700;")
             box.addWidget(lt)
             box.addWidget(lv)
-            el.addLayout(box, 1)
+            el.addLayout(box, row, col, 1, span)
         lay.addWidget(est_card)
 
         # 3. 檢查結果清單（每項皆附「跳到那裡」按鈕）
@@ -3413,7 +3415,8 @@ class PreflightDialog(QDialog):
         btn_go.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_go.clicked.connect(self._trigger_proceed)
         btns.addWidget(btn_go)
-        lay.addLayout(btns)
+        btns.setContentsMargins(18, 8, 18, 16)
+        self.layout().addLayout(btns)
 
     def _trigger_jump(self, action: str, payload):
         self.result_action = "jump"

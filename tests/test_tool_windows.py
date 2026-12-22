@@ -5,6 +5,31 @@ from unittest.mock import patch
 
 
 class ToolWindows(unittest.TestCase):
+    def test_preflight_actions_stay_visible_with_shorts(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication, QPushButton
+        from core.preflight import PreflightReport
+        from ui_widgets import PreflightDialog
+        from ui_tools import ToolCanvas
+
+        global _app
+        _app = QApplication.instance() or QApplication([])
+        report = PreflightReport(job_summaries=["主片 16:9 (4 分 04 秒)"] + [
+            f"9:16 短片 S{i} (13 秒)" for i in range(1, 4)])
+        dlg = PreflightDialog(report)
+        self.addCleanup(dlg.close)
+        dlg.show()
+        go = next(b for b in dlg.findChildren(QPushButton) if "立即開始合成" in b.text())
+        canvas = dlg.findChild(ToolCanvas)
+        for width in (680, 460):
+            dlg.resize(width, 510)
+            _app.processEvents()
+            self.assertEqual(canvas.horizontalScrollBar().maximum(), 0)
+            self.assertTrue(go.visibleRegion().contains(go.rect()))
+            self.assertFalse(canvas.isAncestorOf(go))
+        go.click()
+        self.assertEqual(dlg.result_action, "proceed")
+
     def test_shared_tools(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
@@ -62,6 +87,10 @@ class ToolWindows(unittest.TestCase):
                             b for b in w.findChildren(QPushButton) if b.isVisible()
                         ]
                         self.assertTrue(buttons)
+                        if isinstance(w, u.PreflightDialog):
+                            for button in buttons:
+                                self.assertTrue(button.visibleRegion().contains(button.rect()))
+                            continue
                         canvas.ensureWidgetVisible(buttons[-1], 0, 0)
                         point = buttons[-1].mapTo(
                             canvas.viewport(), buttons[-1].rect().center()
