@@ -566,7 +566,13 @@ class VideoLane(QWidget):
             event.accept()
 
     def drop_position(self, event):
-        t = self.timeline._x_to_sec(event.position().x())
+        x = event.position().x()
+        t = self.timeline._x_to_sec(x)
+        # Integer mouse coordinates can land a fraction of a frame off a gap.
+        for shot in self.track():
+            if shot.get("fill") and abs(self.timeline._sec_to_x(shot["start_sec"]) - x) <= .5:
+                t = shot["start_sec"]
+                break
         return max(self.floor(), self.snap_time(t, event.modifiers() & Qt.KeyboardModifier.AltModifier))
 
     def plan_drop(self, t, path=""):
@@ -574,9 +580,9 @@ class VideoLane(QWidget):
         return insert_cut(self.track(), path, t, self.studio.audio_duration, self.floor(),
                           self.ceiling(), self.mode.currentIndex() == 1)
 
-    def drop_span(self, t):
+    def drop_span(self, t, path=""):
         try:
-            return [self.plan_drop(t)[1]]
+            return [self.plan_drop(t, path)[1]]
         except ValueError:
             return []
 
@@ -587,7 +593,9 @@ class VideoLane(QWidget):
         self.timeline._video_drag_active = True
         self.drop_x = event.position().x()
         t = self.drop_position(event)
-        self.ghosts = self.drop_span(t)
+        media = self.studio.media_bin
+        row = media.listing.currentRow()
+        self.ghosts = self.drop_span(t, media.paths[row]) if row >= 0 else []
         self.marker = self.ghosts[0][0] if self.ghosts else None
         self.invalid_drop = not self.ghosts
         if self.invalid_drop:

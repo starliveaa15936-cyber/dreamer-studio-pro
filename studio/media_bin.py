@@ -39,6 +39,14 @@ AUDIO = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac")
 SUPPORTED = IMAGES + VIDEOS + AUDIO
 
 
+@lru_cache(maxsize=128)
+def _video_length(path, modified):
+    from core.video_reader import open_video
+
+    with open_video(path, audio=False, target_resolution=(None, 200)) as clip:
+        return round(clip.duration, 2)
+
+
 def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
     """Calculate the same complete edit for the drag preview and the drop."""
     from core import clip_track as edits
@@ -72,6 +80,21 @@ def insert_cut(track, path, second, duration, floor, ceiling, replace=False):
             end = min(ceiling, following["end_sec"])
     if round(end - t, 2) < edits.MIN:
         raise ValueError("距下一鏡或主片終點不足 0.5 秒，請往前移")
+    length = 10.0
+    if path.lower().endswith(VIDEOS):
+        try:
+            length = _video_length(path, os.stat(path).st_mtime_ns)
+        except Exception as exc:
+            raise ValueError("無法讀取影片長度") from exc
+        if length < edits.MIN:
+            raise ValueError("影片不足 0.5 秒")
+    end = min(end, round(t + length, 2))
+    # The track cannot represent a remaining fragment shorter than half a second.
+    for slot in track[index:]:
+        if slot["end_sec"] >= end:
+            if round(slot["end_sec"] - end, 2) < edits.MIN and slot["end_sec"] <= ceiling:
+                end = slot["end_sec"]
+            break
     result = edits.overwrite(track, dict(path=path, start_sec=t, end_sec=end, hard_cut=True))
     edits.check(result, duration)
     return result, (t, end)

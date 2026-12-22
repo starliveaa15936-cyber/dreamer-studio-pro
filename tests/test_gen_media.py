@@ -307,7 +307,8 @@ class Generation(unittest.TestCase):
             w.close()
             for t in [0, 10, 20]:
                 win.place_media(generated, t)
-            self.assertEqual(len(win.storyboard_items), 3)
+            self.assertEqual(sum(not s.get("fill") for s in win.storyboard_items), 3)
+            self.assertTrue(win.storyboard_items[-1].get("fill"))
 
     def test_backdrop_cache_isolation(self):
         from core.remotion_preview import _make_blurred_backdrop

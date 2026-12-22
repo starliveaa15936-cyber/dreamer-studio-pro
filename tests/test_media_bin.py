@@ -29,7 +29,7 @@ class MediaTests(unittest.TestCase):
                 Image.new("RGB", (64, 36), (i * 80, 20, 80)).save(path)
             win.load_session_state({"media_paths": paths + paths})
             win.ent_visual.clear()
-            win.audio_duration = 60
+            win.audio_duration = 50
             self.assertEqual(win.media_bin.paths, paths)
             win.media_bin.meta[paths[2]] = {"star": True, "folder": "Unused"}
             for i in range(10):

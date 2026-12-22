@@ -126,10 +126,12 @@ class WindowTests(unittest.TestCase):
         from studio.arrange_dialog import RepeatDialog
         w, lane = self.w, self.lane
         w.audio_duration = 48
+        shots = []
         for name, t in (("A", 0), ("B", 23), ("C", 35)):
             path = str(self.folder / (name + ".png"))
             Image.new("RGB", (160, 90), "blue").save(path)
-            w.place_media(path, t)
+            shots.append(dict(path=path, start_sec=t))
+        w.apply_shots(shots, "setup")
         original = list(w.storyboard_paths)
         w.ent_main_trim_start.setText("17")
         w.ent_main_trim_end.setText("30")
@@ -193,7 +195,7 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(w.trim_lock.isChecked())
         enter(w.jump_time, "31.25")
         w.place_media(path, 17)
-        self.assertEqual(lane.track()[1]["end_sec"], 90)
+        self.assertEqual(lane.track()[1]["end_sec"], 27)
         self.assertFalse(lane.drop_span(95))
         self.assertEqual(lane.hit(w.timeline._sec_to_x(100)), (None, None))
         panel = lane.inspector
@@ -297,6 +299,8 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(w._get_main_trim_range(), (17, None))
             self.assertEqual(w.preview_time, 31.25)
             self.assertEqual(w.timeline._cur_time, 31.25)
+        self.assertEqual(bounds(), (17, 19))
+        drag(19, 48, 17, 48)
         drag(24, 28, 21, 48)
         drag(48, 34, 21, 34)
         drag(34, 39, 21, 39)
@@ -347,15 +351,16 @@ class WindowTests(unittest.TestCase):
             w.perform_undo()
             self.assertEqual(lane.track(), before)
 
-        drop(17, 48)
+        drop(17, 27)
         w.apply_shots([dict(path=paths[0], start_sec=0),
                        dict(path=paths[1], start_sec=30, fill=True)], "原鏡止於 30 秒")
         before = lane.track()
-        drop(17, 30)
+        drop(17, 27)
         w.perform_redo()
         self.assertEqual(lane.track(), [
             dict(before[0], end_sec=17),
-            dict(path=paths[3], start_sec=17, end_sec=30, hard_cut=True),
+            dict(path=paths[3], start_sec=17, end_sec=27, hard_cut=True),
+            edits.tail(before[0], 27),
             before[1],
         ])
         w.perform_undo()
@@ -366,7 +371,7 @@ class WindowTests(unittest.TestCase):
         original = lane.track()
         self.assertFalse(lane.drop_span(10.2))
         self.assertFalse(lane.drop_span(29.8))
-        drop(17, 30)
+        drop(17, 27)
         w.perform_redo()
         result = lane.track()
         self.assertEqual(result[0], original[0])
@@ -392,7 +397,7 @@ class WindowTests(unittest.TestCase):
         from unittest.mock import patch
 
         w, lane = self.w, self.lane
-        w.audio_duration = 48
+        w.audio_duration = 52
         w._sync_timeline()
         w.ent_main_trim_start.setText("00:17")
         w.ent_main_trim_start.editingFinished.emit()
@@ -400,7 +405,7 @@ class WindowTests(unittest.TestCase):
         paths = [str(self.folder / name) for name in ("A.png", "B.png", "C.mp4")]
         for path in paths[:2]:
             Image.new("RGB", (160, 90), "red").save(path)
-        with ColorClip((160, 90), (0, 0, 200), duration=2) as video:
+        with ColorClip((160, 90), (0, 0, 200), duration=14) as video:
             video.write_videofile(paths[2], fps=5, audio=False, logger=None)
         w.media_bin.add(paths)
         listing = w.media_bin.listing
@@ -421,7 +426,7 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(w._get_main_trim_range(), (17, None))
 
         with patch.object(w, "seek_to", wraps=w.seek_to) as seek:
-            for path, t in zip(paths, (2, 23, 35)):
+            for path, t in zip(paths, (2, 27, 37)):
                 listing.setCurrentRow(w.media_bin.paths.index(path))
                 ev = Drop(QPointF(w.timeline._sec_to_x(t), 17), Qt.DropAction.CopyAction, mime, left, no)
                 lane.dragMoveEvent(ev)
@@ -429,39 +434,39 @@ class WindowTests(unittest.TestCase):
                 lane.dropEvent(ev)
                 verify()
             cuts = [s["start_sec"] for s in lane.track()]
-            self.assertEqual(cuts, [0, 17, 23, 35])
+            self.assertEqual(cuts, [0, 17, 27, 37, 51])
             self.assertEqual(lane.mode.currentIndex(), 0)
-            QTest.mouseClick(lane, left, no, pos(26))
+            QTest.mouseClick(lane, left, no, pos(30))
             verify()
             QTest.mousePress(lane, left, no, pos(40))
             QTest.mouseMove(lane, pos(18))
             self.assertEqual(lane.marker, 17)
-            self.assertEqual(w.storyboard_paths[1:], paths)
-            self.assertEqual([s["path"] for s in lane.order_preview[0]][1:], paths[2:] + paths[:2])
+            self.assertEqual(w.storyboard_paths[1:-1], paths)
+            self.assertEqual([s["path"] for s in lane.order_preview[0]][1:-1], paths[2:] + paths[:2])
             QTest.mouseRelease(lane, left, no, pos(18))
-            self.assertEqual(w.storyboard_paths[1:], paths[2:] + paths[:2])
+            self.assertEqual(w.storyboard_paths[1:-1], paths[2:] + paths[:2])
             self.assertEqual([s["start_sec"] for s in lane.track()], cuts)
             verify()
             w.perform_undo()
-            self.assertEqual(w.storyboard_paths[1:], paths)
+            self.assertEqual(w.storyboard_paths[1:-1], paths)
             verify()
             w.perform_redo()
             verify()
             QTest.keyClick(lane, Qt.Key.Key_Right, Qt.KeyboardModifier.AltModifier)
-            self.assertEqual(w.storyboard_paths[1:], [paths[0], paths[2], paths[1]])
+            self.assertEqual(w.storyboard_paths[1:-1], [paths[0], paths[2], paths[1]])
             QTest.keyClick(lane, Qt.Key.Key_Left, Qt.KeyboardModifier.AltModifier)
-            self.assertEqual(w.storyboard_paths[1:], paths[2:] + paths[:2])
+            self.assertEqual(w.storyboard_paths[1:-1], paths[2:] + paths[:2])
             w.timeline._zoom = 2
             w.timeline._view_start = 16
-            QTest.mousePress(lane, left, no, pos(26))
-            QTest.mouseMove(lane, pos(37))
+            QTest.mousePress(lane, left, no, pos(30))
+            QTest.mouseMove(lane, pos(40))
             w.timeline.set_current_time(41)
             self.assertEqual(w.timeline._view_start, 16)
             w.timeline.set_current_time(w.preview_time)
-            QTest.mouseRelease(lane, left, no, pos(37))
+            QTest.mouseRelease(lane, left, no, pos(40))
             self.assertFalse(w.timeline._video_drag_active)
             self.assertEqual([s["start_sec"] for s in lane.track()], cuts)
-            self.assertEqual(w.storyboard_paths[1:], [paths[2], paths[1], paths[0]])
+            self.assertEqual(w.storyboard_paths[1:-1], [paths[2], paths[1], paths[0]])
             verify()
             seek.assert_not_called()
 

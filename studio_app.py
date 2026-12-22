@@ -3298,7 +3298,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
     def _refresh_storyboard_info_label(self):
         if hasattr(self, "media_bin"):
-            self.media_bin.add(self.storyboard_paths)
+            self.media_bin.add([s["path"] for s in self.storyboard_items if not s.get("fill")])
         if hasattr(self, "video_lane"):
             self.video_lane.refresh()
         if not hasattr(self, "lbl_storyboard_info"):
