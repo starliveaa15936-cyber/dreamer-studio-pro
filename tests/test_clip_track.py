@@ -121,6 +121,35 @@ class WindowTests(unittest.TestCase):
         self.w.close()
         sip.delete(self.w)
 
+    def test_standalone_prelude_uses_editor_without_lyrics_file(self):
+        from unittest.mock import patch
+        from PIL import Image
+
+        w = self.w
+        w.audio_duration = 232
+        w.ent_song_title.setText("Demo")
+        w.ent_prelude.setText(str(self.folder))
+        w.sp_prelude_gap.setValue(2)
+        w.cb_fps.setCurrentIndex(1)
+        w.txt_lyrics.setPlainText("00:26.92-00:30.00, First line")
+        Image.new("RGB", (64, 36), "blue").save(self.folder / "01.jpeg")
+        dest = self.folder / "test.mp4"
+
+        def render(images, title, tmp, count, fps, report, cancel):
+            tmp.write_bytes(b"preview")
+
+        with patch("studio.render_mixin.QFileDialog.getSaveFileName", return_value=(str(dest), "")), \
+                patch("core.cinematic.opener.opener", side_effect=render) as opener, \
+                patch.object(w, "_start_bg_thread", side_effect=lambda target, name: target()), \
+                patch("studio.render_mixin.QMessageBox.warning"), \
+                patch("studio.render_mixin.QMessageBox.critical"):
+            w.btn_export_prelude.click()
+            opener.assert_called_once()
+            self.assertEqual(opener.call_args.args[1], "Demo")
+            self.assertEqual(opener.call_args.args[3:5], (747, 30))
+            self.assertEqual(dest.read_bytes(), b"preview")
+            self.assertTrue(w.btn_export_prelude.isEnabled())
+
     def test_trimmed_project_repeat_and_hidden_slots(self):
         from PIL import Image
         from studio.arrange_dialog import RepeatDialog

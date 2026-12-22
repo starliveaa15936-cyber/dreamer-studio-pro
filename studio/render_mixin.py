@@ -730,6 +730,58 @@ class RenderMixin:
             return "cancel"
         return "proceed" if dlg.result_action == "proceed" else "cancel"
 
+    def export_prelude(self):
+        from pathlib import Path
+        from core.cinematic.prelude import frames_before_lyrics, images_for
+
+        if self.is_aligning or self.is_rendering:
+            return
+        subs = self.parse_lyrics_text(self.txt_lyrics.toPlainText())
+        start, end = self._get_main_trim_range()
+        fps = parse_fps_value(self.cb_fps.currentText(), 30)
+        cfg = self._prelude_settings()
+        count = frames_before_lyrics(subs, cfg["prelude_gap"], fps, start, end)
+        if not count:
+            QMessageBox.warning(self, "沒有可用前奏", "請先對齊歌詞，並確認主片起點加上預留秒數早於首句歌詞。")
+            return
+        audio = self.ent_audio.text().strip()
+        cfg["storyboard_items"] = [s for s in self.storyboard_items if not s.get("fill")]
+        try:
+            images = images_for(cfg, audio, self.ent_visual.text().strip())
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "前奏圖片", str(exc))
+            return
+        title = self.ent_song_title.text().strip() or Path(audio).stem or "前奏"
+        default = images[0].parent / (Path(audio).stem + "_無聲前奏.mp4")
+        name, _ = QFileDialog.getSaveFileName(self, "輸出無聲前奏", str(default), "MP4 (*.mp4)")
+        if not name:
+            return
+        dest = Path(name)
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+
+        def worker():
+            def report(pct, message):
+                self._signals.progress.emit(pct, message, "#38BDF8")
+            try:
+                from core.cinematic.opener import opener
+                with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+                    tmp = Path(folder) / "prelude.mp4"
+                    opener(images, title, tmp, count, fps, report, self.cancel_render_event)
+                    if self.cancel_render_event.is_set():
+                        raise InterruptedError
+                    tmp.replace(dest)
+                report(100, f"無聲前奏已輸出至 {dest}")
+            except InterruptedError:
+                self._signals.renderCancelled.emit("已取消前奏輸出")
+            except Exception as exc:
+                self._signals.renderError.emit("前奏輸出失敗", str(exc))
+            finally:
+                self._signals.workerFinished.emit("render")
+
+        self._start_bg_thread(target=worker, name="dreamer-prelude")
+
     def _start_bg_thread(self, target, args=(), name=None):
         """啟動並追蹤背景工作執行緒，便於關閉視窗時安全等待退出。"""
         lock = getattr(self, "_bg_threads_lock", None)

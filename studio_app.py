@@ -1463,6 +1463,11 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.prelude_tip.setWordWrap(True)
         self.prelude_tip.setStyleSheet("color: #9AACBF; font-size: 12px;")
         pl.addWidget(self.prelude_tip)
+        self.btn_export_prelude = QPushButton("單獨輸出無聲前奏 MP4")
+        self.btn_export_prelude.setProperty("variant", "primary")
+        self.btn_export_prelude.setToolTip("使用目前歌詞時間軸和圖片製作 16:9 前奏，不需另存歌詞檔。上方開關只控制主片匯出。")
+        self.btn_export_prelude.clicked.connect(self.export_prelude)
+        pl.addWidget(self.btn_export_prelude)
         self.prelude_start_zero = QPushButton("從歌曲開頭播放（保留結尾裁切）")
         def reset_prelude_start():
             self.ent_main_trim_start.setText("00:00.0")
@@ -3033,6 +3038,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.btn_ai_align.setText("⏳ AI 處理中..." if self.is_aligning else self._align_btn_idle_label())
         self.btn_convert.setEnabled(not busy)
         self.btn_fast_burn.setEnabled(not busy)
+        self.btn_export_prelude.setEnabled(not busy)
         self.btn_export_short_only.setEnabled(not busy)
         if hasattr(self, "btn_render_compilation"):
             self.btn_render_compilation.setEnabled(not busy)
