@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
+from copy import deepcopy
 from typing import List, Optional, Set, Tuple
 
 from PyQt6.QtWidgets import QMessageBox
@@ -110,6 +111,9 @@ class AlignMixin:
         detail_blocks = [
             f"✨ 完成歌詞處理共 {len(aligned_lines)} 句（語言：{res['language']}，模型：{res['model']}）！"
         ]
+        if not anchors and res.get("onset_review_indices"):
+            nums = "、".join(map(str, res["onset_review_indices"]))
+            detail_blocks.append(f"第 {nums} 行的人聲起唱點不明確，已保留模型時間，建議試聽。")
         if supplemented:
             s_nums = "、".join(str(n) for n in supplemented[:8])
             if len(supplemented) > 8:
@@ -417,7 +421,80 @@ class AlignMixin:
         dlg.exec()
         self.save_last_config()
 
-    # ==================== 單句局部 AI 重對齊（<1s 秒修紅字） ====================
+    # ==================== 起唱校正與單句重對齊 ====================
+    def start_onset_check(self):
+        if self.is_aligning or self.is_rendering:
+            return
+        path = self.ent_audio.text().strip()
+        text = self.txt_lyrics.toPlainText()
+        rows = deepcopy(self.aligned_lines_cache)
+        if not HAS_ALIGNER or not os.path.isfile(path) or not rows:
+            QMessageBox.information(self, "起唱校正", "請先載入音樂與已對齊的歌詞。")
+            return
+        if self.keep_srt.isChecked() and any(r.get("srt_anchor") for r in rows):
+            QMessageBox.information(self, "起唱校正", "目前保留匯入的字幕時間，請先關閉再校正。")
+            return
+        raw = text.splitlines()
+        if len(raw) != len(rows):
+            QMessageBox.information(self, "起唱校正", "歌詞行數與逐字時間軸不符，已保留現有時間。")
+            return
+        for line, row in zip(raw, rows):
+            start, end = lyrics_aligner.extract_line_range(line)
+            if (start is None or abs(start - row["start"]) > .01
+                    or self._strip_line_timestamp(line).strip() != row["text"].strip()):
+                QMessageBox.information(self, "起唱校正", "歌詞與逐字時間軸不符，已保留現有時間。")
+                return
+            if end is not None:
+                row["end"] = round(end, 2)
+        self.stop_preview_playback()
+        self.cancel_align_event.clear()
+        self.is_aligning = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self._start_bg_thread(target=self._run_onset_check,
+                              args=(path, text, rows, deepcopy(self.aligned_lines_cache)))
+
+    def _run_onset_check(self, path, text, rows, original):
+        try:
+            vocals = lyrics_aligner.separate_vocals_demucs(
+                path, progress_callback=lambda p, msg: self._signals.progress.emit(float(p), msg, "#38BDF8"),
+                cancel_event=self.cancel_align_event)
+            review = lyrics_aligner._refine_vocal_starts(rows, vocals)
+            if self.cancel_align_event.is_set():
+                raise InterruptedError
+            self._signals.onsetDone.emit(dict(path=path, text=text, rows=rows, original=original, review=review))
+        except InterruptedError:
+            self._signals.alignCancelled.emit()
+        except Exception as exc:
+            logger.exception("起唱校正失敗")
+            self._signals.alignError.emit(str(exc))
+        finally:
+            self._signals.workerFinished.emit("align")
+
+    def _on_onset_done(self, result):
+        if (self.txt_lyrics.toPlainText() != result["text"] or self.ent_audio.text().strip() != result["path"]
+                or self.aligned_lines_cache != result["original"]):
+            self._set_status("素材或歌詞已變動，未套用起唱校正。", "#F59E0B")
+            return
+        self.progress_bar.setValue(1000)
+        lines = result["text"].splitlines()
+        changed = []
+        for i, (old, new) in enumerate(zip(self.aligned_lines_cache, result["rows"])):
+            if old["start"] != new["start"]:
+                changed.append(i)
+                lines[i] = lyrics_aligner.set_line_range(lines[i], new["start"], new["end"])
+        msg = "起唱點無需更動"
+        if changed:
+            self._push_undo_snapshot("起唱校正")
+            for i in changed:
+                self.aligned_lines_cache[i] = result["rows"][i]
+            msg = "已校正第 " + "、".join(str(i + 1) for i in changed) + " 行起唱點"
+            self._apply_lines_and_refresh(lines, set(self.unmatched_lines), status_msg=msg,
+                                          supplemented_set=set(self.supplemented_lines))
+        if result["review"]:
+            msg += "。保留原時間，建議試聽第 " + "、".join(map(str, result["review"])) + " 行"
+        self._set_status(msg, "#F59E0B" if result["review"] else "#34D399")
+
     def start_realign_single_line(self, line_no: int):
         """只對指定行號在前後鄰句之間執行極速局部強制對齊，免重跑整首歌。"""
         if not HAS_ALIGNER or self.is_aligning or self.is_rendering:
@@ -483,10 +560,11 @@ class AlignMixin:
 
         self._start_bg_thread(
             target=self._run_realign_single_line,
-            args=(line_no, a_path, clean_txt, ws, we, language, model_size, only_voice_freq),
+            args=(line_no, a_path, clean_txt, ws, we, language, model_size, only_voice_freq,
+                  self.sw_vocal_sep.isChecked()),
         )
 
-    def _run_realign_single_line(self, line_no, audio_path, clean_txt, ws, we, language, model_size, only_voice_freq):
+    def _run_realign_single_line(self, line_no, audio_path, clean_txt, ws, we, language, model_size, only_voice_freq, vocal_sep=False):
         def _on_prog(pct, msg):
             self._signals.progress.emit(float(pct), msg, "#38BDF8" if pct < 100 else "#34D399")
         try:
@@ -498,6 +576,7 @@ class AlignMixin:
                 language=language,
                 model_size=model_size,
                 only_voice_freq=only_voice_freq,
+                vocal_separation=vocal_sep,
                 cancel_event=self.cancel_align_event,
                 progress_callback=_on_prog,
             )

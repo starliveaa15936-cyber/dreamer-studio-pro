@@ -232,6 +232,7 @@ class _GuiLogger(BASE_LOGGER):
 class _WorkerSignals(QObject):
     progress = pyqtSignal(float, str, str)  # pct, text, color_hex
     alignDone = pyqtSignal(dict)
+    onsetDone = pyqtSignal(dict)
     alignError = pyqtSignal(str)
     alignCancelled = pyqtSignal()
     missingLyricsDone = pyqtSignal(dict)
@@ -1301,6 +1302,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         time_menu = QMenu(btn_time_menu)
         time_menu.setStyleSheet(_menu_qss)
         time_menu.addAction("🎯 AI 局部重對齊目前游標行", lambda: self.start_realign_single_line(self.txt_lyrics.textCursor().blockNumber() + 1))
+        time_menu.addAction("只校正起唱點（分離人聲）", self.start_onset_check)
         time_menu.addAction("🔤 逐字時間軸微調（0.01s 精度）", self.open_word_timing_editor)
         time_menu.addAction("🧹 清理 Suno 結構標籤 ([Verse] / [Chorus])", self.clean_suno_tags_action)
         time_menu.addSeparator()
@@ -3016,6 +3018,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
     def _connect_worker_signals(self):
         self._signals.progress.connect(self._on_worker_progress)
         self._signals.alignDone.connect(self._on_align_done)
+        self._signals.onsetDone.connect(self._on_onset_done)
         self._signals.alignError.connect(self._on_align_error)
         self._signals.alignCancelled.connect(self._on_align_cancelled)
         self._signals.missingLyricsDone.connect(self._on_missing_lyrics_done)

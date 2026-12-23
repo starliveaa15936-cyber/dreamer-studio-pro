@@ -137,6 +137,9 @@ def _set_hf_offline_mode(offline: bool) -> None:
         pass
 
 
+_last_vocals = None
+
+
 def separate_vocals_demucs(
     media_path: str,
     progress_callback: Optional[Callable[[float, str], None]] = None,
@@ -150,6 +153,15 @@ def separate_vocals_demucs(
         )
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("使用者已取消對齊。")
+
+    global _last_vocals
+    stat = os.stat(media_path)
+    key = (os.path.realpath(media_path), stat.st_mtime_ns, stat.st_size)
+    cached_audio = _last_vocals
+    if cached_audio is not None and cached_audio[0] == key:
+        if progress_callback:
+            progress_callback(17.5, "已載入本曲的分離人聲")
+        return cached_audio[1].copy()
 
     import torch
     from stable_whisper.audio.demucs import demucs_audio, load_demucs_model
@@ -229,7 +241,10 @@ def separate_vocals_demucs(
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("使用者已取消對齊。")
 
-    return vocals_tensor.detach().cpu().numpy().astype(np.float32)
+    vocals = vocals_tensor.detach().cpu().numpy().astype(np.float32)
+    if vocals.nbytes <= 64 * 1024 * 1024:
+        _last_vocals = (key, vocals.copy())
+    return vocals
 
 
 # 常見 Suno 結構標籤（中括號或小括號內的段落指示）
@@ -2007,6 +2022,170 @@ def _recover_tail_with_asr_anchors(
     return good_prefix + final_rem, unmatched_global_indices
 
 
+def _phrase_onset(frames, rms, model_frame, last_frame, long_word):
+    """Return a frame relative to the search window, or None if ambiguous."""
+    peak = np.percentile(rms, 90)
+    if peak < .001:
+        return None
+    level = rms / peak
+    # A breath can be as loud as a consonant. Require sustained lower-band
+    # energy shortly afterwards, but timestamp the consonant itself.
+    spectrum = np.fft.rfft(frames * np.hanning(160), axis=1)
+    body = np.linalg.norm(spectrum[:, 1:10], axis=1) * np.sqrt(2 / .375) / (160 * peak)
+    strong = level >= .18
+    candidates = []
+    for j in np.flatnonzero(strong & ~np.r_[False, strong[:-1]]):
+        if j < 15 or j > last_frame or j < model_frame - 150:
+            continue
+        if strong[j-15:j].sum() > 1 and level[j-4:j].max() >= .10:
+            continue
+        if strong[j:j+24].sum() < 14 or (body[j:j+25] > .13).sum() < 4:
+            continue
+        onset = j
+        while onset > j - 8 and level[onset - 1] >= .10:
+            onset -= 1
+        candidates.append(int(onset) - 1)
+    if candidates:
+        return min(candidates, key=lambda t: abs(t - model_frame))
+
+    # A held pickup may run directly into the lyric. Only split an unusually
+    # long first token when a sustained new attack follows a clear decay.
+    if long_word:
+        for j in range(max(18, model_frame), min(last_frame + 1, len(body) - 19)):
+            if body[j] < .18 or body[j-1] >= .18:
+                continue
+            before = body[j-18:j].mean()
+            after = body[j:j+20]
+            if (before < .10 and level[j-18:j].mean() < .28
+                    and after.mean() > max(.16, before * 2.5)
+                    and (after > .12).sum() >= 12):
+                return j - 3
+    return None
+
+
+def _collapsed_words(words):
+    return len(words) >= 5 and sum(w["end"] - w["start"] < .035 for w in words) >= len(words) / 2
+
+
+def _repair_phrase_pairs(rows, vocals, model, language, cancel_event):
+    """Recover lyrics assigned to a separate vocalise or the tail of a held note."""
+    confirmed = set()
+    for i, row in enumerate(rows[:-1]):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError
+        following = rows[i + 1]
+        prev = rows[i - 1]["end"] if i else 0
+        if row["unmatched"] or following["unmatched"] or row["start"] - prev < 3:
+            continue
+        words = row["words"]
+        gap = following["start"] - row["end"]
+        collapsed = _collapsed_words(words) and gap > 3
+        held = words and words[0]["end"] - row["start"] >= 1.5 and gap > 1
+        if not (collapsed or held):
+            continue
+        center = round(row["start"] * 100)
+        if collapsed:
+            # Find the last quiet interval before the next line. The model
+            # may have absorbed the missing lyrics into that line's first word.
+            a = round(row["end"] * 100)
+            z = min(len(vocals) // 160, round(following["start"] * 100))
+            if z - a < 40:
+                continue
+            gap_frames = vocals[a*160:z*160].reshape(-1, 160)
+            rms = np.sqrt(np.mean(gap_frames ** 2, axis=1))
+            threshold = max(.0005, .04 * np.percentile(rms, 90))
+            quiet = np.flatnonzero(np.convolve(rms, np.ones(40) / 40, "valid") < threshold)
+            if not len(quiet):
+                continue
+            center = int(a + quiet[-1] + 40)
+        lo = max(round(prev * 100), center - 400)
+        hi = min(len(vocals) // 160, center + 400, round(following["end"] * 100))
+        if hi - lo < 40:
+            continue
+        frames = vocals[lo*160:hi*160].reshape(-1, 160)
+        j = _phrase_onset(frames, np.sqrt(np.mean(frames ** 2, axis=1)),
+                          center - lo, center - lo + 300, bool(held))
+        if j is None:
+            continue
+        onset = (lo + j) / 100
+        if onset < row["start"] + .5 or onset >= following["start"] + .4:
+            continue
+        if not collapsed and onset < words[0]["end"] - .04:
+            continue  # the first token alone can be adjusted
+        boundary = rows[i + 2]["start"] if i + 2 < len(rows) else len(vocals) / 16000
+        ws = max(prev, round(onset * 20) / 20 - (.55 if collapsed else .20))
+        we = min(boundary, following["end"] + .5)
+        if not 1 < we - ws < 30:
+            continue
+        texts = [row["text"], following["text"]]
+        primary = [strip_climax_marker(split_bilingual(t)[0] or t)[0] or t for t in texts]
+        try:
+            result = model.align(
+                vocals[round(ws * 16000):round(we * 16000)], "\n".join(primary),
+                language=language, token_step=250, original_split=True, only_voice_freq=False,
+                suppress_silence=True, suppress_word_ts=True, nonspeech_skip=4.0, verbose=None)
+            pair = _extract_aligned_segments(result.segments, texts, primary, time_offset=ws)
+        except InterruptedError:
+            raise
+        except Exception:
+            logger.warning("起唱局部對齊失敗，保留原時間", exc_info=True)
+            continue
+        if len(pair) != 2 or any(_is_unhealthy_aligned_line(r) or not r["words"]
+                                 or _collapsed_words(r["words"]) for r in pair):
+            continue
+        first, second = pair
+        if (abs(first["start"] - onset) > .35 or first["words"][0]["end"] < onset + .04
+                or (len(first["words"]) > 1 and first["words"][1]["start"] < onset)
+                or first["end"] > second["start"] or second["end"] > boundary
+                or abs(second["end"] - following["end"]) > .75):
+            continue
+        first["start"] = first["words"][0]["start"] = onset
+        for original, replacement in zip((row, following), pair):
+            for key in ("start", "end", "words"):
+                original[key] = replacement[key]
+        confirmed.add(i + 1)
+    return confirmed
+
+
+def _refine_vocal_starts(rows, vocals, window_start=0.0, confirmed=()):
+    """Check phrase entrances against a 16 kHz separated stem, in song time."""
+    count = len(vocals) // 160
+    frames = vocals[:count * 160].reshape(count, 160)
+    review = []
+    for i, row in enumerate(rows):
+        start, end = row["start"], row["end"]
+        prev = rows[i - 1]["end"] if i else window_start
+        words = row.get("words") or []
+        if i + 1 in confirmed or row.get("_unmatched") or row.get("unmatched") or (i and start - prev < 3):
+            continue
+        if i + 1 < len(rows) and rows[i + 1]["start"] - end > 3 and _collapsed_words(words):
+            review.append(i + 1)
+            continue
+        limit = min(end - .18, start + (4 if words else .45))
+        if words:
+            limit = min(limit, words[0]["end"] - .04)
+        if len(words) > 1:
+            limit = min(limit, words[1]["start"])
+        lo = max(0, round(max(prev, start - 4) * 100))
+        hi = min(count, round(min(end, limit + 2) * 100))
+        if hi - lo < 30:
+            continue
+        region = frames[lo:hi]
+        rms = np.sqrt(np.mean(region * region, axis=1))
+        onset = _phrase_onset(region, rms, round(start * 100) - lo,
+                              int(limit * 100) - lo, bool(words and limit - start >= 1.5))
+        if onset is None:
+            review.append(i + 1)
+            continue
+        chosen = (lo + onset) / 100
+        if chosen < prev or chosen > limit or abs(chosen - start) < .03:
+            continue
+        row["start"] = chosen
+        if words:
+            words[0]["start"] = chosen
+    return review
+
+
 def align_lyrics(
     media_path: str,
     raw_lyrics: str,
@@ -2355,6 +2534,13 @@ def align_lyrics(
         })
 
     unmatched_indices = sorted(unmatched_set)
+    onset_review = []
+    if vocal_separation:
+        _report(94.0, "正在核對分離人聲與段落起唱點...")
+        confirmed = _repair_phrase_pairs(cleaned_lines, audio_16k, model, lang, cancel_event)
+        onset_review = _refine_vocal_starts(cleaned_lines, audio_16k, confirmed=confirmed)
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("使用者已取消對齊。")
     supplemented_indices: List[int] = []
 
     # 共用同一份模型與音訊自動掃描空白時段漏唱人聲（零重複載入成本！）
@@ -2444,6 +2630,8 @@ def align_lyrics(
                         },
                     ))
                 merged_entries.sort(key=lambda e: (e[0], e[1], e[2]))
+                onset_review = [i + 1 for i, (_, kind, idx, _) in enumerate(merged_entries)
+                                if kind == 0 and idx + 1 in onset_review]
                 cleaned_lines = [e[3] for e in merged_entries]
                 unmatched_indices = [i + 1 for i, c in enumerate(cleaned_lines) if c.get("unmatched")]
                 supplemented_indices = [i + 1 for i, c in enumerate(cleaned_lines) if c.get("supplemented")]
@@ -2465,6 +2653,7 @@ def align_lyrics(
         "model": model_size,
         "device": _LAST_ALIGN_DEVICE,
         "recovered": recovered,
+        "onset_review_indices": onset_review,
         "unmatched_indices": unmatched_indices,
         "supplemented_indices": supplemented_indices,
     }
@@ -3092,6 +3281,7 @@ def realign_single_line(
     only_voice_freq: bool = True,
     cancel_event=None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    vocal_separation: bool = False,
 ) -> Dict:
     """
     對單句歌詞在指定視窗 [win_start, win_end] 執行極速局部強制對齊（共用已快取模型，通常 < 1 秒完成）。
@@ -3112,7 +3302,11 @@ def realign_single_line(
     lang = detect_lyrics_language([primary_txt]) if language in ("auto", "自動偵測", "", None) else str(language).split()[0].strip()
 
     _report(10.0, "正在載入局部音訊區段...")
-    audio_16k = load_audio_16k(media_path, sr=16000)
+    if vocal_separation:
+        audio_16k = separate_vocals_demucs(media_path, progress_callback=_report, cancel_event=cancel_event)
+        only_voice_freq = False
+    else:
+        audio_16k = load_audio_16k(media_path, sr=16000)
     duration = float(len(audio_16k)) / 16000.0
     ws = max(0.0, min(duration - 0.4, float(win_start)))
     we = min(duration, max(ws + 0.6, float(win_end)))
@@ -3167,6 +3361,8 @@ def realign_single_line(
 
     extracted = _extract_aligned_segments([segs[0]], [raw_line], [primary_txt], time_offset=ws)
     item = extracted[0]
+    if vocal_separation:
+        _refine_vocal_starts([item], audio_16k, window_start=ws)
     new_s = round(max(0.0, float(item["start"])), 2)
     new_e = round(max(new_s + 0.2, min(duration, float(item["end"]))), 2)
     matched = not _is_unhealthy_aligned_line(item)
