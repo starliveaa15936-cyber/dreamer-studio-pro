@@ -69,8 +69,8 @@ void main(){
   color=mix(color,page*.94,tt*smoothstep(.705,.94,tape)*smoothstep(.25,.8,k));
  }
  if(t<.39)color=mix(ink,color,smoothstep(0.,.26,t-abs(p.y+.18*p.x)*.73));
- if(t>10.46&&t<13.43){
-  float sel=t<11.11?-1.:t<11.94?0.:1.;
+ if(t>=10.49&&t<13.425){
+  float sel=t<11.115?-1.:t<11.95?0.:1.;
   vec2 r=rot(.18)*p;
   r.x+=sel*.565-.035;
   r.y+=.046;

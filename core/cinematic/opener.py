@@ -12,7 +12,8 @@ from .prelude import image_limit, timing
 ORIGINAL_ID = "a1f8bad3caf931bffa9a4a30e4c6e986f69b8a7f1c466b251499760c4ac95982"
 
 
-def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 1080), style="classic"):
+def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 1080),
+           style="classic", *, audio=None, start=0):
     if style not in STYLES:
         raise ValueError("未知的前奏風格")
     report(0, "建立前奏動畫 · " + STYLES[style])
@@ -21,7 +22,9 @@ def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 108
         selected, render, ctx = _classic(selected, name, count, fps)
     else:
         from . import anime
-        clock = anime.timeline(count, fps)
+        from .op_beats import music_clock
+        clock = music_clock(anime.timeline(count, fps), fps, style, anime.IMPACTS,
+                            audio, start, report, cancel)
         selected = pick_images(selected, 23)
         render, ctx = anime.create_renderer(selected, name, style)
     try:

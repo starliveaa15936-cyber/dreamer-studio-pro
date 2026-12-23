@@ -81,7 +81,8 @@ def is_demucs_model_cached() -> bool:
     return os.path.isdir(repo_dir) and len(os.listdir(repo_dir)) > 0
 
 
-def load_audio_pcm(media_path: str, sr: int = 16000, mono: bool = True) -> np.ndarray:
+def load_audio_pcm(media_path: str, sr: int = 16000, mono: bool = True, *,
+                   start: float = 0, duration: Optional[float] = None) -> np.ndarray:
     """使用 imageio-ffmpeg 將任何音訊或影片解碼成 float32 PCM 波形。"""
     if not os.path.exists(media_path):
         raise FileNotFoundError(f"找不到音訊/影片檔案：{media_path}")
@@ -92,7 +93,9 @@ def load_audio_pcm(media_path: str, sr: int = 16000, mono: bool = True) -> np.nd
         ffmpeg_exe,
         "-nostdin",
         "-threads", "0",
+        *(["-ss", str(start)] if start > 0 else []),
         "-i", media_path,
+        *(["-t", str(duration)] if duration is not None else []),
         "-f", "s16le",
         "-ac", channels,
         "-acodec", "pcm_s16le",

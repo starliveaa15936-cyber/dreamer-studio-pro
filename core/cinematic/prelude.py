@@ -157,18 +157,20 @@ def prepare(cfg, audio, visual, title, subs, start, end, directory, report, canc
     h_cfg = int(cfg.get("height") or 0)
     size = (w_cfg, h_cfg) if (w_cfg > 0 and h_cfg > 0) else get_canvas_size(cfg.get("aspect_ratio", "16:9"))
     opener(paths, title or Path(source).stem, path, n, fps, report, cancel, size,
-           **style_options(cfg))
+           **style_options(cfg, source, start))
     return str(path), n
 
 
-def style_options(cfg):
+def style_options(cfg, audio, start):
     style = cfg.get("prelude_style", "classic")
-    return {"style": style} if style in ("op1", "op2") else {}
+    if style in ("op1", "op2"):
+        return {"style": style, "audio": audio, "start": start}
+    return {}
 
 
 def return_fade_frames(cfg, fps):
     """Fade up from the opener's black ending within the reserved lyric gap."""
-    if style_options(cfg):
+    if cfg.get("prelude_style") in ("op1", "op2"):
         return 0  # Both OPs already transition back to the first image.
     return max(0, int(min(.4, float(cfg.get("prelude_gap", 1.0))) * fps))
 

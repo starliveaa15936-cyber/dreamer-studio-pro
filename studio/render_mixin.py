@@ -772,7 +772,7 @@ class RenderMixin:
                 with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
                     tmp = Path(folder) / "prelude.mp4"
                     opener(images, title, tmp, count, fps, report, self.cancel_render_event,
-                           **style_options(cfg))
+                           **style_options(cfg, audio, start))
                     if self.cancel_render_event.is_set():
                         raise InterruptedError
                     tmp.replace(dest)

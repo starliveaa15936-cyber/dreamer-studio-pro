@@ -43,8 +43,9 @@ class Cinema(unittest.TestCase):
         from core.cinematic.worker import produce
         self.touch("Song.wav", "Song.lrc", "01.png")
         job = scan(self.root)[0][0]
-        def fake_render(paths, title, target, frames, fps, report, *, style):
+        def fake_render(paths, title, target, frames, fps, report, *, style, audio):
             self.assertEqual(style, "op2")
+            self.assertEqual(audio, str(job.audio))
             self.assertEqual(frames, 180)
             target.write_bytes(b"movie")
             return paths

@@ -1511,7 +1511,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                 if frames:
                     label += "（最多 23 張）"
                 effect = "電影運鏡、刀光與立體歌名" if style == "op1" else "赤黑漫畫分格、逐字出場"
-                detail = effect + "。依前奏長度調整節奏，最後回到第一張圖。\n" + detail
+                detail = effect + "。輸出時自動依原曲鼓點卡拍，節拍不明顯時沿用原節奏。最後回到第一張圖。\n" + detail
             self.prelude_recommendation.setText(label)
             self.prelude_tip.setText(note + detail)
         self.sw_prelude.toggled.connect(refresh_prelude)
