@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-from copy import deepcopy
 from datetime import datetime
 import os
 import subprocess
@@ -151,7 +150,7 @@ class RenderMixin:
         s_title = self.ent_song_title.text().strip() or "MV_Rendered"
         clean_title = self._clean_filename(s_title)
         style_cfg = self._collect_render_style_cfg()
-        style_cfg["audio_mix"] = deepcopy(self.audio_mix_cfg)
+        style_cfg["audio_mix"] = self.full_audio_mix()
         style_cfg["audio_mix_visual"] = v_path
         subs, _ = self._get_cached_subtitles()
         main_s, main_e = self._get_main_trim_range() if hasattr(self, "_get_main_trim_range") else (0.0, None)
@@ -208,6 +207,8 @@ class RenderMixin:
         base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
         base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
         base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
+        base_cfg["overlay_items"] = list(sess.get("overlay_items") or [])
+        base_cfg["audio_mix"] = dict(base_cfg.get("audio_mix") or {}, sfx=list(sess.get("sfx_items") or []))
         base_cfg["storyboard_duration"] = base_cfg["total_duration_sec"] = duration
         base_cfg["audio_mix_visual"] = v_path
         lrc_txt = str(sess.get("lyrics_text") or "")
@@ -516,6 +517,7 @@ class RenderMixin:
             "aligned_lines_cache": list(self.aligned_lines_cache),
             "storyboard_paths": list(self.storyboard_paths),
             "storyboard_items": [dict(it) for it in self.storyboard_items],
+            "overlay_items": [dict(it) for it in self.overlay_items],
             "storyboard_duration": self.audio_duration,
             "storyboard_rhythm": {k:list((self.rhythm_data or {}).get(k) or []) for k in ("beats","section_cuts")},
         }
@@ -627,6 +629,8 @@ class RenderMixin:
             cd_cover_path=self.ent_cd_cover.text().strip(),
             short_visual_path=sv_path,
             storyboard_items=self.storyboard_items,
+            overlay_items=self.overlay_items,
+            sfx_items=self.sfx_items,
             include_main=include_main,
             include_short=include_short,
             short_range=(s_t, e_t),
@@ -1031,7 +1035,7 @@ class RenderMixin:
         mixed_temp_wav: Optional[str] = None
         try:
             mixed_temp_wav = self._render_mix_wav(
-                a_path, getattr(self, "audio_mix_cfg", None), v_path, self._signals.progress.emit)
+                a_path, self.full_audio_mix(), v_path, self._signals.progress.emit)
             eff_a_path = mixed_temp_wav or a_path
 
             # 前奏動畫是第二道工序，兩道都完成才取代舊檔
@@ -1283,11 +1287,12 @@ class RenderMixin:
         is_preview_10s = bool(jobs and all(j.get("is_preview_10s") for j in jobs))
         is_short_only = bool(jobs and all(j.get("is_short_only") for j in jobs))
         mixed_temp_wav: Optional[str] = None
+        ktv_wav: Optional[str] = None
         try:
             if any(not j.get("use_ktv_instrumental") for j in jobs):
                 bg_vid_src = next((j.get("visual_path") for j in jobs if j.get("visual_path")), "")
                 mixed_temp_wav = self._render_mix_wav(
-                    audio_path, getattr(self, "audio_mix_cfg", None), bg_vid_src, self._signals.progress.emit)
+                    audio_path, self.full_audio_mix(), bg_vid_src, self._signals.progress.emit)
 
             for job in jobs:
                 if self.cancel_render_event.is_set():
@@ -1297,6 +1302,9 @@ class RenderMixin:
                     from core.audio_io import separate_instrumental_demucs
                     self._signals.progress.emit(5.0, "🎤 正在以 Demucs 分離人聲產生純伴奏音軌...", "#F59E0B")
                     eff_audio_path = separate_instrumental_demucs(audio_path)
+                    ktv_wav = self._render_mix_wav(
+                        eff_audio_path, {"sfx": self.sfx_items}, "", self._signals.progress.emit)
+                    eff_audio_path = ktv_wav or eff_audio_path
                 final_path = self._render_single_mv(
                     audio_path=eff_audio_path,
                     visual_path=job["visual_path"],
@@ -1324,11 +1332,12 @@ class RenderMixin:
             logger.exception("高畫質 MV 渲染任務失敗")
             self._signals.renderError.emit("合成失敗", str(e))
         finally:
-            if mixed_temp_wav and os.path.isfile(mixed_temp_wav):
-                try:
-                    os.remove(mixed_temp_wav)
-                except OSError:
-                    pass
+            for temp in (mixed_temp_wav, ktv_wav):
+                if temp and os.path.isfile(temp):
+                    try:
+                        os.remove(temp)
+                    except OSError:
+                        pass
             self._signals.workerFinished.emit("render")
 
     def _on_render_done(self, title: str, outputs: list):

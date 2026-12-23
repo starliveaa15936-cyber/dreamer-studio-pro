@@ -9,6 +9,7 @@ Dreamer Studio Pro — DAW 級音訊雙軌混音與時間軸音量曲線引擎�
 
 import os
 import wave
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -21,6 +22,9 @@ from core.ambient_sfx import (
     generate_ambient_array,
 )
 from core.audio_io import load_audio_stereo_ffmpeg
+from core.logging_utils import get_logger
+
+logger = get_logger("audio_mixer")
 
 VOLUME_DB_MIN = -24.0
 VOLUME_DB_MAX = 12.0
@@ -42,6 +46,7 @@ def default_audio_mix_config() -> Dict[str, Any]:
         "ambient_path": "",
         "bg_video_audio_enabled": False,
         "bg_video_audio_db": -12.0,
+        "sfx": [],
         "curves": {
             "master": [],
             "vocals": [],
@@ -110,6 +115,7 @@ def normalize_audio_mix_config(cfg: Optional[Dict[str, Any]], duration: Optional
     except (TypeError, ValueError):
         bg_db = -12.0
     base["bg_video_audio_db"] = round(max(BG_AUDIO_DB_MIN, min(BG_AUDIO_DB_MAX, bg_db)), 1)
+    base["sfx"] = [dict(item) for item in cfg.get("sfx") or () if isinstance(item, dict) and item.get("path")]
     raw_curves = cfg.get("curves") if isinstance(cfg.get("curves"), dict) else {}
     for k in VALID_CURVE_TRACKS:
         base["curves"][k] = normalize_volume_curve(raw_curves.get(k), duration=duration)
@@ -146,12 +152,54 @@ def has_active_ambient(mix_cfg: Optional[Dict[str, Any]]) -> bool:
     return True
 
 
+def active_sfx(mix_cfg: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """音效軌中實際會發聲的項目（檔案存在且長度大於 0）。"""
+    return [item for item in (mix_cfg or {}).get("sfx") or ()
+            if isinstance(item, dict) and os.path.isfile(str(item.get("path") or ""))
+            and float(item.get("end_sec") or 0) > float(item.get("start_sec") or 0)]
+
+
+@lru_cache(maxsize=12)
+def _load_sfx(path: str, modified: int, sr: int) -> np.ndarray:
+    return load_audio_stereo_ffmpeg(path, sr=sr)[0]
+
+
+def add_sfx(mixed: np.ndarray, sr: int, items: Sequence[Dict[str, Any]]) -> np.ndarray:
+    """把音效依歌曲時間疊加到混音上；每一段頭尾都有極短淡化，避免切斷時的爆音。"""
+    for item in items:
+        path = str(item["path"])
+        try:
+            sound = _load_sfx(path, os.stat(path).st_mtime_ns, int(sr))
+        except Exception:
+            logger.warning("音效無法讀取，已略過：%s", path, exc_info=True)
+            continue
+        first = int(round(max(0.0, float(item.get("clip_in") or 0)) * sr))
+        length = float(item["end_sec"]) - float(item["start_sec"])
+        sound = sound[first:first + int(round(length * sr))]
+        at = int(round(float(item["start_sec"]) * sr))
+        if at < 0:
+            sound, at = sound[-at:], 0
+        n = len(sound)
+        if n == 0 or at >= len(mixed):
+            continue
+        gain = np.full(n, db_to_linear(max(-60.0, min(12.0, float(item.get("gain_db") or 0)))), np.float32)
+        for key, edge in (("fade_in", slice(None)), ("fade_out", slice(None, None, -1))):
+            fade = min(n, max(int(sr * 0.003), int(round(float(item.get(key) or 0) * sr))))
+            gain[edge][:fade] *= np.linspace(0, 1, fade, endpoint=False, dtype=np.float32)
+        n = min(n, len(mixed) - at)
+        part = sound[:n] * gain[:n, None]
+        mixed[at:at + n] += part if mixed.ndim == 2 else part.mean(axis=1)
+    return mixed
+
+
 def is_mix_active(mix_cfg: Optional[Dict[str, Any]]) -> bool:
     """混音器是否有任何非零調整（若為 False 則正式輸出可直接零損耗沿用原音檔）。"""
     cfg = normalize_audio_mix_config(mix_cfg)
     if needs_stems(cfg):
         return True
     if has_active_ambient(cfg):
+        return True
+    if active_sfx(cfg):
         return True
     if cfg["bg_video_audio_enabled"]:
         return True
@@ -308,6 +356,10 @@ def mix_audio_arrays(
             bg_arr = bg_arr.mean(axis=1)
         bg_tiled = _tile_audio_to_length(bg_arr, n, fade_samples=max(64, int(sr * 0.04)))
         mixed = mixed + bg_tiled * db_to_linear(cfg["bg_video_audio_db"])
+
+    sounds = active_sfx(cfg)
+    if sounds:
+        mixed = add_sfx(np.array(mixed, np.float32), sr, sounds)  # 自己的副本，不改動來源
 
     return soft_limit(mixed)
 

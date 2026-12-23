@@ -47,6 +47,8 @@ class ProjectMixin:
             "trim": self._accepted_trim,
             "shots": [dict(it) for it in self.storyboard_items],
             "background": self.ent_visual.text(),
+            "overlay_items": [dict(it) for it in self.overlay_items],
+            "sfx_items": [dict(it) for it in self.sfx_items],
             "lyrics_text": self.txt_lyrics.toPlainText(),
             "aligned_lines_cache": deepcopy(self.aligned_lines_cache),
             "selection": sorted(self.video_lane.selected),
@@ -112,6 +114,10 @@ class ProjectMixin:
                 self.storyboard_items = [dict(it) for it in snap["shots"]]
                 self._reload_storyboard_cache()
                 self._refresh_storyboard_schedule()
+            for key in ("overlay_items", "sfx_items"):
+                if key in snap and snap[key] != getattr(self, key):
+                    setattr(self, key, [dict(it) for it in snap[key]])
+                    self._show_items(key)
             if "patterns" in snap:
                 self.media_bin.patterns = deepcopy(snap["patterns"])
                 self.media_bin.refresh_patterns()
@@ -299,6 +305,8 @@ class ProjectMixin:
             "storyboard_paths": list(self.storyboard_paths),
             "main_range": self._accepted_trim,
             "storyboard_items": [dict(it) for it in self.storyboard_items],
+            "overlay_items": [dict(it) for it in self.overlay_items],
+            "sfx_items": [dict(it) for it in self.sfx_items],
             "extra_short_clips": (
                 [dict(c) for c in self._get_normalized_extra_shorts()]
                 if hasattr(self, "_get_normalized_extra_shorts")
@@ -1077,6 +1085,8 @@ class ProjectMixin:
         self._auto_background = False
         self._source_frames = {}
         self.storyboard_items = []
+        self.overlay_items, self.sfx_items = [], []
+        self._show_items("overlay_items", "sfx_items")
         self.storyboard_paths = []
         self.cached_storyboard_raws = []
         self.cached_storyboard_treated = []
@@ -1138,6 +1148,8 @@ class ProjectMixin:
             "storyboard_paths": list(self.storyboard_paths),
             "main_range": self._accepted_trim,
             "storyboard_items": [dict(it) for it in self.storyboard_items],
+            "overlay_items": [dict(it) for it in self.overlay_items],
+            "sfx_items": [dict(it) for it in self.sfx_items],
             "extra_short_clips": (
                 [dict(c) for c in self._get_normalized_extra_shorts()]
                 if hasattr(self, "_get_normalized_extra_shorts")
@@ -1207,6 +1219,9 @@ class ProjectMixin:
                 self.media_bin.refresh_patterns()
                 self.media_bin.reset(data.get("media_paths") or [], data.get("media_meta") or [])
                 self.media_bin.add([data.get("visual_path"), data.get("audio_path")])
+                for key in ("overlay_items", "sfx_items"):
+                    setattr(self, key, [dict(it) for it in data.get(key) or () if isinstance(it, dict) and it.get("path")])
+                self._show_items("overlay_items", "sfx_items")
                 sb_items_saved = data.get("storyboard_items") or []
                 sb_saved = data.get("storyboard_paths") or []
                 if sb_items_saved:
@@ -1290,6 +1305,8 @@ class ProjectMixin:
                 "storyboard_paths": list(self.storyboard_paths),
                 "main_range": self._accepted_trim,
                 "storyboard_items": [dict(it) for it in self.storyboard_items],
+                "overlay_items": [dict(it) for it in self.overlay_items],
+                "sfx_items": [dict(it) for it in self.sfx_items],
             },
         }
         try:

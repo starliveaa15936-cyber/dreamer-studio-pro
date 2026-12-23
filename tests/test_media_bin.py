@@ -129,7 +129,7 @@ class MediaTests(unittest.TestCase):
         _app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as folder:
             shelf = MediaBin(
-                SimpleNamespace(storyboard_paths=[], ent_audio=QLineEdit())
+                SimpleNamespace(storyboard_paths=[], overlay_items=[], sfx_items=[], ent_audio=QLineEdit())
             )
             try:
                 paths = [os.path.join(folder, f"image-{n}.png") for n in range(100)]
@@ -191,7 +191,7 @@ class MediaTests(unittest.TestCase):
 
             ent_visual = QLineEdit(old_img.replace("\\", "/"))
             ent_audio = QLineEdit("")
-            studio = SimpleNamespace(
+            studio = SimpleNamespace(overlay_items=[], sfx_items=[], _show_items=lambda *keys: None,
                 is_rendering=False,
                 is_aligning=False,
                 ent_audio=ent_audio,

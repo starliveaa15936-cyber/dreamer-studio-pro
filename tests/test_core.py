@@ -4540,7 +4540,7 @@ class TestJuryAuditCriticalAndHighFixes(unittest.TestCase):
             def close(self):
                 self.closed = True
 
-        def _fake_open(path, tw, th):
+        def _fake_open(path, tw, th, alpha=False):
             nonlocal open_count
             open_count += 1
             time.sleep(0.02)

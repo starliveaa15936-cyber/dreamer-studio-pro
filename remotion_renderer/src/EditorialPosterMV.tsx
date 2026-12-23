@@ -14,6 +14,7 @@ import {
 } from "remotion";
 import { Audio, Video } from "@remotion/media";
 import type { EditorialMVProps, LyricCue, StoryboardClip } from "./types";
+import { OverlayLayer } from "./OverlayLayer";
 import { EndingEffectStage, computeEndingAudioVolume } from "./EndingEffectStage";
 
 const FONT_FAMILY_NAME = "DreamerEditorialSerif";
@@ -762,6 +763,8 @@ export const EditorialPosterMV: React.FC<EditorialMVProps> = (props) => {
         colorGrade={props.colorGrade}
         waveFrames={props.waveFrames}
       />
+
+      <OverlayLayer clips={props.overlayClips} />
 
       <EditorialCorners
         brandLeft={props.brandLeft}

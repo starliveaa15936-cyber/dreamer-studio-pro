@@ -10,6 +10,7 @@ Dreamer Studio Pro — PyQt6 現代影音剪輯工作室主程式
 
 from datetime import datetime
 import json
+from copy import deepcopy
 import multiprocessing
 import os
 import subprocess
@@ -256,6 +257,7 @@ from studio.workspace import WORKSPACE_QSS, nav_button
 from studio.media_bin import MediaBin
 from studio.prelude_preview import PreludePreview
 from studio.video_lane import VideoLane
+from studio.extra_tracks import OverlayLane, SoundLane
 
 
 class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, QMainWindow):
@@ -398,6 +400,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.preview_peak_tracker = PeakHoldTracker(72)
         self.audio_player = AudioPreviewPlayer()
         self.audio_mix_cfg: dict = default_audio_mix_config()
+        self.overlay_items: List[dict] = []
+        self.sfx_items: List[dict] = []
         self.stems_source_path: str = ""
         self.stems_vocals_path: str = ""
         self.stems_inst_path: str = ""
@@ -428,6 +432,10 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
         # 30fps 播放定時器 & 預覽節流計時器
         self.prelude_preview = PreludePreview(self)
+        self._mix_timer = QTimer(self)
+        self._mix_timer.setSingleShot(True)
+        self._mix_timer.setInterval(180)
+        self._mix_timer.timeout.connect(self._apply_audio_mix_to_preview)
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(33)
         self._play_timer.timeout.connect(self._on_playback_tick)
@@ -521,10 +529,16 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.timeline.volumeCurveChanged.connect(self._on_timeline_vol_curve_changed)
         self.timeline.volumeCurveFinished.connect(self._on_timeline_vol_curve_finished)
         self.video_lane = VideoLane(self)
-        self.tab_stack.addWidget(self.video_lane.inspector)
+        self.overlay_lane, self.sound_lane = OverlayLane(self), SoundLane(self)
+        self.clip_panels = QStackedWidget()
+        for lane in (self.video_lane, self.overlay_lane, self.sound_lane):
+            self.clip_panels.addWidget(lane.inspector)
+        self.tab_stack.addWidget(self.clip_panels)
         tl_lay.addWidget(self.trim_bar)
         tl_lay.addWidget(self.video_lane.toolbar)
+        tl_lay.addWidget(self.overlay_lane)
         tl_lay.addWidget(self.video_lane)
+        tl_lay.addWidget(self.sound_lane)
         tl_lay.addWidget(self.timeline)
 
         # 底部極細狀態列 + 右下角縮放握把
@@ -545,7 +559,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
         self.vertical_split.addWidget(timeline_dock)
         self.vertical_split.setStretchFactor(0, 1)
-        self.vertical_split.setSizes([650, 225])
+        self.vertical_split.setSizes([650, 275])
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -3204,6 +3218,43 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         except (ValueError, OSError) as exc:
             lane.warn(str(exc))
 
+    def focus_lane(self, active):
+        """同一時間只有一條軌道有選取，片段屬性面板跟著切換。"""
+        for lane in (self.overlay_lane, self.sound_lane):
+            if lane is not active and lane.selected is not None:
+                lane.selected = None
+                lane.refresh()
+        if active is not self.video_lane and self.video_lane.selected:
+            self.video_lane.selected = set()
+            self.video_lane.refresh()
+        self.clip_panels.setCurrentWidget(active.inspector)
+
+    def show_clip_panel(self, lane):
+        self.focus_lane(lane)
+        self._switch_tab("clip", 6)
+
+    def apply_items(self, key, items, label, merge=None):
+        """覆蓋軌（overlay_items）與音效軌（sfx_items）的所有編輯都經過這裡。"""
+        if items != getattr(self, key):
+            self._push_undo_snapshot(label, merge)
+            setattr(self, key, items)
+            self.session_rendered = False
+            self._set_status(label, "#45C8D6")
+        self._show_items(key)
+
+    def _show_items(self, *keys):
+        if "overlay_items" in keys:
+            self.overlay_lane.refresh()
+            self.update_live_preview()
+        if "sfx_items" in keys:
+            self.sound_lane.refresh()
+            self._mix_timer.start()  # 連續調整只混音一次
+        self.media_bin.refresh(check_files=False)
+
+    def full_audio_mix(self) -> dict:
+        """混音設定加上音效軌；預覽、所有匯出方式與批次都使用這一份。"""
+        return dict(deepcopy(self.audio_mix_cfg), sfx=[dict(it) for it in self.sfx_items])
+
     def apply_shots(self, cuts, label, merge=None):
         background = self.ent_visual.text().strip()
         if cuts == self.storyboard_items:
@@ -4599,12 +4650,13 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
     def _apply_audio_mix_to_preview(self):
         if self.cached_audio_data is None or len(self.cached_audio_data) == 0:
             return
-        cfg = normalize_audio_mix_config(getattr(self, "audio_mix_cfg", None))
+        cfg = normalize_audio_mix_config(self.full_audio_mix())
         has_stems = self._has_loaded_stems_for_current_audio()
         bg_mono = self._ensure_bg_video_audio_loaded() if cfg["bg_video_audio_enabled"] else None
         has_bg_aud = bool(bg_mono is not None and len(bg_mono) > 0)
         need_preview_mix = (
             has_active_ambient(cfg)
+            or bool(cfg["sfx"])
             or has_bg_aud
             or abs(cfg["master_gain_db"]) >= 0.05
             or bool(cfg["curves"]["master"])

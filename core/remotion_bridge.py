@@ -406,6 +406,7 @@ def build_remotion_props(
     sans_font_rel: str = "",
     ending_sfx_rel: str = "",
     brand_right_logo_rel: str = "",
+    overlay_clips: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """組裝傳入 Remotion `EditorialPosterMV` / `LuxuryPlayerCardMV` 的完整 props 字典。"""
     fps_i = max(1, int(fps))
@@ -433,6 +434,7 @@ def build_remotion_props(
         "mediaFile": media_rel,
         "mediaIsVideo": bool(media_is_video),
         "storyboardClips": list(storyboard_clips or []),
+        "overlayClips": list(overlay_clips or []),
         "transitionStyle": _map_transition_style(cfg),
         "particleStyle": _map_particle_style(cfg),
         "localFontFile": font_rel,
@@ -569,6 +571,17 @@ def render_mv_with_remotion(
             _stage_file(visual_path, public_job_dir / media_name)
             media_rel = f"{job_id}/{media_name}"
 
+        # 2.5 覆蓋軌：與其他引擎同一份繪製程式，逐幀輸出成透明圖片交給排版引擎疊放
+        overlay_clips = []
+        if cfg.get("overlay_items"):
+            from core.overlay_track import stage
+            if progress_callback:
+                progress_callback("✨ Remotion 準備覆蓋軌...", 15)
+            overlay_clips = stage(
+                cfg["overlay_items"], width, height, fps, float(start_sec or 0.0),
+                max(1, int(round(duration_sec * fps))), str(public_job_dir / "overlay"), f"{job_id}/overlay",
+                lambda: cancel_event is not None and cancel_event.is_set())
+
         # 3. 暫存音訊（still 模式不需要解碼音訊，跳過以提速）
         audio_rel = ""
         if still_frame is None and audio_path and os.path.isfile(audio_path):
@@ -655,6 +668,7 @@ def render_mv_with_remotion(
             sans_font_rel=sans_font_rel,
             ending_sfx_rel=ending_sfx_rel,
             brand_right_logo_rel=brand_right_logo_rel,
+            overlay_clips=overlay_clips,
         )
 
         with tempfile.NamedTemporaryFile(

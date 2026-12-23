@@ -15,6 +15,7 @@ import {
 } from "remotion";
 import { Audio, Video } from "@remotion/media";
 import type { EditorialMVProps, LyricCue, StoryboardClip } from "./types";
+import { OverlayLayer } from "./OverlayLayer";
 import { EndingEffectStage, computeEndingAudioVolume } from "./EndingEffectStage";
 
 const FONT_SERIF = "DreamerLuxurySerif";
@@ -850,6 +851,8 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
         </svg>
       </AbsoluteFill>
 
+      <OverlayLayer clips={props.overlayClips} />
+
       {/* 3. 頂部資訊列：垂直置中於 y = 105px，左右嚴格切齊 x = 96px 與 x = 984px */}
       <div
         style={{
@@ -950,6 +953,12 @@ export const LuxuryPlayerCardMV: React.FC<EditorialMVProps> = (props) => {
             storyboardClips={props.storyboardClips || []}
             transitionStyle={props.transitionStyle || "prism_flash"}
             bgMotion={props.bgMotion}
+          />
+          {/* 覆蓋軌在卡片視窗內同位置再疊一次，跨過卡片邊緣仍連續，且不會蓋住歌詞（+1 為邊框） */}
+          <OverlayLayer
+            clips={props.overlayClips}
+            offsetX={contentX0 + 1}
+            offsetY={frameY0 + innerPadTop + 1}
           />
           {props.enableSubtitles && props.subtitles.length > 0 ? (
             <KineticTypographyStage

@@ -339,8 +339,8 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
         sess["media_paths"] = [_pack_path(p) for p in sess["media_paths"]]
     if sess.get("storyboard_paths"):
         sess["storyboard_paths"] = [_pack_path(p) for p in sess["storyboard_paths"]]
-    if sess.get("storyboard_items"):
-        for it in sess["storyboard_items"]:
+    for key in ("storyboard_items", "overlay_items", "sfx_items"):
+        for it in sess.get(key) or ():
             _each_asset(it, _pack_path)
     prelude_dir_raw = str(sess.get("prelude_dir") or "").strip()
     prelude_files: list = []
@@ -424,8 +424,8 @@ def import_project_bundle_zip(zip_path: str, extract_dir: str) -> Dict:
         sess["media_paths"] = [_resolve_rel(p) for p in sess["media_paths"]]
     if sess.get("storyboard_paths"):
         sess["storyboard_paths"] = [_resolve_rel(p) for p in sess["storyboard_paths"]]
-    if sess.get("storyboard_items"):
-        for it in sess["storyboard_items"]:
+    for key in ("storyboard_items", "overlay_items", "sfx_items"):
+        for it in sess.get(key) or ():
             _each_asset(it, _resolve_rel)
     if sess.get("prelude_dir"):
         p_dir = str(sess.get("prelude_dir") or "").strip()

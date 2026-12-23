@@ -274,6 +274,8 @@ def run_export_preflight(
     cd_cover_path: str = "",
     short_visual_path: str = "",
     storyboard_items: Sequence[Dict] = (),
+    overlay_items: Sequence[Dict] = (),
+    sfx_items: Sequence[Dict] = (),
     include_main: bool = True,
     include_short: bool = False,
     short_range: Tuple[float, float] = (0.0, 30.0),
@@ -335,6 +337,23 @@ def run_export_preflight(
                 jump_action="tab",
                 jump_payload=ftab,
             ))
+
+    for label, items in (("覆蓋", overlay_items), ("音效", sfx_items)):
+        lost = sorted({os.path.basename(str(it.get("path"))) for it in items or () if not os.path.isfile(str(it.get("path")))})
+        if lost:
+            issues.append(PreflightIssue(
+                severity="warning",
+                code="missing_track_item",
+                title=f"{label}軌有 {len(lost)} 個素材遺失",
+                detail=f"找不到：{'、'.join(lost[:4])}（輸出時將略過）。",
+            ))
+    if fast_burn and overlay_items:
+        issues.append(PreflightIssue(
+            severity="warning",
+            code="fast_burn_without_overlays",
+            title="極速直壓不會放入覆蓋軌",
+            detail="極速直壓只燒錄字幕，音效軌仍會混入。需要覆蓋軌請改用「高畫質合成」。",
+        ))
 
     if include_main:
         missing_sb = [

@@ -860,6 +860,7 @@ class VideoLane(QWidget):
             self.selected = {i}
         elif i not in self.selected:
             self.selected = group
+        self.studio.focus_lane(self)
         self.refresh()
         if event.button() == Qt.MouseButton.LeftButton and i in self.selected:
             sorting = self.mode.currentIndex() != 1 and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
@@ -995,7 +996,7 @@ class VideoLane(QWidget):
                 self.selected = self._ctrl_toggle
                 self.refresh()
             if not event.modifiers():
-                self.studio._switch_tab("clip", 6)
+                self.studio.show_clip_panel(self)
             return
         track = self.track()
         try:

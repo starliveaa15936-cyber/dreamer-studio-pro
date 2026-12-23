@@ -60,6 +60,7 @@ except Exception:
 from core.audio_io import load_audio_mono_ffmpeg
 from core.bt709 import TO_BT709
 from core import shot_grade
+from core.overlay_track import OverlayTrack
 from core.shot_effects import gpu_view, has_camera, transform, playback
 from core.beat_analyzer import (
     analyze_audio_rhythm,
@@ -896,6 +897,11 @@ def _build_frame_renderer(
         static_overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         draw_cinema_letterbox_on_overlay(static_overlay, W, H, accent_rgb=c_primary)
 
+    # 覆蓋軌：位於畫面與聲浪之上、CD 與所有文字之下；電影黑邊永遠蓋住它
+    overlay_track = OverlayTrack(style_cfg.get("overlay_items"), W, H)
+    open_video_clips.append(overlay_track)
+    inside_bars = static_overlay.getchannel("A").point(lambda v: 255 - v) if static_overlay is not None else None
+
     flash_solid_rgb = Image.new("RGB", (W, H), c_primary)
 
     # Phase 4 升級：只要啟用 GPU 且非 CPU 星塵特效，單圖、多分鏡轉場與影片背景（無額外模糊時）全面走 GPU Shader 單 Pass 合成！
@@ -1050,6 +1056,9 @@ def _build_frame_renderer(
                 wave_cy=wave_cy, wave_bot_y=wave_bot_y, peaks=current_peaks,
                 wave_width_pct=int(style_cfg.get("wave_width_pct", 86) or 86),
             )
+        layer = overlay_track.layer(t_audio + sb_time_offset, inside_bars) if overlay_track.items else None
+        if layer is not None:
+            overlay.alpha_composite(layer)
         if enable_cd and cd_assets:
             draw_cd_on_overlay(
                 overlay=overlay, cd_x=cd_x, cd_y=cd_y, disc_diameter=cd_diam, t=t_audio,

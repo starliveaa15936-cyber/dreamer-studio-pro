@@ -922,6 +922,7 @@ def _render_luxury_card_preview(
     progress_t: Optional[float] = None,
     brand_right_logo_path: str = "",
     bg_blur_px: float = 18.0,
+    layer: Optional[Image.Image] = None,
 ) -> Image.Image:
     scale_k = min(pw / 1080.0, ph / 1920.0) if ph >= pw else (ph / 1080.0) * 0.56
     base = _make_blurred_backdrop(bg_rgb, pw, ph, scale_k, bg_blur_px=bg_blur_px)
@@ -951,6 +952,8 @@ def _render_luxury_card_preview(
     frame_glass_fill = (10, 12, 18, 89)
     frame_col = (255, 255, 255, 56)
     draw.rectangle((fx0, fy0, fx1, fy1), fill=frame_glass_fill, outline=frame_col, width=1)
+    if layer is not None:
+        overlay.alpha_composite(layer)
 
     # 2. 頂部資訊列：垂直置中於 y = 105px，左右嚴格對齊 x = 96px 與 x = 984px（純文字無圓點）
     left_main, left_sub = _split_pipe(brand_left)
@@ -1015,6 +1018,8 @@ def _render_luxury_card_preview(
     sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=max(4.0, 13.0 * scale_k)))
 
     card_art = _contain_resize(bg_rgb, card_w, card_h).convert("RGBA")
+    if layer is not None:
+        card_art.alpha_composite(layer.crop((card_x, card_y, card_x + card_w, card_y + card_h)))
     base.alpha_composite(overlay)
     base.alpha_composite(sh_layer, dest=(card_x - sh_pad, card_y - sh_pad + sh_yoff))
     overlay = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
@@ -1147,6 +1152,7 @@ def _render_editorial_poster_preview(
     enable_wave: bool,
     serif_path: str,
     brand_right_logo_path: str = "",
+    layer: Optional[Image.Image] = None,
 ) -> Image.Image:
     is_portrait = ph > pw
     scale_k = min(pw, ph) / 1080.0
@@ -1165,6 +1171,8 @@ def _render_editorial_poster_preview(
     mist_arr[:, :, 2] = 38
     mist_arr[:, :, 3] = alpha_col[:, None]
     base.alpha_composite(Image.fromarray(mist_arr), dest=(0, mist_y0))
+    if layer is not None:
+        base.alpha_composite(layer)
 
     # 左上直排品牌 + 右上英文品牌
     b_left = (brand_left or "").split("||")[0].strip()
@@ -1356,6 +1364,7 @@ def render_remotion_live_preview(
     progress_t: Optional[float] = None,
     brand_right_logo_path: str = "",
     bg_blur_px: float = 18.0,
+    layer: Optional[Image.Image] = None,
 ) -> Image.Image:
     """
     即時渲染單幀 Remotion 商業排版預覽圖（RGB PIL.Image）。
@@ -1382,6 +1391,7 @@ def render_remotion_live_preview(
             enable_wave=enable_wave,
             serif_path=serif_path,
             brand_right_logo_path=brand_right_logo_path,
+            layer=layer,
         )
 
     return _render_luxury_card_preview(
@@ -1404,4 +1414,5 @@ def render_remotion_live_preview(
         progress_t=progress_t,
         brand_right_logo_path=brand_right_logo_path,
         bg_blur_px=bg_blur_px,
+        layer=layer,
     )

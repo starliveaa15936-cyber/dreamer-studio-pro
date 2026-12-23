@@ -19,6 +19,18 @@ export interface StoryboardClip {
   baked?: boolean;
 }
 
+/** 覆蓋軌：Python 端已完成縮放、去背與循環，這裡只負責逐幀疊放。 */
+export interface OverlayClip {
+  from: number;
+  files: string[];
+  order: number[];
+  levels: number[];
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export type EditorialMVProps = {
   width: number;
   height: number;
@@ -31,6 +43,7 @@ export type EditorialMVProps = {
   mediaFile: string;
   mediaIsVideo: boolean;
   storyboardClips: StoryboardClip[];
+  overlayClips?: OverlayClip[];
   transitionStyle: "prism_flash" | "crossfade" | "flash_white" | "zoom_cut" | "slide_pan" | "none";
   particleStyle: "none" | "bokeh" | "petals" | "snow";
   localFontFile: string;

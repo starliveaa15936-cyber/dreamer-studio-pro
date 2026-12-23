@@ -30,8 +30,9 @@ def _needs_proxy(video, seconds):
 class _Source:
     """One open file. Keeps decoding forwards and seeks only when that is shorter."""
 
-    def __init__(self, path, size, forward_limit):
+    def __init__(self, path, size, forward_limit, alpha=False):
         self.path, self.size, self.forward_limit = str(path), size, forward_limit
+        self.alpha, self.stamp = alpha, None
         self._open()
 
     def _open(self):
@@ -42,6 +43,13 @@ class _Source:
         try:
             self.stream = self.container.streams.video[0]
             self.stream.thread_type = "AUTO"
+            # FFmpeg's own VP8/VP9 decoders drop transparency; libvpx keeps it.
+            codec = self.stream.codec_context.name
+            self.vpx = None
+            if self.alpha and codec in ("vp8", "vp9") and self.stream.metadata.get("alpha_mode") == "1":
+                self.vpx = "libvpx" if codec == "vp8" else "libvpx-vp9"
+            clear = self.vpx or any(part.is_alpha for part in self.stream.codec_context.format.components)
+            self.pixels = "rgba" if self.alpha and clear else "rgb24"
             self.offset = (self.container.start_time or 0) / 1_000_000
             self.duration = (self.container.duration or 0) / 1_000_000
             self._start_decoding()
@@ -54,9 +62,16 @@ class _Source:
 
     def _start_decoding(self):
         self.frame = self.following = None
-        self.frames = self.container.decode(self.stream)
+        self.frames = self._decode_vpx() if self.vpx else self.container.decode(self.stream)
         self._advance()
         self._advance()
+
+    def _decode_vpx(self):
+        import av
+
+        decoder = av.CodecContext.create(self.vpx, "r")
+        for packet in self.container.demux(self.stream):
+            yield from decoder.decode(packet)
 
     def _time(self, frame):
         if frame.time is None:
@@ -91,6 +106,7 @@ class _Source:
             self._seek(t)
         while self.following is not None and self._time(self.following) <= t:
             self._advance()
+        self.stamp = self.frame.pts
         return self._to_rgb(self.frame)
 
     def _to_rgb(self, frame):
@@ -103,7 +119,7 @@ class _Source:
             out_w = max(2, round(w * out_h / h))
         if turn in (90, 270):
             out_w, out_h = out_h, out_w
-        rgb = frame.reformat(width=out_w, height=out_h, format="rgb24", interpolation="FAST_BILINEAR").to_ndarray()
+        rgb = frame.reformat(width=out_w, height=out_h, format=self.pixels, interpolation="FAST_BILINEAR").to_ndarray()
         return np.ascontiguousarray(np.rot90(rgb, turn // 90)) if turn else rgb
 
     def close(self):
@@ -114,13 +130,13 @@ class _Source:
 class PreviewClip:
     """Same small interface as a MoviePy clip: duration, get_frame(t), close()."""
 
-    def __init__(self, path, size):
+    def __init__(self, path, size, alpha=False):
         self.path, self.size = path, size
-        self.source = _Source(path, size, forward_limit=4.0)
+        self.source = _Source(path, size, forward_limit=4.0, alpha=alpha)
         # Loops are timed against the original, whose sound may outlast its picture.
         self.duration = round(self.source.duration, 2) or 1.0
         self.on_proxy = False
-        if _needs_proxy(self.source.stream, self.duration):
+        if self.source.pixels == "rgb24" and _needs_proxy(self.source.stream, self.duration):  # proxies have no alpha
             proxies.request(path)
         else:
             self.on_proxy = None  # already light enough

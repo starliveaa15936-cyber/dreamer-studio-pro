@@ -52,6 +52,7 @@ from mv_renderer import (
     render_animated_bg_frame,
 )
 from core import shot_grade
+from core.overlay_track import OverlayTrack, source_time
 from core.shot_effects import gpu_view, has_camera, transform, playback, loop_key
 from core.beat_analyzer import sample_rhythm_at, sample_storyboard_blend, sample_storyboard_blend_ex
 from core.remotion_preview import render_remotion_live_preview
@@ -86,8 +87,9 @@ class _AsyncPreviewVideoReader:
     on_ready = None  # 背景解出新影格時呼叫（於背景執行緒）
 
     def __init__(self, video_path: str, target_w: int, target_h: int, async_open: bool = False, initial_t: float = 0.0,
-                 on_ready=None):
+                 on_ready=None, alpha: bool = False):
         self.video_path = video_path
+        self.alpha = alpha
         self.on_ready = on_ready
         self._async_open = bool(async_open)
         self._target_w = max(160, int(target_w))
@@ -119,7 +121,7 @@ class _AsyncPreviewVideoReader:
             if self._closed:
                 return False
             try:
-                clip = PreviewMixin._open_fast_preview_clip(self.video_path, self._target_w, self._target_h)
+                clip = PreviewMixin._open_fast_preview_clip(self.video_path, self._target_w, self._target_h, self.alpha)
                 if self._closed:
                     try:
                         clip.close()
@@ -138,7 +140,7 @@ class _AsyncPreviewVideoReader:
                 return self._last_frame
             if self._clip is None:
                 try:
-                    clip = PreviewMixin._open_fast_preview_clip(self.video_path, self._target_w, self._target_h)
+                    clip = PreviewMixin._open_fast_preview_clip(self.video_path, self._target_w, self._target_h, self.alpha)
                     if self._closed:
                         try:
                             clip.close()
@@ -317,7 +319,7 @@ class PreviewMixin:
         return self._cached_subs, self._cached_word_map
 
     @staticmethod
-    def _open_fast_preview_clip(video_path: str, target_w: int, target_h: int):
+    def _open_fast_preview_clip(video_path: str, target_w: int, target_h: int, alpha: bool = False):
         """以 FFmpeg 降採樣開啟即時預覽影片（略過音訊解碼，4K/1080p 直降預覽尺寸，速度提升 4~8 倍）。"""
         tw = max(480, min(960, int(target_w)))
         th = max(360, min(720, int(target_h)))
@@ -325,7 +327,7 @@ class PreviewMixin:
         tr = (tw, None) if tw >= th else (None, th)
         try:
             from core.preview_video import PreviewClip
-            return PreviewClip(video_path, tr)
+            return PreviewClip(video_path, tr, alpha)
         except Exception:
             logger.warning("PyAV 無法開啟影片，改用相容讀取器：%s", video_path, exc_info=True)
         try:
@@ -418,6 +420,7 @@ class PreviewMixin:
         async_open: bool = False,
         initial_t: float = 0.0,
         channel=None,
+        alpha: bool = False,
     ) -> Optional[_AsyncPreviewVideoReader]:
         cache = getattr(self, "_sb_preview_vids", None)
         if cache is None:
@@ -430,7 +433,7 @@ class PreviewMixin:
             cache.pop(cache_key, None)
             cache[cache_key] = reader
             return reader
-        while len(cache) >= 6:
+        while len(cache) >= 6 + min(6, len(getattr(self, "overlay_items", None) or ())):
             old_key, old_reader = next(iter(cache.items()))
             cache.pop(old_key, None)
             try:
@@ -439,7 +442,7 @@ class PreviewMixin:
                 pass
         try:
             reader = _AsyncPreviewVideoReader(path, PW, PH, async_open=async_open, initial_t=initial_t,
-                                              on_ready=self._notify_preview_frame)
+                                              on_ready=self._notify_preview_frame, alpha=alpha)
             cache[cache_key] = reader
             return reader
         except Exception:
@@ -531,8 +534,35 @@ class PreviewMixin:
             return transform(img, shot, t_local)
         return img
 
+    def _preview_overlay_layer(self, t: float, PW: int, PH: int, keep=None) -> Optional[Image.Image]:
+        """覆蓋軌在歌曲時間 t 的圖層；播放時影片在背景解碼，位置、淡化與去背和匯出共用同一份程式。"""
+        items = getattr(self, "overlay_items", None)
+        if not items:
+            return None
+        key = (PW, PH, repr(items))
+        if getattr(self, "_overlay_track_key", None) != key:
+            old = getattr(self, "_overlay_track", None)
+            track = OverlayTrack(items, PW, PH, video=self._overlay_video_frame)
+            if old is not None and (old.W, old.H) == (PW, PH):
+                track._pictures = old._pictures  # 拖滑桿時不必重讀圖片
+            self._overlay_track, self._overlay_track_key = track, key
+        return self._overlay_track.layer(t, keep)
+
+    def _overlay_video_frame(self, index: int, item: dict, t: float):
+        track = self._overlay_track
+        playing = self._preview_reads_async()
+        reader = self._get_or_create_sb_video_reader(
+            item["path"], track.W, track.H, async_open=playing, initial_t=float(item.get("clip_in") or 0),
+            channel=("overlay", index), alpha=True)
+        if reader is None or (reader._clip is None and (playing or not reader._open_clip_sync())):
+            return None, None
+        return reader.get_frame_at_bg_time(
+            source_time(item, t, reader.duration), track.W, track.H, is_playing=playing, keep_aspect=True)
+
     def _close_storyboard_preview_videos(self, keep=()) -> None:
         cache = getattr(self, "_sb_preview_vids", None) or {}
+        if keep:
+            keep = {*keep, *(it["path"] for it in getattr(self, "overlay_items", None) or ())}
         for key, reader in list(cache.items()):
             if (key[0] if isinstance(key, tuple) else key) in keep:
                 continue
@@ -874,6 +904,9 @@ class PreviewMixin:
 
         if (not is_short_prev) and hasattr(self, "sw_letterbox") and self.sw_letterbox.isChecked():
             draw_cinema_letterbox_on_overlay(overlay, PW, PH, accent_rgb=c_primary)
+            inside_bars = overlay.getchannel("A").point(lambda v: 255 - v)
+        else:
+            inside_bars = None
 
         cd_diam_full = CD_SIZE_MAP.get(self.cb_cd_size.currentText(), 200)
         cd_diam_s = max(48, int(round(cd_diam_full * r_scale)))
@@ -915,6 +948,10 @@ class PreviewMixin:
                 self.last_wave_bbox = (int(W * 0.05), max(0, wave_cy_f - 90), int(W * 0.95), min(H, wave_cy_f + 90))
         else:
             self.last_wave_bbox = None
+
+        layer = self._preview_overlay_layer(t, PW, PH, inside_bars)
+        if layer is not None:
+            overlay.alpha_composite(layer)
 
         if use_cd:
             cd_assets = self._get_preview_cd_assets(cd_diam_s, c_primary)
@@ -1363,6 +1400,7 @@ class PreviewMixin:
                     enable_subtitles=enable_sub,
                     enable_wave=enable_wav,
                     bg_blur_px=eff_bg_blur,
+                    layer=self._preview_overlay_layer(t, PW, PH),
                 )
                 self._clear_preview_boxes()
                 # 即時預覽同步套用片尾收束特效（CRT 電視關機 0.45s / 中心漩渦坍縮 0.60s）

@@ -375,7 +375,8 @@ class MediaBin(QWidget):
         self.refresh(check_files=False)
 
     def refresh(self, *, check_files=True):
-        counts = Counter(map(os.path.normcase, self.studio.storyboard_paths))
+        extra = [it["path"] for it in (*self.studio.overlay_items, *self.studio.sfx_items)]
+        counts = Counter(map(os.path.normcase, [*self.studio.storyboard_paths, *extra]))
         audio = os.path.normcase(self.studio.ent_audio.text())
         metrics = self.fontMetrics()
         folders = set()
@@ -392,7 +393,7 @@ class MediaBin(QWidget):
                 self.exists[p] = present
             norm = os.path.normcase(p)
             media_type = kind(p)
-            count = int(audio == norm) if media_type == "音樂" else counts[norm]
+            count = counts[norm] + int(media_type == "音樂" and audio == norm)
             state = (self.exists[p], bool(meta.get("star")), count)
             if self.labels.get(p) == state:
                 continue
@@ -486,6 +487,8 @@ class MediaBin(QWidget):
         menu = QMenu(self)
         meta = self.meta.setdefault(path, {})
         use = menu.addAction("設為主音樂" if kind(path) == "音樂" else "放入播放位置")
+        lane = self.studio.sound_lane if kind(path) == "音樂" else self.studio.overlay_lane
+        layer = menu.addAction(f"放入{lane.LABEL}軌（播放位置）")
         view = menu.addAction("預覽")
         fav = menu.addAction("取消收藏" if meta.get("star") else "加入收藏")
         group = menu.addAction("指定素材群組…")
@@ -499,6 +502,8 @@ class MediaBin(QWidget):
                 self.studio._on_audio_selected(path)
             else:
                 self.studio.place_media(path, self.studio.preview_time)
+        elif choice == layer:
+            lane.add(path, self.studio.preview_time)
         elif choice == view:
             self.preview(item)
         elif choice == fav:
@@ -518,6 +523,7 @@ class MediaBin(QWidget):
                 for parts in self.patterns.values()
                 for s in parts
             }
+            in_use_keys.update(_norm_path(s.get("path")) for s in self.references())
             in_use_keys.update(_norm_path(p) for p in self.studio.storyboard_paths)
             in_use_keys.update(_norm_path(f.text()) for f in self.path_fields())
             if target_key and target_key in in_use_keys:
@@ -553,6 +559,8 @@ class MediaBin(QWidget):
 
     def references(self):
         yield from self.studio.storyboard_items
+        yield from self.studio.overlay_items
+        yield from self.studio.sfx_items
         for parts in self.patterns.values():
             yield from parts
 
@@ -646,7 +654,7 @@ class MediaBin(QWidget):
         w.session_rendered = False
         w._reload_storyboard_cache()
         w._refresh_storyboard_schedule()
-        w.update_live_preview()
+        w._show_items("overlay_items", "sfx_items")
         w.save_session_state()
         w._set_status(f"已重連 {len(replacements)} 個素材，仍有 {len(self.missing_paths())} 個待處理", "#62DCC1")
 
