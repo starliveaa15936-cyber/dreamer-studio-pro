@@ -1192,14 +1192,16 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         ai_row1.setSpacing(6)
         self.cb_align_model = QComboBox()
         self.cb_align_model.addItems(self._build_model_choices())
-        idx_small = next((i for i in range(self.cb_align_model.count()) if self.cb_align_model.itemText(i).startswith("small")), 0)
-        self.cb_align_model.setCurrentIndex(idx_small)
+        flagship = self.cb_align_model.findText("large-v3 ", Qt.MatchFlag.MatchStartsWith)
+        if flagship >= 0:
+            self.cb_align_model.setCurrentIndex(flagship)
         self.cb_align_model.setMinimumWidth(160)
         self.cb_align_model.currentIndexChanged.connect(self._refresh_align_device_badge)
         ai_row1.addWidget(self.cb_align_model, 1)
 
         self.cb_align_lang = QComboBox()
         self.cb_align_lang.addItems(["自動偵測", "zh (中文)", "en (英文)", "ja (日文)", "ko (韓文)"])
+        self.cb_align_lang.setCurrentText("zh (中文)")
         self.cb_align_lang.setMinimumWidth(112)
         ai_row1.addWidget(self.cb_align_lang)
         self.align_advanced = QPushButton("進階設定  ·  模型、語言與人聲處理  ▾")
@@ -1223,7 +1225,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         ai_sw_row.addWidget(self.sw_voice_filter)
 
         self.sw_vocal_sep = ToggleSwitch("人聲分離", accent="#38BDF8")
-        self.sw_vocal_sep.setChecked(False)
+        self.sw_vocal_sep.setChecked(True)
         self.sw_vocal_sep.setToolTip("使用 HTDemucs AI 剝離重鼓點與重金屬伴奏（對齊更準，多耗約 15~30 秒）")
         ai_sw_row.addWidget(self.sw_vocal_sep)
 
