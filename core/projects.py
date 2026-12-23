@@ -9,7 +9,7 @@ import re
 import sys
 import threading
 import uuid
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from core.credential_guard import public_data
 from core.config import load_json_safe, save_json_atomic
@@ -159,9 +159,11 @@ class BatchRenderQueue:
         style_cfg: Dict,
         subtitles: List,
         short_job: Optional[Dict] = None,
+        short_jobs: Sequence[Dict] = (),
         start_sec: float = 0.0,
         end_sec: Optional[float] = None,
     ) -> Dict:
+        shorts = [dict(sj) for sj in (short_jobs or ([short_job] if short_job else []))]
         job = {
             "id": uuid.uuid4().hex[:8],
             "title": (title or "").strip() or "MV_Rendered",
@@ -172,7 +174,8 @@ class BatchRenderQueue:
             "output_path": output_path,
             "style_cfg": dict(style_cfg),
             "subtitles": list(subtitles),
-            "short_job": dict(short_job) if short_job else None,
+            "short_job": shorts[0] if shorts else None,
+            "short_jobs": shorts,
             "start_sec": float(start_sec or 0.0),
             "end_sec": (float(end_sec) if end_sec is not None else None),
             "status": "pending",
@@ -225,7 +228,8 @@ class BatchRenderQueue:
                     progress_cb(job_i, total, overall, f"[{step_idx + 1}/{total}] {job['title']} · {msg}")
 
             try:
-                has_short = bool(job.get("short_job"))
+                shorts = job["short_jobs"]
+                main_share = 72.0 if shorts else 100.0
                 out_main = render_fn(
                     audio_path=job["audio_path"],
                     visual_path=job["visual_path"],
@@ -237,32 +241,43 @@ class BatchRenderQueue:
                     start_sec=float(job.get("start_sec") or 0.0),
                     end_sec=job.get("end_sec"),
                     stage_label=job["title"],
-                    prog_range=(0.0, 72.0) if has_short else (0.0, 100.0),
+                    prog_range=(0.0, main_share),
                     cancel_event=cancel_event,
                     progress_callback=_sub_prog,
                 )
                 job["outputs"].append(out_main)
                 all_outputs.append(out_main)
 
-                if has_short:
-                    sj = job["short_job"]
-                    out_sh = render_fn(
-                        audio_path=job["audio_path"],
-                        visual_path=sj["visual_path"],
-                        cd_cover_path=job["cd_cover_path"],
-                        song_title=job["title"],
-                        output_path=sj["output_path"],
-                        full_subtitles=job["subtitles"],
-                        style_cfg=sj["style_cfg"],
-                        start_sec=sj["start_sec"],
-                        end_sec=sj["end_sec"],
-                        stage_label=f"{job['title']} (9:16)",
-                        prog_range=(72.0, 100.0),
-                        cancel_event=cancel_event,
-                        progress_callback=_sub_prog,
-                    )
+                failures = []
+                for number, sj in enumerate(shorts, start=1):
+                    name = "9:16" if len(shorts) == 1 else f"9:16 {number}/{len(shorts)}"
+                    share = (100.0 - main_share) / len(shorts)
+                    try:
+                        out_sh = render_fn(
+                            audio_path=job["audio_path"],
+                            visual_path=sj["visual_path"],
+                            cd_cover_path=job["cd_cover_path"],
+                            song_title=job["title"],
+                            output_path=sj["output_path"],
+                            full_subtitles=job["subtitles"],
+                            style_cfg=sj["style_cfg"],
+                            start_sec=sj["start_sec"],
+                            end_sec=sj["end_sec"],
+                            stage_label=f"{job['title']} ({name})",
+                            prog_range=(main_share + share * (number - 1), main_share + share * number),
+                            cancel_event=cancel_event,
+                            progress_callback=_sub_prog,
+                        )
+                    except InterruptedError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - the other shorts are still worth making
+                        logger.exception("批次佇列短片失敗：%s %s", job["title"], name)
+                        failures.append(f"{name}：{exc}")
+                        continue
                     job["outputs"].append(out_sh)
                     all_outputs.append(out_sh)
+                if failures:
+                    raise RuntimeError("；".join(failures))
 
                 job["status"] = "done"
                 done_cnt += 1
@@ -288,6 +303,7 @@ _SESSION_ASSET_KEYS = ("audio_path", "visual_path", "cd_cover_path")
 _SETTINGS_ASSET_KEYS = (
     "short_visual_path", "custom_font_path", "watermark_path",
     "ending_sfx_path", "intro_video_path", "outro_video_path",
+    "short_brand_logo_path",
 )
 
 
@@ -296,6 +312,17 @@ def _each_asset(item, change) -> None:
     for key in ("path", "lut"):
         if isinstance(item, dict) and item.get(key):
             item[key] = change(item[key])
+
+
+def _each_nested_asset(sess, cfg, change) -> None:
+    """額外短片的專屬背景與自訂環境音。"""
+    for data in (sess, cfg):
+        for clip in data.get("extra_short_clips") or ():
+            if isinstance(clip, dict) and clip.get("visual_path"):
+                clip["visual_path"] = change(clip["visual_path"])
+        mix = data.get("audio_mix")
+        if isinstance(mix, dict) and mix.get("ambient_path"):
+            mix["ambient_path"] = change(mix["ambient_path"])
 
 
 def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
@@ -357,6 +384,7 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
     for k in _SETTINGS_ASSET_KEYS:
         if cfg.get(k):
             cfg[k] = _pack_path(cfg[k])
+    _each_nested_asset(sess, cfg, _pack_path)
 
     parent = os.path.dirname(os.path.abspath(output_zip_path))
     if parent:
@@ -435,4 +463,5 @@ def import_project_bundle_zip(zip_path: str, extract_dir: str) -> Dict:
     for k in _SETTINGS_ASSET_KEYS:
         if cfg.get(k):
             cfg[k] = _resolve_rel(cfg[k])
+    _each_nested_asset(sess, cfg, _resolve_rel)
     return doc

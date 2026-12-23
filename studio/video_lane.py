@@ -358,13 +358,17 @@ class ClipInspector(QScrollArea):
                 if mode and mode != "cut":
                     shot["transition"] = mode
             shot.update(changed)
+            if "clip_in" in changed and shot.get("phase"):  # In now names the first picture shown.
+                shot.setdefault("camera_phase", shot["phase"])
+                shot["phase"] = 0
             if "speed" in changed:
                 shot["speed"] = self._loaded["speed"]
                 edits.set_speed(shot, changed["speed"])
             if "start_sec" in keys or "end_sec" in keys:
                 track, i = edits.adjust_clip(track, i, None, now["start_sec"], lane.floor(), lane.ceiling(),
                                              bounds=(now["start_sec"], now["end_sec"]))
-            done = lane.commit(track, "片段設定", {i}, merge=(i, keys))
+            done = lane.commit(track, "片段設定", {i}, merge=(i, keys),
+                               trimmed=i if "start_sec" in keys and "end_sec" not in keys else None)
             if done and mode is not None and mode != "cut" and not lane.studio.audio_player.is_playing:
                 lane.preview_transition(i)
         except (ValueError, OSError) as exc:
@@ -484,9 +488,11 @@ class VideoLane(QWidget):
         self.studio._set_status(message, "#F5B942")
         QToolTip.showText(self.mapToGlobal(self.rect().center()), message, self)
 
-    def commit(self, track, label, selected, merge=None):
+    def commit(self, track, label, selected, merge=None, trimmed=None):
         from studio.media_bin import can_transition
 
+        # A transition may appear or disappear below; the trimmed shot keeps its timing either way.
+        when = edits.origin(track, trimmed) if trimmed is not None else None
         edits.check(track, self.studio.audio_duration)
         for i, shot in enumerate(track):
             if (shot.get("auto_transition") and not shot.get("locked")
@@ -499,6 +505,8 @@ class VideoLane(QWidget):
                 )
             if shot.get("fill") and not shot["path"]:
                 shot["path"] = self.studio.track_background()
+        if when is not None:
+            edits.anchor(track, trimmed, when)
         if self.studio.apply_shots(edits.serialize(track), label, merge):
             self.selected = selected
             self.refresh()
@@ -982,7 +990,10 @@ class VideoLane(QWidget):
                 for shot in result:
                     if shot.get("fill") and not shot["path"]:
                         shot["path"] = self.studio.track_background()
-                self.commit(result, "調整長度" if edge is not None else "移動影像", {index})
+                self.commit(result, "調整長度" if edge is not None else "移動影像", {index},
+                            trimmed=index if edge == i else
+                            edge if edge is not None and self.mode.currentIndex() == 2 and edge < len(result)
+                            and not result[edge].get("fill") else None)
             return
         if order is not None:
             result, chosen = order

@@ -554,7 +554,7 @@ class MediaBin(QWidget):
 
     def path_fields(self):
         names = ("ent_audio", "ent_visual", "ent_cd_cover", "ent_short_visual", "ent_watermark",
-                 "ent_intro_video", "ent_outro_video", "ent_ending_sfx", "ent_font")
+                 "ent_intro_video", "ent_outro_video", "ent_ending_sfx", "ent_font", "ent_short_brand_logo")
         return [getattr(self.studio, n) for n in names if hasattr(self.studio, n)]
 
     def references(self):
@@ -584,6 +584,9 @@ class MediaBin(QWidget):
             _collect(item.get("lut"))
         for item in self.studio._get_normalized_extra_shorts():
             _collect(item.get("visual_path"))
+        mix = getattr(self.studio, "audio_mix_cfg", None) or {}
+        if mix.get("ambient_preset") == "custom":
+            _collect(mix.get("ambient_path"))
         return sorted(by_key.values())
 
     def relink_folder(self):
@@ -649,6 +652,12 @@ class MediaBin(QWidget):
             new = _mapped(item.get("visual_path"))
             if new:
                 item["visual_path"] = new
+        mix = getattr(w, "audio_mix_cfg", None) or {}
+        new = _mapped(mix.get("ambient_path"))
+        if new:
+            mix["ambient_path"] = new
+            w._sync_audio_mix_ui()
+            w._apply_audio_mix_to_preview()
         w._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
         w.cached_cd_key = w._watermark_preview_cache_key = None
         w.session_rendered = False

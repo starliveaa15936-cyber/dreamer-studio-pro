@@ -104,15 +104,16 @@ def separate_stems_demucs(
     audio_path: str,
     cache_root: Optional[str] = None,
     model_name: str = "htdemucs",
-    timeout_sec: float = 600.0,
+    cancel_event=None,
+    progress=None,
 ) -> Tuple[str, str]:
     """
     使用本機 Demucs (--two-stems=vocals) 分離人聲與背景伴奏，
     同時回傳 (vocals_wav_path, no_vocals_wav_path)。
     依 (檔案路徑, 修改時間) 快取於 tempdir，同一首歌重複操作免重複分離。
+    cancel_event 觸發時丟出 InterruptedError；progress(百分比) 回報進度。
     """
     import hashlib
-    import sys
     import tempfile
 
     if not audio_path or not os.path.isfile(audio_path):
@@ -132,25 +133,10 @@ def separate_stems_demucs(
     ):
         return vocals_wav, inst_wav
 
-    os.makedirs(job_dir, exist_ok=True)
-    creationflags = 0x08000000 if os.name == "nt" else 0
-    cmd = [
-        sys.executable, "-m", "demucs",
-        "--two-stems=vocals",
-        "-n", model_name,
-        "-o", job_dir,
-        abs_p,
-    ]
-    proc = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout_sec,
-        creationflags=creationflags,
-    )
-    if proc.returncode != 0 or not os.path.isfile(inst_wav) or not os.path.isfile(vocals_wav):
-        err = proc.stderr.decode("utf-8", errors="replace").strip()[-350:]
-        raise RuntimeError(f"Demucs 人聲分離失敗（請確認已安裝 demucs 套件）：{err}")
+    from core.separation import separate
+
+    os.makedirs(os.path.dirname(vocals_wav), exist_ok=True)
+    separate(abs_p, vocals_wav, inst_wav, model_name, cancel_event, progress)
     return vocals_wav, inst_wav
 
 
@@ -158,7 +144,8 @@ def separate_instrumental_demucs(
     audio_path: str,
     cache_root: Optional[str] = None,
     model_name: str = "htdemucs",
-    timeout_sec: float = 600.0,
+    cancel_event=None,
+    progress=None,
 ) -> str:
     """
     使用本機 Demucs 分離人聲並取得純伴奏音軌 (no_vocals.wav)，供一鍵輸出 KTV 純伴唱版 MV。
@@ -167,7 +154,8 @@ def separate_instrumental_demucs(
         audio_path=audio_path,
         cache_root=cache_root,
         model_name=model_name,
-        timeout_sec=timeout_sec,
+        cancel_event=cancel_event,
+        progress=progress,
     )
     return inst_wav
 

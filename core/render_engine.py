@@ -59,6 +59,7 @@ except Exception:
 
 from core.audio_io import load_audio_mono_ffmpeg
 from core.bt709 import TO_BT709
+from core.hdr import curve, filters, repair
 from core import shot_grade
 from core.overlay_track import OverlayTrack
 from core.shot_effects import gpu_view, has_camera, transform, playback
@@ -203,6 +204,7 @@ def probe_media_info(media_path: str) -> Dict:
         "has_video": False,
         "has_audio": False,
         "is_hdr": False,
+        "hdr_curve": "",
     }
     if not media_path or not os.path.exists(media_path):
         return info
@@ -235,22 +237,19 @@ def probe_media_info(media_path: str) -> Dict:
 
     low_err = stderr_txt.lower()
     # 僅以明確 HDR 傳輸曲線／色域標記判定（避免 10-bit SDR yuv420p10le 被誤判做色調映射發暗）
-    hdr_markers = ("smpte2084", "arib-std-b67", "bt2020nc", "bt2020ncl", "hdr10")
-    info["is_hdr"] = info["has_video"] and any(mk in low_err for mk in hdr_markers)
+    info["hdr_curve"] = curve("".join(re_line for re_line in low_err.splitlines() if "video:" in re_line))
+    info["is_hdr"] = info["has_video"] and bool(info["hdr_curve"])
     return info
 
 
 def convert_hdr_video_to_sdr(src_path: str, dst_path: str, timeout_sec: float = 180.0) -> str:
     """
-    將 10-bit HDR 背景影片轉為標準 BT.709 SDR（防止直接合成發灰褪色，借鏡 ffmpeg-skill）。
-    優先使用 zscale + Hable 色調映射，若編譯版不支援 zscale 則自動退回安全色彩轉換。
+    將 HDR 或廣色域影片轉為標準 BT.709 SDR（中間調與膚色維持原亮度，只壓縮高光）。
     """
     ffmpeg_exe = get_ffmpeg_exe()
     creationflags = 0x08000000 if os.name == "nt" else 0
-    vf_candidates = [
-        "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable,zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
-        "format=yuv420p,eq=contrast=1.08:saturation=1.18",
-    ]
+    vf_candidates = [*filters(probe_media_info(src_path).get("hdr_curve") or "smpte2084"),
+                     "format=yuv420p,eq=contrast=1.08:saturation=1.18"]
     for vf in vf_candidates:
         cmd = [
             ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
@@ -287,7 +286,7 @@ def _sdr_cache_path(src_path: str) -> Optional[str]:
         st = os.stat(src_path)
     except OSError:
         return None
-    key = f"{os.path.normcase(os.path.abspath(src_path))}|{st.st_size}|{st.st_mtime_ns}"
+    key = f"2|{os.path.normcase(os.path.abspath(src_path))}|{st.st_size}|{st.st_mtime_ns}"
     digest = hashlib.sha1(key.encode("utf-8", errors="replace")).hexdigest()[:16]
     return os.path.join(tempfile.gettempdir(), f"{_SDR_CACHE_PREFIX}{digest}.mp4")
 
@@ -1717,7 +1716,7 @@ def concat_intro_outro_videos(
         seg_dur = max(0.2, float(pinfo.get("duration") or 1.0))
         fc_parts.append(
             f"[{i}:v:0]scale={w_i}:{h_i}:force_original_aspect_ratio=decrease,"
-            f"pad={w_i}:{h_i}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"
+            f"pad={w_i}:{h_i}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,{repair(sp)}"
             f"fps={fps_i},{TO_BT709},setpts=PTS-STARTPTS[v{i}]"
         )
         if pinfo.get("has_audio"):
@@ -1997,6 +1996,7 @@ def render_mv_video(
         # HDR 背景影片在主程序只轉一次 SDR（平行工作程序直接共用同一個暫存檔），渲染結束後刪除
         cleanup_stale_sdr_cache()
         video_srcs = [visual_path] + [it["path"] for it in sb_items_cfg] + list(style_cfg.get("storyboard_paths") or [])
+        video_srcs += [it.get("path") for it in style_cfg.get("overlay_items") or ()]
         seen_srcs = set()
         for vp in video_srcs:
             if not vp or not str(vp).lower().endswith(_VIDEO_EXTS) or not os.path.exists(vp):

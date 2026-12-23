@@ -205,6 +205,26 @@ def _normalize_remotion_offsets(style_cfg: Dict[str, Any], height: int) -> Tuple
     return tx, ty, wy, sy
 
 
+def _without_hdr(cfg, visual_path, made):
+    """Point the job at ordinary-colour copies of HDR clips. New copies are added to `made`."""
+    from core.render_engine import prepare_sdr_video
+
+    def plain(path):
+        if not path or Path(str(path)).suffix.lower() not in VIDEO_EXTS or not os.path.isfile(path):
+            return path
+        copy, created = prepare_sdr_video(path)
+        if created:
+            made.append(copy)
+        return copy
+
+    for key in ("storyboard_items", "overlay_items"):
+        if cfg.get(key):
+            cfg[key] = [dict(item, path=plain(item.get("path"))) if isinstance(item, dict) else item for item in cfg[key]]
+    if cfg.get("storyboard_paths"):
+        cfg["storyboard_paths"] = [plain(path) for path in cfg["storyboard_paths"]]
+    return plain(visual_path)
+
+
 def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event, overlap=0):
     """Bake per-shot sampling that browser video elements cannot reproduce."""
     from contextlib import ExitStack
@@ -549,9 +569,11 @@ def render_mv_with_remotion(
     public_job_dir = proj / "public" / job_id
     proc = None
     props_tmp_path: Optional[Path] = None
+    converted: List[str] = []
 
     try:
         public_job_dir.mkdir(parents=True, exist_ok=True)
+        visual_path = _without_hdr(cfg, visual_path, converted)
 
         # 2. 暫存背景圖/影片與多分鏡腳本素材
         media_rel = ""
@@ -782,3 +804,5 @@ def render_mv_with_remotion(
             except OSError:
                 pass
         shutil.rmtree(public_job_dir, ignore_errors=True)
+        for path in converted:
+            Path(path).unlink(missing_ok=True)

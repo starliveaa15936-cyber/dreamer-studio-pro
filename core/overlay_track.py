@@ -92,6 +92,13 @@ class OverlayTrack:
                 self._sources.pop(next(iter(self._sources))).close()
             width = max(2, round(self.W * number(item, "scale", 100) / 100))
             source = _Source(path, (width, None), forward_limit=4.0, alpha=True)
+            if source.hdr and source.pixels == "rgb24":
+                from core.render_engine import prepare_sdr_video
+
+                plain, _ = prepare_sdr_video(path, allow_convert=False)  # The render made it beforehand.
+                if plain != path:
+                    source.close()
+                    source = _Source(plain, (width, None), forward_limit=4.0)
         self._sources[index] = source  # Most recently used last.
         image = Image.fromarray(source.read(source_time(item, t, source.duration)))
         return image, source.stamp

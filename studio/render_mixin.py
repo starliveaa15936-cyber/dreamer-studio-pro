@@ -67,8 +67,7 @@ class RenderMixin:
         for j in self.batch_queue.jobs:
             if j.get("output_path"):
                 used.add(os.path.normcase(os.path.abspath(j["output_path"])))
-            sj = j.get("short_job")
-            if isinstance(sj, dict) and sj.get("output_path"):
+            for sj in j["short_jobs"]:
                 used.add(os.path.normcase(os.path.abspath(sj["output_path"])))
         cand = path
         stem, ext = os.path.splitext(path)
@@ -140,6 +139,26 @@ class RenderMixin:
                 spec[key] = cfg[key]
         return spec
 
+    @staticmethod
+    def _short_outputs(spec: dict, short_cfg: dict, extras, out_dir: str, clean_title: str) -> List[dict]:
+        """主短片與所有額外短片；額外短片有自己的背景時不套用主片分鏡。"""
+        first = {key: spec[key] for key in ("visual_path", "output_path", "start_sec", "end_sec")}
+        jobs = [dict(first, style_cfg=short_cfg)]
+        for idx, clip in enumerate(extras, start=2):
+            s_t, e_t = float(clip["start"]), float(clip["end"])
+            tag = f"{int(s_t // 60):02d}m{int(s_t % 60):02d}s-{int(e_t // 60):02d}m{int(e_t % 60):02d}s"
+            cfg, visual = dict(short_cfg), str(clip.get("visual_path") or "").strip()
+            if visual and os.path.exists(visual):
+                cfg.update(storyboard_items=[], storyboard_paths=[])
+            else:
+                visual = spec["visual_path"]
+            jobs.append(dict(visual_path=visual, start_sec=s_t, end_sec=e_t, style_cfg=cfg,
+                             output_path=os.path.join(out_dir, f"{clean_title}_short_{idx:02d}_{tag}.mp4")))
+        return jobs
+
+    def _unique_short_paths(self, jobs: List[dict]) -> List[dict]:
+        return [dict(job, output_path=self._unique_batch_output_path(job["output_path"])) for job in jobs]
+
     def _enqueue_current_workspace_job(self) -> Optional[dict]:
         a_path = self.ent_audio.text().strip()
         v_path = self.ent_visual.text().strip()
@@ -154,16 +173,11 @@ class RenderMixin:
         style_cfg["audio_mix_visual"] = v_path
         subs, _ = self._get_cached_subtitles()
         main_s, main_e = self._get_main_trim_range() if hasattr(self, "_get_main_trim_range") else (0.0, None)
-        short_job = None
+        short_jobs = []
         if self.sw_dual_short.isChecked():
             spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
-            short_job = {
-                "visual_path": spec["visual_path"],
-                "output_path": self._unique_batch_output_path(spec["output_path"]),
-                "style_cfg": self._build_short_style_cfg(style_cfg, spec),
-                "start_sec": spec["start_sec"],
-                "end_sec": spec["end_sec"],
-            }
+            short_jobs = self._short_outputs(spec, self._build_short_style_cfg(style_cfg, spec),
+                                             self._get_normalized_extra_shorts(), out_dir, clean_title)
         return self.batch_queue.add_job(
             title=s_title,
             audio_path=a_path,
@@ -173,7 +187,7 @@ class RenderMixin:
             output_path=self._unique_batch_output_path(os.path.join(out_dir, f"{clean_title}_rendered.mp4")),
             style_cfg=style_cfg,
             subtitles=list(subs),
-            short_job=short_job,
+            short_jobs=self._unique_short_paths(short_jobs),
             start_sec=main_s,
             end_sec=main_e,
         )
@@ -215,16 +229,14 @@ class RenderMixin:
         subs = parse_lyrics_with_cache(lrc_txt, base_cfg["aligned_lines_cache"])
 
         # 若專案原本啟用 9:16 雙重輸出，加入批次佇列時同步帶入該專案自己的 9:16 設定
-        short_job = None
+        short_jobs = []
         if cfg.get("enable_dual_short"):
             spec = self._short_spec_from_settings(cfg, v_path, out_dir, clean_title, duration)
-            short_job = {
-                "visual_path": spec["visual_path"],
-                "output_path": self._unique_batch_output_path(spec["output_path"]),
-                "style_cfg": self._build_short_style_cfg(base_cfg, spec),
-                "start_sec": spec["start_sec"],
-                "end_sec": spec["end_sec"],
-            }
+            saved = sess if "extra_short_clips" in sess else cfg
+            extras = [self._normalize_extra_short_clip(item, n)
+                      for n, item in enumerate(saved.get("extra_short_clips") or (), start=2)]
+            short_jobs = self._short_outputs(spec, self._build_short_style_cfg(base_cfg, spec),
+                                             extras, out_dir, clean_title)
 
         self.batch_queue.add_job(
             title=s_title,
@@ -235,15 +247,21 @@ class RenderMixin:
             output_path=self._unique_batch_output_path(os.path.join(out_dir, f"{clean_title}_rendered.mp4")),
             style_cfg=base_cfg,
             subtitles=list(subs),
-            short_job=short_job,
+            short_jobs=self._unique_short_paths(short_jobs),
             start_sec=main_s,
             end_sec=main_e,
         )
 
     def _render_queue_mv(self, *, audio_path, style_cfg, cancel_event, progress_callback, **kwargs):
         """批次佇列的單支輸出：混音與 Remotion 分流和單首輸出一致，設定全部取自該任務。"""
+        begin, end = kwargs.get("prog_range") or (0.0, 100.0)
+
+        def mix_progress(pct, message, color="#38BDF8"):  # Within this output's share of the job.
+            progress_callback(begin + (end - begin) * pct / 100, message, color)
+
         mixed = self._render_mix_wav(
-            audio_path, style_cfg.get("audio_mix"), style_cfg.get("audio_mix_visual") or kwargs["visual_path"], progress_callback)
+            audio_path, style_cfg.get("audio_mix"), style_cfg.get("audio_mix_visual") or kwargs["visual_path"],
+            mix_progress, cancel_event)
         try:
             out = self._render_single_mv(
                 audio_path=mixed or audio_path,
@@ -260,7 +278,13 @@ class RenderMixin:
                 except OSError:
                     pass
 
-    def _render_mix_wav(self, audio_path, mix_cfg, bg_video_path, report) -> Optional[str]:
+    def _separation_options(self, report, cancel_event=None) -> dict:
+        return dict(
+            cancel_event=cancel_event or self.cancel_render_event,
+            progress=lambda pct: report(3.0, f"🎤 正在分離人聲與伴奏 {pct}%（同一首歌只需一次）", "#38BDF8"),
+        )
+
+    def _render_mix_wav(self, audio_path, mix_cfg, bg_video_path, report, cancel_event=None) -> Optional[str]:
         """依混音設定產生暫存 WAV；沒有任何調整時回傳 None。呼叫端負責刪除。"""
         from core.audio_mixer import is_mix_active, needs_stems, normalize_audio_mix_config, render_mixed_audio_wav
 
@@ -271,7 +295,8 @@ class RenderMixin:
         if needs_stems(mix_cfg):
             from core.audio_io import separate_stems_demucs
             report(3.0, "🎤 正在以 Demucs 準備人聲／伴奏雙軌進行混音...", "#38BDF8")
-            v_stem, i_stem = separate_stems_demucs(audio_path)
+            v_stem, i_stem = separate_stems_demucs(
+                audio_path, **self._separation_options(report, cancel_event))
         report(6.0, "🎚️ 正在渲染 DAW 雙軌混音與時間軸音量曲線...", "#38BDF8")
         fd, out = tempfile.mkstemp(prefix="dreamer_mix_", suffix=".wav")
         os.close(fd)
@@ -611,7 +636,7 @@ class RenderMixin:
         sv_path = self.ent_short_visual.text().strip()
         effective_v = (sv_path if (sv_path and os.path.exists(sv_path)) else v_path) if (include_short and not include_main) else v_path
 
-        style_cfg = self._collect_render_style_cfg()
+        style_cfg = dict(self._collect_render_style_cfg(), audio_mix=self.audio_mix_cfg)
         s_t, e_t = self._get_short_time_range(self.audio_duration)
         short_cfg = None
         if include_short:
@@ -1133,56 +1158,20 @@ class RenderMixin:
         """建立 1 支主 9:16 切片 ＋ 所有額外排程的多段精華 9:16 切片任務（各自支援獨立影片/圖片背景）。"""
         spec = self._build_short_job_spec(v_path, out_dir, clean_title, suffix="short")
         short_cfg = self._build_short_style_cfg(base_cfg, spec)
-        extras = (
-            self._get_normalized_extra_shorts()
-            if hasattr(self, "_get_normalized_extra_shorts")
-            else list(getattr(self, "extra_short_clips", None) or ())
-        )
-        total_n = 1 + len(extras)
-        span = (prog_end - prog_start) / float(max(1, total_n))
-        jobs = [
-            {
-                "label": f"📱 9:16 短影音 [1/{total_n}]" if total_n > 1 else ("📱 9:16 短影音切片" if is_short_only else "[2/2 9:16短片]"),
-                "visual_path": spec["visual_path"],
-                "output_path": spec["output_path"],
-                "style_cfg": short_cfg,
-                "start_sec": spec["start_sec"],
-                "end_sec": spec["end_sec"],
-                "prog_range": (prog_start, prog_start + span),
-                "is_short_only": is_short_only,
-            }
-        ]
-        for idx, ex_item in enumerate(extras, start=2):
-            if isinstance(ex_item, dict):
-                es = float(ex_item.get("start", 0.0))
-                ee = float(ex_item.get("end", es + 30.0))
-                elbl = str(ex_item.get("label") or f"S{idx}")
-                ex_vp = str(ex_item.get("visual_path") or "").strip()
+        extras = self._get_normalized_extra_shorts()
+        shorts = self._short_outputs(spec, short_cfg, extras, out_dir, clean_title)
+        total_n = len(shorts)
+        span = (prog_end - prog_start) / float(total_n)
+        for idx, job in enumerate(shorts, start=1):
+            if idx > 1:
+                label = f"📱 9:16 短影音 [{idx}/{total_n} · {extras[idx - 2]['label']}]"
+            elif total_n > 1:
+                label = f"📱 9:16 短影音 [1/{total_n}]"
             else:
-                es, ee, elbl = float(ex_item[0]), float(ex_item[1]), str(ex_item[2])
-                ex_vp = ""
-            p0 = prog_start + span * (idx - 1)
-            p1 = prog_start + span * idx
-            tag = f"{int(es // 60):02d}m{int(es % 60):02d}s-{int(ee // 60):02d}m{int(ee % 60):02d}s"
-            out_p = os.path.join(out_dir, f"{clean_title}_short_{idx:02d}_{tag}.mp4")
-            clip_cfg = dict(short_cfg)
-            if ex_vp and os.path.exists(ex_vp):
-                eff_visual = ex_vp
-                clip_cfg["storyboard_items"] = []
-                clip_cfg["storyboard_paths"] = []
-            else:
-                eff_visual = spec["visual_path"]
-            jobs.append({
-                "label": f"📱 9:16 短影音 [{idx}/{total_n} · {elbl}]",
-                "visual_path": eff_visual,
-                "output_path": out_p,
-                "style_cfg": clip_cfg,
-                "start_sec": float(es),
-                "end_sec": float(ee),
-                "prog_range": (p0, p1),
-                "is_short_only": is_short_only,
-            })
-        return jobs
+                label = "📱 9:16 短影音切片" if is_short_only else "[2/2 9:16短片]"
+            job.update(label=label, is_short_only=is_short_only,
+                       prog_range=(prog_start + span * (idx - 1), prog_start + span * idx))
+        return shorts
 
     def start_short_only_thread(self):
         if self.is_aligning or self.is_rendering:
@@ -1301,7 +1290,8 @@ class RenderMixin:
                 if job.get("use_ktv_instrumental"):
                     from core.audio_io import separate_instrumental_demucs
                     self._signals.progress.emit(5.0, "🎤 正在以 Demucs 分離人聲產生純伴奏音軌...", "#F59E0B")
-                    eff_audio_path = separate_instrumental_demucs(audio_path)
+                    eff_audio_path = separate_instrumental_demucs(
+                        audio_path, **self._separation_options(self._signals.progress.emit))
                     ktv_wav = self._render_mix_wav(
                         eff_audio_path, {"sfx": self.sfx_items}, "", self._signals.progress.emit)
                     eff_audio_path = ktv_wav or eff_audio_path

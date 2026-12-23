@@ -39,7 +39,7 @@ def repeat(track, parts, start, end, duration, background, count=None):
         dict(path=background, fill=True, start_sec=0.0, end_sec=round(duration, 2))
     ]
     result = []
-    for shot in old:
+    for i, shot in enumerate(old):
         a, b = shot["start_sec"], shot["end_sec"]
         if b <= start or a >= end:
             result.append(shot)
@@ -49,7 +49,7 @@ def repeat(track, parts, start, end, duration, background, count=None):
             if a < start:
                 result.append(dict(shot, end_sec=start))
             if end < b:
-                result.append(tail(shot, end))
+                result.append(tail(old, i, end))
     t = start
     while t < end:
         token = uuid4().hex if len(parts) > 1 else ""

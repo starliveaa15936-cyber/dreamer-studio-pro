@@ -11,7 +11,10 @@ import threading
 import time
 
 import numpy as np
+from PIL import Image
 
+from core import hdr
+from core.bt709 import TAG_BT709
 from core.logging_utils import get_logger
 
 logger = get_logger("preview_video")
@@ -50,6 +53,7 @@ class _Source:
                 self.vpx = "libvpx" if codec == "vp8" else "libvpx-vp9"
             clear = self.vpx or any(part.is_alpha for part in self.stream.codec_context.format.components)
             self.pixels = "rgba" if self.alpha and clear else "rgb24"
+            self.hdr = hdr.stream_curve(self.stream.codec_context)
             self.offset = (self.container.start_time or 0) / 1_000_000
             self.duration = (self.container.duration or 0) / 1_000_000
             self._start_decoding()
@@ -120,6 +124,9 @@ class _Source:
         if turn in (90, 270):
             out_w, out_h = out_h, out_w
         rgb = frame.reformat(width=out_w, height=out_h, format=self.pixels, interpolation="FAST_BILINEAR").to_ndarray()
+        look = hdr.table(self.hdr) if self.hdr and self.pixels == "rgb24" else None
+        if look is not None:
+            rgb = np.asarray(Image.fromarray(np.ascontiguousarray(rgb)).filter(look))
         return np.ascontiguousarray(np.rot90(rgb, turn // 90)) if turn else rgb
 
     def close(self):
@@ -178,7 +185,7 @@ class ProxyStore:
 
     def _target(self, path):
         info = os.stat(path)
-        key = f"1|{os.path.normcase(os.path.abspath(path))}|{info.st_size}|{info.st_mtime_ns}"
+        key = f"2|{os.path.normcase(os.path.abspath(path))}|{info.st_size}|{info.st_mtime_ns}"
         return self.folder / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:20] + ".mp4")
 
     def ready(self, path):
@@ -242,6 +249,8 @@ class ProxyStore:
         with av.open(path) as source:
             if not _needs_proxy(source.streams.video[0], (source.duration or 0) / 1_000_000):
                 return None
+            curve = hdr.stream_curve(source.streams.video[0].codec_context)
+        repair = hdr.working_filter(path, curve) if curve else ""
         target = self._target(path)
         if target.is_file():
             return target
@@ -253,7 +262,8 @@ class ProxyStore:
         threads = str(max(1, (os.cpu_count() or 2) // 2))
         command = [
             get_ffmpeg_exe(), "-v", "error", "-nostdin", "-y", "-threads", threads, "-i", path, "-map", "0:v:0", "-an",
-            "-vf", f"scale='if(gt(iw,ih),-2,{SHORT_SIDE})':'if(gt(iw,ih),{SHORT_SIDE},-2)':flags=fast_bilinear,format=yuv420p",
+            "-vf", f"scale='if(gt(iw,ih),-2,{SHORT_SIDE})':'if(gt(iw,ih),{SHORT_SIDE},-2)':flags=fast_bilinear,"
+            + (f"{repair},{TAG_BT709}" if repair else "format=yuv420p"),
             "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-g", "10",
             "-threads", threads, str(part)]
         try:

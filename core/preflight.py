@@ -318,6 +318,11 @@ def run_export_preflight(
         (str(style_cfg.get("custom_font") or "").strip(), "自訂字體檔", "visual"),
         (str(style_cfg.get("ending_sfx_path") or "").strip(), "自訂片尾音效檔", "visual"),
     ]
+    mix = style_cfg.get("audio_mix") or {}
+    if mix.get("ambient_preset") == "custom":
+        optional_files.append((str(mix.get("ambient_path") or "").strip(), "自訂環境音檔", "studio"))
+    if include_short and short_cfg:
+        optional_files.append((str(short_cfg.get("brand_right_logo_path") or "").strip(), "9:16 頻道 Logo", "shorts"))
     if include_short and short_visual_path:
         optional_files.append((short_visual_path, "9:16 專屬直版素材", "shorts"))
     if include_short and extra_short_clips:

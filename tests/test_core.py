@@ -4491,7 +4491,7 @@ class TestJuryAuditCriticalAndHighFixes(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         q = BatchRenderQueue()
-        q.jobs.append({"title": "BoomSong", "status": "queued", "output_path": "boom_rendered.mp4"})
+        q.jobs.append({"title": "BoomSong", "status": "queued", "output_path": "boom_rendered.mp4", "short_jobs": []})
 
         def _exploding_run_all(*args, **kwargs):
             raise RuntimeError("boom_in_batch")

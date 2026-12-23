@@ -410,6 +410,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.cached_bg_audio_path: str = ""
         self.cached_bg_audio_mono: Optional[np.ndarray] = None
         self._is_separating_stems: bool = False
+        self._stems_cancel = threading.Event()
         self.is_aligning = False
         self.is_rendering = False
         self._close_confirmed = False
@@ -4783,27 +4784,33 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
     def start_separate_stems_action(self):
         if self._is_separating_stems:
+            self._stems_cancel.set()
+            self._set_status("⏹ 正在取消人聲分離...", "#F59E0B")
             return
         a_path = self.ent_audio.text().strip()
         if not a_path or not os.path.isfile(a_path):
             QMessageBox.warning(self, "尚未選擇音樂", "請先載入主要音樂檔，再進行 Demucs 人聲與伴奏分離。")
             return
         self._is_separating_stems = True
-        self.btn_sep_stems.setEnabled(False)
+        self._stems_cancel = threading.Event()
+        self.btn_sep_stems.setText("⏹ 取消分離")
         self.lbl_stems_status.setText("⏳ Demucs 分離人聲中...")
         self.lbl_stems_status.setStyleSheet("color: #F59E0B; font-size: 10.5px; font-weight: 700;")
         self._set_status("🎤 正在以 Demucs 分離人聲與背景伴奏（同一首歌會自動快取）...", "#F59E0B")
 
         done_ev = threading.Event()
-        holder: dict = {}
+        holder: dict = {"percent": 0}
         sr_snap = self.cached_sr
 
         def _worker():
             try:
-                v_wav, i_wav = separate_stems_demucs(a_path)
+                v_wav, i_wav = separate_stems_demucs(
+                    a_path, cancel_event=self._stems_cancel, progress=lambda pct: holder.update(percent=pct))
                 v_mono, _ = load_audio_mono_ffmpeg(v_wav, sr=sr_snap)
                 i_mono, _ = load_audio_mono_ffmpeg(i_wav, sr=sr_snap)
                 holder["ok"] = (v_wav, i_wav, v_mono, i_mono)
+            except InterruptedError:
+                holder["cancelled"] = True
             except Exception as exc:
                 holder["err"] = str(exc)
             finally:
@@ -4811,10 +4818,18 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
         def _poll():
             if not done_ev.is_set():
+                self.lbl_stems_status.setText(f"⏳ 分離人聲中 {holder['percent']}%")
                 return
             self._stems_poll_timer.stop()
             self._is_separating_stems = False
-            self.btn_sep_stems.setEnabled(True)
+            self.btn_sep_stems.setText("🎤 分離人聲與伴奏")
+            if holder.get("cancelled"):
+                self._sync_audio_mix_ui()
+                self._set_status("已取消人聲分離", "#94A3B8")
+                return
+            if self.ent_audio.text().strip() != a_path:  # 分離期間換了歌：結果已快取，不套用到新歌
+                self._sync_audio_mix_ui()
+                return
             if "ok" in holder:
                 v_wav, i_wav, v_mono, i_mono = holder["ok"]
                 self.stems_source_path = a_path
@@ -6157,6 +6172,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             return
         self.cancel_render_event.set()
         self.cancel_align_event.set()
+        self._stems_cancel.set()
         self.prelude_preview.stop()
         self.video_lane.matcher.cancel.set()
         self.media_bin.pool.clear()

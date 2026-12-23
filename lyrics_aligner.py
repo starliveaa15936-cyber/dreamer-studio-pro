@@ -949,6 +949,12 @@ def fast_burn_subtitles_ffmpeg(
             f"crop={width}:{height}",
             f"fps={fps}",
         ]
+    if is_bg_video:
+        from core.hdr import repair
+
+        chain = repair(abs_visual_path).rstrip(",")
+        if chain:
+            vf_parts.append(chain)
     dim_clamped = max(0, min(75, int(bg_dim_pct)))
     if dim_clamped > 0:
         factor = max(0.2, 1.0 - dim_clamped / 100.0)
@@ -1107,6 +1113,12 @@ def fast_preview_clip_ffmpeg(
         f"crop={width}:{height}",
         "fps=24",
     ]
+    if visual_path and visual_path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+        from core.hdr import repair
+
+        chain = repair(os.path.abspath(visual_path)).rstrip(",")
+        if chain:
+            vf_parts.append(chain)
     dim_clamped = max(0, min(75, int(bg_dim_pct)))
     if dim_clamped > 0:
         factor = max(0.2, 1.0 - dim_clamped / 100.0)

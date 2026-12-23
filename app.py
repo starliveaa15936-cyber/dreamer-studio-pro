@@ -47,6 +47,9 @@ def main():
     if sys.argv[1:2] == ["--cine-worker"]:
         from core.cinematic.worker import main as run_song
         sys.exit(run_song(sys.argv[2:]))
+    if sys.argv[1:2] == ["--separate"]:
+        from core.separation import main as separate
+        sys.exit(separate(sys.argv[2:]))
     if sys.argv[1:2] == ["--cine-folder"]:
         from studio.cinematic_dialog import standalone
         sys.exit(standalone(sys.argv[2] if len(sys.argv) > 2 else ""))

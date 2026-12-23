@@ -3857,7 +3857,8 @@ class BatchQueueDialog(QDialog):
             "cancelled": "⏹ 已取消",
         }
         st = icon_map.get(j.get("status", "pending"), "⏳")
-        dual = "（主片+9:16）" if j.get("short_job") else "（主片）"
+        shorts = len(j["short_jobs"])
+        dual = f"（主片+9:16 ×{shorts}）" if shorts > 1 else "（主片+9:16）" if shorts else "（主片）"
         err = f" — {j['error'][:40]}" if j.get("error") else ""
         return f"{st}  |  {j['title']} {dual}  →  {os.path.basename(j['output_path'])}{err}"
 
@@ -3873,7 +3874,7 @@ class BatchQueueDialog(QDialog):
 
     @staticmethod
     def _job_tip(job):
-        return "\n".join(filter(None, [job.get("output_path"), (job.get("short_job") or {}).get("output_path"), job.get("error")]))
+        return "\n".join(filter(None, [job.get("output_path"), *(sj["output_path"] for sj in job["short_jobs"]), job.get("error")]))
 
     def _refresh(self):
         self._update_summary()
@@ -3920,7 +3921,7 @@ class BatchQueueDialog(QDialog):
             return
         destinations = set()
         for job in self._queue.jobs:
-            for filename in (job.get("output_path"), (job.get("short_job") or {}).get("output_path")):
+            for filename in (job.get("output_path"), *(sj["output_path"] for sj in job["short_jobs"])):
                 if not filename:
                     continue
                 key = os.path.normcase(os.path.abspath(filename))

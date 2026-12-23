@@ -55,8 +55,51 @@ def _advance(shot, seconds):
     return shot
 
 
-def tail(shot, start):
-    return _advance(dict(shot, start_sec=start, hard_cut=True), start - shot["start_sec"])
+def _lead(track, i):
+    """Seconds that shot i already plays inside the transition from the shot before it."""
+    if not i or track[i].get("hard_cut"):
+        return 0.0
+    before = track[i - 1]
+    lead = min(0.95, 0.35 * max(0.5, before["end_sec"] - before["start_sec"]))
+    return min(lead, before["end_sec"])
+
+
+def origin(track, i):
+    """The song time at which shot i shows the first moment of its source."""
+    return track[i]["start_sec"] - _lead(track, i) - (track[i].get("phase") or 0)
+
+
+def anchor(track, i, when):
+    """Trimming the left edge must not move the picture: keep every source moment at its song time.
+
+    A longer clip first uncovers what In has cut off. There is nothing before the first moment
+    of a source, so beyond that the clip simply starts with it.
+    """
+    from core.overlay_track import is_video
+    from core.shot_effects import has_camera
+
+    shot = track[i]
+    if not (shot.get("phase") or is_video(shot["path"]) or has_camera(shot)):
+        return
+    old = shot.get("phase") or 0
+    phase = shot["start_sec"] - _lead(track, i) - when
+    if phase < 0 and shot.get("clip_in") and not shot.get("reverse"):
+        speed = float(shot.get("speed") or 1)
+        uncovered = min(float(shot["clip_in"]), -phase * speed)
+        shot["clip_in"] = round(shot["clip_in"] - uncovered, 3)
+        phase += uncovered / speed
+    phase = round(max(0.0, phase), 3)
+    if shot.get("camera_phase") is not None:
+        shot["camera_phase"] = round(max(0.0, shot["camera_phase"] + phase - old), 3)
+    if phase:
+        shot["phase"] = phase
+    else:
+        shot.pop("phase", None)
+
+
+def tail(track, i, start):
+    shot = track[i]
+    return _advance(dict(shot, start_sec=start, hard_cut=True), start - shot["start_sec"] + _lead(track, i))
 
 
 def set_speed(shot, speed):
@@ -82,7 +125,7 @@ def isolate_range(track, start, end):
             if shot.get("locked") or min(boundary - a, b - boundary) < MIN - .001:
                 break
             head = dict(shot, end_sec=boundary)
-            follow = tail(shot, boundary)
+            follow = tail(track, i, boundary)
             for part in (head, follow):
                 part.pop("slide_duration", None)
             track = track[:i] + [head, follow] + track[i+1:]
@@ -95,12 +138,7 @@ def split(track, t):
     for i, s in enumerate(track):
         if s["start_sec"] < t < s["end_sec"]:
             unlocked(track, {i})
-            follow = tail(s, t)
-            if i and not s.get("hard_cut"):
-                prev = track[i - 1]
-                _advance(follow, min(
-                    0.95, 0.35 * (prev["end_sec"] - prev["start_sec"])
-                ))
+            follow = tail(track, i, t)
             head = dict(s, end_sec=t)
             head.pop("slide_duration", None)
             follow.pop("slide_duration", None)
@@ -154,7 +192,7 @@ def clock_text(value):
 def adjust_clip(track, index, edge, target, floor=0.0, ceiling=None, roll=False, bounds=None):
     unlocked(track, {index})
     clip = dict(track[index])
-    a, b = clip["start_sec"], clip["end_sec"]
+    a, b = old_start, old_end = clip["start_sec"], clip["end_sec"]
     ceiling = ceiling if ceiling is not None else track[-1]["end_sec"]
     if clip.get("fill") or b <= floor or a >= ceiling:
         raise ValueError("請拖曳主片範圍內的影像")
@@ -179,7 +217,9 @@ def adjust_clip(track, index, edge, target, floor=0.0, ceiling=None, roll=False,
         if roll and 0 <= neighbor < len(track) and not track[neighbor].get("fill"):
             if not floor < track[edge]["start_sec"] < ceiling:
                 raise ValueError("不能滾動主片範圍外的切點")
+            when = origin(track, edge)
             result = resize(track, edge, max(floor + MIN, min(ceiling - MIN, target)))
+            anchor(result, edge, when)
             for j in (edge-1, edge):
                 result[j].pop("slide_duration", None)
             check(result, track[-1]["end_sec"])
@@ -214,6 +254,8 @@ def adjust_clip(track, index, edge, target, floor=0.0, ceiling=None, roll=False,
         result.append(dict(track[left] if left < index else fill, start_sec=start, end_sec=a))
     selected = len(result)
     result.append(dict(clip, start_sec=a, end_sec=b))
+    if a != old_start and (edge == index or bounds is not None and abs(b - old_end) < 0.011):
+        anchor(result, selected, origin(track, index))
     if b < end:
         result.append(dict(track[right-1] if right > index+1 else fill, start_sec=b, end_sec=end))
     result.extend(track[right:])
@@ -248,7 +290,7 @@ def overwrite(track, shot):
     """Preserve the unaffected head and tail when a clip overlaps another."""
     start, end = shot["start_sec"], shot["end_sec"]
     result = []
-    for src in track:
+    for i, src in enumerate(track):
         a, b = src["start_sec"], src["end_sec"]
         if a >= end or b <= start:
             result.append(src)
@@ -260,7 +302,7 @@ def overwrite(track, shot):
             head.pop("slide_duration", None)
             result.append(head)
         if end < b:
-            follow = tail(src, end)
+            follow = tail(track, i, end)
             follow.pop("slide_duration", None)
             result.append(follow)
     return sorted(result + [shot], key=lambda s: s["start_sec"])

@@ -418,7 +418,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(lane.track(), [
             dict(before[0], end_sec=17),
             dict(path=paths[3], start_sec=17, end_sec=27, hard_cut=False, auto_transition=True),
-            edits.tail(before[0], 27),
+            edits.tail(before, 0, 27),
             before[1],
         ])
         w.perform_undo()
