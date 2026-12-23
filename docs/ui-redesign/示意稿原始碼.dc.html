@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>Dreamer Studio 編輯介面</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap">
+<style>
+body{margin:0;background:#17181a}
+*{scrollbar-color:#4a4c53 transparent;scrollbar-width:thin}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none}
+button:hover{filter:brightness(1.18)}
+:focus-visible{outline:2px solid #ff8a66;outline-offset:2px}
+input[type=range]{accent-color:#ff8a66;width:100%;margin:0;height:20px}
+a{color:#ff8a66}a:hover{color:#ffb49c}
+</style>
+</helmet>
+<div style="height: 100vh; min-height: 700px; min-width: 900px; box-sizing: border-box; display: flex; flex-direction: column; background: #17181a; color: #ececee; font-family: 'Noto Sans TC', 'Microsoft JhengHei UI', sans-serif; font-size: 14px; line-height: 1.4; position: relative">
+
+<div style="height: 60px; flex: none; display: flex; align-items: center; justify-content: center; padding: 0 240px; text-align: center; background: #101113; color: #c9cace; font-size: 13px">示意稿，歌曲與素材為範例。可點分頁、畫面、時間軸和「匯出」。</div>
+<div style="height: 52px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 14px; background: #1f2023">
+<button onClick="{{toggleMenu}}" aria-label="主選單" style="width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+<div style="font-weight: 700; font-size: 15px">海邊的最後一班車</div>
+<div style="color: #a3a5ab; font-size: 13px">已儲存</div>
+<div style="flex: 1"></div>
+<div style="display: flex; padding: 3px; gap: 2px; border-radius: 9px; background: #121315">
+<button onClick="{{wide}}" style="padding: 6px 14px; border-radius: 7px; background: {{wideBg}}">橫式主片</button>
+<button onClick="{{tall}}" style="padding: 6px 14px; border-radius: 7px; background: {{tallBg}}">直式短片</button>
+</div>
+<div style="flex: 1"></div>
+<button aria-label="復原" title="復原 Ctrl+Z" style="width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+<button aria-label="重做" title="重做 Ctrl+Y" style="width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
+<button onClick="{{openExport}}" style="height: 36px; padding: 0 22px; border-radius: 8px; background: #ff8a66; color: #26100a; font-weight: 700">匯出</button>
+</div>
+
+<div style="flex: 1; min-height: 0; display: flex; gap: 6px; padding: 6px 6px 0">
+
+<div style="width: clamp(236px, 23vw, 324px); flex: none; display: flex; flex-direction: column; background: #1f2023; border-radius: 10px; overflow: hidden">
+<div style="display: flex; padding: 8px 8px 0">
+<sc-for list="{{tabs}}" as="t" hint-placeholder-count="4">
+<button onClick="{{t.pick}}" aria-pressed="{{t.on}}" style="flex: 1; padding: 8px 0 10px; display: flex; flex-direction: column; align-items: center; gap: 4px; color: {{t.color}}; border-bottom: 2px solid {{t.line}}"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="{{t.icon}}"/></svg><span style="font-size: 13px">{{t.name}}</span></button>
+</sc-for>
+</div>
+<div style="flex: 1; min-height: 0; overflow-y: auto; padding: 14px 12px">
+
+<sc-if value="{{isMedia}}" hint-placeholder-val="{{ true }}">
+<div style="display: flex; flex-direction: column; gap: 12px">
+<button style="height: 44px; border-radius: 8px; background: #303136; font-weight: 500">匯入圖片、影片或音樂</button>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+<sc-for list="{{media}}" as="m" hint-placeholder-count="6">
+<button onClick="{{m.pick}}" style="padding: 0; text-align: left; display: flex; flex-direction: column; gap: 5px"><div style="width: 100%; aspect-ratio: 16 / 9; border-radius: 7px; background: {{m.sky}}; position: relative; overflow: hidden"><div style="position: absolute; left: 0; right: 0; bottom: 0; height: 36%; background: {{m.land}}"></div><div style="position: absolute; left: {{m.x}}; top: 24%; width: 17px; height: 17px; border-radius: 50%; background: {{m.sun}}"></div></div><span style="font-size: 13px; color: #c9cace">{{m.name}}</span></button>
+</sc-for>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{isLyrics}}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; flex-direction: column; gap: 12px">
+<button style="height: 44px; border-radius: 8px; background: #303136; font-weight: 500">貼上歌詞並自動對時</button>
+<div style="display: flex; flex-direction: column; gap: 2px">
+<sc-for list="{{lines}}" as="l" hint-placeholder-count="6">
+<button onClick="{{l.pick}}" style="display: flex; gap: 12px; align-items: center; text-align: left; padding: 11px 10px; border-radius: 7px; background: {{l.bg}}"><span style="font-size: 13px; color: #a3a5ab; font-variant-numeric: tabular-nums">{{l.time}}</span><span>{{l.text}}</span></button>
+</sc-for>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{isStyle}}" hint-placeholder-val="{{ false }}">
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px">
+<sc-for list="{{styles}}" as="s" hint-placeholder-count="8">
+<button onClick="{{s.pick}}" style="padding: 0; display: flex; flex-direction: column; gap: 6px; text-align: left"><div style="width: 100%; box-sizing: border-box; aspect-ratio: 16 / 9; border-radius: 7px; background: {{s.sky}}; outline: 2px solid {{s.ring}}; outline-offset: 2px; position: relative; overflow: hidden"><div style="position: absolute; left: 0; right: 0; bottom: 0; height: 34%; background: {{s.land}}"></div><div style="position: absolute; left: 0; right: 0; top: 42%; text-align: center; font-weight: 700; font-size: 15px; color: {{s.ink}}">歌詞</div></div><span style="font-size: 13px; color: #c9cace">{{s.name}}</span></button>
+</sc-for>
+</div>
+</sc-if>
+
+<sc-if value="{{isParts}}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; flex-direction: column; gap: 8px">
+<sc-for list="{{parts}}" as="p" hint-placeholder-count="6">
+<div style="display: flex; align-items: center; background: #2a2b2f; border-radius: 8px">
+<button onClick="{{p.pick}}" style="flex: 1; display: flex; align-items: center; gap: 12px; padding: 12px; text-align: left"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ff8a66" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="{{p.icon}}"/></svg><span>{{p.name}}</span></button>
+<button onClick="{{p.flip}}" role="switch" aria-checked="{{p.on}}" aria-label="{{p.label}}" style="width: 60px; height: 44px; display: grid; place-items: center"><span style="width: 36px; height: 20px; border-radius: 10px; background: {{p.track}}; position: relative; display: block"><span style="position: absolute; top: 3px; left: {{p.knob}}; width: 14px; height: 14px; border-radius: 50%; background: #ffffff"></span></span></button>
+</div>
+</sc-for>
+</div>
+</sc-if>
+</div>
+</div>
+
+<div style="flex: 1; min-width: 0; display: flex; flex-direction: column; background: #101113; border-radius: 10px; overflow: hidden">
+<div style="flex: 1; min-height: 0; display: grid; place-items: center; padding: 16px; container-type: size">
+<div style="position: relative; overflow: hidden; border-radius: 4px; width: {{stageW}}; aspect-ratio: {{ratio}}; background: {{sky}}; filter: brightness({{bright}}); container-type: inline-size">
+<button onClick="{{pickClip}}" aria-label="選取背景畫面" style="position: absolute; inset: 0; width: 100%; height: 100%; padding: 0">
+<svg aria-hidden="true" width="100%" height="100%" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice"><circle cx="1130" cy="410" r="120" fill="{{sun}}"/><path d="M0 470C300 430 480 500 800 470s520-30 800 0v430H0z" fill="{{sea}}"/><path d="M1040 500h180M1010 540h240M1060 585h140M1090 635h80" stroke="{{sun}}" stroke-width="12" stroke-linecap="round" opacity=".7"/><path d="M0 640C260 560 420 610 640 700s560 90 960 60v140H0z" fill="{{land}}"/><path d="M0 760h1600" stroke="{{ink}}" stroke-width="5" opacity=".28"/><g fill="{{land}}"><rect x="150" y="590" width="640" height="150" rx="22"/><path d="M190 740h560v20H190z"/></g><g fill="{{sun}}" opacity=".9"><rect x="185" y="620" width="84" height="56" rx="7"/><rect x="293" y="620" width="84" height="56" rx="7"/><rect x="401" y="620" width="84" height="56" rx="7"/><rect x="509" y="620" width="84" height="56" rx="7"/><rect x="617" y="620" width="84" height="56" rx="7"/></g></svg>
+</button>
+<sc-if value="{{hasWave}}" hint-placeholder-val="{{ true }}">
+<button onClick="{{pickWave}}" aria-label="選取聲浪" style="position: absolute; left: 50%; top: 13%; transform: translateX(-50%); width: {{waveW}}%; height: 13%; padding: 0 6px; display: flex; align-items: center; justify-content: space-between; outline: 2px solid {{waveRing}}; border-radius: 4px">
+<sc-for list="{{bars}}" as="b" hint-placeholder-count="48"><span style="width: 1%; height: {{b.h}}%; border-radius: 3px; background: {{ink}}"></span></sc-for>
+</button>
+</sc-if>
+<button onClick="{{pickLyric}}" style="position: absolute; left: 50%; top: 89%; transform: translate(-50%, -50%); padding: 4px 14px; white-space: nowrap; font-weight: 700; font-size: {{lyricSize}}cqw; color: {{ink}}; text-shadow: 0 2px 10px rgba(0,0,0,.6); outline: 2px solid {{lyricRing}}; border-radius: 4px">{{nowText}}</button>
+<sc-if value="{{hasDisc}}" hint-placeholder-val="{{ true }}">
+<button onClick="{{pickDisc}}" aria-label="選取黑膠唱片" style="position: absolute; right: 4%; bottom: 6%; width: {{discW}}%; aspect-ratio: 1; padding: 0; border-radius: 50%; outline: 2px solid {{discRing}}; outline-offset: 3px"><svg aria-hidden="true" width="100%" height="100%" viewBox="0 0 100 100"><circle cx="50" cy="50" r="50" fill="#131316"/><g fill="none" stroke="#3b3b42"><circle cx="50" cy="50" r="44"/><circle cx="50" cy="50" r="38"/><circle cx="50" cy="50" r="32"/></g><path d="M50 50 18 12a50 50 0 0 1 22-11z" fill="#ffffff" opacity=".14"/><circle cx="50" cy="50" r="22" fill="{{sun}}"/><circle cx="50" cy="50" r="4" fill="#131316"/></svg></button>
+</sc-if>
+</div>
+</div>
+<div style="height: 52px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 16px; background: #1a1b1e">
+<div style="flex: 1; font-variant-numeric: tabular-nums"><span>{{clock}}</span><span style="color: #a3a5ab"> / 03:42</span></div>
+<button onClick="{{prev}}" aria-label="上一句" title="上一句" style="width: 40px; height: 40px; display: grid; place-items: center"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M5 5h3v14H5zM20 5v14L9 12z"/></svg></button>
+<button onClick="{{play}}" aria-label="{{playLabel}}" style="width: 40px; height: 40px; border-radius: 50%; background: #ececee; color: #17181a; display: grid; place-items: center"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="{{playIcon}}"/></svg></button>
+<button onClick="{{next}}" aria-label="下一句" title="下一句" style="width: 40px; height: 40px; display: grid; place-items: center"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M16 5h3v14h-3zM4 5v14l11-7z"/></svg></button>
+<div style="flex: 1; text-align: right; color: #a3a5ab; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">點選畫面即可調整</div>
+</div>
+</div>
+
+<div style="width: clamp(232px, 21vw, 304px); flex: none; display: flex; flex-direction: column; background: #1f2023; border-radius: 10px; overflow: hidden">
+<div style="padding: 16px 16px 12px; font-weight: 700; font-size: 16px">{{panelTitle}}</div>
+<div style="flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 16px; display: flex; flex-direction: column; gap: 18px">
+<sc-for list="{{fields}}" as="f" hint-placeholder-count="4">
+<div style="display: flex; flex-direction: column; gap: 7px">
+<sc-if value="{{f.isRange}}" hint-placeholder-val="{{ true }}"><label style="display: flex; flex-direction: column; gap: 7px"><span style="display: flex; justify-content: space-between"><span>{{f.name}}</span><span style="color: #c9cace; font-variant-numeric: tabular-nums">{{f.shown}}</span></span><input type="range" min="{{f.min}}" max="{{f.max}}" value="{{f.value}}" onChange="{{f.set}}"></label></sc-if>
+<sc-if value="{{f.isPick}}" hint-placeholder-val="{{ false }}"><span>{{f.name}}</span><div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px"><sc-for list="{{f.options}}" as="o" hint-placeholder-count="3"><button onClick="{{o.pick}}" aria-pressed="{{o.on}}" style="min-height: 40px; padding: 4px; border-radius: 7px; font-size: 13px; background: {{o.bg}}; color: {{o.color}}">{{o.name}}</button></sc-for></div></sc-if>
+</div>
+</sc-for>
+<button onClick="{{toggleMore}}" aria-expanded="{{more}}" style="align-self: flex-start; min-height: 40px; padding: 0; color: #c9cace; display: flex; gap: 6px; align-items: center"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="transform: rotate({{moreTurn}}deg)"><path d="m9 5 7 7-7 7"/></svg>進階設定</button>
+<sc-if value="{{more}}" hint-placeholder-val="{{ false }}"><div style="display: flex; flex-direction: column; gap: 10px; color: #c9cace"><sc-for list="{{extra}}" as="x" hint-placeholder-count="4"><div style="padding: 10px 12px; border-radius: 7px; background: #2a2b2f">{{x.name}}</div></sc-for></div></sc-if>
+</div>
+</div>
+</div>
+
+<div style="height: 272px; flex: none; display: flex; flex-direction: column; margin: 6px; background: #1f2023; border-radius: 10px; overflow: hidden">
+<div style="height: 46px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 12px">
+<sc-for list="{{tools}}" as="t" hint-placeholder-count="3"><button title="{{t.tip}}" aria-label="{{t.tip}}" style="width: 38px; height: 38px; border-radius: 8px; display: grid; place-items: center"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="{{t.icon}}"/></svg></button></sc-for>
+<button style="height: 34px; margin-left: 8px; padding: 0 14px; border-radius: 8px; background: #303136; font-weight: 500">依節拍自動編排</button>
+<div style="flex: 1"></div>
+<button onClick="{{flipSnap}}" aria-pressed="{{snap}}" title="吸附" style="height: 34px; padding: 0 12px; border-radius: 8px; color: {{snapColor}}; background: {{snapBg}}">吸附</button>
+<label style="display: flex; align-items: center; gap: 8px; width: 170px; margin-left: 8px; color: #c9cace; font-size: 13px"><span style="flex: none">縮放</span><input type="range" min="60" max="160" value="{{zoom}}" onChange="{{setZoom}}"></label>
+</div>
+<div style="flex: 1; min-height: 0; display: flex; border-top: 1px solid #303136">
+<div style="width: 96px; flex: none; display: flex; flex-direction: column; font-size: 13px; color: #c9cace; background: #1f2023">
+<div style="height: 26px"></div>
+<div style="height: 44px; display: flex; align-items: center; padding-left: 14px">歌詞</div>
+<div style="height: 74px; display: flex; align-items: center; padding-left: 14px">畫面</div>
+<div style="height: 66px; display: flex; align-items: center; padding-left: 14px">音樂</div>
+</div>
+<div style="flex: 1; min-width: 0; overflow-x: auto; background: #17181a">
+<div style="position: relative; width: {{zoom}}%; min-width: 700px; height: 100%">
+<div style="height: 26px; position: relative; font-size: 13px; color: #a3a5ab"><sc-for list="{{ticks}}" as="k" hint-placeholder-count="7"><span style="position: absolute; left: {{k.x}}%; padding-left: 5px; border-left: 1px solid #44464c; height: 26px; line-height: 24px; font-variant-numeric: tabular-nums">{{k.t}}</span></sc-for></div>
+<div style="height: 44px; position: relative"><sc-for list="{{lines}}" as="l" hint-placeholder-count="6"><button onClick="{{l.pick}}" style="position: absolute; left: {{l.x}}%; width: {{l.w}}%; top: 6px; height: 32px; box-sizing: border-box; padding: 0 9px; border-radius: 6px; background: #5b4a7d; text-align: left; font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; outline: 2px solid {{l.ring}}">{{l.text}}</button></sc-for></div>
+<div style="height: 74px; position: relative"><sc-for list="{{clips}}" as="c" hint-placeholder-count="5"><button onClick="{{c.pick}}" aria-label="{{c.name}}" style="position: absolute; left: {{c.x}}%; width: {{c.w}}%; top: 4px; height: 66px; box-sizing: border-box; padding: 0; border-radius: 6px; overflow: hidden; background: {{c.sky}}; outline: 2px solid {{c.ring}}"><span style="position: absolute; left: 0; right: 0; bottom: 0; height: 30%; background: {{c.land}}"></span><span style="position: absolute; left: 6px; top: 5px; padding: 1px 6px; border-radius: 4px; background: rgba(0,0,0,.62); font-size: 12px">{{c.name}}</span></button></sc-for></div>
+<button onClick="{{pickAudio}}" aria-label="選取音樂" style="display: flex; align-items: center; width: 100%; height: 58px; margin-top: 4px; padding: 0 4px; border-radius: 6px; background: #1f4a45; outline: 2px solid {{audioRing}}; outline-offset: -2px; justify-content: space-between"><sc-for list="{{song}}" as="b" hint-placeholder-count="120"><span style="width: .45%; height: {{b.h}}%; background: #6fc7ba; border-radius: 1px"></span></sc-for></button>
+<div aria-hidden="true" style="position: absolute; left: {{head}}%; top: 0; bottom: 0; width: 2px; background: #ffffff; pointer-events: none"><span style="position: absolute; left: -5px; top: 0; width: 12px; height: 14px; border-radius: 3px 3px 6px 6px; background: #ffffff"></span></div>
+</div>
+</div>
+</div>
+</div>
+
+<sc-if value="{{menu}}" hint-placeholder-val="{{ false }}">
+<div style="position: absolute; left: 12px; top: 114px; width: 268px; padding: 8px; border-radius: 10px; background: #303136; box-shadow: 0 12px 32px rgba(0,0,0,.5); display: flex; flex-direction: column">
+<sc-for list="{{menuItems}}" as="i" hint-placeholder-count="6"><button style="min-height: 42px; padding: 0 12px; border-radius: 7px; text-align: left">{{i.name}}</button></sc-for>
+</div>
+</sc-if>
+
+<sc-if value="{{exporting}}" hint-placeholder-val="{{ false }}">
+<div style="position: absolute; inset: 0; background: rgba(10,10,12,.72); display: grid; place-items: center; padding: 20px">
+<div role="dialog" aria-label="匯出" style="width: 640px; max-width: 100%; box-sizing: border-box; padding: 26px; border-radius: 14px; background: #26272b; display: flex; flex-direction: column; gap: 20px">
+<div style="display: flex; align-items: center"><h1 style="margin: 0; font-size: 22px; flex: 1">要做成什麼？</h1><button onClick="{{closeExport}}" aria-label="關閉" style="width: 40px; height: 40px; display: grid; place-items: center"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+<sc-for list="{{targets}}" as="t" hint-placeholder-count="4"><button onClick="{{t.pick}}" aria-pressed="{{t.on}}" style="padding: 16px; border-radius: 10px; background: #323338; outline: 2px solid {{t.ring}}; text-align: left; display: flex; gap: 14px; align-items: center"><span style="width: 46px; height: 46px; flex: none; display: grid; place-items: center"><span style="width: {{t.w}}px; height: {{t.h}}px; border-radius: 4px; border: 2px solid {{t.color}}"></span></span><span style="display: flex; flex-direction: column; gap: 3px"><span style="font-weight: 700">{{t.name}}</span><span style="font-size: 13px; color: #c9cace">{{t.note}}</span></span></button></sc-for>
+</div>
+<div style="display: flex; align-items: center; gap: 12px"><span style="flex: 1">存到「影片」資料夾</span><button style="height: 40px; padding: 0 16px; border-radius: 8px; background: #3a3b41">變更</button></div>
+<button onClick="{{closeExport}}" style="height: 48px; border-radius: 10px; background: #ff8a66; color: #26100a; font-weight: 700; font-size: 16px">{{exportLabel}}</button>
+<div style="color: #c9cace; font-size: 13px">畫質、幀率與 GPU 預設自動選擇，需要時再到「進階設定」修改。</div>
+</div>
+</div>
+</sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":960}}'>
+const LOOKS = [
+  ['暖陽膠片', '#e8895a', '#ffd9a0', '#9c4b4a', '#3a2030', '#fff3dc'],
+  ['霓虹夜景', '#24265e', '#ff5fa2', '#1b3f7a', '#0d1030', '#8df3ff'],
+  ['極簡電影', '#8f9ba3', '#e6e8e6', '#5d6c75', '#23292e', '#ffffff'],
+  ['日系空氣', '#a9d3e6', '#fff6e0', '#6da8c4', '#3f6f80', '#ffffff'],
+  ['純淨抒情', '#d9b8c9', '#fff1e6', '#a27c98', '#4d3a55', '#ffffff'],
+  ['史詩戰歌', '#a8352b', '#ffb03b', '#5e1c22', '#1d0d12', '#ffe9c2'],
+  ['復古黑膠', '#c79a4e', '#ffe7b0', '#7c5630', '#2e2017', '#fff0cf'],
+  ['金框播放卡', '#2d3b3a', '#e9c46a', '#1f2b2b', '#101616', '#f5dfa5']];
+const WORDS = [[0, 16, '晚風吹過月台'], [17, 15, '最後一班車剛剛開走'], [33, 14, '海浪記得你的名字'], [48, 18, '如果時間能慢一點'], [67, 15, '我會在這裡等你'], [83, 16, '直到天亮']];
+const CLIPS = [[0, 20, '月台', 0], [20.3, 17, '車窗', 3], [37.6, 21, '海邊', 4], [58.9, 19, '夜色', 1], [78.2, 21.4, '日出', 6]];
+const ICON = {
+  media: 'M3 5h7l2 3h9v11H3z', lyrics: 'M4 6h16M4 11h10M4 16h13', style: 'M12 3a9 9 0 1 0 0 18c2 0 1.5-2 1-3s.5-2 2-2h2a4 4 0 0 0 4-4c0-5-4-9-9-9zM7.500 11h.01M11 7.500h.01M15.500 9h.01', parts: 'M4 4h7v7H4zM13 13h7v7h-7zM16.500 4v7M13 7.500h7M7.500 13a3.500 3.500 0 1 0 .01 0'};
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {tab: 'style', sel: 'lyric', look: 0, line: 1, clip: 0, t: 22, playing: false, tall: false, more: false, menu: false, exporting: false, snap: true, zoom: 100,
+      v: {size: 52, disc: 15, wave: 62, bright: 100, speed: 100, move: '緩慢推近', cut: '淡化', anim: '柔光淡入', face: '黑體', wstyle: '光柱', vol: 100, voice: 100, band: 100, spin: '旋轉'},
+      on: {disc: true, wave: true, bar: false, dust: false, intro: false, logo: false}, out: {main: true, short: true, ktv: false, lyric: false}};
+  }
+  componentWillUnmount() { clearInterval(this.timer); }
+  play() {
+    clearInterval(this.timer);
+    const playing = !this.state.playing;
+    if (playing) this.timer = setInterval(() => this.setState(s => { const t = s.t >= 99 ? 0 : s.t + 0.25; const i = WORDS.findIndex(w => t >= w[0] && t < w[0] + w[1] + 1); return {t, line: i < 0 ? s.line : i}; }), 100);
+    this.setState({playing});
+  }
+  renderVals() {
+    const s = this.state, v = s.v, clear = 'rgba(0,0,0,0)', hot = '#ff8a66';
+    const set = o => () => this.setState(o);
+    const range = (id, name, min, max, unit) => ({isRange: true, isPick: false, name, min, max, value: v[id], shown: v[id] + unit, set: e => this.setState({v: {...this.state.v, [id]: +e.target.value}})});
+    const pick = (id, name, names) => ({isRange: false, isPick: true, name, options: names.map(n => ({name: n, on: v[id] === n, bg: v[id] === n ? '#54352c' : '#2f3035', color: v[id] === n ? '#ffc4b0' : '#ececee', pick: () => this.setState({v: {...this.state.v, [id]: n}})}))});
+    const panels = {
+      lyric: ['歌詞', [range('size', '大小', 30, 80, ''), pick('face', '字體', ['黑體', '明朝', '手寫']), pick('anim', '出現方式', ['柔光淡入', '逐字亮起', '滾動'])], ['底框', '發光', '副歌放大', '雙語譯文顏色', '自訂字體檔']],
+      clip: ['畫面：' + CLIPS[s.clip][2], [range('bright', '亮度', 60, 140, '%'), range('speed', '播放速度', 25, 200, '%'), pick('move', '運鏡', ['靜止', '緩慢推近', '左右平移']), pick('cut', '轉場', ['直接切', '淡化', '閃白'])], ['對比、飽和與色溫', 'LUT 色彩檔', '原片起點與終點', '循環與接縫', '倒放']],
+      disc: ['黑膠唱片', [range('disc', '大小', 8, 26, '%'), pick('spin', '動態', ['旋轉', '靜止', '隨節拍'])], ['封面圖片', '精確位置']],
+      wave: ['聲浪', [range('wave', '寬度', 30, 90, '%'), pick('wstyle', '樣式', ['光柱', '絲帶', '圓環'])], ['精確位置', '顏色跟隨主題']],
+      audio: ['音樂', [range('vol', '整體音量', 0, 150, '%'), range('voice', '人聲', 0, 150, '%'), range('band', '伴奏', 0, 150, '%')], ['畫音量曲線', '加入環境音', '延長歌曲']]};
+    const p = panels[s.sel], L = LOOKS[s.look];
+    const go = i => this.setState({line: i, t: WORDS[i][0] + 1, sel: 'lyric', more: false});
+    const sec = Math.round(s.t * 2.22), names = {disc: '黑膠唱片', wave: '聲浪', bar: '進度條', dust: '節拍粒子', intro: '電影前奏動畫', logo: '頻道 Logo'};
+    const ico = {disc: 'M12 3a9 9 0 1 0 .01 0M12 10a2 2 0 1 0 .01 0', wave: 'M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4', bar: 'M3 12h18M9 9v6', dust: 'M6 7h.01M12 4h.01M18 9h.01M8 14h.01M14 13h.01M17 18h.01M6 19h.01', intro: 'M4 9h16v11H4zM4 9l3-5M10 9l3-5M16 9l3-5', logo: 'M12 3l2.600 5.600 6 .7-4.500 4.100 1.200 6L12 16.400 6.700 19.400l1.200-6L3.400 9.300l6-.7z'};
+    const outs = {main: ['橫式 MV', 'YouTube 用，含縮圖與字幕檔', 42, 26], short: ['直式短片', '副歌 30 秒，已選好段落', 24, 40], ktv: ['伴奏版', '去除人聲，保留歌詞', 42, 26], lyric: ['封面圖', '橫式與直式各一張', 34, 34]};
+    const count = Object.values(s.out).filter(Boolean).length;
+    return {
+      ...Object.fromEntries([['isMedia', 'media'], ['isLyrics', 'lyrics'], ['isStyle', 'style'], ['isParts', 'parts']].map(([k, t]) => [k, s.tab === t])),
+      tabs: [['media', '素材'], ['lyrics', '歌詞'], ['style', '風格'], ['parts', '元素']].map(([id, name]) => ({name, icon: ICON[id], on: s.tab === id, color: s.tab === id ? '#ffffff' : '#a9abb1', line: s.tab === id ? hot : clear, pick: set({tab: id})})),
+      media: ['月台', '車窗', '海邊', '夜色', '日出', '燈塔'].map((name, i) => { const c = LOOKS[[0, 3, 4, 1, 6, 5][i]]; return {name, sky: c[1], sun: c[2], land: c[4], x: 18 + i * 11 + '%', pick: set({sel: 'clip', clip: Math.min(i, 4), more: false})}; }),
+      styles: LOOKS.map((c, i) => ({name: c[0], sky: c[1], land: c[4], ink: c[5], ring: i === s.look ? hot : clear, pick: set({look: i})})),
+      lines: WORDS.map((w, i) => ({text: w[2], x: w[0], w: w[1], time: '0' + Math.floor(w[0] * 2.22 / 60) + ':' + String(Math.round(w[0] * 2.22) % 60).padStart(2, '0'), bg: i === s.line ? '#3a3b41' : clear, ring: i === s.line && s.sel === 'lyric' ? '#ffffff' : clear, pick: () => go(i)})),
+      clips: CLIPS.map((c, i) => ({x: c[0], w: c[1], name: c[2], sky: LOOKS[c[3]][1], land: LOOKS[c[3]][4], ring: s.sel === 'clip' && s.clip === i ? '#ffffff' : clear, pick: set({sel: 'clip', clip: i, t: c[0] + 1, more: false})})),
+      parts: Object.keys(names).map(k => ({name: names[k], icon: ico[k], label: '顯示' + names[k], on: s.on[k], track: s.on[k] ? '#d9623c' : '#55575e', knob: s.on[k] ? '19px' : '3px', flip: () => this.setState({on: {...this.state.on, [k]: !this.state.on[k]}}), pick: () => this.setState(panels[k] ? {sel: k, more: false, on: {...this.state.on, [k]: true}} : {})})),
+      targets: Object.keys(outs).map(k => ({name: outs[k][0], note: outs[k][1], w: outs[k][2], h: outs[k][3], on: s.out[k], ring: s.out[k] ? hot : clear, color: s.out[k] ? hot : '#a9abb1', pick: () => this.setState({out: {...this.state.out, [k]: !this.state.out[k]}})})),
+      exportLabel: count ? '開始匯出 ' + count + ' 個檔案' : '請先選擇',
+      menuItems: ['開啟專案', '另存與打包搬家', '批次製作多首歌', '歌曲合輯', 'YouTube 標題與說明', '偏好設定'].map(name => ({name})),
+      tools: [['M9 6a3 3 0 1 0-6 0 3 3 0 0 0 6 0zM9 18a3 3 0 1 0-6 0 3 3 0 0 0 6 0zM8.500 8 20 18M8.500 16 20 6', '在播放位置分割 Ctrl+B'], ['M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5', '刪除 Del'], ['M8 8h12v12H8zM16 8V4H4v12h4', '複製一份 Ctrl+D']].map(([icon, tip]) => ({icon, tip})),
+      ticks: [0, 1, 2, 3, 4, 5, 6].map(i => ({x: i * 13.5, t: '0' + Math.floor(i / 2) + ':' + (i % 2 ? '30' : '00')})),
+      bars: Array.from({length: 48}, (_, i) => ({h: Math.round(18 + 70 * Math.abs(Math.sin(i * 1.7) * Math.cos(i * 0.31 + 1)))})),
+      song: Array.from({length: 120}, (_, i) => ({h: Math.round(14 + (i > 44 && i < 82 ? 72 : 42) * Math.abs(Math.sin(i * 2.3) * Math.cos(i * 0.17)))})),
+      sky: L[1], sun: L[2], sea: L[3], land: L[4], ink: L[5], bright: v.bright / 100, lyricSize: v.size / (s.tall ? 9 : 13), waveW: v.wave, discW: v.disc * (s.tall ? 1.8 : 1), hasDisc: s.on.disc, hasWave: s.on.wave,
+      stageW: s.tall ? 'min(100cqw, 56.25cqh)' : 'min(100cqw, 177.7cqh)', ratio: s.tall ? '9 / 16' : '16 / 9', wideBg: s.tall ? clear : '#3a3b41', tallBg: s.tall ? '#3a3b41' : clear, wide: set({tall: false}), tall: set({tall: true}),
+      nowText: WORDS[s.line][2], lyricRing: s.sel === 'lyric' ? '#ffffff' : clear, discRing: s.sel === 'disc' ? '#ffffff' : clear, waveRing: s.sel === 'wave' ? '#ffffff' : clear, audioRing: s.sel === 'audio' ? '#ffffff' : clear,
+      pickLyric: set({sel: 'lyric', more: false}), pickDisc: set({sel: 'disc', more: false}), pickWave: set({sel: 'wave', more: false}), pickAudio: set({sel: 'audio', more: false}), pickClip: () => this.setState({sel: 'clip', more: false, clip: Math.max(0, CLIPS.findIndex(c => s.t < c[0] + c[1]))}),
+      panelTitle: p[0], fields: p[1], extra: p[2].map(name => ({name})), more: s.more, moreTurn: s.more ? 90 : 0, toggleMore: set({more: !s.more}),
+      clock: '0' + Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'), play: () => this.play(), playLabel: s.playing ? '暫停' : '播放', playIcon: s.playing ? 'M7 5h4v14H7zM13 5h4v14h-4z' : 'M7 4v16l13-8z', prev: () => go(Math.max(0, s.line - 1)), next: () => go(Math.min(5, s.line + 1)),
+      head: s.t, zoom: s.zoom, setZoom: e => this.setState({zoom: +e.target.value}), snap: s.snap, snapColor: s.snap ? '#ffc4b0' : '#c9cace', snapBg: s.snap ? '#54352c' : clear, flipSnap: set({snap: !s.snap}),
+      menu: s.menu, toggleMenu: set({menu: !s.menu}), exporting: s.exporting, openExport: set({exporting: true, menu: false}), closeExport: set({exporting: false})
+    };
+  }
+}
+</script>
+</body>
+</html>
