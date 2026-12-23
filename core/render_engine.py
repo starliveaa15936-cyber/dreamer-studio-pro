@@ -58,6 +58,7 @@ except Exception:
             pass
 
 from core.audio_io import load_audio_mono_ffmpeg
+from core.bt709 import TO_BT709
 from core.shot_effects import has_camera, transform, playback
 from core.beat_analyzer import (
     analyze_audio_rhythm,
@@ -80,6 +81,7 @@ from core.ending_sfx import synthesize_ending_sfx_wav
 from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
 from core.logging_utils import get_logger
 from core.lyrics_ops import build_word_timing_map, clean_filename, slice_subtitles_and_words
+from core.safe_output import RenderVerifyError, writes_safely
 from lyrics_aligner import get_ffmpeg_exe
 from mv_renderer import (
     PeakHoldTracker,
@@ -338,29 +340,83 @@ def cleanup_stale_sdr_cache(max_age_sec: float = _SDR_CACHE_MAX_AGE_SEC) -> int:
     return removed
 
 
+def _is_black_video(path: str, duration: float, level: int = 24) -> bool:
+    """抽樣畫面是否幾乎全黑。長片只解關鍵影格，短片每秒取 2 格。"""
+    long_clip = duration > 60.0
+    cmd = [get_ffmpeg_exe(), "-v", "error", *(["-skip_frame", "nokey"] if long_clip else []), "-i", path, "-an",
+           "-vf", ("" if long_clip else "fps=2,") + "scale=160:90,format=gray", "-fps_mode", "passthrough",
+           "-f", "rawvideo", "-"]
+    proc = subprocess.run(cmd, capture_output=True, timeout=600, creationflags=0x08000000 if os.name == "nt" else 0)
+    if proc.returncode != 0:
+        raise RenderVerifyError(f"輸出驗片失敗：影片無法完整解碼（{proc.stderr.decode('utf-8', 'replace').strip()[-300:]}）")
+    count = len(proc.stdout) // (160 * 90)
+    if not count:
+        return False
+    peaks = np.frombuffer(proc.stdout, np.uint8)[: count * 160 * 90].reshape(count, -1).max(axis=1)
+    return bool((peaks <= level).mean() >= 0.9)
+
+
+def _audio_peak_and_length(path: str, start: float = 0.0, length: float = 0.0) -> Tuple[float, float]:
+    """回傳 (最大音量 dB, 實際音訊秒數)；只解碼音訊，整首歌約一秒。"""
+    trim = f"atrim=start={start:.3f}" + (f":duration={length:.3f}" if length > 0 else "") + ",volumedetect"
+    proc = subprocess.run(
+        [get_ffmpeg_exe(), "-hide_banner", "-nostats", "-i", path, "-vn", "-af", trim, "-f", "null", "-"],
+        capture_output=True, timeout=600, creationflags=0x08000000 if os.name == "nt" else 0)
+    text = proc.stderr.decode("utf-8", "replace")
+    if proc.returncode != 0:
+        raise RenderVerifyError(f"輸出驗片失敗：音訊無法完整解碼（{text.strip()[-300:]}）")
+    peak = re.search(r"max_volume:\s*(-?[\d.]+|-inf) dB", text)
+    times = re.findall(r"time=(\d+):(\d+):([\d.]+)", text)
+    seconds = sum(float(v) * k for v, k in zip(times[-1], (3600, 60, 1))) if times else 0.0
+    return (float(peak.group(1)) if peak else -91.0), seconds
+
+
+def _is_dark_source(path: Optional[str]) -> bool:
+    """使用者本來就選了全黑（或極暗）背景時，成品全黑不算錯誤。空字串代表沒有選背景；None 代表呼叫端不知道。"""
+    if path == "":
+        return True
+    if path is None or not os.path.isfile(path):
+        return False
+    if path.lower().endswith(_VIDEO_EXTS):
+        return _is_black_video(path, float(probe_media_info(path)["duration"]), level=100)
+    with Image.open(path) as im:
+        return max(hi for _, hi in im.convert("RGB").getextrema()) <= 100
+
+
 def verify_rendered_mp4(
     output_path: str,
     expected_duration: float = 0.0,
     require_audio: bool = True,
+    visual_path: Optional[str] = None,
+    audio_path: str = "",
+    audio_start: float = 0.0,
 ) -> Dict:
     """
-    輸出自動驗片閉環（借鏡 ffmpeg-skill 的 probe → verify 流程）：
-    驗證產出的 MP4 存在、非空、含有效視訊／音訊軌，且時長符合預期。
+    輸出自動驗片：檔案、影音軌、時長、全黑畫面與無聲。不合格一律拋出 RenderVerifyError。
+    visual_path / audio_path 是原始素材，用來排除素材本來就全黑或無聲的情況。
     """
     info = probe_media_info(output_path)
     if not info["exists"] or info["size_bytes"] <= 1024:
-        raise RuntimeError(f"輸出驗片失敗：檔案不存在或大小異常（{output_path}）")
+        raise RenderVerifyError(f"輸出驗片失敗：檔案不存在或大小異常（{output_path}）")
     if not info["has_video"]:
-        raise RuntimeError(f"輸出驗片失敗：成品缺少有效視訊軌（{output_path}）")
+        raise RenderVerifyError("輸出驗片失敗：成品缺少有效視訊軌")
     if require_audio and not info["has_audio"]:
-        raise RuntimeError(f"輸出驗片失敗：成品缺少有效音訊軌（{output_path}）")
-    if expected_duration > 1.0 and info["duration"] > 0.0:
-        tol = max(2.5, expected_duration * 0.08)
-        if abs(info["duration"] - expected_duration) > tol:
-            logger.warning(
-                "輸出驗片提醒：成品時長 %.2fs 與預期 %.2fs 差距超過 %.1fs（%s）",
-                info["duration"], expected_duration, tol, output_path,
-            )
+        raise RenderVerifyError("輸出驗片失敗：成品缺少有效音訊軌")
+    tol = max(2.5, expected_duration * 0.02)
+    if expected_duration > 1.0 and abs(info["duration"] - expected_duration) > tol:
+        raise RenderVerifyError(
+            f"輸出驗片失敗：成品長度 {info['duration']:.1f} 秒，預期 {expected_duration:.1f} 秒")
+    if _is_black_video(output_path, info["duration"]) and not _is_dark_source(visual_path):
+        raise RenderVerifyError("輸出驗片失敗：畫面幾乎全黑")
+    if info["has_audio"]:
+        peak, seconds = _audio_peak_and_length(output_path)
+        if expected_duration > 1.0 and expected_duration - seconds > tol:
+            raise RenderVerifyError(f"輸出驗片失敗：聲音只有 {seconds:.1f} 秒，預期 {expected_duration:.1f} 秒")
+        if peak <= -60.0:
+            source_silent = bool(audio_path) and os.path.isfile(audio_path) and (
+                _audio_peak_and_length(audio_path, audio_start, expected_duration)[0] <= -60.0)
+            if not source_silent:
+                raise RenderVerifyError("輸出驗片失敗：成品沒有聲音")
     mb = info["size_bytes"] / (1024.0 * 1024.0)
     logger.info(
         "✅ 輸出自動驗片通過：%s（%.2fs, %.2f MB, video=%s, audio=%s）",
@@ -1188,6 +1244,7 @@ def _encode_frames_via_ffmpeg_pipe(
         "-r", str(fps),
         "-i", "pipe:0",
         "-an",
+        "-vf", TO_BT709,
         "-c:v", codec,
         "-preset", preset,
         *list(ffmpeg_params or []),
@@ -1521,7 +1578,8 @@ def _mux_video_with_audio_and_sfx(
 
     cmd.extend([
         "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k",
+        # 固定 48 kHz，避免不同取樣率的成品在合輯直拼時變調
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-t", f"{total_video_dur:.3f}",
         "-movflags", "+faststart",
         output_path,
@@ -1532,6 +1590,7 @@ def _mux_video_with_audio_and_sfx(
         raise RuntimeError(f"FFmpeg 影音與片尾音效合併失敗：{proc.stderr.strip()}")
 
 
+@writes_safely
 def export_spotify_canvas(
     visual_path: str,
     output_path: str,
@@ -1636,7 +1695,7 @@ def concat_intro_outro_videos(
         fc_parts.append(
             f"[{i}:v:0]scale={w_i}:{h_i}:force_original_aspect_ratio=decrease,"
             f"pad={w_i}:{h_i}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"
-            f"fps={fps_i},format=yuv420p,setpts=PTS-STARTPTS[v{i}]"
+            f"fps={fps_i},{TO_BT709},setpts=PTS-STARTPTS[v{i}]"
         )
         if pinfo.get("has_audio"):
             fc_parts.append(
@@ -1745,6 +1804,7 @@ def _mux_chunks_with_audio(
     )
 
 
+@writes_safely
 def render_mv_video(
     audio_path: str,
     visual_path: str,
@@ -1943,6 +2003,30 @@ def render_mv_video(
             use_gpu_codec=(selected_codec == "h264_nvenc"),
         )
 
+        def _join_and_verify():
+            """兩條渲染路徑共用的收尾：拼接固定片頭片尾，再檢查最後的成品。"""
+            extra = [p for p in (str(style_cfg.get(k) or "").strip() for k in ("intro_video_path", "outro_video_path"))
+                     if p and os.path.isfile(p)]
+            if extra:
+                _emit_prog(98.5, f"🎞️ {stage_label} 正在拼接固定片頭／片尾影片...", "#38BDF8")
+                joined = concat_intro_outro_videos(
+                    main_mp4=output_path, output_path=output_path,
+                    width=W_out, height=H_out, fps=fps,
+                    intro_path=str(style_cfg.get("intro_video_path") or "").strip(),
+                    outro_path=str(style_cfg.get("outro_video_path") or "").strip(),
+                    use_gpu=use_gpu,
+                )
+                if joined != output_path:
+                    raise RuntimeError(f"片頭／片尾已拼接，但無法寫回成品：{joined}")
+            _emit_prog(99.0, f"🔎 {stage_label} 正在檢查成品...", "#38BDF8")
+            verify_rendered_mp4(
+                output_path,
+                expected_duration=total_video_dur + sum(float(probe_media_info(p)["duration"]) for p in extra),
+                visual_path=(style_cfg.get("storyboard_items") or [{}])[0].get("path") or visual_path or "",
+                audio_path=audio_path,
+                audio_start=s_t,
+            )
+
         # ==================== 路徑 A：多核心分段平行渲染 ====================
         if workers >= 2:
             logger.info("啟動 %d 核心平行高畫質渲染：%s (%.1fs @ %dfps, codec=%s)", workers, output_path, total_video_dur, fps, selected_codec)
@@ -2076,17 +2160,7 @@ def render_mv_video(
                     ending_sfx_path=resolved_sfx_path,
                     enable_loudnorm=bool(style_cfg.get("enable_loudnorm", False)),
                 )
-                verify_rendered_mp4(output_path, expected_duration=total_video_dur, require_audio=True)
-                intro_vp = str(style_cfg.get("intro_video_path") or "").strip()
-                outro_vp = str(style_cfg.get("outro_video_path") or "").strip()
-                if (intro_vp and os.path.isfile(intro_vp)) or (outro_vp and os.path.isfile(outro_vp)):
-                    _emit_prog(98.5, f"🎞️ {stage_label} 正在拼接固定片頭／片尾影片...", "#38BDF8")
-                    W_c, H_c = get_canvas_size(style_cfg["aspect_ratio"])
-                    concat_intro_outro_videos(
-                        main_mp4=output_path, output_path=output_path,
-                        width=W_c, height=H_c, fps=fps,
-                        intro_path=intro_vp, outro_path=outro_vp, use_gpu=use_gpu,
-                    )
+                _join_and_verify()
                 _emit_prog(100.0, f"✅ {stage_label} 平行合成完成！")
                 return output_path
 
@@ -2171,17 +2245,7 @@ def render_mv_video(
             ending_sfx_path=resolved_sfx_path,
             enable_loudnorm=enable_loudnorm,
         )
-        verify_rendered_mp4(output_path, expected_duration=total_video_dur, require_audio=True)
-        intro_vp = str(style_cfg.get("intro_video_path") or "").strip()
-        outro_vp = str(style_cfg.get("outro_video_path") or "").strip()
-        if (intro_vp and os.path.isfile(intro_vp)) or (outro_vp and os.path.isfile(outro_vp)):
-            _emit_prog(98.5, f"🎞️ {stage_label} 正在拼接固定片頭／片尾影片...", "#38BDF8")
-            W_c, H_c = get_canvas_size(style_cfg["aspect_ratio"])
-            concat_intro_outro_videos(
-                main_mp4=output_path, output_path=output_path,
-                width=W_c, height=H_c, fps=fps,
-                intro_path=intro_vp, outro_path=outro_vp, use_gpu=use_gpu,
-            )
+        _join_and_verify()
         _emit_prog(100.0, f"✅ {stage_label} 合成完成！")
         return output_path
     finally:

@@ -26,6 +26,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from imageio_ffmpeg import get_ffmpeg_exe
 
+from core.bt709 import TAG_BT709, TO_BT709
+
 logger = logging.getLogger("dreamer_studio")
 
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v")
@@ -66,6 +68,7 @@ def probe_compilation_clip(path: str) -> Dict:
     使用內建 FFmpeg 探測單支 MV 的詳細規格（不依賴 ffprobe.exe，100% 離線相容）。
     回傳欄位：
       path, title, exists, duration, width, height, fps, vcodec, acodec, sample_rate,
+      channels, color（像素格式與色彩標記）,
       has_video, has_audio, srt_path, size_bytes
     """
     info: Dict = {
@@ -79,6 +82,8 @@ def probe_compilation_clip(path: str) -> Dict:
         "vcodec": "",
         "acodec": "",
         "sample_rate": 0,
+        "channels": "",
+        "color": "",
         "has_video": False,
         "has_audio": False,
         "srt_path": find_companion_srt(path),
@@ -126,6 +131,11 @@ def probe_compilation_clip(path: str) -> Dict:
         if m_res:
             info["width"] = int(m_res.group(1))
             info["height"] = int(m_res.group(2))
+        m_col = re.search(r"\b(yuv\w+)(?:\(([^)]*)\))?", vline)
+        if m_col:
+            # 例：yuv420p(tv, bt709, progressive)；掃描方式不影響直拼，不列入比較
+            tags = [t.strip() for t in (m_col.group(2) or "").split(",")]
+            info["color"] = ",".join([m_col.group(1), *(t for t in tags if t and "progressive" not in t)])
         m_fps = re.search(r"(\d+(?:\.\d+)?)\s*fps", vline)
         if m_fps:
             try:
@@ -143,6 +153,9 @@ def probe_compilation_clip(path: str) -> Dict:
         m_sr = re.search(r"(\d+)\s*Hz", aline)
         if m_sr:
             info["sample_rate"] = int(m_sr.group(1))
+        m_ch = re.search(r"Hz,\s*([^,\s]+)", aline)
+        if m_ch:
+            info["channels"] = m_ch.group(1).lower()
 
     return info
 
@@ -186,6 +199,10 @@ def can_stream_copy(clips: List[Dict]) -> Tuple[bool, str]:
         ac = str(c.get("acodec") or "").lower()
         if ref_has_a and ac and ref_ac and ac != ref_ac:
             return False, f"第 {idx} 首音訊編碼 ({ac}) 與第 1 首 ({ref_ac}) 不同"
+        # 串流複製只沿用第 1 首的解碼參數，任一項不同都會變調、失同步或偏色
+        for key, label in (("sample_rate", "音訊取樣率"), ("channels", "音訊聲道"), ("color", "像素格式或色彩標記")):
+            if c.get(key) and ref.get(key) and c[key] != ref[key]:
+                return False, f"第 {idx} 首{label} ({c[key]}) 與第 1 首 ({ref[key]}) 不同"
         fps = float(c.get("fps") or 30.0)
         if abs(fps - ref_fps) > 0.5:
             return False, f"第 {idx} 首幀率 ({fps:.2f} fps) 與第 1 首 ({ref_fps:.2f} fps) 不同"
@@ -528,7 +545,7 @@ def _normalize_single_segment(
         f"pad={w_i}:{h_i}:(ow-iw)/2:(oh-ih)/2:black",
         "setsar=1",
         f"fps={fps_val:.3f}",
-        "format=yuv420p",
+        TO_BT709,
     ]
     if fade_in_sec > 0.05:
         fi = min(fade_in_sec, dur * 0.4)
@@ -597,7 +614,7 @@ def _crossfade_pair(
 
     offset = max(0.0, dur_a - ov)
     fc = (
-        f"[0:v][1:v]xfade=transition=fade:duration={ov:.3f}:offset={offset:.3f},format=yuv420p[vout];"
+        f"[0:v][1:v]xfade=transition=fade:duration={ov:.3f}:offset={offset:.3f},format=yuv420p,{TAG_BT709}[vout];"
         f"[0:a][1:a]acrossfade=d={ov:.3f}:c1=tri:c2=tri[aout]"
     )
     cmd = [

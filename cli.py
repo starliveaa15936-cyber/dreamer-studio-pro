@@ -25,6 +25,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from core.audio_io import load_audio_mono_ffmpeg
 from core.automation_pipeline import (
+    PresetError,
+    load_preset_doc,
+    qc_still_satisfied,
     apply_auto_theme_to_style_cfg,
     can_skip_cached_job,
     compile_mv_collection,
@@ -44,13 +47,19 @@ from core.beat_analyzer import (
     suggest_multi_short_ranges,
     suggest_short_chorus_range,
 )
-from core.config import load_json_safe, normalize_color_key, normalize_particle_style_key, normalize_wave_style_key
+from core.config import (
+    label_to_key,
+    normalize_aspect_key,
+    normalize_color_key,
+    normalize_particle_style_key,
+    normalize_wave_style_key,
+)
 from core.local_translator import translate_lyrics_text
 from core.logging_utils import get_logger, setup_logging
 from core.lyrics_ops import clean_filename, parse_lyrics_with_cache, slice_subtitles_and_words
 from core.render_engine import probe_media_info, render_mv_video
 from core.thumbnail import generate_youtube_thumbnail
-from lyrics_aligner import format_srt
+from lyrics_aligner import format_srt, is_demucs_installed
 
 logger = get_logger("cli")
 
@@ -130,24 +139,18 @@ def build_default_style_cfg(
         "enable_intro_card": False,
         "aligned_lines_cache": [],
     }
-    if preset_path and os.path.isfile(preset_path):
-        loaded = load_json_safe(preset_path)
-        if isinstance(loaded, dict):
-            cfg = style_cfg_from_preset_dict(loaded, cfg)
-            if explicit_overrides:
-                cfg.update(explicit_overrides)
-            else:
-                cfg["enable_gpu"] = bool(enable_gpu)
+    if preset_path:
+        cfg = style_cfg_from_preset_dict(load_preset_doc(preset_path), cfg)
+        if explicit_overrides:
+            cfg.update(explicit_overrides)
+        else:
+            cfg["enable_gpu"] = bool(enable_gpu)
     return cfg
 
 
 def _build_cli_style_cfg(args: argparse.Namespace) -> Tuple[Dict, Optional[Dict]]:
     """從 CLI 參數組裝 style_cfg；若有載入 --preset，僅覆寫使用者明確指定的旗標，不洗掉模板原有配色與幀率。"""
-    preset_doc: Optional[Dict] = None
-    if getattr(args, "preset", "") and os.path.isfile(args.preset):
-        loaded = load_json_safe(args.preset)
-        if isinstance(loaded, dict):
-            preset_doc = loaded
+    preset_doc: Optional[Dict] = load_preset_doc(args.preset) if getattr(args, "preset", "") else None
 
     overrides: Dict = {}
     if getattr(args, "aspect", None) is not None:
@@ -205,6 +208,18 @@ def _build_cli_style_cfg(args: argparse.Namespace) -> Tuple[Dict, Optional[Dict]
     return cfg, preset_doc
 
 
+def _align_options(args: argparse.Namespace, preset_doc: Optional[Dict]) -> Dict:
+    """對齊設定：命令列指定 > 模板內儲存的設定 > 工作室預設（中文、large-v3、人聲分離）。"""
+    saved = unwrap_preset_settings(preset_doc)
+    model = str(args.whisper_model or saved.get("align_model") or "large-v3").split()[0]
+    language = args.language or label_to_key("align_lang", saved.get("align_lang"), "zh")
+    separate = args.vocal_sep if args.vocal_sep is not None else bool(saved.get("align_vocal_sep", True))
+    if args.align and separate and args.vocal_sep is None and not is_demucs_installed():
+        separate = False
+        print("⚠️ 未安裝 Demucs，這次不做人聲分離。執行「安裝進階套件.bat」後對齊會更準。", file=sys.stderr)
+    return {"whisper_model": model, "language": language, "vocal_separation": bool(separate)}
+
+
 def write_srt_file(subtitles: List[Tuple[float, float, str]], out_path: str) -> str:
     """將 (start, end, text) 陣列寫出為標準 UTF-8 SRT 字幕檔（雙語 || 自動轉上下兩行、防重疊）。"""
     out_p = Path(out_path)
@@ -236,7 +251,8 @@ def render_single_song_pipeline(
     align: bool = False,
     detect_missing: bool = False,
     vocal_separation: bool = False,
-    whisper_model: str = "large-v3-turbo",
+    whisper_model: str = "large-v3",
+    language: str = "auto",
     translate_model: str = "",
     translate_base_url: str = "http://localhost:11434/v1",
     translate_lang: str = "繁體中文（台灣慣用語）",
@@ -254,6 +270,7 @@ def render_single_song_pipeline(
     max_unmatched: int = 2,
     review_dir: str = "",
     register_review_in_library: bool = False,
+    review_name: str = "",
     style_cfg: Optional[Dict] = None,
     enable_parallel: bool = True,
     quiet: bool = False,
@@ -277,7 +294,7 @@ def render_single_song_pipeline(
         eff_detect_missing = not raw_lyrics.strip()
         if not quiet:
             mode_note = "全曲聽寫" if not raw_lyrics.strip() else "強制對齊"
-            print(f"[align] 正在執行 AI {mode_note}：{title} (model={whisper_model})", flush=True)
+            print(f"[align] 正在執行 AI {mode_note}：{title} (model={whisper_model}, language={language}, 人聲分離={'開' if vocal_separation else '關'})", flush=True)
         import lyrics_aligner
 
         anchors = []
@@ -289,7 +306,7 @@ def render_single_song_pipeline(
             media_path=str(audio_p),
             raw_lyrics="\n".join(t for _, _, t in anchors) if anchors else raw_lyrics,
             model_size=whisper_model,
-            language="auto",
+            language=language,
             vocal_separation=bool(vocal_separation),
             detect_missing=eff_detect_missing,
         )
@@ -354,6 +371,7 @@ def render_single_song_pipeline(
         "short_mp4": None,
         "short_mp4s": [],
         "srt": None,
+        "subtitle_count": len(subtitles),
         "aligned_lrc": None,
         "thumbnail": None,
         "short_thumbnail": None,
@@ -398,6 +416,7 @@ def render_single_song_pipeline(
                 raw_preset_doc=preset_doc,
                 qc_result=qc_res,
                 register_in_library=register_review_in_library,
+                file_stem=review_name,
             )
             outputs["status"] = "needs_review"
             outputs["review_dsp_path"] = dsp_p
@@ -452,7 +471,7 @@ def render_single_song_pipeline(
     if _should_use_remotion(cfg):
         from core.remotion_bridge import render_mv_with_remotion
 
-        render_mv_with_remotion(
+        main_mp4 = render_mv_with_remotion(
             audio_path=str(audio_p),
             visual_path=resolved_vis,
             song_title=title,
@@ -462,7 +481,7 @@ def render_single_song_pipeline(
             progress_callback=lambda msg, pct: _prog(float(pct), msg),
         )
     else:
-        render_mv_video(
+        main_mp4 = render_mv_video(
             audio_path=str(audio_p),
             visual_path=resolved_vis,
             cd_cover_path=resolved_cd,
@@ -473,7 +492,7 @@ def render_single_song_pipeline(
             progress_callback=_prog,
             enable_parallel=enable_parallel,
         )
-    outputs["main_mp4"] = str(out_mp4_p)
+    outputs["main_mp4"] = str(main_mp4)
 
     # 階段 4：選配 9:16 自動副歌短片（支援單支或多支不重疊精華段）
     preset_settings = unwrap_preset_settings(preset_doc)
@@ -494,7 +513,7 @@ def render_single_song_pipeline(
             if _should_use_remotion(short_cfg):
                 from core.remotion_bridge import render_mv_with_remotion
 
-                render_mv_with_remotion(
+                short_mp4 = render_mv_with_remotion(
                     audio_path=str(audio_p),
                     visual_path=resolved_short_vis,
                     song_title=title,
@@ -506,7 +525,7 @@ def render_single_song_pipeline(
                     progress_callback=lambda msg, pct: _prog(float(pct), msg),
                 )
             else:
-                render_mv_video(
+                short_mp4 = render_mv_video(
                     audio_path=str(audio_p),
                     visual_path=resolved_short_vis,
                     cd_cover_path=resolved_cd,
@@ -520,7 +539,7 @@ def render_single_song_pipeline(
                     progress_callback=_prog,
                     enable_parallel=False,
                 )
-            short_mp4_list.append(str(short_out))
+            short_mp4_list.append(str(short_mp4))
         outputs["short_mp4"] = short_mp4_list[0]
         outputs["short_mp4s"] = short_mp4_list
 
@@ -590,6 +609,7 @@ def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
         raise FileNotFoundError(f"找不到輸入資料夾：{root}")
 
     jobs: List[Dict] = []
+    used_names = set()
     for f in sorted(root.iterdir()):
         if not f.is_file() or f.suffix.lower() not in AUDIO_EXTS:
             continue
@@ -608,8 +628,15 @@ def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
             if cand.is_file():
                 vis_match = str(cand)
                 break
+        # 同名不同格式（歌.mp3、歌.wav）各自輸出，第二首起在檔名加上格式
+        name, number = stem, 1
+        while clean_filename(name).lower() in used_names:
+            number += 1
+            name = f"{stem} ({f.suffix[1:].lower()}{'' if number == 2 else f' {number - 1}'})"
+        used_names.add(clean_filename(name).lower())
         jobs.append({
             "title": stem,
+            "name": name,
             "audio": str(f),
             "lyrics": lrc_match,
             "visual": vis_match,
@@ -619,6 +646,7 @@ def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
 
 def _cmd_render(args: argparse.Namespace) -> int:
     cfg, preset_doc = _build_cli_style_cfg(args)
+    align_opts = _align_options(args, preset_doc)
     res = render_single_song_pipeline(
         audio_path=args.audio,
         visual_path=args.bg or "",
@@ -628,8 +656,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         song_title=args.title or "",
         align=args.align,
         detect_missing=args.detect_missing,
-        vocal_separation=args.vocal_sep,
-        whisper_model=args.whisper_model,
+        **align_opts,
         translate_model=args.translate_model or "",
         translate_base_url=args.translate_url,
         translate_lang=args.translate_lang,
@@ -687,11 +714,12 @@ def _cmd_translate(args: argparse.Namespace) -> int:
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
+    cfg, preset_doc = _build_cli_style_cfg(args)
+    align_opts = _align_options(args, preset_doc)
     jobs = discover_batch_songs(args.input_dir, default_bg=args.default_bg or "")
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg, preset_doc = _build_cli_style_cfg(args)
     manifest_path = str(out_dir / "batch_manifest.json")
     manifest = load_batch_manifest(manifest_path)
 
@@ -699,8 +727,6 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     opts_sig = {
         "align": bool(args.align),
         "detect_missing": bool(args.detect_missing),
-        "vocal_sep": bool(args.vocal_sep),
-        "whisper_model": str(args.whisper_model),
         "translate_model": str(args.translate_model or ""),
         "translate_lang": str(args.translate_lang),
         "bilingual": not bool(args.monolingual),
@@ -709,30 +735,45 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         "shorts_count": int(args.shorts_count),
         "style": style_sig_dict,
     }
+    # 舊版帳本的指紋沒有語言與短片設定。使用者沒有另外指定語言時仍認得，免得改了預設值就整批重算。
+    legacy_sig = None if args.language else {
+        **opts_sig, "vocal_sep": bool(args.vocal_sep), "whisper_model": args.whisper_model or "large-v3-turbo"}
+    opts_sig["align_options"] = align_opts if args.align else None
+    if args.short:
+        short_cfg = short_style_cfg_from_preset_dict(cfg, preset_doc)
+        opts_sig["short_style"] = {k: v for k, v in short_cfg.items() if k != "aligned_lines_cache"}
+        opts_sig["short_visual"] = str(unwrap_preset_settings(preset_doc).get("short_visual_path") or "")
 
     results: List[Dict] = []
     green_clip_paths: List[str] = []
 
     for idx, job in enumerate(jobs, start=1):
-        title = job["title"]
+        title, name = job["title"], job["name"]
         if not args.json:
-            print(f"\n=== [{idx}/{len(jobs)}] {title} ===", flush=True)
+            print(f"\n=== [{idx}/{len(jobs)}] {name} ===", flush=True)
 
-        fp = compute_job_fingerprint(
-            audio_path=job["audio"],
-            lyrics_path=job["lyrics"] or "",
-            visual_path=job["visual"] or "",
-            options_signature=opts_sig,
-        )
-        prev_entry = manifest["items"].get(title)
+        def _fingerprint(signature):
+            return compute_job_fingerprint(
+                audio_path=job["audio"],
+                lyrics_path=job["lyrics"] or "",
+                visual_path=job["visual"] or "",
+                options_signature=signature,
+            )
+
+        fp = _fingerprint(opts_sig)
+        prev_entry = manifest["items"].get(name)
+        if prev_entry and legacy_sig and prev_entry.get("fingerprint") == _fingerprint(legacy_sig):
+            prev_entry["fingerprint"] = fp
+            save_batch_manifest(manifest_path, manifest)
         if not args.force and can_skip_cached_job(
             prev_entry,
             expected_fingerprint=fp,
+            has_lyrics=bool(job["lyrics"]),
             require_short=bool(args.short),
-            require_srt=bool(args.srt and job.get("lyrics")),
+            require_srt=bool(args.srt),
             require_thumb=bool(args.thumb),
             require_yt_kit=bool(args.yt_kit),
-        ):
+        ) and qc_still_satisfied(prev_entry, enable_qc=not args.skip_qc, max_unmatched=args.max_unmatched):
             if not args.json:
                 print(f"⏭ 已完成且素材未異動，由斷點帳本秒跳過：{prev_entry.get('main_mp4')}", flush=True)
             cached_res = {**prev_entry, "status": "skipped_cached"}
@@ -741,7 +782,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 green_clip_paths.append(str(prev_entry["main_mp4"]))
             continue
 
-        out_mp4 = out_dir / f"{clean_filename(title)}_MV.mp4"
+        out_mp4 = out_dir / f"{clean_filename(name)}_MV.mp4"
         try:
             res = render_single_song_pipeline(
                 audio_path=job["audio"],
@@ -751,8 +792,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 song_title=title,
                 align=args.align,
                 detect_missing=args.detect_missing,
-                vocal_separation=args.vocal_sep,
-                whisper_model=args.whisper_model,
+                **align_opts,
                 translate_model=args.translate_model or "",
                 translate_base_url=args.translate_url,
                 translate_lang=args.translate_lang,
@@ -770,12 +810,13 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 max_unmatched=args.max_unmatched,
                 review_dir=args.review_dir or str(out_dir / "needs_review"),
                 register_review_in_library=args.register_review,
+                review_name=name,
                 style_cfg=cfg,
                 enable_parallel=not args.no_parallel,
                 quiet=args.json,
             )
             entry_to_save = {**res, "fingerprint": fp}
-            manifest["items"][title] = entry_to_save
+            manifest["items"][name] = entry_to_save
             save_batch_manifest(manifest_path, manifest)
             results.append(res)
             if res.get("status") == "ok" and res.get("main_mp4"):
@@ -783,7 +824,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         except Exception as exc:
             logger.exception("批次任務失敗：%s", title)
             err_entry = {"status": "error", "title": title, "error": str(exc), "fingerprint": fp}
-            manifest["items"][title] = err_entry
+            manifest["items"][name] = err_entry
             save_batch_manifest(manifest_path, manifest)
             results.append(err_entry)
             if not args.json:
@@ -841,6 +882,10 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         rev_cnt = sum(1 for r in results if r.get("status") == "needs_review")
         err_cnt = sum(1 for r in results if r.get("status") == "error")
         print(f"\n🏁 批次產線結束：完成 {ok_cnt}/{len(jobs)}（待審分流 {rev_cnt} 首、錯誤 {err_cnt} 首）")
+        if rev_cnt:
+            where = args.review_dir or str(out_dir / "needs_review")
+            library = "，也可以在工作室的「專案庫」開啟微調" if args.register_review else ""
+            print(f"📝 未通過品管的歌曲已存入：{where}{library}")
         if compilation_res and compilation_res.get("output_path"):
             print(f"🎬 合輯已產出：{compilation_res['output_path']}")
     return 0 if all_passed else 1
@@ -905,8 +950,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--remotion-font", default="", choices=["", "shippori_mincho", "wenkai_tc"], help="Remotion 藝術字體：shippori_mincho（商業明朝）/ wenkai_tc（古風霞鶩文楷）")
         sp.add_argument("--align", action="store_true", help="渲染前執行本機 Whisper AI 對齊（若無歌詞檔則自動全曲 AI 聽寫）")
         sp.add_argument("--detect-missing", action="store_true", help="僅適用於無歌詞的全曲聽寫，已有歌詞請分開操作")
-        sp.add_argument("--vocal-sep", action="store_true", help="AI 對齊前先以 Demucs 分離純人聲（適合重編曲／強混響歌曲）")
-        sp.add_argument("--whisper-model", default="large-v3-turbo", help="Whisper 模型大小")
+        sp.add_argument("--vocal-sep", action=argparse.BooleanOptionalAction, default=None, help="AI 對齊前先以 Demucs 分離純人聲（預設開啟，或沿用 --preset；--no-vocal-sep 關閉）")
+        sp.add_argument("--whisper-model", default=None, help="Whisper 模型大小（預設 large-v3，或沿用 --preset）")
+        sp.add_argument("--language", default=None, choices=["auto", "zh", "en", "ja", "ko"], help="歌曲語言（預設 zh 中文，或沿用 --preset；auto 為自動偵測）")
         sp.add_argument("--translate-model", default="", help="本機 Ollama/LM Studio 翻譯模型名稱（留空不翻譯）")
         sp.add_argument("--translate-url", default="http://localhost:11434/v1", help="本機翻譯／文案 LLM 端點 URL")
         sp.add_argument("--translate-lang", default="繁體中文（台灣慣用語）", help="目標翻譯語言")
@@ -992,7 +1038,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     setup_logging()
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except PresetError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

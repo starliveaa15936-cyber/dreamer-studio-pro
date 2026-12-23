@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from copy import deepcopy
 from datetime import datetime
 import os
 import subprocess
@@ -39,6 +40,7 @@ from core.config import (
     normalize_wave_style_key,
     parse_font_size_int,
     parse_fps_value,
+    parse_offset_px,
 )
 from core.logging_utils import get_logger
 from core.lyrics_ops import (
@@ -48,9 +50,10 @@ from core.lyrics_ops import (
     slice_export_lines_for_range,
     slice_subtitles_and_words,
 )
+from core.safe_output import safe_output
 from core.shot_effects import loop_key
 from core.preflight import run_export_preflight
-from core.render_engine import render_mv_video
+from core.render_engine import probe_media_info, render_mv_video
 from core.thumbnail import generate_youtube_thumbnail
 
 logger = get_logger('studio.render')
@@ -77,98 +80,66 @@ class RenderMixin:
         return cand
 
     def _style_cfg_from_project_settings(self, proj_cfg: dict, fallback_cfg: dict) -> dict:
-        """將專案檔 (.dsp.json) 內存的 settings 字典還原為渲染用 style_cfg，不汙染或依賴當前工作區 UI。"""
-        cfg = dict(fallback_cfg)
-        if not isinstance(proj_cfg, dict) or not proj_cfg:
-            return cfg
-        if "aspect_ratio" in proj_cfg:
-            cfg["aspect_ratio"] = normalize_aspect_key(proj_cfg["aspect_ratio"])
-        if "wave_style" in proj_cfg:
-            cfg["wave_style"] = normalize_wave_style_key(proj_cfg["wave_style"])
-        if "wave_color" in proj_cfg:
-            cfg["wave_color"] = normalize_color_key(proj_cfg["wave_color"])
-        if "font_size" in proj_cfg:
-            cfg["font_size"] = parse_font_size_int(proj_cfg["font_size"], cfg.get("font_size", 50))
-        if "custom_font_path" in proj_cfg:
-            cfg["custom_font"] = str(proj_cfg.get("custom_font_path") or "").strip()
-        if "subtitle_effect" in proj_cfg:
-            cfg["subtitle_effect"] = normalize_subtitle_effect_key(proj_cfg["subtitle_effect"])
-        if "sub_backdrop" in proj_cfg:
-            cfg["sub_backdrop"] = normalize_sub_backdrop_key(proj_cfg["sub_backdrop"])
-        if "cd_size_label" in proj_cfg:
-            cd_lbl = str(proj_cfg["cd_size_label"])
-            cfg["cd_diameter"] = CD_SIZE_MAP.get(cd_lbl, {"small": 160, "medium": 200, "large": 260}.get(cd_lbl.lower(), cfg.get("cd_diameter", 200)))
-        if "bg_motion" in proj_cfg:
-            cfg["bg_motion"] = normalize_bg_motion_key(proj_cfg["bg_motion"])
-        if "video_loop_mode" in proj_cfg:
-            vlm = str(proj_cfg["video_loop_mode"] or "")
-            cfg["video_loop_mode"] = loop_key(vlm)
-        if "particle_style" in proj_cfg:
-            cfg["particle_style"] = normalize_particle_style_key(proj_cfg["particle_style"])
-        if "storyboard_transition" in proj_cfg:
-            cfg["storyboard_transition"] = normalize_storyboard_transition_key(proj_cfg["storyboard_transition"])
-        if "ending_effect" in proj_cfg:
-            cfg["ending_effect"] = normalize_ending_effect_key(proj_cfg["ending_effect"])
-        if "short_cta_style" in proj_cfg:
-            cfg["short_cta_style"] = normalize_short_cta_style_key(proj_cfg["short_cta_style"])
-        if "short_cta_timing" in proj_cfg:
-            cfg["short_cta_timing"] = normalize_short_cta_timing_key(proj_cfg["short_cta_timing"])
-        if "output_fps" in proj_cfg:
-            cfg["fps"] = parse_fps_value(proj_cfg["output_fps"], cfg.get("fps", 30))
-        if "quality_mode" in proj_cfg:
-            cfg["quality_mode"] = label_to_key("quality_mode", proj_cfg["quality_mode"], cfg.get("quality_mode", "hq"))
+        """將專案檔 (.dsp.json) 內存的 settings 字典還原為渲染用 style_cfg，與 CLI 產線共用同一套轉換。"""
+        from core.automation_pipeline import style_cfg_from_preset_dict
 
-        for bool_k in (
-            "enable_glow", "enable_section_styles", "enable_gpu", "enable_loudnorm",
-            "enable_watermark", "enable_cd", "enable_wave", "enable_pb", "enable_subtitles",
-            "enable_vignette", "enable_scrim", "enable_letterbox",
-            "enable_intro_card", "enable_poster_overlay", "use_serif_font",
-            "enable_kinetic_chorus", "enable_ending_sfx", "enable_end_black_tail",
-        ):
-            if bool_k in proj_cfg:
-                cfg[bool_k] = bool(proj_cfg[bool_k])
-        if "short_enable_cta" in proj_cfg or "enable_short_cta" in proj_cfg:
-            cfg["enable_short_cta"] = bool(
-                proj_cfg["short_enable_cta"] if "short_enable_cta" in proj_cfg else proj_cfg["enable_short_cta"]
-            )
-        for str_k in ("watermark_path", "ending_sfx_path", "poster_brand_left", "poster_brand_right", "poster_subtitle"):
-            if str_k in proj_cfg:
-                cfg[str_k] = str(proj_cfg.get(str_k) or "").strip()
+        return style_cfg_from_preset_dict({"settings": proj_cfg or {}}, fallback_cfg)
 
-        def _pick_int(primary_k: str, fallback_k: str = "") -> Optional[int]:
-            raw_v = proj_cfg[primary_k] if primary_k in proj_cfg else (proj_cfg[fallback_k] if fallback_k and fallback_k in proj_cfg else None)
-            if raw_v is None:
-                return None
-            try:
-                return int(str(raw_v).strip().split()[0])
-            except Exception:
-                return None
+    def _settings_for_project(self, proj_cfg: dict) -> dict:
+        """補齊舊專案缺少的欄位。只用程式出廠預設，絕不讀取目前開啟專案的介面狀態。"""
+        out = dict(self._default_settings)
+        renamed = {"output_fps": "fps", "custom_font_path": "custom_font", "cd_size_label": "cd_diameter"}
+        for key in out:
+            old = renamed.get(key)
+            if key.endswith("_val"):
+                old = key[:-4]
+            elif key.startswith("short_enable_"):
+                old = "enable_short_" + key[len("short_enable_"):]
+            if old in proj_cfg:
+                out[key] = proj_cfg[old]
+        out.update(proj_cfg)
+        return out
 
-        for cfg_k, prim_k, fb_k in (
-            ("bg_dim", "bg_dim", ""),
-            ("bg_blur", "bg_blur", ""),
-            ("watermark_size_pct", "watermark_size_pct", ""),
-            ("watermark_opacity", "watermark_opacity", ""),
-            ("watermark_offset_x", "watermark_offset_x_val", "watermark_offset_x"),
-            ("watermark_offset_y", "watermark_offset_y_val", "watermark_offset_y"),
-            ("cd_offset_x", "cd_offset_x", ""),
-            ("cd_offset_y", "cd_offset_y", ""),
-            ("wave_offset_y", "wave_offset_y", ""),
-            ("pb_offset_x", "pb_offset_x", ""),
-            ("pb_offset_y", "pb_offset_y", ""),
-            ("sub_offset_x", "sub_offset_x", ""),
-            ("sub_offset_y", "sub_offset_y", ""),
-            ("short_cta_offset_x", "short_cta_offset_x_val", "short_cta_offset_x"),
-            ("short_cta_offset_y", "short_cta_offset_y_val", "short_cta_offset_y"),
-            ("short_cta_sub_offset_x", "short_cta_sub_offset_x_val", "short_cta_sub_offset_x"),
-            ("short_cta_sub_offset_y", "short_cta_sub_offset_y_val", "short_cta_sub_offset_y"),
-            ("intro_card_offset_x", "intro_card_offset_x_val", "intro_card_offset_x"),
-            ("intro_card_offset_y", "intro_card_offset_y_val", "intro_card_offset_y"),
-        ):
-            val = _pick_int(prim_k, fb_k)
-            if val is not None:
-                cfg[cfg_k] = val
-        return cfg
+    def _short_spec_from_settings(self, cfg: dict, main_visual: str, out_dir: str, clean_title: str, duration: float) -> dict:
+        """由專案自己的設定建立 9:16 短片規格（欄位與 _build_short_job_spec 相同）。"""
+        own_visual = str(cfg.get("short_visual_path") or "").strip()
+        has_own = bool(own_visual and os.path.exists(own_visual))
+        s_t = self._parse_time_str(str(cfg.get("short_start_str") or ""))
+        e_t = self._parse_time_str(str(cfg.get("short_end_str") or ""))
+        if e_t <= s_t:
+            e_t = s_t + 30.0
+        if duration > 0:
+            s_t = min(max(0.0, s_t), max(0.0, duration - 1.0))
+            e_t = min(max(s_t + 1.0, e_t), duration)
+        tag = f"{int(s_t // 60):02d}m{int(s_t % 60):02d}s-{int(e_t // 60):02d}m{int(e_t % 60):02d}s"
+        wave = str(cfg.get("short_wave_style") or "").strip()
+        spec = {
+            "visual_path": own_visual if has_own else main_visual,
+            "has_dedicated_visual": has_own,
+            "start_sec": round(s_t, 2),
+            "end_sec": round(e_t, 2),
+            "output_path": os.path.join(out_dir, f"{clean_title}_short_{tag}.mp4"),
+            "font_size": parse_font_size_int(cfg.get("short_font_size"), 56),
+            "sub_backdrop": cfg.get("short_sub_backdrop"),
+            "wave_style": "" if (not wave or wave == "follow" or "跟隨" in wave) else wave,
+            "enable_cd": bool(cfg.get("short_enable_cd")),
+            "enable_wave": bool(cfg.get("short_enable_wave")),
+            "enable_pb": bool(cfg.get("short_enable_pb")),
+            "enable_short_cta": bool(cfg.get("short_enable_cta")),
+            "short_cta_style": normalize_short_cta_style_key(cfg.get("short_cta_style")),
+            "short_cta_timing": normalize_short_cta_timing_key(cfg.get("short_cta_timing")),
+            "fade_sec": 0.8 if cfg.get("short_enable_fade") else 0.0,
+        }
+        for key in ("cd_offset_x", "cd_offset_y", "wave_offset_y", "pb_offset_x", "pb_offset_y", "sub_offset_x",
+                    "sub_offset_y", "intro_card_offset_x", "intro_card_offset_y", "watermark_offset_x", "watermark_offset_y"):
+            spec[key] = parse_offset_px(cfg.get(f"short_{key}_val", 0))
+        for key in ("short_cta_offset_x", "short_cta_offset_y", "short_cta_sub_offset_x", "short_cta_sub_offset_y"):
+            spec[key] = parse_offset_px(cfg.get(f"{key}_val", 0))
+        for key in ("short_use_remotion", "short_remotion_template", "short_remotion_font", "short_brand_left",
+                    "short_brand_right", "short_subtitle", "short_brand_logo_path", "short_remotion_bg_blur"):
+            if key in cfg:
+                spec[key] = cfg[key]
+        return spec
 
     def _enqueue_current_workspace_job(self) -> Optional[dict]:
         a_path = self.ent_audio.text().strip()
@@ -180,6 +151,8 @@ class RenderMixin:
         s_title = self.ent_song_title.text().strip() or "MV_Rendered"
         clean_title = self._clean_filename(s_title)
         style_cfg = self._collect_render_style_cfg()
+        style_cfg["audio_mix"] = deepcopy(self.audio_mix_cfg)
+        style_cfg["audio_mix_visual"] = v_path
         subs, _ = self._get_cached_subtitles()
         main_s, main_e = self._get_main_trim_range() if hasattr(self, "_get_main_trim_range") else (0.0, None)
         short_job = None
@@ -217,7 +190,17 @@ class RenderMixin:
         out_dir = self._get_valid_output_dir(create_if_missing=True)
         s_title = str(sess.get("song_title") or doc.get("name") or "MV_Rendered").strip()
         clean_title = self._clean_filename(s_title)
-        base_cfg = self._style_cfg_from_project_settings(proj_cfg, self._collect_render_style_cfg())
+        cfg = self._settings_for_project(proj_cfg)
+        if sess.get("storyboard_transition") and "storyboard_transition" not in proj_cfg:
+            cfg["storyboard_transition"] = sess["storyboard_transition"]
+        base_cfg = self._style_cfg_from_project_settings(cfg, {})
+        duration = float(probe_media_info(a_path).get("duration") or 0.0)
+        main_range = sess.get("main_range") or (cfg.get("main_trim_start"), cfg.get("main_trim_end"))
+        try:
+            main_s, main_e = self._parse_range(*(str(v or "") for v in main_range[:2]), duration=duration)
+        except (ValueError, TypeError):
+            QMessageBox.warning(self, "主片範圍無效", f"專案「{doc.get('name', '')}」的主片起訖時間無法使用，請載入專案修正後再加入佇列。")
+            return
         base_cfg.update(enable_prelude=bool(sess.get("enable_prelude", False)),
                         prelude_style=sess.get("prelude_style", "classic"),
                         prelude_dir=str(sess.get("prelude_dir") or ""),
@@ -225,91 +208,19 @@ class RenderMixin:
         base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
         base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
         base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
-        # A queued project must not inherit the open song's timing.
-        base_cfg.pop("storyboard_duration", None)
-        base_cfg.pop("storyboard_rhythm", None)
+        base_cfg["storyboard_duration"] = base_cfg["total_duration_sec"] = duration
+        base_cfg["audio_mix_visual"] = v_path
         lrc_txt = str(sess.get("lyrics_text") or "")
         subs = parse_lyrics_with_cache(lrc_txt, base_cfg["aligned_lines_cache"])
 
         # 若專案原本啟用 9:16 雙重輸出，加入批次佇列時同步帶入該專案自己的 9:16 設定
         short_job = None
-        if bool(proj_cfg.get("enable_dual_short", self.sw_dual_short.isChecked())):
-            sv = str(proj_cfg.get("short_visual_path") or "").strip()
-            eff_sv = sv if (sv and os.path.exists(sv)) else v_path
-            spec = self._build_short_job_spec(eff_sv, out_dir, clean_title, suffix="short")
-            if sv and os.path.exists(sv):
-                spec["has_dedicated_visual"] = True
-            if "short_font_size" in proj_cfg:
-                spec["font_size"] = parse_font_size_int(proj_cfg["short_font_size"], spec["font_size"])
-            if "short_sub_backdrop" in proj_cfg:
-                spec["sub_backdrop"] = normalize_sub_backdrop_key(proj_cfg["short_sub_backdrop"])
-            if "short_wave_style" in proj_cfg:
-                raw_sws = str(proj_cfg.get("short_wave_style") or "").strip()
-                spec["wave_style"] = "" if (not raw_sws or raw_sws == "follow" or "跟隨" in raw_sws) else normalize_wave_style_key(raw_sws)
-            for sk, pk, fb_pk in (
-                ("enable_cd", "short_enable_cd", "enable_short_cd"),
-                ("enable_wave", "short_enable_wave", "enable_short_wave"),
-                ("enable_pb", "short_enable_pb", "enable_short_pb"),
-                ("enable_short_cta", "short_enable_cta", "enable_short_cta"),
-            ):
-                if pk in proj_cfg:
-                    spec[sk] = bool(proj_cfg[pk])
-                elif fb_pk in proj_cfg:
-                    spec[sk] = bool(proj_cfg[fb_pk])
-            if "short_enable_fade" in proj_cfg or "enable_short_fade" in proj_cfg:
-                fade_on = bool(
-                    proj_cfg["short_enable_fade"] if "short_enable_fade" in proj_cfg else proj_cfg["enable_short_fade"]
-                )
-                spec["fade_sec"] = 0.8 if fade_on else 0.0
-            if "short_cta_style" in proj_cfg:
-                spec["short_cta_style"] = normalize_short_cta_style_key(proj_cfg["short_cta_style"])
-            if "short_cta_timing" in proj_cfg:
-                spec["short_cta_timing"] = normalize_short_cta_timing_key(proj_cfg["short_cta_timing"])
-            for sk, pk, fb_pk in (
-                ("cd_offset_x", "short_cd_offset_x_val", "short_cd_offset_x"),
-                ("cd_offset_y", "short_cd_offset_y_val", "short_cd_offset_y"),
-                ("wave_offset_y", "short_wave_offset_y_val", "short_wave_offset_y"),
-                ("pb_offset_x", "short_pb_offset_x_val", "short_pb_offset_x"),
-                ("pb_offset_y", "short_pb_offset_y_val", "short_pb_offset_y"),
-                ("sub_offset_x", "short_sub_offset_x_val", "short_sub_offset_x"),
-                ("sub_offset_y", "short_sub_offset_y_val", "short_sub_offset_y"),
-                ("short_cta_offset_x", "short_cta_offset_x_val", "short_cta_offset_x"),
-                ("short_cta_offset_y", "short_cta_offset_y_val", "short_cta_offset_y"),
-                ("short_cta_sub_offset_x", "short_cta_sub_offset_x_val", "short_cta_sub_offset_x"),
-                ("short_cta_sub_offset_y", "short_cta_sub_offset_y_val", "short_cta_sub_offset_y"),
-                ("intro_card_offset_x", "short_intro_card_offset_x_val", "short_intro_card_offset_x"),
-                ("intro_card_offset_y", "short_intro_card_offset_y_val", "short_intro_card_offset_y"),
-            ):
-                raw_v = proj_cfg[pk] if pk in proj_cfg else (proj_cfg[fb_pk] if fb_pk in proj_cfg else None)
-                if raw_v is not None:
-                    try:
-                        spec[sk] = int(str(raw_v).strip().split()[0])
-                    except Exception:
-                        pass
-            s_str = str(proj_cfg.get("short_start_str") or "").strip()
-            e_str = str(proj_cfg.get("short_end_str") or "").strip()
-            ps = self._parse_time_str(s_str)
-            pe = self._parse_time_str(e_str)
-            if ps is not None and pe is not None and pe > ps + 1.0:
-                spec["start_sec"] = ps
-                spec["end_sec"] = pe
-                tag = f"{int(ps//60):02d}m{int(ps%60):02d}s-{int(pe//60):02d}m{int(pe%60):02d}s"
-                spec["output_path"] = os.path.join(out_dir, f"{clean_title}_short_{tag}.mp4")
-            short_sc = self._build_short_style_cfg(base_cfg, spec)
-            for sc_k, pk, fb_pk in (
-                ("watermark_offset_x", "short_watermark_offset_x_val", "short_watermark_offset_x"),
-                ("watermark_offset_y", "short_watermark_offset_y_val", "short_watermark_offset_y"),
-            ):
-                raw_v = proj_cfg[pk] if pk in proj_cfg else (proj_cfg[fb_pk] if fb_pk in proj_cfg else None)
-                if raw_v is not None:
-                    try:
-                        short_sc[sc_k] = int(str(raw_v).strip().split()[0])
-                    except Exception:
-                        pass
+        if cfg.get("enable_dual_short"):
+            spec = self._short_spec_from_settings(cfg, v_path, out_dir, clean_title, duration)
             short_job = {
                 "visual_path": spec["visual_path"],
                 "output_path": self._unique_batch_output_path(spec["output_path"]),
-                "style_cfg": short_sc,
+                "style_cfg": self._build_short_style_cfg(base_cfg, spec),
                 "start_sec": spec["start_sec"],
                 "end_sec": spec["end_sec"],
             }
@@ -324,7 +235,58 @@ class RenderMixin:
             style_cfg=base_cfg,
             subtitles=list(subs),
             short_job=short_job,
+            start_sec=main_s,
+            end_sec=main_e,
         )
+
+    def _render_queue_mv(self, *, audio_path, style_cfg, cancel_event, progress_callback, **kwargs):
+        """批次佇列的單支輸出：混音與 Remotion 分流和單首輸出一致，設定全部取自該任務。"""
+        mixed = self._render_mix_wav(
+            audio_path, style_cfg.get("audio_mix"), style_cfg.get("audio_mix_visual") or kwargs["visual_path"], progress_callback)
+        try:
+            out = self._render_single_mv(
+                audio_path=mixed or audio_path,
+                style_cfg=dict(style_cfg, prelude_source=audio_path),
+                cancel_event=cancel_event,
+                progress_callback=progress_callback,
+                **kwargs,
+            )
+            return out or kwargs["output_path"]
+        finally:
+            if mixed:
+                try:
+                    os.remove(mixed)
+                except OSError:
+                    pass
+
+    def _render_mix_wav(self, audio_path, mix_cfg, bg_video_path, report) -> Optional[str]:
+        """依混音設定產生暫存 WAV；沒有任何調整時回傳 None。呼叫端負責刪除。"""
+        from core.audio_mixer import is_mix_active, needs_stems, normalize_audio_mix_config, render_mixed_audio_wav
+
+        mix_cfg = normalize_audio_mix_config(mix_cfg)
+        if not is_mix_active(mix_cfg):
+            return None
+        v_stem, i_stem = None, None
+        if needs_stems(mix_cfg):
+            from core.audio_io import separate_stems_demucs
+            report(3.0, "🎤 正在以 Demucs 準備人聲／伴奏雙軌進行混音...", "#38BDF8")
+            v_stem, i_stem = separate_stems_demucs(audio_path)
+        report(6.0, "🎚️ 正在渲染 DAW 雙軌混音與時間軸音量曲線...", "#38BDF8")
+        fd, out = tempfile.mkstemp(prefix="dreamer_mix_", suffix=".wav")
+        os.close(fd)
+        try:
+            render_mixed_audio_wav(
+                audio_path=audio_path,
+                mix_cfg=mix_cfg,
+                out_wav_path=out,
+                vocals_path=v_stem,
+                inst_path=i_stem,
+                bg_video_path=bg_video_path,
+            )
+        except BaseException:
+            os.remove(out)
+            raise
+        return out
 
     def open_batch_queue_dialog(self):
         if self.is_rendering or self.is_aligning:
@@ -332,7 +294,7 @@ class RenderMixin:
             return
         dlg = BatchQueueDialog(
             queue=self.batch_queue,
-            render_fn=render_mv_video,
+            render_fn=self._render_queue_mv,
             on_add_current=self._enqueue_current_workspace_job,
             parent=self,
         )
@@ -585,10 +547,10 @@ class RenderMixin:
         sc["pb_offset_y"] = spec.get("pb_offset_y", 0)
         sc["sub_offset_x"] = spec.get("sub_offset_x", 0)
         sc["sub_offset_y"] = spec.get("sub_offset_y", 0)
-        sc["watermark_offset_x"] = self.short_watermark_offset_x_val
-        sc["watermark_offset_y"] = self.short_watermark_offset_y_val
-        sc["intro_card_offset_x"] = spec.get("intro_card_offset_x", self.short_intro_card_offset_x_val)
-        sc["intro_card_offset_y"] = spec.get("intro_card_offset_y", self.short_intro_card_offset_y_val)
+        sc["watermark_offset_x"] = spec["watermark_offset_x"] if "watermark_offset_x" in spec else self.short_watermark_offset_x_val
+        sc["watermark_offset_y"] = spec["watermark_offset_y"] if "watermark_offset_y" in spec else self.short_watermark_offset_y_val
+        sc["intro_card_offset_x"] = spec["intro_card_offset_x"] if "intro_card_offset_x" in spec else self.short_intro_card_offset_x_val
+        sc["intro_card_offset_y"] = spec["intro_card_offset_y"] if "intro_card_offset_y" in spec else self.short_intro_card_offset_y_val
         # 9:16 短片 Remotion 開關、模板、字體與右上角頻道 Logo 完全獨立於 16:9 主片
         sc["use_remotion_renderer"] = bool(spec.get("short_use_remotion", False))
         sc["remotion_template"] = str(spec.get("short_remotion_template", "luxury_card") or "luxury_card")
@@ -896,11 +858,11 @@ class RenderMixin:
             name="dreamer-preview-10s",
         )
 
-    def _parse_range(self, start, end):
+    def _parse_range(self, start, end, duration=None):
         from core.clip_track import parse_clock
         a = parse_clock(start or "0")
         b = parse_clock(end) if end else None
-        duration = self.audio_duration
+        duration = self.audio_duration if duration is None else duration
         if duration > .5 and (a > duration - .5 or (b is not None and b > duration + .005)):
             raise ValueError("主片時間超出歌曲範圍")
         if b is not None and b - a < .499:
@@ -1068,63 +1030,46 @@ class RenderMixin:
 
         mixed_temp_wav: Optional[str] = None
         try:
-            eff_a_path = a_path
-            from core.audio_mixer import is_mix_active, needs_stems, normalize_audio_mix_config, render_mixed_audio_wav
-            mix_cfg = normalize_audio_mix_config(getattr(self, "audio_mix_cfg", None))
-            if is_mix_active(mix_cfg):
-                v_stem, i_stem = None, None
-                if needs_stems(mix_cfg):
-                    from core.audio_io import separate_stems_demucs
-                    self._signals.progress.emit(3.0, "🎤 正在以 Demucs 準備人聲／伴奏雙軌進行混音...", "#38BDF8")
-                    v_stem, i_stem = separate_stems_demucs(a_path)
-                self._signals.progress.emit(6.0, "🎚️ 正在渲染 DAW 雙軌混音與時間軸音量曲線...", "#38BDF8")
-                import tempfile
-                import uuid
-                mixed_temp_wav = os.path.join(tempfile.gettempdir(), f"dreamer_mix_{uuid.uuid4().hex[:10]}.wav")
-                render_mixed_audio_wav(
-                    audio_path=a_path,
-                    mix_cfg=mix_cfg,
-                    out_wav_path=mixed_temp_wav,
-                    vocals_path=v_stem,
-                    inst_path=i_stem,
-                    bg_video_path=v_path,
-                )
-                eff_a_path = mixed_temp_wav
+            mixed_temp_wav = self._render_mix_wav(
+                a_path, getattr(self, "audio_mix_cfg", None), v_path, self._signals.progress.emit)
+            eff_a_path = mixed_temp_wav or a_path
 
-            lyrics_aligner.fast_burn_subtitles_ffmpeg(
-                audio_path=eff_a_path,
-                visual_path=v_path,
-                output_path=output_path,
-                ass_content=ass_content,
-                width=W,
-                height=H,
-                fps=fps,
-                quality_mode=quality_mode,
-                use_gpu=use_gpu,
-                bg_dim_pct=bg_dim,
-                bg_motion=bg_motion,
-                start_sec=float(main_start_sec or 0.0),
-                clip_dur=main_clip_dur,
-                enable_loudnorm=enable_loudnorm,
-                cancel_event=self.cancel_render_event,
-                progress_callback=_on_main,
-            )
-            if prelude and prelude[0].get("enable_prelude"):
-                from core.cinematic.prelude import apply_external
-                cfg, title, subs = prelude
-                apply_external(
-                    output_path,
-                    dict(cfg, width=W, height=H, fps=fps),
-                    a_path,
-                    v_path,
-                    title,
-                    subs,
-                    main_start_sec,
-                    main_start_sec + main_clip_dur if main_clip_dur else None,
-                    lambda pct, msg: _on_main(99, msg),
-                    self.cancel_render_event,
+            # 前奏動畫是第二道工序，兩道都完成才取代舊檔
+            with safe_output(output_path) as main_out:
+                lyrics_aligner.fast_burn_subtitles_ffmpeg(
+                    audio_path=eff_a_path,
+                    visual_path=v_path,
+                    output_path=main_out.path,
+                    ass_content=ass_content,
+                    width=W,
+                    height=H,
+                    fps=fps,
+                    quality_mode=quality_mode,
+                    use_gpu=use_gpu,
+                    bg_dim_pct=bg_dim,
+                    bg_motion=bg_motion,
+                    start_sec=float(main_start_sec or 0.0),
+                    clip_dur=main_clip_dur,
+                    enable_loudnorm=enable_loudnorm,
+                    cancel_event=self.cancel_render_event,
+                    progress_callback=_on_main,
                 )
-            outputs = [output_path]
+                if prelude and prelude[0].get("enable_prelude"):
+                    from core.cinematic.prelude import apply_external
+                    cfg, title, subs = prelude
+                    apply_external(
+                        main_out.path,
+                        dict(cfg, width=W, height=H, fps=fps),
+                        a_path,
+                        v_path,
+                        title,
+                        subs,
+                        main_start_sec,
+                        main_start_sec + main_clip_dur if main_clip_dur else None,
+                        lambda pct, msg: _on_main(99, msg),
+                        self.cancel_render_event,
+                    )
+            outputs = [main_out.final]
             if short_jobs_list:
                 n_sh = len(short_jobs_list)
                 span_sh = 35.0 / float(max(1, n_sh))
@@ -1135,7 +1080,7 @@ class RenderMixin:
                     def _on_short_i(pct, msg, _pb=p_base, _sp=span_sh, _lb=lbl_sh):
                         self._signals.progress.emit(_pb + pct * (_sp / 100.0), f"{_lb} {msg}", "#38BDF8")
 
-                    lyrics_aligner.fast_burn_subtitles_ffmpeg(
+                    short_out = lyrics_aligner.fast_burn_subtitles_ffmpeg(
                         audio_path=eff_a_path,
                         visual_path=sj["visual_path"],
                         output_path=sj["output_path"],
@@ -1155,7 +1100,7 @@ class RenderMixin:
                         cancel_event=self.cancel_render_event,
                         progress_callback=_on_short_i,
                     )
-                    outputs.append(sj["output_path"])
+                    outputs.append(short_out)
             title_ok = "多重極速直壓完成" if len(outputs) > 2 else ("雙重極速直壓完成" if len(outputs) > 1 else "極速直壓完成")
             self._signals.renderDone.emit(title_ok, outputs)
         except InterruptedError:
@@ -1339,28 +1284,10 @@ class RenderMixin:
         is_short_only = bool(jobs and all(j.get("is_short_only") for j in jobs))
         mixed_temp_wav: Optional[str] = None
         try:
-            from core.audio_mixer import is_mix_active, needs_stems, normalize_audio_mix_config, render_mixed_audio_wav
-            mix_cfg = normalize_audio_mix_config(getattr(self, "audio_mix_cfg", None))
-            need_mix = is_mix_active(mix_cfg) and any(not j.get("use_ktv_instrumental") for j in jobs)
-            if need_mix:
-                v_stem, i_stem = None, None
-                if needs_stems(mix_cfg):
-                    from core.audio_io import separate_stems_demucs
-                    self._signals.progress.emit(3.0, "🎤 正在以 Demucs 準備人聲／伴奏雙軌進行混音...", "#38BDF8")
-                    v_stem, i_stem = separate_stems_demucs(audio_path)
-                self._signals.progress.emit(6.0, "🎚️ 正在渲染 DAW 雙軌混音與時間軸音量曲線...", "#38BDF8")
-                import tempfile
-                import uuid
-                mixed_temp_wav = os.path.join(tempfile.gettempdir(), f"dreamer_mix_{uuid.uuid4().hex[:10]}.wav")
+            if any(not j.get("use_ktv_instrumental") for j in jobs):
                 bg_vid_src = next((j.get("visual_path") for j in jobs if j.get("visual_path")), "")
-                render_mixed_audio_wav(
-                    audio_path=audio_path,
-                    mix_cfg=mix_cfg,
-                    out_wav_path=mixed_temp_wav,
-                    vocals_path=v_stem,
-                    inst_path=i_stem,
-                    bg_video_path=bg_vid_src,
-                )
+                mixed_temp_wav = self._render_mix_wav(
+                    audio_path, getattr(self, "audio_mix_cfg", None), bg_vid_src, self._signals.progress.emit)
 
             for job in jobs:
                 if self.cancel_render_event.is_set():
@@ -1370,7 +1297,7 @@ class RenderMixin:
                     from core.audio_io import separate_instrumental_demucs
                     self._signals.progress.emit(5.0, "🎤 正在以 Demucs 分離人聲產生純伴奏音軌...", "#F59E0B")
                     eff_audio_path = separate_instrumental_demucs(audio_path)
-                self._render_single_mv(
+                final_path = self._render_single_mv(
                     audio_path=eff_audio_path,
                     visual_path=job["visual_path"],
                     cd_cover_path=cd_cover_path,
@@ -1383,7 +1310,7 @@ class RenderMixin:
                     stage_label=job["label"],
                     prog_range=job["prog_range"],
                 )
-                outputs.append(job["output_path"])
+                outputs.append(final_path)
             if is_preview_10s:
                 title_ok = "10秒副歌試看完成"
             elif is_short_only:
@@ -1957,7 +1884,11 @@ class RenderMixin:
         end_sec=None,
         stage_label="高畫質 MV",
         prog_range=(0.0, 100.0),
+        cancel_event=None,
+        progress_callback=None,
     ):
+        cancel_event = cancel_event or self.cancel_render_event
+        report = progress_callback or self._signals.progress.emit
         if style_cfg and style_cfg.get("use_remotion_renderer"):
             from core.remotion_bridge import is_remotion_available, render_mv_with_remotion
 
@@ -1979,7 +1910,7 @@ class RenderMixin:
 
             def _rem_prog(msg: str, pct: int):
                 mapped = p0 + (p1 - p0) * (max(0, min(100, int(pct))) / 100.0)
-                self._signals.progress.emit(mapped, f"[{stage_label}] {msg}", "#A855F7")
+                report(mapped, f"[{stage_label}] {msg}", "#A855F7")
 
             return render_mv_with_remotion(
                 audio_path=audio_path,
@@ -1991,7 +1922,7 @@ class RenderMixin:
                 start_sec=start_sec,
                 end_sec=end_sec,
                 progress_callback=_rem_prog,
-                cancel_event=self.cancel_render_event,
+                cancel_event=cancel_event,
             )
 
         return render_mv_video(
@@ -2006,8 +1937,8 @@ class RenderMixin:
             end_sec=end_sec,
             stage_label=stage_label,
             prog_range=prog_range,
-            cancel_event=self.cancel_render_event,
-            progress_callback=lambda pct, msg, color: self._signals.progress.emit(pct, msg, color),
+            cancel_event=cancel_event,
+            progress_callback=lambda pct, msg, color: report(pct, msg, color),
             enable_parallel=True,
         )
 

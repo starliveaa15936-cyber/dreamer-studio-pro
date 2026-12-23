@@ -27,6 +27,7 @@ import numpy as np
 from core.audio_io import load_audio_mono_ffmpeg
 from core.config import normalize_ending_effect_key
 from core.ending_sfx import synthesize_ending_sfx_wav
+from core.safe_output import writes_safely
 from mv_renderer import PeakHoldTracker, compute_log_spectrum, get_ending_effect_duration, resolve_serif_font_path
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -478,6 +479,7 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
             pass
 
 
+@writes_safely
 def render_mv_with_remotion(
     *,
     audio_path: Optional[str],
@@ -685,6 +687,7 @@ def render_mv_with_remotion(
                 "--codec=h264",
                 f"--crf={int(crf)}",
                 "--pixel-format=yuv420p",
+                "--color-space=bt709",
             ]
 
         if progress_callback:
@@ -740,6 +743,16 @@ def render_mv_with_remotion(
                            full_subtitles, start_sec, end_sec,
                            lambda pct, msg: progress_callback(msg, 98) if progress_callback else None,
                            cancel_event)
+        if still_frame is None:
+            from core.render_engine import verify_rendered_mp4
+            verify_rendered_mp4(
+                str(out_abs),
+                expected_duration=props["durationInFrames"] / props["fps"],
+                require_audio=bool(audio_rel),
+                visual_path=str(visual_path or ""),
+                audio_path=str(audio_path or ""),
+                audio_start=float(start_sec or 0.0),
+            )
         if progress_callback:
             progress_callback("✅ Remotion 商業排版渲染完成！", 100)
 

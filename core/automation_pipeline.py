@@ -52,6 +52,8 @@ from core.logging_utils import get_logger
 from core.lyrics_ops import clean_filename
 from core.preflight import run_export_preflight
 from core.projects import ProjectLibrary
+from core.safe_output import PART_MARK, REJECTED_MARK
+from core.shot_effects import loop_key
 from core.thumbnail import generate_youtube_thumbnail
 from core.youtube_kit import build_offline_youtube_kit, generate_youtube_kit_with_ollama
 
@@ -64,6 +66,18 @@ _CD_DIAMETER_BY_KEY = {
 }
 
 _SHORT_FILENAME_RE = re.compile(r"(_shorts?(?:_\d+)?|_canvas)$", re.IGNORECASE)
+
+
+class PresetError(ValueError):
+    """指定的風格模板不能用。"""
+
+
+# 工作室的模板一定帶有這些設定；只要有任何一項就視為模板
+_PRESET_KEYS = {
+    "aspect_ratio", "aspect", "wave_style", "wave_color", "subtitle_effect", "sub_effect", "font_size", "bg_motion",
+    "bg_dim", "particle_style", "output_fps", "fps", "quality_mode", "enable_wave", "enable_subtitles", "enable_cd",
+    "use_remotion_renderer", "remotion_template", "wave_offset_y", "sub_offset_y",
+}
 
 
 def unwrap_preset_settings(raw_doc: Optional[Dict]) -> Dict:
@@ -141,12 +155,7 @@ def style_cfg_from_preset_dict(raw_doc: Optional[Dict], fallback_cfg: Dict) -> D
     if "bg_motion" in proj_cfg:
         cfg["bg_motion"] = normalize_bg_motion_key(proj_cfg["bg_motion"])
     if "video_loop_mode" in proj_cfg:
-        vlm = str(proj_cfg.get("video_loop_mode") or "")
-        cfg["video_loop_mode"] = (
-            "pingpong"
-            if "ping" in vlm.lower()
-            else ("loop" if vlm.lower() == "loop" or "硬切" in vlm else "crossfade")
-        )
+        cfg["video_loop_mode"] = loop_key(proj_cfg["video_loop_mode"])
     if "particle_style" in proj_cfg:
         cfg["particle_style"] = normalize_particle_style_key(proj_cfg["particle_style"])
     if "storyboard_transition" in proj_cfg:
@@ -452,6 +461,24 @@ def evaluate_headless_qc(
     }
 
 
+def _review_digest(session: Dict, settings: Dict) -> str:
+    """待審專案內容指紋，用來分辨檔案是產線原樣寫出，還是之後有人改過。"""
+    body = {k: v for k, v in session.items() if k != "review_digest"}
+    raw = json.dumps([body, settings], sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _review_is_untouched(path: str) -> bool:
+    """只有不存在、或內容仍與產線寫出時相同的待審檔才可覆寫；讀不懂或無指紋一律當作有人改過。"""
+    if not os.path.exists(path):
+        return True
+    doc = load_json_safe(path)
+    sess = doc.get("session") if isinstance(doc, dict) else None
+    if not isinstance(sess, dict) or not sess.get("review_digest"):
+        return False
+    return sess["review_digest"] == _review_digest(sess, doc.get("settings") or {})
+
+
 def export_review_project_dsp(
     *,
     review_dir: str,
@@ -467,6 +494,7 @@ def export_review_project_dsp(
     raw_preset_doc: Optional[Dict],
     qc_result: Dict,
     register_in_library: bool = False,
+    file_stem: str = "",
 ) -> Tuple[str, str]:
     """
     將未通過自動品管的歌曲匯出為 100% 相容 GUI 的 `.dsp.json` 待審專案檔與品管報告（絕不浪費 GPU 渲染廢片）。
@@ -474,7 +502,7 @@ def export_review_project_dsp(
     """
     out_root = Path(review_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-    safe_stem = clean_filename(song_title) or "Untitled"
+    safe_stem = clean_filename(file_stem or song_title) or "Untitled"
     now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     base_settings = unwrap_preset_settings(raw_preset_doc)
@@ -526,7 +554,23 @@ def export_review_project_dsp(
         "extra_short_clips": [],
     }
 
-    proj_id = f"review_{safe_stem}"
+    # 經 JSON 往返後再算指紋，讀回比對才不會因 tuple / 數值型別不同而誤判
+    session_payload = json.loads(json.dumps(session_payload, ensure_ascii=False, default=str))
+    safe_settings = json.loads(json.dumps(safe_settings, ensure_ascii=False, default=str))
+    session_payload["review_digest"] = _review_digest(session_payload, safe_settings)
+
+    # 人工改過的待審專案絕不覆寫，新結果改存下一個編號
+    library = ProjectLibrary() if register_in_library else None
+    suffix, number = "", 1
+    while True:
+        dsp_path = out_root / f"{safe_stem}_待審{suffix}.dsp.json"
+        proj_id = re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", f"review_{safe_stem}")[: 42 - len(suffix)] + suffix
+        if _review_is_untouched(str(dsp_path)) and (
+            library is None or _review_is_untouched(library._resolve_project_path(proj_id))
+        ):
+            break
+        number += 1
+        suffix = f"_{number}"
     dsp_doc = {
         "schema_version": 1,
         "id": proj_id,
@@ -542,11 +586,10 @@ def export_review_project_dsp(
         },
     }
 
-    dsp_path = out_root / f"{safe_stem}_待審.dsp.json"
     if not save_json_atomic(str(dsp_path), dsp_doc, compact=False):
         raise OSError(f"無法寫入待審專案檔：{dsp_path}")
 
-    report_txt_path = out_root / f"{safe_stem}_qc_report.txt"
+    report_txt_path = out_root / f"{safe_stem}_qc_report{suffix}.txt"
     lines = [
         f"Dreamer Studio Pro — 自動品管攔截報告 ({now_iso})",
         "=" * 60,
@@ -566,18 +609,18 @@ def export_review_project_dsp(
         "",
         "【人工快速修復步驟】",
         "  1. 啟動 Dreamer Studio Pro 介面，於「📁 專案庫」載入此待審專案（或開啟上方 .dsp.json 內標示之紅字行）。",
-        "  2. 針對標紅歌詞行聽音微調或刪除多餘行後，即可正常輸出或重跑批次產線。",
+        "  2. 針對標紅歌詞行聽音微調或刪除多餘行後，直接在介面輸出這首歌。",
+        "  3. 重跑批次會重新讀取原始歌詞檔，不會採用這份專案的修正；改過的專案檔會保留，不會被覆寫。",
     ])
     report_txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if register_in_library:
         try:
-            lib = ProjectLibrary()
-            lib.save_project(
+            library.save_project(
                 name=f"[待審] {song_title}",
                 session_payload=session_payload,
                 settings_payload=safe_settings,
-                project_id=re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", proj_id)[:42],
+                project_id=proj_id,
             )
         except Exception:
             logger.warning("同步註冊待審專案至本機專案庫失敗（不影響 needs_review 檔案輸出）", exc_info=True)
@@ -775,6 +818,7 @@ def can_skip_cached_job(
     require_srt: bool = False,
     require_thumb: bool = False,
     require_yt_kit: bool = False,
+    has_lyrics: bool = False,
 ) -> bool:
     """確認帳本紀錄為已完成、指紋完全一致，且所有應產出的實體檔案皆仍在磁碟上。"""
     if not isinstance(entry, dict) or entry.get("status") != "ok":
@@ -786,11 +830,13 @@ def can_skip_cached_job(
         return False
     if require_short:
         sh_mp4 = str(entry.get("short_mp4") or "")
-        if not sh_mp4 or not os.path.isfile(sh_mp4):
+        if not sh_mp4 or not all(os.path.isfile(p) for p in [sh_mp4, *(entry.get("short_mp4s") or [])]):
             return False
     if require_srt:
         srt_p = str(entry.get("srt") or "")
-        if srt_p and not os.path.isfile(srt_p):
+        # 純音樂本來就沒有字幕檔；舊帳本沒有記句數，改看當時有沒有歌詞或對齊結果
+        has_subtitles = entry.get("subtitle_count", has_lyrics or bool(entry.get("aligned_lrc")))
+        if not os.path.isfile(srt_p) if srt_p else has_subtitles:
             return False
     if require_thumb:
         th_p = str(entry.get("thumbnail") or "")
@@ -801,6 +847,25 @@ def can_skip_cached_job(
         if not yk_p or not os.path.isfile(yk_p):
             return False
     return True
+
+
+def qc_still_satisfied(entry: Dict, *, enable_qc: bool, max_unmatched: int) -> bool:
+    """之前略過品管、或這次把標準調嚴時，舊成品要重新檢查。"""
+    if not enable_qc:
+        return True
+    qc = entry.get("qc")
+    return isinstance(qc, dict) and int(qc.get("unmatched_count") or 0) <= int(max_unmatched)
+
+
+def load_preset_doc(path: str) -> Dict:
+    """讀取風格模板；找不到或內容不是模板時直接報錯，避免整批用錯風格。"""
+    path = str(path).strip().strip('"')
+    if not os.path.isfile(path):
+        raise PresetError(f"找不到風格模板：{path}")
+    settings = unwrap_preset_settings(doc := load_json_safe(path))
+    if not settings.keys() & _PRESET_KEYS:
+        raise PresetError(f"這個檔案不是有效的風格模板：{path}")
+    return doc
 
 
 def discover_compilation_clips(
@@ -832,7 +897,7 @@ def discover_compilation_clips(
             continue
         if str(f.resolve()) in excluded_abs:
             continue
-        if _SHORT_FILENAME_RE.search(f.stem):
+        if _SHORT_FILENAME_RE.search(f.stem) or f.stem.endswith((PART_MARK, REJECTED_MARK)):
             continue
         candidates.append(f)
 

@@ -12,8 +12,10 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from core.bt709 import TO_BT709
 from core.config import is_bg_motion_static, is_high_quality_mode, normalize_subtitle_effect_key
 from core.logging_utils import get_logger
+from core.safe_output import writes_safely
 from core.lyrics_ops import strip_climax_marker
 
 logger = get_logger("lyrics_aligner")
@@ -888,6 +890,7 @@ def _probe_media_duration(media_path: str) -> float:
     return 0.0
 
 
+@writes_safely
 def fast_burn_subtitles_ffmpeg(
     audio_path: str,
     visual_path: str,
@@ -970,6 +973,7 @@ def fast_burn_subtitles_ffmpeg(
         af_chain.append(f"afade=t=in:st=0:d={fd:.2f},afade=t=out:st={out_st:.2f}:d={fd:.2f}")
     af_args: List[str] = ["-af", ",".join(af_chain)] if af_chain else []
 
+    vf_parts.append(TO_BT709)
     vf_chain = ",".join(vf_parts)
 
     if clip_dur is not None and clip_dur > 0:
@@ -1008,6 +1012,7 @@ def fast_burn_subtitles_ffmpeg(
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-b:a", "192k",
+            "-ar", "48000",
             "-shortest",
             "-movflags", "+faststart",
             abs_output_path,
@@ -1056,6 +1061,9 @@ def fast_burn_subtitles_ffmpeg(
         for codec in codecs_to_try:
             rc, err = _run_ffmpeg(_build_cmd(codec))
             if rc == 0:
+                from core.render_engine import verify_rendered_mp4
+                verify_rendered_mp4(output_path, expected_duration=duration, visual_path=visual_path or "",
+                                    audio_path=audio_path, audio_start=start_sec if clip_dur else 0.0)
                 if progress_callback:
                     progress_callback(100.0, "⚡ 極速純字幕影片輸出完成！")
                 return output_path

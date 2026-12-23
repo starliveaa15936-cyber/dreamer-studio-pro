@@ -20,13 +20,20 @@ if /i "%USE_VENV%"=="N" (
         echo 正在建立虛擬環境 .venv ...
         python -m venv .venv
         if errorlevel 1 (
-            echo [錯誤] 建立虛擬環境失敗，請確認已安裝 Python 3.10+ 並加入 PATH。
+            echo [錯誤] 建立虛擬環境失敗，請確認已安裝 Python 3.11 並加入 PATH。
             pause
             exit /b 1
         )
     )
     set "PY_EXE=.venv\Scripts\python.exe"
     echo [模式] 使用獨立虛擬環境 .venv。
+)
+
+"%PY_EXE%" -c "import sys; sys.exit(sys.version_info[:2] < (3, 11))"
+if errorlevel 1 (
+    echo [錯誤] 需要 Python 3.11。若資料夾內已有舊版 .venv，請先刪除 .venv 再重新執行。
+    pause
+    exit /b 1
 )
 
 echo.

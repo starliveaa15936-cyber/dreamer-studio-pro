@@ -6,6 +6,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from core.bt709 import TAG_BT709, TO_BT709
+
 from .encoder import run_encoder
 from .jobs import IMAGES, natural, pick_images
 
@@ -201,8 +203,8 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
             "-i",
             path,
             "-filter_complex",
-            f"[1:v][0:v]scale2ref[pre][base];[base]null{fade_filter}[mv];"
-            f"[mv][pre]overlay=enable='lt(n,{n})':eof_action=pass:repeatlast=0[v]",
+            f"[1:v][0:v]scale2ref[pre][base];[base]{TO_BT709}{fade_filter}[mv];"
+            f"[mv][pre]overlay=enable='lt(n,{n})':eof_action=pass:repeatlast=0,{TAG_BT709}[v]",
             "-map",
             "[v]",
             "-map",
@@ -226,6 +228,9 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
             str(temp),
             expected_duration=probe_media_info(str(output))["duration"],
             require_audio=True,
+            visual_path=visual,
+            audio_path=audio,
+            audio_start=float(start or 0.0),
         )
         if cancel and cancel.is_set():
             raise InterruptedError("取消合成")

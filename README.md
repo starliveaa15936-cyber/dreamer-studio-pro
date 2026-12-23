@@ -67,7 +67,7 @@
 
 ## 新電腦 3 步驟安裝指南（Windows）
 
-> 事前需求：安裝 **Python 3.10 或 3.11**（安裝時請勾選 `Add python.exe to PATH`）與 **Git**。
+> 事前需求：安裝 **Python 3.11**（3.10 裝不了目前固定的 numpy 版本）（安裝時請勾選 `Add python.exe to PATH`）與 **Git**。
 
 1. **下載專案**
    ```powershell
@@ -122,6 +122,9 @@
 
 # 3. 資料夾級無人值守滿血產線（支援斷點續跑帳本、無詞全曲聽寫/掃漏詞、紅字過多自動轉存 needs_review/*.dsp.json、完成後自動組裝長合輯）
 .venv\Scripts\python.exe cli.py batch --input-dir D:\Songs --output-dir D:\MV_Out --align --auto-theme --short --srt --thumb --yt-kit --register-review --auto-compile --compile-title "精選歌單合輯"
+
+# 批次對齊預設與工作室相同：中文、large-v3、人聲分離。其他語言加 --language en / ja / ko / auto，不分離人聲加 --no-vocal-sep
+# 同名不同格式的歌（歌.mp3、歌.wav）會分開輸出，第二首檔名為「歌 (wav)_MV.mp4」
 
 # 4. 獨立將資料夾內多支單曲主片組裝為長片歌單合輯（自動排除 *_shorts.mp4，產出合輯 MP4 + 合併總 SRT + 精準章節時間軸文案包）
 .venv\Scripts\python.exe cli.py compile --input-dir D:\MV_Out --out D:\MV_Out\深夜作業用歌單.mp4 --title "深夜作業用歌單" --thumb --yt-kit

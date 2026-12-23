@@ -405,6 +405,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self._is_separating_stems: bool = False
         self.is_aligning = False
         self.is_rendering = False
+        self._close_confirmed = False
         self.cancel_render_event = threading.Event()
         self.cancel_align_event = threading.Event()
         self._scrub_was_playing = False
@@ -436,6 +437,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         WheelGuard.guard_existing(self)
         self._start_background_gpu_detection()
         self._setup_shortcuts()
+        # 載入使用者設定前先留一份出廠預設，供批次佇列補齊舊專案缺少的欄位
+        self._default_settings = normalize_config_for_save(self._collect_settings_dict())
         self.load_last_config()
         self._prepare_startup_session()
         self._update_steps()
@@ -6052,6 +6055,18 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
 
 
+    def _confirm_close(self):
+        """製作或對齊進行中時先問一次，避免誤按關閉就丟掉算到一半的影片。"""
+        if self._close_confirmed or not (self.is_rendering or self.is_aligning):
+            return True
+        work = "影片還在製作中" if self.is_rendering else "歌詞還在對齊中"
+        box = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self, "確定要關閉？", f"{work}。現在關閉會取消這項工作，已完成的影片不受影響。\n\n確定要取消並關閉嗎？",
+            box.Yes | box.No, box.No)
+        self._close_confirmed = answer == box.Yes
+        return self._close_confirmed
+
     def _retry_close(self):
         self._close_pending = False
         self.close()
@@ -6061,6 +6076,9 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if dialog and dialog.proc:
             dialog.showNormal()
             dialog.log.appendPlainText("歌曲正在製作中，完成後再關閉工作室。")
+            event.ignore()
+            return
+        if not self._confirm_close():
             event.ignore()
             return
         self.cancel_render_event.set()

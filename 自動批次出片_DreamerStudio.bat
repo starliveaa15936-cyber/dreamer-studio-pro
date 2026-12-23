@@ -16,10 +16,20 @@ if exist ".venv\Scripts\python.exe" (
 
 set "IN_DIR="
 set /p "IN_DIR=請貼上待處理歌曲資料夾路徑（內放音訊＋選配同名歌詞/背景圖）: "
-if "%IN_DIR%"=="" goto :missing_input
+if not defined IN_DIR goto :missing_input
+rem Explorer pastes quoted paths: drop the quotes and the trailing backslash.
+set "IN_DIR=%IN_DIR:"=%"
+if "%IN_DIR:~-1%"=="\" set "IN_DIR=%IN_DIR:~0,-1%"
 
 set "OUT_DIR=%IN_DIR%_MV輸出"
 set /p "OUT_DIR=請輸入輸出資料夾路徑 [直接按 Enter 預設為 %OUT_DIR%]: "
+set "OUT_DIR=%OUT_DIR:"=%"
+if "%OUT_DIR:~-1%"=="\" set "OUT_DIR=%OUT_DIR:~0,-1%"
+
+set "SONG_LANG="
+set /p "SONG_LANG=歌曲語言 zh 中文 / en 英文 / ja 日文 / ko 韓文 / auto 自動偵測 [直接按 Enter 用中文，有選模板則沿用模板]: "
+set "LANG_ARG="
+if defined SONG_LANG set "LANG_ARG=--language %SONG_LANG%"
 
 set "PRESET_FILE="
 set /p "PRESET_FILE=選配：貼上工作室儲存的風格模板 .json 路徑 [直接按 Enter 略過並自動依背景配色]: "
@@ -28,11 +38,11 @@ set "MAKE_COMP=Y"
 set /p "MAKE_COMP=完成後是否自動將所有過關單曲組裝成一支長合輯 MV？(Y/N) [Y]: "
 
 set "EXTRA_ARGS=--align --short --srt --thumb --yt-kit --register-review"
-if "%PRESET_FILE%"=="" (
-    set "EXTRA_ARGS=%EXTRA_ARGS% --auto-theme"
-) else (
-    set "EXTRA_ARGS=%EXTRA_ARGS% --preset "%PRESET_FILE%""
-)
+set "PRESET_ARG=--auto-theme"
+if not defined PRESET_FILE goto :preset_ready
+set "PRESET_FILE=%PRESET_FILE:"=%"
+set PRESET_ARG=--preset "%PRESET_FILE%"
+:preset_ready
 if /i "%MAKE_COMP%"=="Y" (
     set "EXTRA_ARGS=%EXTRA_ARGS% --auto-compile"
 )
@@ -41,15 +51,20 @@ echo.
 echo 正在啟動無人值守批次產線（已完成過的歌曲會由 batch_manifest.json 自動秒跳過）...
 echo 註：全程僅於本機輸出影片與 _youtube_kit.txt 待審文案，絕不會自動上傳至 YouTube。
 echo.
-"%PY_EXE%" cli.py batch --input-dir "%IN_DIR%" --output-dir "%OUT_DIR%" %EXTRA_ARGS%
+"%PY_EXE%" cli.py batch --input-dir "%IN_DIR%" --output-dir "%OUT_DIR%" %LANG_ARG% %PRESET_ARG% %EXTRA_ARGS%
+if errorlevel 2 goto :bad_input
 
 echo.
 echo ============================================================
 echo   批次執行完畢！請至輸出資料夾審核影片與 _youtube_kit.txt 文案。
-echo   若有歌曲未通過品管，已自動存入 needs_review 資料夾與「專案庫」供微調。
 echo ============================================================
 pause
 exit /b 0
+
+:bad_input
+echo [提醒] 設定有誤，尚未開始製作。請依上方訊息修正後重新執行。
+pause
+exit /b 2
 
 :missing_input
 echo [提醒] 未輸入歌曲資料夾路徑，已取消執行。
