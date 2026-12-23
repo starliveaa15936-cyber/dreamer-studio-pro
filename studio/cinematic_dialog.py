@@ -10,6 +10,7 @@ from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -22,7 +23,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from core.cinematic.jobs import scan
+from core.cinematic.jobs import STYLES, scan
 
 
 class CinemaDialog(QDialog):
@@ -61,12 +62,17 @@ class CinemaDialog(QDialog):
         v.addLayout(line)
         self.path = QLineEdit()
         self.path.setAcceptDrops(False)
-        self.path.setPlaceholderText("例如  榜首.mp3  ＋  榜首.lrc  ＋  圖片／01.jpeg…")
+        self.path.setPlaceholderText("例如  歌名.mp3  ＋  歌名.lrc  ＋  圖片／01.jpeg…")
         line.addWidget(self.path, 1)
         self.browse = QPushButton("選擇資料夾")
         line.addWidget(self.browse)
         self.browse.clicked.connect(self.choose)
         row_gap = QHBoxLayout()
+        self.style_box = QComboBox()
+        self.style_box.setAccessibleName("前奏動畫風格")
+        for key, label in STYLES.items():
+            self.style_box.addItem(label, key)
+        row_gap.addWidget(self.style_box)
         row_gap.addWidget(QLabel("動畫在首句歌詞前結束，預留"))
         self.gap = QDoubleSpinBox()
         self.gap.setRange(0.0, 60.0)
@@ -87,7 +93,7 @@ class CinemaDialog(QDialog):
             "支援 LRC、SRT 及 TXT。純文字歌詞會呼叫 Whisper small，首次可能要下載模型。\n\n每首歌的「前奏動畫輸出」內會有無聲 MP4 和製作紀錄。\n相同素材和模式會略過，更新素材會保留上一版。"
         )
         v.addWidget(self.log, 1)
-        self.status = QLabel("榜首風格   /   1920 × 1080   /   30 fps")
+        self.status = QLabel("1920 × 1080   /   30 fps")
         self.status.setWordWrap(True)
         v.addWidget(self.status)
         self.progress = QProgressBar()
@@ -144,7 +150,7 @@ class CinemaDialog(QDialog):
 
     def busy(self, on):
         self.running = on
-        for widget in [self.path, self.go, self.gap, self.watch, self.browse]:
+        for widget in [self.path, self.go, self.gap, self.style_box, self.watch, self.browse]:
             widget.setEnabled(not on)
         self.stop.setEnabled(on)
 
@@ -157,6 +163,8 @@ class CinemaDialog(QDialog):
             return
         self.root = Path(s)
         self.key = f"{self.gap.value():.2f}"
+        if self.style_box.currentData() != "classic":
+            self.key = self.style_box.currentData() + ":" + self.key
         self.busy(True)
         self.log.clear()
         self.last = None

@@ -10,6 +10,20 @@ AUDIO = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus"}
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 LYRICS = (".lrc", ".srt", ".txt")
 OUT = "前奏動畫輸出"
+STYLES = {"classic": "經典｜漫畫翻頁", "op1": "OP1｜刀光戰陣", "op2": "OP2｜赤黑分鏡"}
+
+
+def parse_mode(mode):
+    """Legacy batch keys contain just the gap. New keys include the template."""
+    style, _, gap = str(mode).rpartition(":")
+    if style and style not in STYLES:
+        raise ValueError("未知的前奏風格")
+    return style or "classic", float(gap)
+
+
+def video_name(title, style):
+    suffix = "" if style == "classic" else "_" + STYLES[style]
+    return title + "_無聲前奏" + suffix + ".mp4"
 
 
 def natural(path):
@@ -53,7 +67,8 @@ class Song:
     def done(self, mode):
         signature = self.fingerprint(mode)
         folder = self.destination(mode, signature)
-        video = folder / (self.name + "_無聲前奏.mp4")
+        style, gap = parse_mode(mode)
+        video = folder / video_name(self.name, style)
         try:
             if not video.is_file():
                 return False
@@ -63,7 +78,8 @@ class Song:
                 size > 0 and isinstance(meta, dict)
                 and meta.get("input_id") == signature
                 and meta.get("title") == self.name
-                and meta.get("gap_seconds") == float(mode)
+                and meta.get("gap_seconds") == gap
+                and meta.get("prelude_style", "classic") == style
                 and meta.get("video_bytes", size) == size
             )
         except (OSError, ValueError):

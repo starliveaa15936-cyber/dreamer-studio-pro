@@ -136,6 +136,20 @@ class WindowTests(unittest.TestCase):
         self.w.close()
         sip.delete(self.w)
 
+    def test_prelude_style_round_trip_and_legacy_default(self):
+        w = self.w
+        self.assertEqual(w.cb_prelude_style.count(), 3)
+        for key in ("op1", "op2"):
+            w.cb_prelude_style.setCurrentIndex(w.cb_prelude_style.findData(key))
+            w.sw_prelude.setChecked(True)
+            saved = w._prelude_settings()
+            self.assertEqual(saved["prelude_style"], key)
+            w._restore_prelude({})
+            self.assertEqual(w.cb_prelude_style.currentData(), "classic")
+            w._restore_prelude(saved)
+            self.assertEqual(w.cb_prelude_style.currentData(), key)
+            self.assertTrue(w.sw_prelude.isChecked())
+
     def test_standalone_prelude_uses_editor_without_lyrics_file(self):
         from unittest.mock import patch
         from PIL import Image

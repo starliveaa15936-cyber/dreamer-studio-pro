@@ -219,6 +219,7 @@ class RenderMixin:
         clean_title = self._clean_filename(s_title)
         base_cfg = self._style_cfg_from_project_settings(proj_cfg, self._collect_render_style_cfg())
         base_cfg.update(enable_prelude=bool(sess.get("enable_prelude", False)),
+                        prelude_style=sess.get("prelude_style", "classic"),
                         prelude_dir=str(sess.get("prelude_dir") or ""),
                         prelude_gap=float(sess.get("prelude_gap", 1.0)))
         base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
@@ -752,7 +753,9 @@ class RenderMixin:
             QMessageBox.warning(self, "前奏圖片", str(exc))
             return
         title = self.ent_song_title.text().strip() or Path(audio).stem or "前奏"
-        default = images[0].parent / (Path(audio).stem + "_無聲前奏.mp4")
+        from core.cinematic.jobs import video_name
+        from core.cinematic.prelude import style_options
+        default = images[0].parent / video_name(Path(audio).stem or title, cfg["prelude_style"])
         name, _ = QFileDialog.getSaveFileName(self, "輸出無聲前奏", str(default), "MP4 (*.mp4)")
         if not name:
             return
@@ -768,7 +771,8 @@ class RenderMixin:
                 from core.cinematic.opener import opener
                 with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
                     tmp = Path(folder) / "prelude.mp4"
-                    opener(images, title, tmp, count, fps, report, self.cancel_render_event)
+                    opener(images, title, tmp, count, fps, report, self.cancel_render_event,
+                           **style_options(cfg))
                     if self.cancel_render_event.is_set():
                         raise InterruptedError
                     tmp.replace(dest)

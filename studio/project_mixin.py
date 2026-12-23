@@ -258,12 +258,15 @@ class ProjectMixin:
             return {}
         return {
             "enable_prelude": self.sw_prelude.isChecked(),
+            "prelude_style": self.cb_prelude_style.currentData(),
             "prelude_gap": self.sp_prelude_gap.value(),
             "prelude_dir": self.ent_prelude.text().strip(),
         }
 
     def _restore_prelude(self, data):
         if hasattr(self, "sw_prelude"):
+            index = self.cb_prelude_style.findData(data.get("prelude_style", "classic"))
+            self.cb_prelude_style.setCurrentIndex(max(0, index))
             self.ent_prelude.setText(str(data.get("prelude_dir") or ""))
             self.sp_prelude_gap.setValue(float(data.get("prelude_gap", 1.0)))
             self.sw_prelude.setChecked(bool(data.get("enable_prelude", False)))

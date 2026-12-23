@@ -6,7 +6,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
-from .jobs import pick_images, scan
+from .jobs import parse_mode, pick_images, scan, video_name
 from .prelude import first_lyric_time, frames_before_lyrics, recommended_images
 
 
@@ -71,7 +71,7 @@ def produce(job, mode, expected=""):
     if not info["has_audio"] or dur <= 0:
         raise ValueError("音檔無法解碼")
     subs, _ = subtitles_for(job, dur)
-    gap = float(mode)
+    style, gap = parse_mode(mode)
     frames = frames_before_lyrics(subs, gap)
     if not frames:
         report(100, "前奏不足以預留間隔，已略過動畫")
@@ -82,12 +82,13 @@ def produce(job, mode, expected=""):
         2,
         f"前奏 {length:.2f} 秒，推薦準備 {recommended} 張圖片，目前有 {len(job.images)} 張",
     )
-    selected = pick_images(job.images)
+    selected = pick_images(job.images, 20 if style == "classic" else 23)
     with tempfile.TemporaryDirectory(prefix=".render-", dir=target.parent) as scratch:
         folder = Path(scratch) / "result"
         folder.mkdir()
-        intro = folder / (job.name + "_無聲前奏.mp4")
-        selected = opener(selected, job.name, intro, frames, 30, report)
+        intro = folder / video_name(job.name, style)
+        options = {} if style == "classic" else {"style": style}
+        selected = opener(selected, job.name, intro, frames, 30, report, **options)
         media = probe_media_info(str(intro))
         if (
             not media["has_video"]
@@ -98,6 +99,7 @@ def produce(job, mode, expected=""):
         meta = {
             "title": job.name,
             "input_id": fingerprint,
+            "prelude_style": style,
             "images": [p.name for p in selected],
             "first_lyric": first_lyric_time(subs),
             "gap_seconds": gap,

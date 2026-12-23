@@ -90,6 +90,7 @@ def timing(count, fps):
 
 
 def images_for(cfg, audio, visual):
+    limit = 23 if cfg.get("prelude_style") in ("op1", "op2") else 20
     folder = str(cfg.get("prelude_dir") or "").strip()
     if folder:
         root = Path(folder)
@@ -121,7 +122,7 @@ def images_for(cfg, audio, visual):
                     key=natural,
                 )
                 if paths:
-                    return pick_images(paths)
+                    return pick_images(paths, limit)
         storyboard = [
             row.get("path")
             for row in cfg.get("storyboard_items", [])
@@ -136,7 +137,7 @@ def images_for(cfg, audio, visual):
         )
     if not paths:
         raise ValueError("沒有可用的前奏圖片，請在「視覺」選擇圖片資料夾。")
-    return pick_images(paths)
+    return pick_images(paths, limit)
 
 
 def prepare(cfg, audio, visual, title, subs, start, end, directory, report, cancel):
@@ -155,12 +156,20 @@ def prepare(cfg, audio, visual, title, subs, start, end, directory, report, canc
     w_cfg = int(cfg.get("width") or 0)
     h_cfg = int(cfg.get("height") or 0)
     size = (w_cfg, h_cfg) if (w_cfg > 0 and h_cfg > 0) else get_canvas_size(cfg.get("aspect_ratio", "16:9"))
-    opener(paths, title or Path(source).stem, path, n, fps, report, cancel, size)
+    opener(paths, title or Path(source).stem, path, n, fps, report, cancel, size,
+           **style_options(cfg))
     return str(path), n
+
+
+def style_options(cfg):
+    style = cfg.get("prelude_style", "classic")
+    return {"style": style} if style in ("op1", "op2") else {}
 
 
 def return_fade_frames(cfg, fps):
     """Fade up from the opener's black ending within the reserved lyric gap."""
+    if style_options(cfg):
+        return 0  # Both OPs already transition back to the first image.
     return max(0, int(min(.4, float(cfg.get("prelude_gap", 1.0))) * fps))
 
 

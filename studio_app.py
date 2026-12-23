@@ -1426,9 +1426,15 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         lay.addWidget(c_tpl)
 
         prelude, pl = make_card("電影前奏動畫", "只覆蓋主片開頭，保留原曲和分鏡時間。啟用後不另拼固定片頭。")
-        self.sw_prelude = ToggleSwitch("啟用《榜首》風格前奏", accent="#E5AF5B")
+        from core.cinematic.jobs import STYLES
+        self.sw_prelude = ToggleSwitch("主片啟用前奏動畫", accent="#E5AF5B")
         self.sw_prelude.setChecked(False)
         pl.addWidget(self.sw_prelude)
+        self.cb_prelude_style = QComboBox()
+        self.cb_prelude_style.setAccessibleName("前奏動畫風格")
+        for key, label in STYLES.items():
+            self.cb_prelude_style.addItem(label, key)
+        pl.addWidget(self.cb_prelude_style)
         art = QHBoxLayout()
         self.ent_prelude = QLineEdit()
         self.ent_prelude.setClearButtonEnabled(True)
@@ -1461,7 +1467,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             "color: #F2C782; background: #30291F; border-radius: 5px; "
             "padding: 7px 10px; font-size: 14px; font-weight: 600;"
         )
-        self.prelude_recommendation.setToolTip("依可用前奏長度建議張數，最多 20 張。建議不會更改選圖或分鏡。")
+        self.prelude_recommendation.setToolTip("經典最多 20 張，OP1、OP2 最多 23 張。建議不會更改選圖或分鏡。")
         pl.addWidget(self.prelude_recommendation)
         self.prelude_tip = QLabel()
         self.prelude_tip.setWordWrap(True)
@@ -1500,9 +1506,16 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                 n = recommended_images(frames, fps)
                 label = f"推薦準備 {n} 張圖片"
                 detail = f"首句在第 {first:.2f} 秒，扣除 {gap:g} 秒間隔後，前奏約 {first-start-gap:.2f} 秒。"
+            style = self.cb_prelude_style.currentData()
+            if style in ("op1", "op2"):
+                if frames:
+                    label += "（最多 23 張）"
+                effect = "電影運鏡、刀光與立體歌名" if style == "op1" else "赤黑漫畫分格、逐字出場"
+                detail = effect + "。依前奏長度調整節奏，最後回到第一張圖。\n" + detail
             self.prelude_recommendation.setText(label)
             self.prelude_tip.setText(note + detail)
         self.sw_prelude.toggled.connect(refresh_prelude)
+        self.cb_prelude_style.currentIndexChanged.connect(refresh_prelude)
         self.sp_prelude_gap.valueChanged.connect(refresh_prelude)
         self.txt_lyrics.textChanged.connect(refresh_prelude)
         self._refresh_prelude = refresh_prelude

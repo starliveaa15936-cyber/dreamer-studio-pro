@@ -20,6 +20,45 @@ class Cinema(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.touch()
 
+    def test_op_timing_selection_and_handoff(self):
+        from core.cinematic.anime import timeline
+        from core.cinematic.prelude import images_for, return_fade_frames
+        self.touch(*(f"{i:02}.png" for i in range(25)))
+        cfg = {"prelude_dir": str(self.root)}
+        self.assertEqual(len(images_for(cfg, "", "")), 20)
+        self.assertGreater(return_fade_frames(cfg, 30), 0)
+        for style in ("op1", "op2"):
+            cfg["prelude_style"] = style
+            self.assertEqual(len(images_for(cfg, "", "")), 23)
+            self.assertEqual(return_fade_frames(cfg, 30), 0)
+        self.assertEqual(timeline(1, 30), [22.0])
+        for n, fps in ((12, 24), (90, 30), (784, 30), (1900, 60)):
+            clock = timeline(n, fps)
+            self.assertEqual(len(clock), n)
+            self.assertEqual(clock[-1], 27.14)
+            self.assertTrue(any(21.8 <= t <= 24.25 for t in clock))
+
+    def test_batch_op_has_separate_filename_and_cache(self):
+        from core.cinematic.jobs import video_name
+        from core.cinematic.worker import produce
+        self.touch("Song.wav", "Song.lrc", "01.png")
+        job = scan(self.root)[0][0]
+        def fake_render(paths, title, target, frames, fps, report, *, style):
+            self.assertEqual(style, "op2")
+            self.assertEqual(frames, 180)
+            target.write_bytes(b"movie")
+            return paths
+        with patch("core.cinematic.worker.subtitles_for", return_value=([(7, 8, "歌詞")], [])), \
+                patch("core.render_engine.probe_media_info", side_effect=[
+                    {"duration": 15, "has_audio": True},
+                    {"duration": 6, "has_video": True, "has_audio": False},
+                ]), patch("core.cinematic.opener.opener", side_effect=fake_render):
+            folder = produce(job, "op2:1.00")
+        self.assertTrue((folder / video_name("Song", "op2")).is_file())
+        self.assertTrue(job.done("op2:1.00"))
+        self.assertFalse(job.done("op1:1.00"))
+        self.assertFalse(job.done("1.00"))
+
     def test_multi_folder_order_and_exclusion(self):
         self.touch(
             "榜首/榜首.mp3",
