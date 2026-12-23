@@ -2186,6 +2186,42 @@ def _refine_vocal_starts(rows, vocals, window_start=0.0, confirmed=()):
     return review
 
 
+def _fit_word_times(rows):
+    """Keep automatic word highlights inside the line without moving its boundaries."""
+    for row in rows:
+        words = row.get("words") or []
+        if not words or (words[0]["start"] >= row["start"] and words[-1]["end"] <= row["end"]
+                         and all(w["end"] > w["start"] for w in words)
+                         and all(a["end"] <= b["start"] for a, b in zip(words, words[1:]))):
+            continue
+        # Whisper sometimes assigns several tokens the same onset and only
+        # gives the last one a duration. Share that interval among the tokens.
+        i = 0
+        while i < len(words):
+            j = i + 1
+            while j < len(words) and words[j]["start"] == words[i]["start"]:
+                j += 1
+            if j > i + 1:
+                start = words[i]["start"]
+                step = (words[j - 1]["end"] - start) / (j - i)
+                for k in range(i, j):
+                    words[k]["start"] = round(start + step * (k - i), 3)
+                    words[k]["end"] = round(start + step * (k - i + 1), 3)
+            i = j
+
+        # Reserve space for trailing zero-length tokens such as punctuation.
+        left = round(row["start"] * 1000)
+        right = round(row["end"] * 1000)
+        if right - left < len(words):
+            continue
+        minimum = min(20, (right - left) // len(words))
+        for i, word in enumerate(words):
+            limit = right - minimum * (len(words) - i - 1)
+            start = min(limit - minimum, max(left, round(word["start"] * 1000)))
+            left = min(limit, max(start + minimum, round(word["end"] * 1000)))
+            word["start"], word["end"] = start / 1000, left / 1000
+
+
 def align_lyrics(
     media_path: str,
     raw_lyrics: str,
@@ -2409,6 +2445,10 @@ def align_lyrics(
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("使用者已取消對齊。")
                 w_start = max(0.0, float(aligned_lines[sp_s]["start"]) - 1.2)
+                # Consecutive windows are decoded independently. Never feed
+                # the previous lyric's last syllables to the next window.
+                if sp_s:
+                    w_start = max(w_start, aligned_lines[sp_s - 1]["end"])
                 w_end = min(duration, float(aligned_lines[sp_e]["end"]) + 1.2)
                 if w_end - w_start < 1.0:
                     continue
@@ -2639,6 +2679,7 @@ def align_lyrics(
     if offset_sec != 0.0:
         cleaned_lines = shift_aligned_cache(cleaned_lines, offset_sec)
 
+    _fit_word_times(cleaned_lines)
     summary_parts = [f"共 {len(cleaned_lines)} 句"]
     if supplemented_indices:
         summary_parts.append(f"AI 補詞 {len(supplemented_indices)} 句待審")
