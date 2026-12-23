@@ -20,7 +20,9 @@ node_version = subprocess.check_output([str(node_exe), "--version"], text=True).
 node_license = root / "third_party" / "node" / f"LICENSE-{node_version}.txt"
 if not node_license.is_file():
     raise SystemExit(f"Provide the matching Node.js license at {node_license}")
-datas = [(str(root / "assets/cinematic"), "assets/cinematic"),
+# Loose recordings in the folder are local material. The app does not use any.
+datas = [(str(p), "assets/cinematic") for p in sorted((root / "assets/cinematic").iterdir()) if p.suffix != ".wav"]
+datas += [
          (str(root / "assets/fonts"), "assets/fonts"), (str(node_exe), "node"),
          (str(node_license), "node")]
 import sys

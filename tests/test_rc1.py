@@ -8,12 +8,12 @@ from unittest.mock import patch
 class ReleaseCandidate(unittest.TestCase):
     def test_beta_upgrade_stable_and_rollback(self):
         from core.updater import APP_VERSION, is_newer_version
-        self.assertEqual(APP_VERSION, "4.0.0-rc.5")
-        for earlier in ("4.0.0-rc.4", "4.0.0-rc.3", "4.0.0-rc.2", "4.0.0-rc.1", "3.1.0", "4.0.0-alpha.6", "v4.0.0-beta.3"):
+        self.assertEqual(APP_VERSION, "4.0.0-rc.6")
+        for earlier in ("4.0.0-rc.5", "4.0.0-rc.4", "4.0.0-rc.3", "4.0.0-rc.2", "4.0.0-rc.1", "3.1.0", "4.0.0-alpha.6", "v4.0.0-beta.3"):
             self.assertTrue(is_newer_version(APP_VERSION, earlier))
             self.assertFalse(is_newer_version(earlier, APP_VERSION))
         self.assertTrue(is_newer_version("4.0.0"))
-        self.assertTrue(is_newer_version("4.0.0-rc.6"))
+        self.assertTrue(is_newer_version("4.0.0-rc.7"))
         self.assertFalse(is_newer_version(APP_VERSION))
 
     def test_model_cache_isolated_by_hub_settings(self):
