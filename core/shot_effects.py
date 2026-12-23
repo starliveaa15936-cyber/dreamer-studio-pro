@@ -37,12 +37,11 @@ def has_camera(shot):
     )
 
 
-def transform(image, shot, t):
-    """A crop in normalized canvas space. A pan reserves overscan to avoid black edges."""
-    if shot.get("mirror_x"):
-        image = ImageOps.mirror(image)
-    if shot.get("mirror_y"):
-        image = ImageOps.flip(image)
+def camera_view(shot, t):
+    """The visible (left, top, size) of the mirrored canvas, in 0..1. The GPU and CPU share it."""
+    if shot.get("camera_phase") is not None:
+        # A speed change moved the source position; the camera keeps its own clock.
+        t += float(shot["camera_phase"]) - _num(shot, "phase", 0)
     camera = shot.get("camera")
     zoom = max(1.0, _num(shot, "zoom", 1))
     duration = max(0.1, _num(shot, "camera_seconds", 5))
@@ -63,11 +62,28 @@ def transform(image, shot, t):
             x = v if camera == "right" else 1 - v
         else:
             y = v if camera == "down" else 1 - v
-    if zoom == 1:
+    size = 1 / zoom
+    return (1 - size) * x, (1 - size) * y, size
+
+
+def gpu_view(shot, t):
+    """The same camera for the shader, or None when the shot has none."""
+    if not has_camera(shot):
+        return None
+    return (*camera_view(shot, t), bool(shot.get("mirror_x")), bool(shot.get("mirror_y")))
+
+
+def transform(image, shot, t):
+    """A crop in normalized canvas space. A pan reserves overscan to avoid black edges."""
+    if shot.get("mirror_x"):
+        image = ImageOps.mirror(image)
+    if shot.get("mirror_y"):
+        image = ImageOps.flip(image)
+    left, top, size = camera_view(shot, t)
+    if size == 1:
         return image
     w, h = image.size
-    cw, ch = w / zoom, h / zoom
-    left, top = (w - cw) * x, (h - ch) * y
+    left, top, cw, ch = left * w, top * h, size * w, size * h
     return image.resize(
         image.size,
         Image.Resampling.BILINEAR,

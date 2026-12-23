@@ -142,7 +142,7 @@ def images_for(cfg, audio, visual):
     return pick_images(paths, limit)
 
 
-def prepare(cfg, audio, visual, title, subs, start, end, directory, report, cancel):
+def prepare(cfg, audio, visual, title, subs, start, end, directory, report, cancel, **quality):
     fps = int(cfg.get("fps") or 30)
     n = frames_before_lyrics(subs, cfg.get("prelude_gap", 1.0), fps, start, end)
     if not n:
@@ -159,7 +159,7 @@ def prepare(cfg, audio, visual, title, subs, start, end, directory, report, canc
     h_cfg = int(cfg.get("height") or 0)
     size = (w_cfg, h_cfg) if (w_cfg > 0 and h_cfg > 0) else get_canvas_size(cfg.get("aspect_ratio", "16:9"))
     opener(paths, title or Path(source).stem, path, n, fps, report, cancel, size,
-           **style_options(cfg, source, start))
+           **style_options(cfg, source, start), **quality)
     return str(path), n
 
 

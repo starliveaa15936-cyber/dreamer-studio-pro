@@ -553,15 +553,14 @@ class GpuFrameCompositor:
             self._bg_key = key
 
     def _try_swap_cached_slot(self, slot: str, key: object) -> bool:
-        """若目標 key 已存在於另一個紋理槽（例如分鏡轉場結束時 slot B 變成新的 slot A），直接 O(1) 交換指標免重複上傳。"""
+        """若目標 key 已存在於另一個紋理槽（例如分鏡轉場結束時 slot B 變成新的 slot A），直接 O(1) 交換指標免重複上傳。
+
+        每幀先載入 A 再載入 B，因此 B 不得取走 A：前後兩鏡使用同一張圖時，兩槽各需一份。
+        """
         if key is None:
             return False
         if slot == "b":
             if self._bg_b_key == key and self._bg_b_tex is not None:
-                return True
-            if self._bg_key == key and self._bg_tex is not None:
-                self._bg_tex, self._bg_b_tex = self._bg_b_tex, self._bg_tex
-                self._bg_key, self._bg_b_key = self._bg_b_key, self._bg_key
                 return True
         else:
             if self._bg_key == key and self._bg_tex is not None:
@@ -613,6 +612,18 @@ class GpuFrameCompositor:
         oy = my + max(-my, min(my, float(pan_y_norm) * my))
         return (sx, sy), (ox, oy)
 
+    @staticmethod
+    def _apply_view(uv, view):
+        """Limit a slot to one shot's camera view: (left, top, size, mirror_x, mirror_y) on the canvas."""
+        if view is None:
+            return uv
+        left, top, size, *mirrored = view
+        scale, offset = [], []
+        for s, o, start, mirror in zip(*uv, (left, top), mirrored):
+            scale.append(-s * size if mirror else s * size)
+            offset.append(o + s * (1 - start if mirror else start))
+        return tuple(scale), tuple(offset)
+
     def compose_frame(
         self,
         overlay_rgba: Image.Image,
@@ -648,6 +659,8 @@ class GpuFrameCompositor:
         color_glow: Tuple[int, int, int] = (56, 189, 248),
         color_grade: str = "none",
         chroma_ab: float = 0.0,
+        view=None,
+        view_b=None,
     ) -> np.ndarray:
         if self._bg_tex is None:
             raise RuntimeError("GPU compositor background texture not initialized.")
@@ -658,12 +671,13 @@ class GpuFrameCompositor:
 
         self._ov_tex.write(overlay_rgba.tobytes())
 
-        uv_s, uv_o = self._compute_uv_rect(zoom, pan_x_norm, pan_y_norm, self._bg_tex.size, self.W, self.H)
+        uv_s, uv_o = self._apply_view(
+            self._compute_uv_rect(zoom, pan_x_norm, pan_y_norm, self._bg_tex.size, self.W, self.H), view)
         tex_b = self._bg_b_tex if (self._bg_b_tex is not None and blend_ratio > 0.002) else self._bg_tex
         zb = zoom if zoom_b is None else zoom_b
         pxb = pan_x_norm if pan_x_b is None else pan_x_b
         pyb = pan_y_norm if pan_y_b is None else pan_y_b
-        uv_sb, uv_ob = self._compute_uv_rect(zb, pxb, pyb, tex_b.size, self.W, self.H)
+        uv_sb, uv_ob = self._apply_view(self._compute_uv_rect(zb, pxb, pyb, tex_b.size, self.W, self.H), view_b)
 
         self.fbo.use()
         self.ctx.viewport = (0, 0, self.W, self.H)

@@ -3183,8 +3183,8 @@ class TestStoryboardTimingAndPreview(unittest.TestCase):
                 def set_background_image(self, im, key=None, slot="a"):
                     calls.append(("image", slot))
 
-            self.assertFalse(win._upload_preview_storyboard_slot(_FakeGpu(), 1, 20.05, 25.0, 320, 180, 0, "b"))
-            self.assertTrue(win._upload_preview_storyboard_slot(_FakeGpu(), 0, 0.0, 5.0, 320, 180, 0, "a"))
+            self.assertFalse(win._upload_preview_storyboard_slot(_FakeGpu(), 1, 20.05, 25.0, 320, 180, 0, "b")[0])
+            self.assertTrue(win._upload_preview_storyboard_slot(_FakeGpu(), 0, 0.0, 5.0, 320, 180, 0, "a")[0])
             self.assertEqual(calls, [("array", "b"), ("image", "a")])
 
             # 有 9:16 專屬背景時：預覽不套分鏡，匯出設定也清空分鏡

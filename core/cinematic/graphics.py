@@ -59,7 +59,7 @@ def create_renderer(paths, song_name, width=1920, original=False):
         if len(paths) == 1
         else np.linspace(0, 19, len(paths)).round().astype(int).tolist()
     )
-    tw, th = (2688, 1512) if width >= 2560 else (1920, 1080)
+    tw, th = (2688, 1512) if width >= 2560 else (1920, 1080) if width > 960 else (960, 540)
     shots = ctx.texture_array((tw, th, 20), 3)
     for i, path in zip(slots, paths):
         with Image.open(path) as image:

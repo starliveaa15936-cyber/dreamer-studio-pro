@@ -120,14 +120,19 @@ class ClipInspector(QScrollArea):
         layout.addLayout(form)
         self.transition = combo({"": "跟隨專案", "cut": "直接切入（硬切）",
                                  **STORYBOARD_TRANSITION_KEY_TO_LABEL})
-        self.transition.setToolTip("選擇從上一鏡進入本鏡的效果。暫停時按「套用片段設定」會定位到轉場中點。")
+        self.transition.setToolTip("選擇從上一鏡進入本鏡的效果。暫停時會定位到轉場中點。")
         form.addRow("本鏡進場轉場", self.transition)
-        self.apply_btn = QPushButton("套用片段設定")
-        self.apply_btn.setProperty("variant", "primary")
-        self.apply_btn.clicked.connect(self.apply)
-        layout.addWidget(self.apply_btn)
+        self.editable = self._loading = False
+        self._loaded = {}
+        for box in (*self.fields.values(), self.fade, self.zoom, self.travel, self.period):
+            box.setKeyboardTracking(False)  # Typing takes effect on Enter or when leaving the field.
+            box.valueChanged.connect(self.apply)
+        for box in (self.loop, self.camera, self.transition):
+            box.currentIndexChanged.connect(self.apply)
+        for box in (self.reverse, self.mx, self.my):
+            box.toggled.connect(self.apply)
         tip = QLabel(
-            "拖曳中央移動並覆寫目標區間，空位回到主背景。拖曳邊界調整相鄰兩鏡。Shift 多選，Ctrl 拖曳複製。"
+            "設定變更會立即生效，可按 Ctrl+Z 復原。拖曳中央移動並覆寫目標區間，空位回到主背景。拖曳邊界調整相鄰兩鏡。Shift 多選，Ctrl 拖曳複製。"
         )
         tip.setWordWrap(True)
         layout.addWidget(tip)
@@ -151,21 +156,29 @@ class ClipInspector(QScrollArea):
                 and self.camera.currentData() not in ("", "still")
             )
 
-    def refresh(self):
+    def refresh(self, force=False):
         track = self.lane.track()
         chosen = self.lane.selected
         active = len(chosen) == 1 and max(chosen) < len(track)
         shot = track[min(chosen)] if active else {}
         identity = (sorted(chosen), dict(shot))
-        if getattr(self, "_identity", None) == identity:
+        if not force and getattr(self, "_identity", None) == identity:
             return
         self._identity = identity
+        self._loading = True
+        try:
+            self._load(shot, active, chosen)
+        finally:
+            self._loading = False
+        self._loaded = self.values()
+
+    def _load(self, shot, active, chosen):
         video = (
             shot.get("path", "")
             .lower()
             .endswith((".mov", ".avi", ".mkv", ".webm", ".mp4"))
         )
-        editable = active and not shot.get("locked") and not shot.get("fill")
+        editable = self.editable = bool(active and not shot.get("locked") and not shot.get("fill"))
         self.name.setText(
             ("已鎖定 · " if shot.get("locked") else "") + os.path.basename(shot["path"])
             if active
@@ -197,74 +210,75 @@ class ClipInspector(QScrollArea):
         self.my.setChecked(bool(shot.get("mirror_y")))
         self.reverse.setChecked(bool(shot.get("reverse")))
         self.update_enabled()
-        self._transition_value = ("cut" if shot.get("hard_cut") and not shot.get("auto_transition")
-                                  else shot.get("transition") or "")
-        self.transition.setCurrentIndex(max(0, self.transition.findData(self._transition_value)))
-        self.transition.setEnabled(bool(editable))
-        self.apply_btn.setEnabled(bool(editable))
+        value = ("cut" if shot.get("hard_cut") and not shot.get("auto_transition")
+                 else shot.get("transition") or "")
+        self.transition.setCurrentIndex(max(0, self.transition.findData(value)))
+        self.transition.setEnabled(editable)
+
+    def values(self):
+        """The controls in stored form. Only what differs from the loaded shot is written back."""
+        out = {key: box.value() for key, box in self.fields.items() if key != "length"}
+        out["clip_out"] = out["clip_out"] or None
+        out.update(
+            loop_mode=self.loop.currentData(),
+            loop_fade=self.fade.value(),
+            reverse=self.reverse.isChecked(),
+            zoom=round(self.zoom.value() / 100, 4),
+            camera=self.camera.currentData(),
+            travel=round(self.travel.value() / 100, 4),
+            camera_seconds=self.period.value(),
+            mirror_x=self.mx.isChecked(),
+            mirror_y=self.my.isChecked(),
+            transition=self.transition.currentData(),
+        )
+        return out
 
     def apply(self):
+        """Every change takes effect at once; quick repeated changes share one undo step."""
         lane = self.lane
-        if len(lane.selected) != 1:
+        if self._loading or not self.editable or len(lane.selected) != 1:
+            return
+        now = self.values()
+        changed = {k: v for k, v in now.items() if v != self._loaded[k]}
+        if not changed:
             return
         track = lane.track()
         i = min(lane.selected)
-        if not self.apply_btn.isEnabled() or i >= len(track):
+        if i >= len(track):
             return
-        for box in self.fields.values():
-            if box.isEnabled() and isinstance(box, ClockBox):
-                if box.invalid:
-                    lane.warn("時間格式有誤，請重新輸入秒數或分:秒")
-                    box.setFocus()
-                    box.selectAll()
-                    return
-                box.interpretText()
-        values = {
-            key: box.value() for key, box in self.fields.items() if box.isEnabled()
-        }
-        values.pop("length")
-        start, end = values.pop("start_sec"), values.pop("end_sec")
+        keys = tuple(sorted(changed))
         try:
             edits.unlocked(track, {i})
-            if values:
-                from core.video_reader import open_video as VideoFileClip
+            shot = track[i]
+            if "clip_in" in changed or "clip_out" in changed:
+                from studio.media_bin import _video_length
 
-                with VideoFileClip(track[i]["path"], audio=False) as clip:
-                    limit = clip.duration
-                values["clip_out"] = values["clip_out"] or None
-                out = values["clip_out"] or limit
-                if out > limit + 0.005 or out <= values["clip_in"] + 0.1:
+                limit = _video_length(shot["path"], os.stat(shot["path"]).st_mtime_ns)
+                if (now["clip_out"] or limit) > limit + 0.005 or (now["clip_out"] or limit) <= now["clip_in"] + 0.1:
                     raise ValueError(f"原片長度 {limit:.2f} 秒，請確認 In / Out 範圍")
-                values.update(
-                    loop_mode=self.loop.currentData(),
-                    loop_fade=self.fade.value(),
-                    reverse=self.reverse.isChecked(),
-                )
-            values.update(
-                zoom=self.zoom.value() / 100,
-                camera=self.camera.currentData(),
-                travel=self.travel.value() / 100,
-                camera_seconds=self.period.value(),
-                mirror_x=self.mx.isChecked(),
-                mirror_y=self.my.isChecked(),
-            )
-            before, after = track[i]["start_sec"], track[i]["end_sec"]
-            mode = self.transition.currentData()
-            changed = mode != self._transition_value
-            if changed:
-                track[i].update(auto_transition=mode != "cut", hard_cut=mode == "cut")
-                track[i].pop("transition", None)
+            changed.pop("start_sec", None)
+            changed.pop("end_sec", None)
+            mode = changed.pop("transition", None)
+            if mode is not None:
+                shot.update(auto_transition=mode != "cut", hard_cut=mode == "cut")
+                shot.pop("transition", None)
                 if mode and mode != "cut":
-                    track[i]["transition"] = mode
-            track[i].update(values)
-            if (start, end) != (before, after):
-                track, i = edits.adjust_clip(track, i, None, start, lane.floor(), lane.ceiling(),
-                                             bounds=(start, end))
-            if lane.commit(track, "片段設定", {i}) and changed and mode != "cut":
-                if not lane.studio.audio_player.is_playing:
-                    lane.preview_transition(i)
+                    shot["transition"] = mode
+            shot.update(changed)
+            if "speed" in changed:
+                shot["speed"] = self._loaded["speed"]
+                edits.set_speed(shot, changed["speed"])
+            if "start_sec" in keys or "end_sec" in keys:
+                track, i = edits.adjust_clip(track, i, None, now["start_sec"], lane.floor(), lane.ceiling(),
+                                             bounds=(now["start_sec"], now["end_sec"]))
+            done = lane.commit(track, "片段設定", {i}, merge=(i, keys))
+            if done and mode is not None and mode != "cut" and not lane.studio.audio_player.is_playing:
+                lane.preview_transition(i)
         except (ValueError, OSError) as exc:
+            done = False
             lane.warn(str(exc))
+        if not done:
+            self.refresh(force=True)  # Show the stored values again.
 
 
 class VideoLane(QWidget):
@@ -376,7 +390,7 @@ class VideoLane(QWidget):
         self.studio._set_status(message, "#F5B942")
         QToolTip.showText(self.mapToGlobal(self.rect().center()), message, self)
 
-    def commit(self, track, label, selected):
+    def commit(self, track, label, selected, merge=None):
         from studio.media_bin import can_transition
 
         edits.check(track, self.studio.audio_duration)
@@ -391,7 +405,7 @@ class VideoLane(QWidget):
                 )
             if shot.get("fill") and not shot["path"]:
                 shot["path"] = self.studio.track_background()
-        if self.studio.apply_shots(edits.serialize(track), label):
+        if self.studio.apply_shots(edits.serialize(track), label, merge):
             self.selected = selected
             self.refresh()
             return True
@@ -502,7 +516,10 @@ class VideoLane(QWidget):
                 if key == "hard_cut":
                     track[i]["auto_transition"] = not value
                     track[i].pop("transition", None)
-                track[i][key] = value
+                if key == "speed":
+                    edits.set_speed(track[i], value)
+                else:
+                    track[i][key] = value
             self.commit(track, "批次調整片段", self.selected.copy())
         except ValueError as exc:
             self.warn(str(exc))

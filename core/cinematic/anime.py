@@ -134,7 +134,7 @@ def _setup(ctx, paths, name, style, width):
     def picture(path):
         with Image.open(path) as image:
             rgb = ImageOps.exif_transpose(image).convert("RGB")
-            size = (2688, 1512) if rgb.width >= 2400 else (1920, 1080)
+            size = (960, 540) if width <= 960 else (2688, 1512) if rgb.width >= 2400 else (1920, 1080)
             return texture(np.asarray(ImageOps.fit(rgb, size, method=Image.Resampling.LANCZOS)))
 
     logo, cues = _title_masks(name, style)

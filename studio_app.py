@@ -254,6 +254,7 @@ from studio import AlignMixin, CompilationMixin, PreviewMixin, ProjectMixin, Ren
 
 from studio.workspace import WORKSPACE_QSS, nav_button
 from studio.media_bin import MediaBin
+from studio.prelude_preview import PreludePreview
 from studio.video_lane import VideoLane
 
 
@@ -426,6 +427,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         )
 
         # 30fps 播放定時器 & 預覽節流計時器
+        self.prelude_preview = PreludePreview(self)
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(33)
         self._play_timer.timeout.connect(self._on_playback_tick)
@@ -1480,6 +1482,11 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.prelude_tip.setWordWrap(True)
         self.prelude_tip.setStyleSheet("color: #9AACBF; font-size: 12px;")
         pl.addWidget(self.prelude_tip)
+        self.prelude_state = QLabel()
+        self.prelude_state.setWordWrap(True)
+        self.prelude_state.setStyleSheet("color: #7DD3FC; font-size: 12px;")
+        self.prelude_state.hide()
+        pl.addWidget(self.prelude_state)
         self.btn_export_prelude = QPushButton("單獨輸出無聲前奏 MP4")
         self.btn_export_prelude.setProperty("variant", "primary")
         self.btn_export_prelude.setToolTip("使用目前歌詞時間軸和圖片製作 16:9 前奏，不需另存歌詞檔。上方開關只控制主片匯出。")
@@ -3197,7 +3204,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         except (ValueError, OSError) as exc:
             lane.warn(str(exc))
 
-    def apply_shots(self, cuts, label):
+    def apply_shots(self, cuts, label, merge=None):
         background = self.ent_visual.text().strip()
         if cuts == self.storyboard_items:
             return True
@@ -3212,7 +3219,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             return False
         new_items = self.storyboard_items
         self.storyboard_items = prev_items
-        self._push_undo_snapshot(label)
+        self._push_undo_snapshot(label, merge)
         self.storyboard_items = new_items
         if not cuts and getattr(self, "_auto_background", False):
             self._close_preview_video()
@@ -6098,6 +6105,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             return
         self.cancel_render_event.set()
         self.cancel_align_event.set()
+        self.prelude_preview.stop()
         self.media_bin.pool.clear()
         if not self._join_bg_threads(timeout_sec=0) or not self.media_bin.pool.waitForDone(0):
             event.ignore()

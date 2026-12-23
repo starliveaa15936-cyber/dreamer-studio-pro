@@ -219,8 +219,15 @@ class ProjectMixin:
             self._sync_main_trim_start()
         self.update_live_preview()
 
-    def _push_undo_snapshot(self, label: str = "編輯"):
+    _undo_merge = (None, 0.0)
+
+    def _push_undo_snapshot(self, label: str = "編輯", merge=None):
+        """merge：同一個控制項在 1 秒內連續調整時傳入相同的值，整段調整只算一步復原。"""
         if self._undo_applying or self._suppress_ui_events:
+            return
+        last, when = self._undo_merge
+        self._undo_merge = (merge, time.monotonic())
+        if merge is not None and merge == last and time.monotonic() - when < 1.0 and self.undo_stack.can_undo:
             return
         self.undo_stack.push(label, self._capture_undo_state())
         self._refresh_undo_buttons()
@@ -239,6 +246,7 @@ class ProjectMixin:
         res = self.undo_stack.undo(self._capture_undo_state())
         if not res:
             return
+        self._undo_merge = (None, 0.0)
         label, prev_state = res
         self._restore_undo_state(prev_state)
         self._refresh_undo_buttons()
@@ -248,6 +256,7 @@ class ProjectMixin:
         res = self.undo_stack.redo(self._capture_undo_state())
         if not res:
             return
+        self._undo_merge = (None, 0.0)
         label, next_state = res
         self._restore_undo_state(next_state)
         self._refresh_undo_buttons()

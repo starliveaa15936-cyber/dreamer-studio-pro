@@ -51,7 +51,7 @@ from mv_renderer import (
     prepare_watermark_asset,
     render_animated_bg_frame,
 )
-from core.shot_effects import has_camera, transform, playback, loop_key
+from core.shot_effects import gpu_view, has_camera, transform, playback, loop_key
 from core.beat_analyzer import sample_rhythm_at, sample_storyboard_blend, sample_storyboard_blend_ex
 from core.remotion_preview import render_remotion_live_preview
 from core.config import (
@@ -505,8 +505,6 @@ class PreviewMixin:
                 other,key2 = alt.get_frame_at_bg_time(second,PW,PH,is_playing=is_playing) if alt else (None,None)
                 if other is not None and other.size==frame.size:
                     frame, key = Image.blend(frame, other, mix), (key, key2, round(mix, 4))
-            if frame is not None and shot and has_camera(shot):
-                return transform(frame,shot,t_local), None
             return frame, key
         except Exception:
             logger.warning("分鏡影片預覽讀取失敗：%s", path, exc_info=True)
@@ -528,6 +526,8 @@ class PreviewMixin:
         img, _ = self._get_storyboard_video_frame_with_key(
             path, t_local, PW, PH, clip_in=clip_in, clip_out=clip_out, speed=speed, shot=shot, channel=channel
         )
+        if img is not None and shot and has_camera(shot):
+            return transform(img, shot, t_local)
         return img
 
     def _close_storyboard_preview_videos(self, keep=()) -> None:
@@ -612,8 +612,10 @@ class PreviewMixin:
             )
         return img
 
-    def _upload_preview_storyboard_slot(self, gpu_comp, idx: int, seg_start: float, t: float, PW: int, PH: int, blur_scaled: int, slot: str) -> bool:
-        """GPU 即時預覽：上傳分鏡鏡位至紋理槽，回傳是否需要套用背景運鏡（圖片 True／影片 False）。"""
+    def _upload_preview_storyboard_slot(self, gpu_comp, idx: int, seg_start: float, t: float, PW: int, PH: int, blur_scaled: int, slot: str) -> Tuple[bool, Optional[tuple]]:
+        """GPU 即時預覽：上傳分鏡鏡位至紋理槽，回傳（是否套用背景運鏡, 單鏡運鏡視窗）。"""
+        shot = self.storyboard_items[idx]
+        view = gpu_view(shot, t - seg_start)
         vspec = self._storyboard_item_video_spec(idx)
         if vspec:
             vp, c_in, c_out, spd = vspec
@@ -622,19 +624,15 @@ class PreviewMixin:
                 v_cache_key = (fkey, blur_scaled) if fkey is not None else None
                 swap_fn = getattr(gpu_comp, "_try_swap_cached_slot", None)
                 if v_cache_key is not None and callable(swap_fn) and swap_fn(slot, v_cache_key):
-                    return False
+                    return False, view
                 vid_img = self._prepare_gpu_preview_bg_image(fr, PW, PH, blur_scaled, use_cache=False)
                 gpu_comp.set_background_array(np.asarray(vid_img, dtype=np.uint8), key=v_cache_key, slot=slot)
-                return False
+                return False, view
         all_raws = self.cached_storyboard_raws
         raw = all_raws[idx % len(all_raws)]
         img = self._prepare_gpu_preview_bg_image(raw, PW, PH, blur_scaled)
-        shot = self.storyboard_items[idx]
-        if has_camera(shot):
-            gpu_comp.set_background_array(np.asarray(transform(img,shot,t-seg_start)),key=None,slot=slot)
-            return False
         gpu_comp.set_background_image(img, key=(id(raw), PW, PH, blur_scaled), slot=slot)
-        return True
+        return view is None, view
 
     def _get_preview_cd_assets(self, disc_diameter: int, accent_rgb):
         cd_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
@@ -1208,6 +1206,18 @@ class PreviewMixin:
             self.cached_default_bg_size = (PW, PH)
         return self.cached_default_bg
 
+    def _clear_preview_boxes(self) -> None:
+        """畫面上沒有可拖曳的圖層時，一併取消命中框。"""
+        self.last_cd_bbox = self.last_pb_bbox = self.last_sub_bbox = self.last_wave_bbox = None
+        self.last_intro_card_bbox = self.last_cta_like_bbox = self.last_cta_sub_bbox = None
+        self.last_watermark_bbox = None
+
+    def _show_preview(self, picture: Image.Image, fade: float, canvas_wh, is_short_prev: bool) -> None:
+        if fade < 0.999:
+            picture = picture.convert("RGB").point(lambda v: int(v * fade))
+        self.canvas.set_frame_pil(picture, canvas_wh, is_short_mode=is_short_prev)
+        self._last_preview_error_sig = None
+
     def update_live_preview(self):
         try:
             (
@@ -1234,6 +1244,13 @@ class PreviewMixin:
             PH = max(160, int(round(H * r_scale)))
 
             t = float(self.preview_time)
+            fade = 1.0
+            if not is_short_prev and hasattr(self, "prelude_preview"):
+                opener, fade = self.prelude_preview.frame(t, PW, PH, wait=not self._preview_reads_async())
+                if opener is not None:
+                    self._clear_preview_boxes()
+                    self._show_preview(opener, 1.0, (W, H), False)
+                    return
             dim_val = self.sl_dim.value()
             blur_val = self.sl_blur.value()
             vig_on = self.sw_vignette.isChecked()
@@ -1328,14 +1345,7 @@ class PreviewMixin:
                     enable_wave=enable_wav,
                     bg_blur_px=eff_bg_blur,
                 )
-                self.last_cd_bbox = None
-                self.last_pb_bbox = None
-                self.last_sub_bbox = None
-                self.last_wave_bbox = None
-                self.last_intro_card_bbox = None
-                self.last_cta_like_bbox = None
-                self.last_cta_sub_bbox = None
-                self.last_watermark_bbox = None
+                self._clear_preview_boxes()
                 # 即時預覽同步套用片尾收束特效（CRT 電視關機 0.45s / 中心漩渦坍縮 0.60s）
                 if hasattr(self, "cb_ending_effect"):
                     end_fx_key = normalize_ending_effect_key(self.cb_ending_effect.currentText())
@@ -1351,7 +1361,7 @@ class PreviewMixin:
                                 np.array(composed), t=t, effect_start=(clip_end - end_fx_dur), ending_effect=end_fx_key
                             )
                             composed = Image.fromarray(fx_arr)
-                self.canvas.set_frame_pil(composed, (W, H), is_short_mode=is_short_prev)
+                self._show_preview(composed, fade, (W, H), is_short_prev)
                 self._last_preview_error_sig = None
                 return
 
@@ -1405,17 +1415,17 @@ class PreviewMixin:
                     vid_t = max(0.0, t - _s_rng_v)
                 vid_rgba = self._get_preview_video_frame(active_vid_path, vid_t, PW, PH) if (active_vid_path and not sb_active) else None
                 blend_ratio = 0.0
-                z_b = px_b = py_b = None
+                z_b = px_b = py_b = view_a = view_b = None
                 trans_key = normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()) if hasattr(self, "cb_storyboard_transition") else "crossfade"
                 if sb_active:
                     # 分鏡故事板優先（與匯出一致）：圖片鏡位套用運鏡，影片鏡位依鏡位起播時間實際播放
                     self._prewarm_upcoming_storyboard_video(t, PW, PH)
                     idx_a, start_a, idx_b, start_b, blend_ratio = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95, shots=self.storyboard_items)
-                    mot_a = self._upload_preview_storyboard_slot(gpu_comp, idx_a, start_a, t, PW, PH, blur_scaled, "a")
+                    mot_a, view_a = self._upload_preview_storyboard_slot(gpu_comp, idx_a, start_a, t, PW, PH, blur_scaled, "a")
                     mot_b = mot_a
                     if idx_b is not None and blend_ratio > 0.005:
                         trans_key = self.storyboard_items[idx_b].get("transition") or trans_key
-                        mot_b = self._upload_preview_storyboard_slot(gpu_comp, idx_b, start_b, t, PW, PH, blur_scaled, "b")
+                        mot_b, view_b = self._upload_preview_storyboard_slot(gpu_comp, idx_b, start_b, t, PW, PH, blur_scaled, "b")
                     else:
                         blend_ratio = 0.0
                     z_m, px_m, py_m = compute_motion_uv_params(t, bg_motion_key, bass_energy, beat_pulse, is_chorus)
@@ -1491,6 +1501,8 @@ class PreviewMixin:
                         if (hasattr(self, "sw_beat_chroma") and self.sw_beat_chroma.isChecked() and is_chorus and beat_pulse > 0.55)
                         else 0.0
                     ),
+                    view=view_a,
+                    view_b=view_b,
                 )
                 composed = Image.fromarray(frame_rgb)
             else:
@@ -1550,7 +1562,7 @@ class PreviewMixin:
                             np.array(composed), t=t, effect_start=(clip_end - end_fx_dur), ending_effect=end_fx_key
                         )
                         composed = Image.fromarray(fx_arr)
-            self.canvas.set_frame_pil(composed, (W, H), is_short_mode=is_short_prev)
+            self._show_preview(composed, fade, (W, H), is_short_prev)
             self._last_preview_error_sig = None
         except Exception as exc:
             # 同一種錯誤在 25fps 預覽下只記錄一次完整 traceback，防止洗爆 dreamer.log

@@ -13,22 +13,22 @@ ORIGINAL_ID = "a1f8bad3caf931bffa9a4a30e4c6e986f69b8a7f1c466b251499760c4ac95982"
 
 
 def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 1080),
-           style="classic", *, audio=None, start=0):
+           style="classic", *, audio=None, start=0, width=1920, gop=None):
     if style not in STYLES:
         raise ValueError("未知的前奏風格")
     report(0, "建立前奏動畫 · " + STYLES[style])
     if style == "classic":
         clock = timing(count, fps)
-        selected, render, ctx = _classic(selected, name, count, fps)
+        selected, render, ctx = _classic(selected, name, count, fps, width)
     else:
         from . import anime
         from .op_beats import music_clock
         clock = music_clock(anime.timeline(count, fps), fps, style, anime.IMPACTS,
                             audio, start, report, cancel)
         selected = pick_images(selected, 23)
-        render, ctx = anime.create_renderer(selected, name, style)
+        render, ctx = anime.create_renderer(selected, name, style, width)
     try:
-        _encode(out, count, fps, report, cancel, size, render, clock, style)
+        _encode(out, count, fps, report, cancel, size, render, clock, style, width, gop)
         if ctx.error != "GL_NO_ERROR":
             raise RuntimeError("前奏動畫 GPU 渲染出錯")
     finally:
@@ -36,7 +36,7 @@ def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 108
     return selected
 
 
-def _classic(selected, name, count, fps):
+def _classic(selected, name, count, fps, width):
     # Short sequences use fewer pages, always keeping the opening and closing images.
     selected = pick_images(selected, image_limit(count, fps))
     original = (
@@ -47,11 +47,11 @@ def _classic(selected, name, count, fps):
         ).hexdigest()
         == ORIGINAL_ID
     )
-    render, ctx = create_renderer(selected, name, 1920, original)
+    render, ctx = create_renderer(selected, name, width, original)
     return selected, render, ctx
 
 
-def _encode(out, count, fps, report, cancel, size, render, clock, style):
+def _encode(out, count, fps, report, cancel, size, render, clock, style, width, gop):
     w, h = size
     # No audio input, no synthesized sounds. Only the master renderer owns the song.
     filters = "scale=out_color_matrix=bt709,format=yuv420p"
@@ -61,11 +61,11 @@ def _encode(out, count, fps, report, cancel, size, render, clock, style):
         filters += (
             f",split=2[bg][fg];"
             f"[bg]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
-            f"gblur=sigma=11,scale={w}:{h}:flags=bilinear,eq=brightness=-0.19[b];"
+            f"gblur=sigma={11 * width / 1920:g},scale={w}:{h}:flags=bilinear,eq=brightness=-0.19[b];"
             f"[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[a];"
             f"[b][a]overlay=(W-w)/2:(H-h)/2"
         )
-    elif w != 1920:
+    elif w != width:
         filters += f",scale={w}:{h}"
     cmd = [
         get_ffmpeg_exe(),
@@ -78,7 +78,7 @@ def _encode(out, count, fps, report, cancel, size, render, clock, style):
         "-pix_fmt",
         "rgb24",
         "-s",
-        "1920x1080",
+        f"{width}x{width * 9 // 16}",
         "-framerate",
         str(fps),
         "-i",
@@ -98,6 +98,7 @@ def _encode(out, count, fps, report, cancel, size, render, clock, style):
         "15",
         "-preset",
         "veryfast",
+        *(["-g", str(gop)] if gop else []),
         "-movflags",
         "+faststart",
         str(out),

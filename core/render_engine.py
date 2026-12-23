@@ -59,7 +59,7 @@ except Exception:
 
 from core.audio_io import load_audio_mono_ffmpeg
 from core.bt709 import TO_BT709
-from core.shot_effects import has_camera, transform, playback
+from core.shot_effects import gpu_view, has_camera, transform, playback
 from core.beat_analyzer import (
     analyze_audio_rhythm,
     plan_storyboard_schedule,
@@ -904,34 +904,25 @@ def _build_frame_renderer(
 
     video_loop_mode = str(style_cfg.get("video_loop_mode") or "crossfade").strip().lower()
 
-    def _upload_bg_entry_to_gpu(idx: int, t: float, seg_start: float, slot: str) -> Tuple[bool, bool]:
-        """將指定鏡位上載至 GPU 紋理槽 ('a'|'b')，回傳 (needs_motion_uv, needs_atmo_shader)。"""
+    def _upload_bg_entry_to_gpu(idx: int, t: float, seg_start: float, slot: str) -> Tuple[bool, bool, Optional[tuple]]:
+        """將指定鏡位上載至 GPU 紋理槽 ('a'|'b')，回傳 (needs_motion_uv, needs_atmo_shader, 單鏡運鏡視窗)。"""
         ent = media_entries[idx % len(media_entries)]
         shot = ent.get("shot", {})
+        view = gpu_view(shot, t - seg_start)
         if ent["type"] == "video":
             vc = _ensure_video_open(ent)
             frame = _sample_video_loop_frame(
                 vc, max(0.0, t - seg_start), ent["dur"], **playback(shot, video_loop_mode, ent["dur"], active_schedule, idx),
             )
-            if has_camera(shot):
-                canvas = cover_resize(Image.fromarray(frame), W,H,resample=Image.BILINEAR)
-                frame = np.asarray(transform(canvas,shot,t-seg_start))
-            fx = ent.get("focal_x")
+            fx = None if view else ent.get("focal_x")
             if H > W and fx is not None and frame.shape[1] > frame.shape[0]:
                 cropped = cover_resize(Image.fromarray(frame), W, H, resample=Image.BILINEAR, focal_x=fx)
                 gpu_comp.set_background_array(np.asarray(cropped), key=None, slot=slot)
             else:
                 gpu_comp.set_background_array(frame, key=None, slot=slot)
-            return False, True
-        if has_camera(shot):
-            gpu_comp.set_background_array(np.asarray(transform(ent["asset"],shot,t-seg_start)),key=None,slot=slot)
-            return False, ent["type"] == "static_gpu"
+            return False, True, view
         gpu_comp.set_background_image(ent["asset"], key=id(ent["asset"]), slot=slot)
-        if ent["type"] == "overscan":
-            return True, True
-        if ent["type"] == "static_gpu":
-            return False, True
-        return False, False
+        return ent["type"] == "overscan", ent["type"] in ("overscan", "static_gpu"), view
 
     def _render_bg_index(idx: int, t: float, seg_start: float, bass_e: float, beat_pulse: float, is_chorus: bool) -> Image.Image:
         ent = media_entries[idx % len(media_entries)]
@@ -1118,12 +1109,12 @@ def _build_frame_renderer(
                 idx_a, start_a, idx_b, start_b, blend_a = _sample_storyboard(t_audio)
             else:
                 idx_a, start_a, idx_b, start_b, blend_a = 0, single_start, None, 0.0, 0.0
-            mot_a, atmo_a = _upload_bg_entry_to_gpu(idx_a, t_audio, start_a, "a")
+            mot_a, atmo_a, view_a = _upload_bg_entry_to_gpu(idx_a, t_audio, start_a, "a")
             transition = storyboard_transition_key
-            mot_b = mot_a
+            mot_b, view_b = mot_a, None
             if idx_b is not None and blend_a > 0.01:
                 transition = media_entries[idx_b].get("shot", {}).get("transition") or transition
-                mot_b, atmo_b = _upload_bg_entry_to_gpu(idx_b, t_audio, start_b, "b")
+                mot_b, atmo_b, view_b = _upload_bg_entry_to_gpu(idx_b, t_audio, start_b, "b")
                 atmo_a = atmo_a or atmo_b
             else:
                 blend_a = 0.0
@@ -1177,6 +1168,8 @@ def _build_frame_renderer(
                     if (bool(style_cfg.get("enable_beat_chroma", False)) and is_chorus and beat_pulse > 0.55)
                     else 0.0
                 ),
+                view=view_a,
+                view_b=view_b,
             )
         else:
             if color_grade_key and color_grade_key != "none":

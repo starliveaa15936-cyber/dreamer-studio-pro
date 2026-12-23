@@ -47,9 +47,29 @@ def group(track, chosen, remove=False):
     return [dict(s, group=token) if i in chosen else s for i, s in enumerate(track)]
 
 
+def _advance(shot, seconds):
+    """Continue the source and the camera from a later point of the same shot."""
+    for key in ("phase", "camera_phase"):
+        if key == "phase" or shot.get(key) is not None:
+            shot[key] = round((shot.get(key) or 0) + seconds, 3)
+    return shot
+
+
 def tail(shot, start):
-    offset = shot.get("phase", 0) + start - shot["start_sec"]
-    return dict(shot, start_sec=start, phase=round(offset, 3), hard_cut=True)
+    return _advance(dict(shot, start_sec=start, hard_cut=True), start - shot["start_sec"])
+
+
+def set_speed(shot, speed):
+    """Change the speed but keep the first visible source frame and the camera move.
+
+    phase counts song seconds, so the source position is phase * speed.
+    """
+    phase, old = shot.get("phase") or 0, shot.get("speed") or 1
+    if phase and speed != old:
+        if shot.get("camera_phase") is None:
+            shot["camera_phase"] = phase
+        shot["phase"] = round(phase * old / speed, 3)
+    shot["speed"] = speed
 
 
 def isolate_range(track, start, end):
@@ -78,9 +98,9 @@ def split(track, t):
             follow = tail(s, t)
             if i and not s.get("hard_cut"):
                 prev = track[i - 1]
-                follow["phase"] += min(
+                _advance(follow, min(
                     0.95, 0.35 * (prev["end_sec"] - prev["start_sec"])
-                )
+                ))
             head = dict(s, end_sec=t)
             head.pop("slide_duration", None)
             follow.pop("slide_duration", None)

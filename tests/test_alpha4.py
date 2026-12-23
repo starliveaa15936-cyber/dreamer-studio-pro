@@ -269,7 +269,6 @@ class StudioIntegration(unittest.TestCase):
             w.cb_storyboard_transition.setCurrentIndex(0)
             for key, label in STORYBOARD_TRANSITION_KEY_TO_LABEL.items():
                 editor.transition.setCurrentIndex(editor.transition.findData(key))
-                editor.apply_btn.click()
                 self.assertEqual(w.storyboard_items[1]["transition"], key)
                 self.assertNotIn("transition", w.storyboard_items[0])
                 with patch.object(w.canvas, "set_frame_pil") as canvas:
@@ -347,7 +346,6 @@ class StudioIntegration(unittest.TestCase):
         editor.loop.setCurrentIndex(editor.loop.findData("crossfade"))
         editor.fade.setValue(0.4)
         editor.my.setChecked(True)
-        editor.apply()
         self.assertTrue(w.storyboard_items[0]["mirror_y"])
         self.assertEqual(w.storyboard_items[0]["loop_mode"], "crossfade")
         seam = np.asarray(
@@ -359,7 +357,8 @@ class StudioIntegration(unittest.TestCase):
         self.assertLess(abs(r - g), 15)
         self.assertGreater(min(r, g), b + 35)
         self.assertEqual(w.storyboard_items[1]["loop_mode"], "pingpong")
-        w.perform_undo()
+        for _ in range(3):  # Each control is its own step.
+            w.perform_undo()
         self.assertEqual(w.storyboard_items[0]["loop_mode"], "loop")
         cfg = cli.build_default_style_cfg(
             aspect_ratio="16:9",
