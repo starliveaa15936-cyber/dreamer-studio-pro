@@ -410,6 +410,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.cached_bg_audio_path: str = ""
         self.cached_bg_audio_mono: Optional[np.ndarray] = None
         self._is_separating_stems: bool = False
+        self._remotion_preview_cancel = threading.Event()
+        self._curve_gesture = False
         self._stems_cancel = threading.Event()
         self.is_aligning = False
         self.is_rendering = False
@@ -3612,6 +3614,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self._set_status(f"🎧 即時試聽第 {line_no} 句 ({ts_txt}) 音畫對軸中...", "#34D399")
 
     def _on_timeline_short_range_dragged(self, s_t: float, e_t: float):
+        self._push_undo_snapshot("短片範圍", "short_range")
         self._suppress_ui_events = True
         try:
             self.ent_short_start.setText(self._format_mmss_short(s_t))
@@ -3623,6 +3626,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
     def _on_timeline_extra_short_range_dragged(self, extra_idx: int, s_t: float, e_t: float):
         if not (0 <= extra_idx < len(self.extra_short_clips)):
             return
+        self._push_undo_snapshot("短片範圍", f"short_range_{extra_idx}")
         clip = self._normalize_extra_short_clip(self.extra_short_clips[extra_idx], extra_idx + 2)
         clip["start"] = round(float(s_t), 1)
         clip["end"] = round(float(e_t), 1)
@@ -4291,6 +4295,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                 self._set_status("⚠️ 請先載入音樂檔案，才能自動偵測第一段副歌區間", "#F59E0B")
             return
         s_t, e_t = suggest_short_chorus_range(self.rhythm_data, self.audio_duration)
+        if not quiet:  # 載入新歌時的自動設定不算一步
+            self._push_undo_snapshot("自動選取副歌範圍")
         self._suppress_ui_events = True
         try:
             self.ent_short_start.setText(self._format_mmss_short(s_t))
@@ -4622,6 +4628,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
     def _on_bg_video_audio_toggled(self, checked: bool):
         if self._suppress_ui_events:
             return
+        self._push_undo_snapshot("背景片原音")
         self.audio_mix_cfg["bg_video_audio_enabled"] = bool(checked)
         self._sync_audio_mix_ui()
         if checked:
@@ -4642,6 +4649,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if self._suppress_ui_events:
             return
         db = round(self.sl_bg_video_audio.value() / 10.0, 1)
+        self._push_undo_snapshot("背景片原音音量", "bg_video_audio_db")
         self.audio_mix_cfg["bg_video_audio_db"] = db
         if self.audio_mix_cfg.get("bg_video_audio_enabled"):
             self.lbl_bg_video_audio.setText(f"{db:+.1f} dB" if db > 0 else f"{db:.1f} dB")
@@ -4685,6 +4693,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             return
         vg = round(self.sl_mix_vocal.value() / 10.0, 1)
         ig = round(self.sl_mix_inst.value() / 10.0, 1)
+        self._push_undo_snapshot("人聲與伴奏音量", "stem_gain")
         self.audio_mix_cfg["vocal_gain_db"] = vg
         self.audio_mix_cfg["inst_gain_db"] = ig
         self.lbl_mix_vocal.setText("MUTE" if self.audio_mix_cfg.get("vocal_mute") else (f"{vg:+.1f} dB" if vg != 0 else "0.0 dB"))
@@ -4695,6 +4704,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
     def _on_mix_mute_toggled(self):
         if self._suppress_ui_events:
             return
+        self._push_undo_snapshot("人聲與伴奏靜音")
         self.audio_mix_cfg["vocal_mute"] = self.btn_mute_vocal.isChecked()
         self.audio_mix_cfg["inst_mute"] = self.btn_mute_inst.isChecked()
         self._sync_audio_mix_ui()
@@ -4704,6 +4714,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if self._suppress_ui_events:
             return
         key = self.cb_ambient_preset.currentData() or "none"
+        self._push_undo_snapshot("背景環境音")
         self.audio_mix_cfg["ambient_preset"] = str(key)
         if key == "custom" and (not self.audio_mix_cfg.get("ambient_path") or not os.path.isfile(self.audio_mix_cfg.get("ambient_path", ""))):
             self._sync_audio_mix_ui()
@@ -4721,6 +4732,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if self._suppress_ui_events:
             return
         db = round(self.sl_mix_ambient.value() / 10.0, 1)
+        self._push_undo_snapshot("環境音量", "ambient_gain_db")
         self.audio_mix_cfg["ambient_gain_db"] = db
         self.lbl_mix_ambient.setText(f"{db:.1f} dB")
         if not self.sl_mix_ambient.isSliderDown():
@@ -4734,6 +4746,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
             "音訊檔案 (*.mp3 *.wav *.flac *.m4a *.ogg *.aac);;所有檔案 (*.*)",
         )
         if path and os.path.isfile(path):
+            self._push_undo_snapshot("選擇環境音檔")
             self.audio_mix_cfg["ambient_preset"] = "custom"
             self.audio_mix_cfg["ambient_path"] = path
             self._sync_audio_mix_ui()
@@ -4759,9 +4772,13 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
     def _on_timeline_vol_curve_changed(self, track_key: str, points: list):
         if track_key in ("master", "vocals", "instrumental"):
+            if not self._curve_gesture:  # 從按下到放開只算一步復原
+                self._push_undo_snapshot("音量曲線")
+                self._curve_gesture = True
             self.audio_mix_cfg["curves"][track_key] = normalize_volume_curve(points, duration=self.audio_duration or None)
 
     def _on_timeline_vol_curve_finished(self, track_key: str, points: list):
+        self._curve_gesture = False
         if track_key in ("master", "vocals", "instrumental"):
             self.audio_mix_cfg["curves"][track_key] = normalize_volume_curve(points, duration=self.audio_duration or None)
             self._apply_audio_mix_to_preview()
@@ -4771,12 +4788,14 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
 
     def _clear_current_vol_curve(self):
         tk = self._current_vol_curve_track_key()
+        self._push_undo_snapshot("清空音量曲線")
         self.audio_mix_cfg["curves"][tk] = []
         self._sync_audio_mix_ui()
         self._apply_audio_mix_to_preview()
         self._set_status("已清空目前軌道的音量曲線", "#94A3B8")
 
     def _reset_all_audio_mix(self):
+        self._push_undo_snapshot("重設混音")
         self.audio_mix_cfg = default_audio_mix_config()
         self._sync_audio_mix_ui()
         self._apply_audio_mix_to_preview()
@@ -5235,6 +5254,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         return round(s_t, 2), round(e_t, 2)
 
     def _set_short_boundary(self, which: str):
+        self._push_undo_snapshot("短片範圍")
         cur_t = max(0.0, self.preview_time)
         txt = self._format_mmss_short(cur_t)
         if which == "start":
@@ -5248,6 +5268,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self._refresh_dual_short_ui()
 
     def _set_short_duration_from_start(self, add_sec: int):
+        self._push_undo_snapshot("短片範圍")
         s_t = self._parse_time_str(self.ent_short_start.text())
         e_t = s_t + float(add_sec)
         if self.audio_duration > 0:
@@ -5338,6 +5359,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if len(extras) >= 4:
             QMessageBox.information(self, "已達上限", "單曲最多額外新增 4 支 9:16 時間軸（含主切片共 5 支）。")
             return
+        self._push_undo_snapshot("新增短片")
         ns, ne = self._suggest_next_extra_short_range()
         slot_num = len(extras) + 2
         extras.append({"start": ns, "end": ne, "label": f"S{slot_num}", "visual_path": ""})
@@ -5353,6 +5375,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         extras = self._get_normalized_extra_shorts()
         if not (0 <= extra_idx < len(extras)):
             return
+        self._push_undo_snapshot("移除短片")
         extras.pop(extra_idx)
         self.extra_short_clips = extras
         if self.active_short_index > len(extras):
@@ -5369,6 +5392,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         extras = self._get_normalized_extra_shorts()
         if not (0 <= extra_idx < len(extras)):
             return
+        self._push_undo_snapshot("短片範圍")
         cur_t = self.audio_player.current_time() if self.audio_player.is_playing else self.preview_time
         clip = extras[extra_idx]
         if which == "start":
@@ -5413,6 +5437,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         extras = self._get_normalized_extra_shorts()
         if not (0 <= extra_idx < len(extras)):
             return
+        self._push_undo_snapshot("短片背景")
         extras[extra_idx]["visual_path"] = path.strip()
         if extra_idx < len(self._extra_short_rows):
             self._extra_short_rows[extra_idx]["ent_visual"].setText(path.strip())
@@ -5427,6 +5452,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         extras = self._get_normalized_extra_shorts()
         if not (0 <= extra_idx < len(extras)):
             return
+        self._push_undo_snapshot("短片背景")
         extras[extra_idx]["visual_path"] = ""
         if extra_idx < len(self._extra_short_rows):
             self._extra_short_rows[extra_idx]["ent_visual"].clear()
@@ -5604,6 +5630,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         ranges = suggest_multi_short_ranges(self.rhythm_data, self.audio_duration, count=3)
         if not ranges:
             return
+        self._push_undo_snapshot("自動排程短片")
         s1, e1, _ = ranges[0]
         self._suppress_ui_events = True
         try:
@@ -5627,12 +5654,14 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if len(extras) >= 4:
             QMessageBox.information(self, "已達上限", "單曲最多額外排程 4 支精華短片（含主切片共 5 支）。")
             return
+        self._push_undo_snapshot("新增短片")
         idx = len(extras) + 2
         extras.append({"start": round(float(s_t), 1), "end": round(float(e_t), 1), "label": f"精華{idx}", "visual_path": ""})
         self.extra_short_clips = extras
         self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=True)
 
     def _clear_multi_shorts(self):
+        self._push_undo_snapshot("清除額外短片")
         self.extra_short_clips = []
         self.active_short_index = 0
         self._ensure_active_short_visual_cache()
@@ -6173,6 +6202,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.cancel_render_event.set()
         self.cancel_align_event.set()
         self._stems_cancel.set()
+        self._remotion_preview_cancel.set()
         self.prelude_preview.stop()
         self.video_lane.matcher.cancel.set()
         self.media_bin.pool.clear()

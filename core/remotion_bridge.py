@@ -15,9 +15,11 @@ import math
 import os
 import re
 import shutil
+import queue
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -31,6 +33,7 @@ from core.safe_output import writes_safely
 from mv_renderer import PeakHoldTracker, compute_log_spectrum, get_ending_effect_duration, resolve_serif_font_path
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+STALLED_SECONDS = 15 * 60  # Without a single line of output.
 _PROGRESS_RE = re.compile(r"(\d{1,3})\s*%")
 
 
@@ -503,6 +506,40 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
             pass
 
 
+def _process_lines(proc, cancel_event=None):
+    """Yield output lines, and notice a cancel or a hang also while the process says nothing."""
+    lines: "queue.Queue[Optional[str]]" = queue.Queue()
+
+    def read():
+        with proc.stdout:
+            for raw in proc.stdout:
+                lines.put(raw.strip())
+        lines.put(None)
+
+    threading.Thread(target=read, name="dreamer-remotion-output", daemon=True).start()
+    heard, ended = time.monotonic(), None
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            _terminate_process_tree(proc)
+            raise InterruptedError("使用者已取消 Remotion 渲染。")
+        try:
+            line = lines.get(timeout=0.2)
+        except queue.Empty:
+            now = time.monotonic()
+            if proc.poll() is not None:
+                ended = ended or now
+                if now - ended > 2:  # A leftover browser may still hold the pipe open.
+                    return
+            elif now - heard > STALLED_SECONDS:
+                _terminate_process_tree(proc)
+                raise RuntimeError(f"Remotion 超過 {STALLED_SECONDS // 60} 分鐘沒有任何回應，已停止。")
+            continue
+        if line is None:
+            return
+        heard = time.monotonic()
+        yield line
+
+
 @writes_safely
 def render_mv_with_remotion(
     *,
@@ -747,17 +784,11 @@ def render_mv_with_remotion(
         tail_logs: List[str] = []
         last_pct = 18
 
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
+        for line in _process_lines(proc, cancel_event):
             if line:
                 tail_logs.append(line)
                 if len(tail_logs) > 40:
                     tail_logs.pop(0)
-
-            if cancel_event is not None and cancel_event.is_set():
-                _terminate_process_tree(proc)
-                raise InterruptedError("使用者已取消 Remotion 渲染。")
 
             m = _PROGRESS_RE.search(line)
             if m and progress_callback:
@@ -768,9 +799,6 @@ def render_mv_with_remotion(
                     progress_callback(f"✨ Remotion 商業排版渲染中 ({pct}%)...", mapped)
 
         ret = proc.wait()
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("使用者已取消 Remotion 渲染。")
-
         if ret != 0 or not out_abs.is_file():
             err_tail = "\n".join(tail_logs[-12:])
             raise RuntimeError(f"Remotion 渲染失敗（exit={ret}）：\n{err_tail}")
@@ -796,8 +824,8 @@ def render_mv_with_remotion(
 
         return str(out_abs)
     finally:
-        if proc is not None and proc.stdout is not None:
-            proc.stdout.close()
+        if proc is not None and proc.poll() is None:
+            _terminate_process_tree(proc)
         if props_tmp_path is not None:
             try:
                 props_tmp_path.unlink(missing_ok=True)

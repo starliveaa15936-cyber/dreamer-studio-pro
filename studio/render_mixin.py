@@ -1732,12 +1732,14 @@ class RenderMixin:
             return
 
         if getattr(self, "_remotion_preview_busy", False):
+            self._remotion_preview_cancel.set()
+            self._set_status("⏹ 正在取消 Remotion 單幀試看...", "#F59E0B")
             return
         self._remotion_preview_busy = True
+        self._remotion_preview_cancel = cancel = threading.Event()
         for bname in ("btn_remotion_preview", "btn_short_remotion_preview"):
             if hasattr(self, bname):
-                getattr(self, bname).setEnabled(False)
-                getattr(self, bname).setText("⏳ 試算中...")
+                getattr(self, bname).setText("⏹ 取消試看")
         self._set_status("✨ 正在以 Remotion 商業引擎算圖預覽（約 3~5 秒）...", "#A855F7")
 
         use_short = bool(force_short)
@@ -1816,8 +1818,11 @@ class RenderMixin:
                     start_sec=start_s,
                     end_sec=end_s,
                     still_frame=still_frame,
+                    cancel_event=cancel,
                 )
                 self._signals.remotionPreviewDone.emit(out_png)
+            except InterruptedError:
+                self._signals.remotionPreviewError.emit("")
             except Exception as exc:
                 self._signals.remotionPreviewError.emit(str(exc))
 
@@ -1867,6 +1872,9 @@ class RenderMixin:
         if hasattr(self, "btn_short_remotion_preview"):
             self.btn_short_remotion_preview.setEnabled(True)
             self.btn_short_remotion_preview.setText("📸 9:16 單幀試看")
+        if not err:
+            self._set_status("已取消 Remotion 單幀試看", "#94A3B8")
+            return
         self._set_status("⚠️ Remotion 單幀預覽失敗", "#F43F5E")
         QMessageBox.warning(self, "Remotion 單幀預覽失敗", err)
 

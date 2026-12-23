@@ -646,12 +646,13 @@ def _build_frame_renderer(
     傳入片段起點秒數，讓分鏡切換點與整首歌對齊，而不是從短片第 0 秒重新起算。
     """
     W, H = get_canvas_size(style_cfg["aspect_ratio"])
-    atmo_overlay = build_atmosphere_overlay(
-        W, H,
-        bg_dim_pct=style_cfg["bg_dim"],
-        enable_vignette=style_cfg["enable_vignette"],
-        enable_scrim=style_cfg["enable_scrim"],
-    )
+    # CPU 管線：全片濾鏡夾在壓暗與暗角之間，順序與 GPU 相同
+    has_look = str(style_cfg.get("color_grade") or "none") != "none"
+    edges = dict(enable_vignette=style_cfg["enable_vignette"], enable_scrim=style_cfg["enable_scrim"])
+    edge_overlay = build_atmosphere_overlay(W, H, bg_dim_pct=0, **edges) if has_look else None
+    if has_look:
+        edges = dict(enable_vignette=False, enable_scrim=False)
+    atmo_overlay = build_atmosphere_overlay(W, H, bg_dim_pct=style_cfg["bg_dim"], **edges)
 
     bg_motion = normalize_bg_motion_key(style_cfg.get("bg_motion", "breathe"))
     is_static = is_bg_motion_static(bg_motion)
@@ -1203,6 +1204,7 @@ def _build_frame_renderer(
         else:
             if color_grade_key and color_grade_key != "none":
                 img = Image.fromarray(apply_cpu_color_grade(np.asarray(img, dtype=np.uint8), color_grade_key))
+                img = apply_background_treatment(img, atmosphere_overlay=edge_overlay)
             # 直接於 RGB 畫布就地合成透明覆蓋層（省下全螢幕 RGBA 拷貝與 .convert('RGB')！）
             img.paste(overlay, (0, 0), overlay)
             frame_rgb = np.array(img)

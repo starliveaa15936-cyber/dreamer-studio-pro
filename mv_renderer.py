@@ -536,35 +536,28 @@ def build_atmosphere_overlay(
 ) -> Optional[Image.Image]:
     """
     預先建立背景氛圍遮罩（亮度壓暗 + 電影感暗角 Vignette + 底部文字護眼漸層暗幕）。
-    只需產生一次即可高速疊加到每一幀！
+    只需產生一次即可高速疊加到每一幀。公式與 gpu_compositor 的著色器相同，兩種輸出才會一致。
     """
     bg_dim_pct = max(0, min(80, int(bg_dim_pct)))
     if bg_dim_pct == 0 and not enable_vignette and not enable_scrim:
         return None
 
-    # 先以低解析度建立再平滑放大，兼顧超快啟動與零色帶
-    sw, sh = max(120, W // 6), max(120, H // 6)
-    alpha = np.full((sh, sw), bg_dim_pct / 100.0, dtype=np.float32)
+    def smoothstep(low, high, value):
+        k = np.clip((value - low) / (high - low), 0.0, 1.0)
+        return k * k * (3.0 - 2.0 * k)
 
+    x = (np.arange(W, dtype=np.float32) + 0.5) / W
+    y = ((np.arange(H, dtype=np.float32) + 0.5) / H)[:, None]
+    light = np.full((H, W), 1.0 - bg_dim_pct / 100.0, dtype=np.float32)
     if enable_vignette:
-        yy, xx = np.mgrid[0:sh, 0:sw]
-        nx = (xx / max(1, sw - 1) - 0.5) * 2.0
-        ny = (yy / max(1, sh - 1) - 0.5) * 2.0
-        dist = np.sqrt(nx * nx + ny * ny)
-        vig = np.clip((dist - 0.62) / 0.85, 0.0, 1.0) ** 1.8 * 0.48
-        alpha = np.clip(alpha + vig * (1.0 - alpha), 0.0, 0.92)
-
+        light *= 1.0 - 0.42 * smoothstep(0.65, 1.48, 2.0 * np.hypot(x - 0.5, y - 0.5))
     if enable_scrim:
-        y_line = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
-        scrim = np.clip((y_line - 0.54) / 0.46, 0.0, 1.0) ** 1.55 * 0.62
-        alpha = np.clip(alpha + scrim * (1.0 - alpha), 0.0, 0.94)
+        light *= 1.0 - 0.52 * smoothstep(0.52, 0.98, y)
 
-    rgba_small = np.zeros((sh, sw, 4), dtype=np.uint8)
-    rgba_small[:, :, 0] = 6
-    rgba_small[:, :, 1] = 8
-    rgba_small[:, :, 2] = 16
-    rgba_small[:, :, 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
-    return Image.fromarray(rgba_small).resize((W, H), Image.BILINEAR)
+    # 黑色遮罩的不透明度 = 1 - 亮度倍率，疊上後等於直接相乘
+    out = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    out.putalpha(Image.fromarray(np.rint((1.0 - light) * 255.0).astype(np.uint8)))
+    return out
 
 
 def apply_background_treatment(

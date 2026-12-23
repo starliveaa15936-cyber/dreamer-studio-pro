@@ -1567,9 +1567,16 @@ class PreviewMixin:
                 )
                 composed = Image.fromarray(frame_rgb)
             else:
-                atmo_key = (PW, PH, dim_val, vig_on, scrim_on)
+                grade_txt = self.cb_color_grade.currentText() if hasattr(self, "cb_color_grade") else "none"
+                has_look = bool(grade_txt) and grade_txt != "none" and "原色" not in grade_txt
+                atmo_key = (PW, PH, dim_val, vig_on, scrim_on, has_look)
                 if self.cached_atmo_key != atmo_key or self.cached_atmo_overlay is None:
-                    self.cached_atmo_overlay = build_atmosphere_overlay(PW, PH, bg_dim_pct=dim_val, enable_vignette=vig_on, enable_scrim=scrim_on)
+                    # 全片濾鏡夾在壓暗與暗角之間，順序與匯出相同
+                    edges = dict(enable_vignette=vig_on, enable_scrim=scrim_on)
+                    self.cached_edge_overlay = build_atmosphere_overlay(PW, PH, bg_dim_pct=0, **edges) if has_look else None
+                    if has_look:
+                        edges = dict(enable_vignette=False, enable_scrim=False)
+                    self.cached_atmo_overlay = build_atmosphere_overlay(PW, PH, bg_dim_pct=dim_val, **edges)
                     self.cached_atmo_key = atmo_key
 
                 img = self._render_preview_background(
@@ -1600,10 +1607,10 @@ class PreviewMixin:
                     is_chorus=is_chorus,
                     beat_pulse=beat_pulse,
                 )
-                grade_txt = self.cb_color_grade.currentText() if hasattr(self, "cb_color_grade") else "none"
-                if grade_txt and grade_txt != "none" and "原色" not in grade_txt:
+                if has_look:
                     graded_rgb = apply_cpu_color_grade(np.asarray(img.convert("RGB"), dtype=np.uint8), grade_txt)
-                    img = Image.fromarray(graded_rgb)
+                    img = apply_background_treatment(
+                        Image.fromarray(graded_rgb), atmosphere_overlay=self.cached_edge_overlay)
                 base_rgba = img if img.mode == "RGBA" else img.convert("RGBA")
                 if base_rgba.size != overlay.size:
                     base_rgba = base_rgba.resize(overlay.size, Image.Resampling.BILINEAR)

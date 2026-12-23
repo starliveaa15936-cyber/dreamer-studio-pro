@@ -49,6 +49,9 @@ class ProjectMixin:
             "background": self.ent_visual.text(),
             "overlay_items": [dict(it) for it in self.overlay_items],
             "sfx_items": [dict(it) for it in self.sfx_items],
+            "audio_mix": (self.ent_audio.text(), deepcopy(self.audio_mix_cfg)),
+            "shorts": (self.ent_audio.text(), self.ent_short_start.text(), self.ent_short_end.text(),
+                       deepcopy(self.extra_short_clips)),
             "lyrics_text": self.txt_lyrics.toPlainText(),
             "aligned_lines_cache": deepcopy(self.aligned_lines_cache),
             "selection": sorted(self.video_lane.selected),
@@ -213,6 +216,13 @@ class ProjectMixin:
             self._undo_applying = False
         if hasattr(self, "_refresh_prelude"):
             self._refresh_prelude()
+        self._restore_shorts(snap.get("shorts"))
+        song, mix = snap.get("audio_mix") or ("", None)
+        if mix and song == self.ent_audio.text() and mix != self.audio_mix_cfg:  # 換歌後不套回上一首的混音
+            self.audio_mix_cfg = deepcopy(mix)
+            self._curve_gesture = False
+            self._sync_audio_mix_ui()
+            self._apply_audio_mix_to_preview()
         self._cached_subs_text = None
         self.cached_cd_key = None
         self.cached_atmo_key = None
@@ -224,6 +234,23 @@ class ProjectMixin:
         if previous_start != self._accepted_trim[0]:
             self._sync_main_trim_start()
         self.update_live_preview()
+
+    def _restore_shorts(self, saved):
+        now = [self.ent_audio.text(), self.ent_short_start.text(), self.ent_short_end.text(), self.extra_short_clips]
+        if not saved or saved[0] != now[0] or list(saved) == now:  # 換歌後不套回上一首的範圍
+            return
+        self._suppress_ui_events = True
+        try:
+            self.ent_short_start.setText(saved[1])
+            self.ent_short_end.setText(saved[2])
+        finally:
+            self._suppress_ui_events = False
+        self.extra_short_clips = deepcopy(saved[3])
+        if self.active_short_index > len(saved[3]):
+            self.active_short_index = 0
+        self._ensure_active_short_visual_cache()
+        self._refresh_dual_short_ui(sync_tl=False)
+        self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=True)
 
     _undo_merge = (None, 0.0)
 

@@ -26,7 +26,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from imageio_ffmpeg import get_ffmpeg_exe
 
-from core.bt709 import TAG_BT709, TO_BT709
+from core.bt709 import TO_BT709
 
 logger = logging.getLogger("dreamer_studio")
 
@@ -228,6 +228,18 @@ def compute_effective_crossfade(dur_a: float, dur_b: float, requested_sec: float
         return 0.0
     limit = min(max(0.0, float(dur_a)), max(0.0, float(dur_b))) * 0.4
     return round(min(req, limit), 3)
+
+
+def crossfade_starts(durations: List[float], transition_sec: float) -> List[float]:
+    """每一首（含循環）在交叉淡化合輯中的起始秒數。"""
+    starts: List[float] = []
+    for n, dur in enumerate(durations):
+        if n:
+            overlap = compute_effective_crossfade(durations[n - 1], dur, transition_sec)
+            starts.append(max(0.0, starts[-1] + durations[n - 1] - overlap))
+        else:
+            starts.append(0.0)
+    return starts
 
 
 def build_compilation_chapters(
@@ -575,7 +587,7 @@ def _normalize_single_segment(
         ])
     else:
         cmd.extend([
-            "-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
             "-vf", ",".join(vf_parts),
             "-map", "0:v:0", "-map", "1:a:0",
             "-shortest",
@@ -592,47 +604,6 @@ def _normalize_single_segment(
     rc, err = _run_encode_with_gpu_fallback(cmd, use_gpu=use_gpu, cancel_event=cancel_event)
     if rc != 0 or not os.path.isfile(out_seg_path):
         raise RuntimeError(f"片段正規化失敗（{clip.get('title', '')}）：{err.strip()[-500:]}")
-
-
-def _crossfade_pair(
-    ffmpeg_exe: str,
-    path_a: str,
-    dur_a: float,
-    path_b: str,
-    dur_b: float,
-    out_path: str,
-    xfade_sec: float,
-    use_gpu: bool,
-    cancel_event: Optional[threading.Event],
-) -> float:
-    """將兩支已正規化的同規格影片以 xfade + acrossfade 合成一支，回傳合成後實際總時長。"""
-    ov = compute_effective_crossfade(dur_a, dur_b, xfade_sec)
-    if ov <= 0.05:
-        work_d = os.path.dirname(out_path)
-        _concat_files_stream_copy(ffmpeg_exe, [path_a, path_b], out_path, work_d, cancel_event)
-        return dur_a + dur_b
-
-    offset = max(0.0, dur_a - ov)
-    fc = (
-        f"[0:v][1:v]xfade=transition=fade:duration={ov:.3f}:offset={offset:.3f},format=yuv420p,{TAG_BT709}[vout];"
-        f"[0:a][1:a]acrossfade=d={ov:.3f}:c1=tri:c2=tri[aout]"
-    )
-    cmd = [
-        ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
-        "-i", path_a,
-        "-i", path_b,
-        "-filter_complex", fc,
-        "-map", "[vout]", "-map", "[aout]",
-        *_build_video_encode_args(use_gpu),
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-        "-movflags", "+faststart",
-        out_path,
-    ]
-    rc, err = _run_encode_with_gpu_fallback(cmd, use_gpu=use_gpu, cancel_event=cancel_event)
-    if rc != 0 or not os.path.isfile(out_path):
-        raise RuntimeError(f"交叉淡化合成失敗：{err.strip()[-500:]}")
-    return max(0.2, dur_a + dur_b - ov)
 
 
 def render_compilation_video(
@@ -712,6 +683,20 @@ def render_compilation_video(
                 cancel_event,
             )
             _emit(90.0, "✅ 無損直拼完成，正在寫入 YouTube 時間軸章節...")
+        elif mode == "crossfade" and len(norm_clips) * loops > 1:
+            # 每格畫面只從原片編碼一次，再無損串接；曲目再多也不會反覆壓縮
+            from core.crossfade_join import Joiner
+
+            ref = norm_clips[0]
+            fps = float(ref.get("fps") or 30.0)
+            order = list(range(len(norm_clips))) * loops
+            Joiner(
+                norm_clips, order,
+                crossfade_starts([max(0.2, float(norm_clips[i].get("duration") or 0.0)) for i in order], eff_transition_sec),
+                (max(2, int(ref.get("width") or 1920) // 2 * 2), max(2, int(ref.get("height") or 1080) // 2 * 2)),
+                fps if 15.0 <= fps <= 60.0 else 30.0, work_dir, use_gpu, enable_loudnorm, cancel_event,
+                lambda share, name: _emit(5.0 + 83.0 * share, f"✨ 正在合成交叉淡化合輯：{name}"),
+            ).write(tmp_final)
         else:
             ref = norm_clips[0]
             target_w = int(ref.get("width") or 1920)
@@ -722,10 +707,9 @@ def render_compilation_video(
 
             n_clips = len(norm_clips)
             seg_paths: List[str] = []
-            seg_durs: List[float] = []
 
             # 階段 1：逐首正規化（記憶體恆定，且每首歌只需正規化一次，後續循環直接複用）
-            norm_span = 78.0 if mode == "fade_black" else 55.0
+            norm_span = 78.0
             for idx, clip in enumerate(norm_clips):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("使用者已取消合輯合成")
@@ -757,46 +741,11 @@ def render_compilation_video(
                     cancel_event=cancel_event,
                 )
                 seg_paths.append(seg_p)
-                probed_seg = probe_compilation_clip(seg_p)
-                seg_durs.append(
-                    float(probed_seg.get("duration") or clip.get("duration") or 1.0)
-                )
 
-            expanded_seg_paths = seg_paths * loops
-            expanded_seg_durs = seg_durs * loops
-
-            # 階段 2：依模式串接
-            if mode == "fade_black" or len(expanded_seg_paths) == 1:
-                loop_hint = f"（{n_clips} 首 × {loops} 輪）" if loops > 1 else f"（{n_clips} 首）"
-                _emit(86.0, f"🔗 正在無損串接正規化曲目{loop_hint}...")
-                _concat_files_stream_copy(ffmpeg_exe, expanded_seg_paths, tmp_final, work_dir, cancel_event)
-            else:
-                # crossfade：成對疊加（每次只開 2 支輸入，絕不爆記憶體）
-                cur_path = expanded_seg_paths[0]
-                cur_dur = expanded_seg_durs[0]
-                total_joins = len(expanded_seg_paths) - 1
-                for j in range(total_joins):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise InterruptedError("使用者已取消合輯合成")
-                    pct = 62.0 + (j / float(max(1, total_joins))) * 28.0
-                    _emit(pct, f"✨ 正在交叉淡化銜接第 {j + 1}/{total_joins} 處轉場...")
-                    next_out = (
-                        tmp_final
-                        if j == total_joins - 1
-                        else os.path.join(work_dir, f"xfade_{j:03d}.mp4")
-                    )
-                    cur_dur = _crossfade_pair(
-                        ffmpeg_exe=ffmpeg_exe,
-                        path_a=cur_path,
-                        dur_a=cur_dur,
-                        path_b=expanded_seg_paths[j + 1],
-                        dur_b=expanded_seg_durs[j + 1],
-                        out_path=next_out,
-                        xfade_sec=eff_transition_sec,
-                        use_gpu=use_gpu,
-                        cancel_event=cancel_event,
-                    )
-                    cur_path = next_out
+            # 階段 2：無損串接
+            loop_hint = f"（{n_clips} 首 × {loops} 輪）" if loops > 1 else f"（{n_clips} 首）"
+            _emit(86.0, f"🔗 正在無損串接正規化曲目{loop_hint}...")
+            _concat_files_stream_copy(ffmpeg_exe, seg_paths * loops, tmp_final, work_dir, cancel_event)
 
         # 原子搬移最終輸出檔
         os.replace(tmp_final, output_path)
