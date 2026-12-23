@@ -291,6 +291,13 @@ _SETTINGS_ASSET_KEYS = (
 )
 
 
+def _each_asset(item, change) -> None:
+    """片段引用的檔案：素材本身與單鏡 LUT。"""
+    for key in ("path", "lut"):
+        if isinstance(item, dict) and item.get(key):
+            item[key] = change(item[key])
+
+
 def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
     """
     將專案設定 (.dsp.json) 與所有引用的本機素材（音訊、背景、分鏡、字體、浮水印、片頭片尾）
@@ -311,9 +318,9 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
         media = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".aac", ".opus", ".wma", ".aiff",
                  ".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".wmv", ".ts", ".mpeg", ".mpg",
                  ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".avif",
-                 ".otf", ".ttf", ".ttc", ".woff", ".woff2"}
+                 ".otf", ".ttf", ".ttc", ".woff", ".woff2", ".cube"}
         if any(os.path.splitext(f)[1].lower() not in media for f in (p, os.path.realpath(p))):
-            raise ValueError("搬家包僅接受媒體與字型，已停止匯出。")
+            raise ValueError("搬家包僅接受媒體、字型與 LUT，已停止匯出。")
         norm = os.path.normcase(os.path.abspath(p))
         if norm in packed_map:
             return packed_map[norm]
@@ -327,16 +334,14 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
     for pattern in (sess.get("shot_patterns") or {}).values():
         if isinstance(pattern, list):
             for shot in pattern:
-                if isinstance(shot, dict) and shot.get("path"):
-                    shot["path"] = _pack_path(shot["path"])
+                _each_asset(shot, _pack_path)
     if sess.get("media_paths"):
         sess["media_paths"] = [_pack_path(p) for p in sess["media_paths"]]
     if sess.get("storyboard_paths"):
         sess["storyboard_paths"] = [_pack_path(p) for p in sess["storyboard_paths"]]
     if sess.get("storyboard_items"):
         for it in sess["storyboard_items"]:
-            if isinstance(it, dict) and it.get("path"):
-                it["path"] = _pack_path(it["path"])
+            _each_asset(it, _pack_path)
     prelude_dir_raw = str(sess.get("prelude_dir") or "").strip()
     prelude_files: list = []
     if prelude_dir_raw and os.path.isdir(prelude_dir_raw):
@@ -414,16 +419,14 @@ def import_project_bundle_zip(zip_path: str, extract_dir: str) -> Dict:
     for pattern in (sess.get("shot_patterns") or {}).values():
         if isinstance(pattern, list):
             for shot in pattern:
-                if isinstance(shot, dict) and shot.get("path"):
-                    shot["path"] = _resolve_rel(shot["path"])
+                _each_asset(shot, _resolve_rel)
     if sess.get("media_paths"):
         sess["media_paths"] = [_resolve_rel(p) for p in sess["media_paths"]]
     if sess.get("storyboard_paths"):
         sess["storyboard_paths"] = [_resolve_rel(p) for p in sess["storyboard_paths"]]
     if sess.get("storyboard_items"):
         for it in sess["storyboard_items"]:
-            if isinstance(it, dict) and it.get("path"):
-                it["path"] = _resolve_rel(it["path"])
+            _each_asset(it, _resolve_rel)
     if sess.get("prelude_dir"):
         p_dir = str(sess.get("prelude_dir") or "").strip()
         cand_dir = os.path.abspath(os.path.join(root_abs, p_dir))

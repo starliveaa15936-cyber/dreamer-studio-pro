@@ -112,14 +112,24 @@ float hash1(float n) {
     return fract(sin(n * 127.1 + 311.7) * 43758.5453123);
 }
 
+uniform sampler3D u_look;
+uniform sampler3D u_look_b;
+uniform vec2 u_look_size;
+
+// 單鏡調色：整組滑桿與 LUT 已預先烘焙成一張 3D 表（core/shot_grade.py），CPU 與 GPU 查同一張表
+vec3 apply_look(sampler3D look, float n, vec3 col) {
+    if (n < 1.5) return col;
+    return texture(look, (clamp(col, 0.0, 1.0) * (n - 1.0) + 0.5) / n).rgb;
+}
+
 vec3 sample_a(vec2 uv) {
     vec2 buv = clamp(uv * u_uv_scale + u_uv_offset, vec2(0.001), vec2(0.999));
-    return texture(u_bg, buv).rgb;
+    return apply_look(u_look, u_look_size.x, texture(u_bg, buv).rgb);
 }
 
 vec3 sample_b(vec2 uv) {
     vec2 buv = clamp(uv * u_uv_scale_b + u_uv_offset_b, vec2(0.001), vec2(0.999));
-    return texture(u_bg_b, buv).rgb;
+    return apply_look(u_look_b, u_look_size.y, texture(u_bg_b, buv).rgb);
 }
 
 vec3 apply_gpu_particles(vec3 col, vec2 px) {
@@ -499,6 +509,7 @@ class GpuFrameCompositor:
         self._bg_b_tex = None
         self._bg_b_key = None
         self._ov_tex = None
+        self._looks = {}
         self._released = False
 
         try:
@@ -612,6 +623,24 @@ class GpuFrameCompositor:
         oy = my + max(-my, min(my, float(pan_y_norm) * my))
         return (sx, sy), (ox, oy)
 
+    def _use_look(self, shot, unit: int) -> float:
+        """Bind one shot's colour table. Returns its size, or 0 for an unchanged shot."""
+        from core.shot_grade import grade_key, table
+
+        key = grade_key(shot) if shot else None
+        if key is None:
+            return 0.0
+        texture = self._looks.pop(key, None)
+        if texture is None:
+            while len(self._looks) >= 12:
+                self._looks.pop(next(iter(self._looks))).release()
+            data = table(key)
+            texture = self.ctx.texture3d((data.shape[0],) * 3, 3, data.astype("f2").tobytes(), alignment=1, dtype="f2")
+            texture.repeat_x = texture.repeat_y = texture.repeat_z = False
+        self._looks[key] = texture  # Most recently used last.
+        texture.use(location=unit)
+        return float(texture.size[0])
+
     @staticmethod
     def _apply_view(uv, view):
         """Limit a slot to one shot's camera view: (left, top, size, mirror_x, mirror_y) on the canvas."""
@@ -661,6 +690,8 @@ class GpuFrameCompositor:
         chroma_ab: float = 0.0,
         view=None,
         view_b=None,
+        look=None,
+        look_b=None,
     ) -> np.ndarray:
         if self._bg_tex is None:
             raise RuntimeError("GPU compositor background texture not initialized.")
@@ -688,6 +719,9 @@ class GpuFrameCompositor:
         self.prog["u_bg"].value = 0
         self.prog["u_bg_b"].value = 1
         self.prog["u_ov"].value = 2
+        self.prog["u_look"].value = 3
+        self.prog["u_look_b"].value = 4
+        self.prog["u_look_size"].value = (self._use_look(look, 3), self._use_look(look_b, 4))
         self.prog["u_res"].value = (float(self.W), float(self.H))
         self.prog["u_time"].value = float(t)
         self.prog["u_beat"].value = float(beat_pulse)
@@ -748,7 +782,7 @@ class GpuFrameCompositor:
         if self._released:
             return
         self._released = True
-        for obj in (self._bg_tex, self._bg_b_tex, self._ov_tex, self.fbo, self.fbo_tex, self.vao, self.vbo, self.prog, self.ctx):
+        for obj in (*self._looks.values(), self._bg_tex, self._bg_b_tex, self._ov_tex, self.fbo, self.fbo_tex, self.vao, self.vbo, self.prog, self.ctx):
             if obj is not None:
                 try:
                     obj.release()

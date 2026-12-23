@@ -59,6 +59,7 @@ except Exception:
 
 from core.audio_io import load_audio_mono_ffmpeg
 from core.bt709 import TO_BT709
+from core import shot_grade
 from core.shot_effects import gpu_view, has_camera, transform, playback
 from core.beat_analyzer import (
     analyze_audio_rhythm,
@@ -661,7 +662,7 @@ def _build_frame_renderer(
     raw_sb_items = style_cfg.get("storyboard_items") or []
     media_entries: List[dict] = []  # [{"type": "video"|"static"|"overscan", "asset": ..., "dur": float, "path": str}]
 
-    def _register_media_entry(path: str, custom=False) -> Optional[dict]:
+    def _register_media_entry(path: str, custom=False, shot=None) -> Optional[dict]:
         if not path or not os.path.exists(path):
             return None
         if path.lower().endswith(_VIDEO_EXTS):
@@ -681,10 +682,15 @@ def _build_frame_renderer(
                     bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=None
                 ).convert("RGB")
                 return {"type": "static_gpu", "asset": blurred_only, "dur": 1.0, "path": path}
-            treated = apply_background_treatment(
-                bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay
-            ).convert("RGB")
-            return {"type": "static", "asset": treated, "dur": 1.0, "path": path}
+            if shot and shot_grade.grade_key(shot):
+                # 調色在模糊之後、壓暗與暗角之前，與 GPU 相同
+                bg_resized = shot_grade.apply(apply_background_treatment(
+                    bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=None), shot)
+                treated = apply_background_treatment(bg_resized, blur_radius=0, atmosphere_overlay=atmo_overlay)
+            else:
+                treated = apply_background_treatment(
+                    bg_resized, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
+            return {"type": "static", "asset": treated.convert("RGB"), "dur": 1.0, "path": path}
         over = prepare_animated_bg_base(
             img_raw, W, H, blur_radius=style_cfg["bg_blur"], overscan=1.14
         ).convert("RGB")
@@ -735,8 +741,8 @@ def _build_frame_renderer(
         for it in raw_sb_items:
             p = it.get("path") if isinstance(it, dict) else str(it)
             shot = it if isinstance(it,dict) else {}
-            cache_key = (p,has_camera(shot))
-            ent = dict(static_assets[cache_key]) if cache_key in static_assets else _register_media_entry(p,cache_key[1])
+            cache_key = (p, has_camera(shot), shot_grade.grade_key(shot))
+            ent = dict(static_assets[cache_key]) if cache_key in static_assets else _register_media_entry(p, cache_key[1], shot)
             if ent is not None:
                 if ent["type"] != "video":
                     static_assets[cache_key] = dict(ent)
@@ -901,6 +907,15 @@ def _build_frame_renderer(
     gpu_comp = create_gpu_compositor(W, H) if use_gpu_shader else None
     if gpu_comp is not None:
         open_video_clips.append(gpu_comp)  # 透過既有 finally close/release 機制自動釋放 GL Context
+    else:
+        graded = {}
+        for ent in media_entries:
+            key = shot_grade.grade_key(ent.get("shot") or {})
+            if key and ent["type"] in ("static_gpu", "overscan"):
+                graded_key = (id(ent["asset"]), key)
+                if graded_key not in graded:
+                    graded[graded_key] = (ent["asset"], shot_grade.apply(ent["asset"], ent["shot"]))
+                ent["asset"] = graded[graded_key][1]
 
     video_loop_mode = str(style_cfg.get("video_loop_mode") or "crossfade").strip().lower()
 
@@ -943,6 +958,10 @@ def _build_frame_renderer(
                 raw_bg = raw_bg.convert("RGB")
             bg_fit = cover_resize(raw_bg, W, H, resample=Image.BILINEAR, focal_x=None if has_camera(shot) else ent.get("focal_x")) if raw_bg.size != (W, H) else raw_bg
             bg_fit = transform(bg_fit,shot,t-seg_start)
+            if shot_grade.grade_key(shot):
+                bg_fit = shot_grade.apply(apply_background_treatment(
+                    bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=None), shot)
+                return apply_background_treatment(bg_fit, blur_radius=0, atmosphere_overlay=atmo_overlay)
             return apply_background_treatment(bg_fit, blur_radius=style_cfg["bg_blur"], atmosphere_overlay=atmo_overlay)
         if ent["type"] == "overscan":
             return render_animated_bg_frame(
@@ -1170,6 +1189,8 @@ def _build_frame_renderer(
                 ),
                 view=view_a,
                 view_b=view_b,
+                look=media_entries[idx_a % len(media_entries)].get("shot"),
+                look_b=media_entries[idx_b % len(media_entries)].get("shot") if blend_a > 0.01 else None,
             )
         else:
             if color_grade_key and color_grade_key != "none":

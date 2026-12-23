@@ -51,6 +51,7 @@ from mv_renderer import (
     prepare_watermark_asset,
     render_animated_bg_frame,
 )
+from core import shot_grade
 from core.shot_effects import gpu_view, has_camera, transform, playback, loop_key
 from core.beat_analyzer import sample_rhythm_at, sample_storyboard_blend, sample_storyboard_blend_ex
 from core.remotion_preview import render_remotion_live_preview
@@ -578,23 +579,28 @@ class PreviewMixin:
             self.cached_storyboard_treated = treated_list
             self.cached_storyboard_key = sb_key
 
+        def _treat(frame: Image.Image, shot: dict) -> Image.Image:
+            """模糊 → 單鏡調色 → 壓暗與暗角，順序與匯出相同。"""
+            if shot_grade.grade_key(shot):
+                frame = shot_grade.apply(
+                    apply_background_treatment(frame, blur_radius=blur_scaled, atmosphere_overlay=None), shot)
+                return apply_background_treatment(frame, blur_radius=0, atmosphere_overlay=self.cached_atmo_overlay)
+            return apply_background_treatment(frame, blur_radius=blur_scaled, atmosphere_overlay=self.cached_atmo_overlay)
+
         def _one(idx: int, seg_start: float) -> Image.Image:
             vspec = self._storyboard_item_video_spec(idx)
             if vspec:
                 vp, c_in, c_out, spd = vspec
                 fr = self._get_storyboard_video_frame(vp, t - seg_start, PW, PH, clip_in=c_in, clip_out=c_out, speed=spd, shot=self.storyboard_items[idx], channel=idx)
                 if fr is not None:
-                    return apply_background_treatment(
-                        fr if fr.mode == "RGBA" else fr.convert("RGBA"),
-                        blur_radius=blur_scaled,
-                        atmosphere_overlay=self.cached_atmo_overlay,
-                    )
+                    return _treat(fr if fr.mode == "RGBA" else fr.convert("RGBA"), self.storyboard_items[idx])
             shot = self.storyboard_items[idx]
             if has_camera(shot):
                 frame = cover_resize(all_raws[idx],PW,PH,resample=Image.BILINEAR)
-                return apply_background_treatment(transform(frame,shot,t-seg_start),blur_radius=blur_scaled,atmosphere_overlay=self.cached_atmo_overlay)
+                return _treat(transform(frame,shot,t-seg_start), shot)
             return render_animated_bg_frame(
-                overscan_bg=self.cached_storyboard_treated[idx % len(self.cached_storyboard_treated)],
+                overscan_bg=self._graded_preview_image(
+                    self.cached_storyboard_treated[idx % len(self.cached_storyboard_treated)], shot),
                 W=PW, H=PH, t=t, motion_style=bg_motion_key,
                 atmosphere_overlay=self.cached_atmo_overlay, bass_energy=bass_energy,
                 accent_rgb=c_primary, beat_pulse=beat_pulse, is_chorus=is_chorus,
@@ -611,6 +617,19 @@ class PreviewMixin:
                     self.storyboard_items[idx_b].get("transition") or self.cb_storyboard_transition.currentText()),
             )
         return img
+
+    def _graded_preview_image(self, image: Image.Image, shot: dict) -> Image.Image:
+        """CPU 預覽的圖片鏡位只在素材或調色改變時重算。"""
+        key = shot_grade.grade_key(shot)
+        if key is None:
+            return image
+        cache = self.__dict__.setdefault("_graded_images", {})
+        hit = cache.get((id(image), key))
+        if hit is None or hit[0] is not image:
+            if len(cache) >= 24:
+                cache.clear()
+            hit = cache[(id(image), key)] = (image, shot_grade.apply(image, shot))
+        return hit[1]
 
     def _upload_preview_storyboard_slot(self, gpu_comp, idx: int, seg_start: float, t: float, PW: int, PH: int, blur_scaled: int, slot: str) -> Tuple[bool, Optional[tuple]]:
         """GPU 即時預覽：上傳分鏡鏡位至紋理槽，回傳（是否套用背景運鏡, 單鏡運鏡視窗）。"""
@@ -1415,16 +1434,18 @@ class PreviewMixin:
                     vid_t = max(0.0, t - _s_rng_v)
                 vid_rgba = self._get_preview_video_frame(active_vid_path, vid_t, PW, PH) if (active_vid_path and not sb_active) else None
                 blend_ratio = 0.0
-                z_b = px_b = py_b = view_a = view_b = None
+                z_b = px_b = py_b = view_a = view_b = look_a = look_b = None
                 trans_key = normalize_storyboard_transition_key(self.cb_storyboard_transition.currentText()) if hasattr(self, "cb_storyboard_transition") else "crossfade"
                 if sb_active:
                     # 分鏡故事板優先（與匯出一致）：圖片鏡位套用運鏡，影片鏡位依鏡位起播時間實際播放
                     self._prewarm_upcoming_storyboard_video(t, PW, PH)
                     idx_a, start_a, idx_b, start_b, blend_ratio = sample_storyboard_blend_ex(self.storyboard_schedule, t, crossfade_sec=0.95, shots=self.storyboard_items)
                     mot_a, view_a = self._upload_preview_storyboard_slot(gpu_comp, idx_a, start_a, t, PW, PH, blur_scaled, "a")
+                    look_a = self.storyboard_items[idx_a]
                     mot_b = mot_a
                     if idx_b is not None and blend_ratio > 0.005:
-                        trans_key = self.storyboard_items[idx_b].get("transition") or trans_key
+                        look_b = self.storyboard_items[idx_b]
+                        trans_key = look_b.get("transition") or trans_key
                         mot_b, view_b = self._upload_preview_storyboard_slot(gpu_comp, idx_b, start_b, t, PW, PH, blur_scaled, "b")
                     else:
                         blend_ratio = 0.0
@@ -1503,6 +1524,8 @@ class PreviewMixin:
                     ),
                     view=view_a,
                     view_b=view_b,
+                    look=look_a,
+                    look_b=look_b,
                 )
                 composed = Image.fromarray(frame_rgb)
             else:

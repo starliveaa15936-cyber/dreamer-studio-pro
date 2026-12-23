@@ -6106,6 +6106,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.cancel_render_event.set()
         self.cancel_align_event.set()
         self.prelude_preview.stop()
+        self.video_lane.matcher.cancel.set()
         self.media_bin.pool.clear()
         if not self._join_bg_threads(timeout_sec=0) or not self.media_bin.pool.waitForDone(0):
             event.ignore()

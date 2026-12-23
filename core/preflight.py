@@ -352,6 +352,16 @@ def run_export_preflight(
                 jump_action="storyboard_editor",
             ))
 
+        lost_luts = {str(it["lut"]) for it in (storyboard_items or [])
+                     if isinstance(it, dict) and it.get("lut") and not os.path.isfile(str(it["lut"]))}
+        if lost_luts:
+            issues.append(PreflightIssue(
+                severity="warning",
+                code="missing_lut",
+                title=f"有 {len(lost_luts)} 個 LUT 檔案遺失",
+                detail=f"找不到：{'、'.join(os.path.basename(p) for p in sorted(lost_luts)[:4])}（輸出時只套用調色滑桿）。",
+            ))
+
     # 單獨輸出 9:16 短片時，僅檢查落於切片區間 [sh_s, sh_e] 內的歌詞與紅字，不拿整首歌其他段落誤報！
     all_subs = sorted(list(subtitles_with_ln or []), key=lambda x: (float(x[0]), int(x[3])))
     if short_only:

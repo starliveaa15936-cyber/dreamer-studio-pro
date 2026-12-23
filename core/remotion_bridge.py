@@ -213,6 +213,7 @@ def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event, overlap
     from PIL import Image
     from core.render_engine import _sample_video_loop_frame
     from core.shot_effects import playback, transform
+    from core.shot_grade import apply
 
     fps = int(cfg.get("fps") or 30)
     source = shot["path"]
@@ -231,7 +232,7 @@ def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event, overlap
             local = t + offset
             img = raw if video is None else Image.fromarray(
                 _sample_video_loop_frame(video, local, video.duration, **opts))
-            result = transform(img, shot, local)
+            result = apply(transform(img, shot, local), shot)
             if result.width % 2 or result.height % 2:
                 result = result.resize((result.width + result.width % 2, result.height + result.height % 2))
             return np.asarray(result)
@@ -274,6 +275,7 @@ def _stage_storyboard_clips(
     s0 = max(0.0, float(start_sec or 0.0))
     total_dur = max(0.5, float(duration_sec))
     from core.shot_effects import has_camera
+    from core.shot_grade import grade_key
     has_explicit_times = any(t is not None for _, t in entries) or bool(raw_items)
     if raw_items and any(t is None for _, t in entries):
         from core.beat_analyzer import plan_storyboard_schedule
@@ -302,7 +304,7 @@ def _stage_storyboard_clips(
             fname = f"clip_{idx:02d}{ext}"
             phase = float(shot.get("phase") or 0) + max(0, s0 - st_abs)
             transition = shot.get("transition") or _map_transition_style(style_cfg)
-            baked = has_camera(shot) or (ext in VIDEO_EXTS and (
+            baked = has_camera(shot) or grade_key(shot) is not None or (ext in VIDEO_EXTS and (
                 shot.get("reverse") or shot.get("loop_mode") or style_cfg.get("video_loop_mode") in ("pingpong","crossfade","freeze")))
             if baked:
                 fname = f"clip_{idx:02d}_fx.mp4"

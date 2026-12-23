@@ -5,7 +5,9 @@ from PyQt6.QtCore import Qt, QRectF, QEvent
 from PyQt6.QtGui import QValidator, QPainter, QColor, QKeySequence
 from PyQt6.QtWidgets import (
     QWidget,
+    QFileDialog,
     QFrame,
+    QSlider,
     QHBoxLayout,
     QVBoxLayout,
     QFormLayout,
@@ -20,8 +22,10 @@ from PyQt6.QtWidgets import (
 )
 from core import clip_track as edits
 from core.config import STORYBOARD_TRANSITION_KEY_TO_LABEL
+from core import shot_grade
 from core.shot_effects import LOOPS, CAMERAS
 from core.arrangement import pattern
+from studio.color_match import ColorMatcher
 from studio.arrange_dialog import combo, seconds, ArrangeDialog, RepeatDialog
 from PyQt6.QtWidgets import QInputDialog
 
@@ -122,6 +126,7 @@ class ClipInspector(QScrollArea):
                                  **STORYBOARD_TRANSITION_KEY_TO_LABEL})
         self.transition.setToolTip("選擇從上一鏡進入本鏡的效果。暫停時會定位到轉場中點。")
         form.addRow("本鏡進場轉場", self.transition)
+        self._build_color(form)
         self.editable = self._loading = False
         self._loaded = {}
         for box in (*self.fields.values(), self.fade, self.zoom, self.travel, self.period):
@@ -131,6 +136,8 @@ class ClipInspector(QScrollArea):
             box.currentIndexChanged.connect(self.apply)
         for box in (self.reverse, self.mx, self.my):
             box.toggled.connect(self.apply)
+        for slider in (*self.sliders.values(), self.lut_strength):
+            slider.valueChanged.connect(self.apply)
         tip = QLabel(
             "設定變更會立即生效，可按 Ctrl+Z 復原。拖曳中央移動並覆寫目標區間，空位回到主背景。拖曳邊界調整相鄰兩鏡。Shift 多選，Ctrl 拖曳複製。"
         )
@@ -138,6 +145,73 @@ class ClipInspector(QScrollArea):
         layout.addWidget(tip)
         layout.addStretch()
         self.refresh()
+
+    def _build_color(self, form):
+        title = QLabel("本鏡調色")
+        title.setProperty("heading", True)
+        form.addRow(title)
+        self.sliders = {}
+
+        def slider(low, high, value):
+            bar, number, row = QSlider(Qt.Orientation.Horizontal), QLabel(str(value)), QHBoxLayout()
+            bar.setRange(low, high)
+            bar.setValue(value)
+            number.setFixedWidth(34)
+            number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            bar.valueChanged.connect(lambda v: number.setText(str(v)))
+            row.addWidget(bar, 1)
+            row.addWidget(number)
+            return bar, row
+
+        for key, label in shot_grade.SLIDERS.items():
+            self.sliders[key], row = slider(-100, 100, 0)
+            self.sliders[key].setAccessibleName(label)
+            form.addRow(label, row)
+        self.lut_path = ""
+        self.lut_btn = QPushButton("選擇 .cube")
+        self.lut_btn.clicked.connect(self.choose_lut)
+        self.lut_clear = QPushButton("移除")
+        self.lut_clear.clicked.connect(lambda: self.set_lut(""))
+        row = QHBoxLayout()
+        row.addWidget(self.lut_btn, 1)
+        row.addWidget(self.lut_clear)
+        form.addRow("LUT", row)
+        self.lut_strength, row = slider(0, 100, 100)
+        self.lut_strength.setAccessibleName("LUT 強度")
+        form.addRow("LUT 強度", row)
+        self.match_btn = QPushButton("以本鏡為準，全軌追色")
+        self.match_btn.setToolTip("分析各鏡的平均色彩、明暗與飽和度，自動設定其他鏡的滑桿。不更動鎖定片段與 LUT，可復原。")
+        self.match_btn.clicked.connect(lambda: self.lane.matcher.start())
+        self.copy_look_btn = QPushButton("相同調色套用到全部片段")
+        self.copy_look_btn.clicked.connect(lambda: self.lane.copy_look())
+        self.reset_look_btn = QPushButton("重設本鏡調色")
+        self.reset_look_btn.clicked.connect(self.reset_look)
+        for button in (self.match_btn, self.copy_look_btn, self.reset_look_btn):
+            form.addRow(button)
+
+    def choose_lut(self):
+        path, _ = QFileDialog.getOpenFileName(self, "選擇 LUT", os.path.dirname(self.lut_path), "3D LUT (*.cube)")
+        if path:
+            self.set_lut(path)
+
+    def set_lut(self, path):
+        try:
+            if path:
+                shot_grade.load_cube(path, os.stat(path).st_mtime_ns)
+        except (ValueError, OSError) as exc:
+            self.lane.warn(str(exc))
+            return
+        self.lut_path = path
+        self.apply()
+
+    def reset_look(self):
+        self._loading = True
+        for bar in self.sliders.values():
+            bar.setValue(0)
+        self.lut_strength.setValue(100)
+        self.lut_path = ""
+        self._loading = False
+        self.apply()
 
     def sync_length(self, key):
         start, end, length = (self.fields[k] for k in ("start_sec", "end_sec", "length"))
@@ -214,6 +288,22 @@ class ClipInspector(QScrollArea):
                  else shot.get("transition") or "")
         self.transition.setCurrentIndex(max(0, self.transition.findData(value)))
         self.transition.setEnabled(editable)
+        for key, bar in self.sliders.items():
+            bar.setValue(round(shot.get(key) or 0))
+            bar.setEnabled(editable)
+        self.lut_path = str(shot.get("lut") or "")
+        missing = self.lut_path and not os.path.isfile(self.lut_path)
+        self.lut_btn.setText(("找不到 " if missing else "") + os.path.basename(self.lut_path) or "選擇 .cube")
+        self.lut_btn.setToolTip(self.lut_path or "支援 1D 與 3D .cube，適用一般 Rec.709 畫面")
+        self.lut_btn.setEnabled(editable)
+        self.lut_clear.setEnabled(editable and bool(self.lut_path))
+        strength = shot.get("lut_strength")
+        self.lut_strength.setValue(100 if strength is None else round(strength))
+        self.lut_strength.setEnabled(editable and bool(self.lut_path))
+        # A locked clip may still be the reference; it is only read.
+        self.match_btn.setEnabled(bool(active and not shot.get("fill")) and not self.lane.matcher.busy)
+        self.copy_look_btn.setEnabled(bool(active and not shot.get("fill")))
+        self.reset_look_btn.setEnabled(editable)
 
     def values(self):
         """The controls in stored form. Only what differs from the loaded shot is written back."""
@@ -230,6 +320,9 @@ class ClipInspector(QScrollArea):
             mirror_x=self.mx.isChecked(),
             mirror_y=self.my.isChecked(),
             transition=self.transition.currentData(),
+            lut=self.lut_path,
+            lut_strength=self.lut_strength.value(),
+            **{key: bar.value() for key, bar in self.sliders.items()},
         )
         return out
 
@@ -317,6 +410,7 @@ class VideoLane(QWidget):
         self.drop_x = None
         self.selected = set()
         self.clipboard = []
+        self.matcher = ColorMatcher(self)
         self.inspector = ClipInspector(self)
         self.toolbar = QFrame()
         row = QHBoxLayout(self.toolbar)
@@ -503,6 +597,24 @@ class VideoLane(QWidget):
             "移動" if moving else "貼上",
             {i for i, s in enumerate(result) if s["start_sec"] in starts},
         )
+
+    def copy_look(self):
+        """Give every unlocked clip the same sliders and LUT as the selected one."""
+        track = self.track()
+        if len(self.selected) != 1:
+            self.warn("請先選取一個片段")
+            return
+        source = min(self.selected)
+        look = {k: track[source][k] for k in shot_grade.KEYS if track[source].get(k) not in (None, "")}
+        targets = self.matcher.targets(track, source)
+        for i in targets:
+            for key in shot_grade.KEYS:
+                track[i].pop(key, None)
+            track[i].update(look)
+        if targets:
+            self.commit(track, "套用調色到全部", self.selected.copy())
+        else:
+            self.warn("沒有其他未鎖定的片段")
 
     def batch_set(self, key, value):
         track = self.track()

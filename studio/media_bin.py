@@ -573,6 +573,7 @@ class MediaBin(QWidget):
             _collect(field.text())
         for item in self.references():
             _collect(item.get("path"))
+            _collect(item.get("lut"))
         for item in self.studio._get_normalized_extra_shorts():
             _collect(item.get("visual_path"))
         return sorted(by_key.values())
@@ -602,7 +603,7 @@ class MediaBin(QWidget):
         for base, _, names in os.walk(root):
             for name in names:
                 key = name.casefold()
-                if counts[key] == 1 and name.lower().endswith(SUPPORTED + (".ttf", ".otf", ".ttc")):
+                if counts[key] == 1 and name.lower().endswith(SUPPORTED + (".ttf", ".otf", ".ttc", ".cube")):
                     found[key] = None if key in found else os.path.join(base, name)
         return {p: found[key] for p in missing if found.get(key := os.path.basename(p).casefold())}
 
@@ -632,9 +633,10 @@ class MediaBin(QWidget):
                 elif field is w.ent_short_visual:
                     w.load_short_visual_cache(new)
         for shot in self.references():
-            new = _mapped(shot.get("path"))
-            if new:
-                shot["path"] = new
+            for key in ("path", "lut"):
+                new = _mapped(shot.get(key))
+                if new:
+                    shot[key] = new
         for item in w._get_normalized_extra_shorts():
             new = _mapped(item.get("visual_path"))
             if new:
