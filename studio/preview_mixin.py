@@ -82,8 +82,12 @@ class _AsyncPreviewVideoReader:
     - 暫停／手動刷時間軸時支援同步精準取幀（所見即所得）。
     """
 
-    def __init__(self, video_path: str, target_w: int, target_h: int, async_open: bool = False, initial_t: float = 0.0):
+    on_ready = None  # 背景解出新影格時呼叫（於背景執行緒）
+
+    def __init__(self, video_path: str, target_w: int, target_h: int, async_open: bool = False, initial_t: float = 0.0,
+                 on_ready=None):
         self.video_path = video_path
+        self.on_ready = on_ready
         self._async_open = bool(async_open)
         self._target_w = max(160, int(target_w))
         self._target_h = max(160, int(target_h))
@@ -184,10 +188,13 @@ class _AsyncPreviewVideoReader:
                     self._req_t = None
                 if req_t is None:
                     break
+                before = self._last_key
                 try:
                     self._decode_one(req_t, PW, PH, keep_aspect=keep_aspect)
                 except Exception:
                     pass
+                if self.on_ready is not None and not self._closed and self._last_key != before:
+                    self.on_ready()
 
     def get_frame_at_bg_time(
         self,
@@ -316,21 +323,39 @@ class PreviewMixin:
         # MoviePy 2.x target_resolution 為 (width, height)；以較短邊自適應避免直式影片被放大
         tr = (tw, None) if tw >= th else (None, th)
         try:
+            from core.preview_video import PreviewClip
+            return PreviewClip(video_path, tr)
+        except Exception:
+            logger.warning("PyAV 無法開啟影片，改用相容讀取器：%s", video_path, exc_info=True)
+        try:
             return VideoFileClip(video_path, audio=False, target_resolution=tr, resize_algorithm="fast_bilinear")
         except Exception:
             return VideoFileClip(video_path, audio=False)
+
+    def _preview_reads_async(self) -> bool:
+        """播放或拖曳時間軸時只取最近解好的影格，解碼留在背景，不卡住介面。"""
+        return bool(getattr(self, "_scrubbing", False)
+                    or getattr(getattr(self, "audio_player", None), "is_playing", False))
+
+    def _notify_preview_frame(self) -> None:
+        signals = getattr(self, "_signals", None)
+        if signals is not None:
+            try:
+                signals.previewFrameReady.emit()
+            except RuntimeError:
+                pass  # 視窗已關閉
 
     def _get_preview_video_frame(self, video_path: str, t: float, PW: int, PH: int, keep_aspect: bool = False):
         try:
             reader = getattr(self, "_preview_vid_reader", None)
             if self._preview_vid_path != video_path or reader is None:
                 self._close_preview_video()
-                reader = _AsyncPreviewVideoReader(video_path, PW, PH)
+                reader = _AsyncPreviewVideoReader(video_path, PW, PH, on_ready=self._notify_preview_frame)
                 self._preview_vid_reader = reader
                 self._preview_vid_dur = reader.duration
                 self._preview_vid_path = video_path
                 self._preview_vid_frame_key = None
-            is_playing = bool(getattr(getattr(self, "audio_player", None), "is_playing", False))
+            is_playing = self._preview_reads_async()
             from core.render_engine import compute_video_loop_sample
             mode = loop_key(self.cb_video_loop.currentText()) if hasattr(self,"cb_video_loop") else "loop"
             first,second,mix = compute_video_loop_sample(t,reader.duration,loop_mode=mode)
@@ -412,7 +437,8 @@ class PreviewMixin:
             except Exception:
                 pass
         try:
-            reader = _AsyncPreviewVideoReader(path, PW, PH, async_open=async_open, initial_t=initial_t)
+            reader = _AsyncPreviewVideoReader(path, PW, PH, async_open=async_open, initial_t=initial_t,
+                                              on_ready=self._notify_preview_frame)
             cache[cache_key] = reader
             return reader
         except Exception:
@@ -455,7 +481,7 @@ class PreviewMixin:
     ) -> Tuple[Optional[Image.Image], Optional[tuple]]:
         """取得分鏡影片鏡位在該鏡位區域時間 t_local 的畫面與快取鍵（播放時走非同步背景解碼不卡 UI）。"""
         from core.render_engine import compute_video_loop_sample
-        is_playing = bool(getattr(getattr(self, "audio_player", None), "is_playing", False))
+        is_playing = self._preview_reads_async()
         reader = self._get_or_create_sb_video_reader(
             path, PW, PH, async_open=is_playing, initial_t=max(0.0, float(clip_in or 0.0)), channel=channel
         )

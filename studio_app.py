@@ -165,6 +165,7 @@ from core.beat_analyzer import (
 from core.color_matcher import suggest_theme_from_image
 from core.history import UndoRedoStack
 from core.preflight import run_export_preflight
+from core.preview_video import proxies
 from core.projects import BatchRenderQueue, ProjectLibrary
 from core.updater import APP_VERSION, check_github_update
 from core.config import (
@@ -244,6 +245,7 @@ class _WorkerSignals(QObject):
     renderCancelled = pyqtSignal(str)
     remotionPreviewDone = pyqtSignal(str)
     remotionPreviewError = pyqtSignal(str)
+    previewFrameReady = pyqtSignal()
     workerFinished = pyqtSignal(str)  # "align" or "render"
 
 
@@ -406,6 +408,8 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self.is_aligning = False
         self.is_rendering = False
         self._close_confirmed = False
+        self._scrubbing = False
+        proxies.busy = lambda: self.is_rendering or self.is_aligning
         self.cancel_render_event = threading.Event()
         self.cancel_align_event = threading.Event()
         self._scrub_was_playing = False
@@ -3047,6 +3051,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self._signals.renderError.connect(self._on_render_error)
         self._signals.renderCancelled.connect(self._on_render_cancelled)
         self._signals.remotionPreviewDone.connect(self._on_remotion_preview_done)
+        self._signals.previewFrameReady.connect(self._on_preview_frame_ready)
         self._signals.remotionPreviewError.connect(self._on_remotion_preview_error)
         self._signals.workerFinished.connect(self._on_worker_finished)
 
@@ -3318,6 +3323,9 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         self._source_frames = new_frames
         self.storyboard_items = valid_items
         self.storyboard_paths = [it["path"] for it in valid_items]
+        for path in dict.fromkeys(self.storyboard_paths):
+            if path.lower().endswith(self._SB_VIDEO_EXTS):
+                proxies.request(path)
 
     def _refresh_storyboard_schedule(self):
         if hasattr(self, "step_button") and hasattr(self, "txt_lyrics"):
@@ -3517,14 +3525,20 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         if self._scrub_was_playing:
             self._play_timer.stop()
             self.audio_player.stop()
+        self._scrubbing = True
         self._preview_frame_only(t)
+
+    def _on_preview_frame_ready(self):
+        # 播放時由計時器更新；放開後會同步取得準確影格
+        if self._scrubbing:
+            self.update_live_preview()
 
     def _on_timeline_scrub_move(self, t: float):
         self._preview_frame_only(t)
 
     def _on_timeline_scrub_release(self, t: float):
         was_playing = self._scrub_was_playing
-        self._scrub_was_playing = False
+        self._scrub_was_playing = self._scrubbing = False
         self._preview_frame_only(t)
         if was_playing:
             self.start_preview_playback()
@@ -4844,6 +4858,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
         try:
             W, H = get_canvas_size(self.cb_aspect.currentText())
             if path.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                proxies.request(path)
                 clip = VideoFileClip(path)
                 frame = clip.get_frame(0)
                 clip.close()
@@ -6092,6 +6107,7 @@ class DreamerStudioWindow(CompilationMixin, ProjectMixin, RenderMixin, AlignMixi
                 self._set_status("正在取消工作，完成後將自動關閉…", "#F59E0B")
                 QTimer.singleShot(150, self._retry_close)
             return
+        proxies.stop()
         self._close_storyboard_preview_videos()
         self.stop_preview_playback()
         self._close_preview_video()

@@ -9,6 +9,7 @@ sounddevice==0.5.6
 # --- 影像處理與影片合成引擎（固定 moviepy 2.x API） ---
 moviepy==2.2.1
 imageio-ffmpeg==0.8.1
+av==18.0.0
 Pillow==11.3.0
 numpy==2.4.6
 

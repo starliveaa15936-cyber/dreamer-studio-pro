@@ -48,6 +48,7 @@ _REQUIRED_PACKAGES = (
     "glcontext",
     "moderngl",
     "imageio_ffmpeg",
+    "av",
 )
 _OPTIONAL_PACKAGES = (
     "_sounddevice_data",

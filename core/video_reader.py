@@ -1,6 +1,19 @@
-"""Close exited FFmpeg pipes when MoviePy restarts a reader on a backward seek."""
+"""MoviePy fixes: exited FFmpeg pipes on a backward seek, and rotated phone clips."""
 
 from types import MethodType
+
+from moviepy.video.io.ffmpeg_reader import FFmpegInfosParser
+
+_cast = FFmpegInfosParser.video_metadata_type_casting
+
+
+def _cast_rotation(self, field, value):
+    # Current FFmpeg prints "Display Matrix"; MoviePy only knows "displaymatrix" and
+    # would squeeze a portrait phone clip into its unrotated landscape size.
+    return _cast(self, "displaymatrix" if field == "Display Matrix" else field, value)
+
+
+FFmpegInfosParser.video_metadata_type_casting = _cast_rotation
 
 
 def _close_reader(reader, *args, **kwargs):
