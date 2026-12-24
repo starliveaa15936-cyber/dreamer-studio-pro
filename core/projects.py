@@ -299,7 +299,8 @@ class BatchRenderQueue:
         }
 
 
-_SESSION_ASSET_KEYS = ("audio_path", "visual_path", "cd_cover_path")
+_SESSION_ASSET_KEYS = ("audio_path", "visual_path", "cd_cover_path",
+                       "short_visual_path", "intro_video_path", "outro_video_path")
 _SETTINGS_ASSET_KEYS = (
     "short_visual_path", "custom_font_path", "watermark_path",
     "ending_sfx_path", "intro_video_path", "outro_video_path",
@@ -355,6 +356,7 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
         packed_map[norm] = rel
         return rel
 
+    song = str(sess.get("audio_path") or "").strip()
     for k in _SESSION_ASSET_KEYS:
         if sess.get(k):
             sess[k] = _pack_path(sess[k])
@@ -370,6 +372,9 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
         for it in sess.get(key) or ():
             _each_asset(it, _pack_path)
     prelude_dir_raw = str(sess.get("prelude_dir") or "").strip()
+    if not prelude_dir_raw and sess.get("enable_prelude") and song:
+        from core.cinematic.prelude import folder_beside
+        prelude_dir_raw = str(folder_beside(song) or "")  # The folder the opening finds by itself.
     prelude_files: list = []
     if prelude_dir_raw and os.path.isdir(prelude_dir_raw):
         img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}

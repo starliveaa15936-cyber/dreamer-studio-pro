@@ -278,6 +278,7 @@ def run_export_preflight(
     sfx_items: Sequence[Dict] = (),
     include_main: bool = True,
     include_short: bool = False,
+    main_range: Tuple[float, Optional[float]] = (0.0, None),
     short_range: Tuple[float, float] = (0.0, 30.0),
     short_cfg: Optional[Dict] = None,
     extra_short_clips: Sequence = (),
@@ -501,7 +502,7 @@ def run_export_preflight(
     jobs_meta: List[Dict] = []
     summaries: List[str] = []
     if include_main:
-        main_dur = max(1.0, float(audio_duration or 180.0))
+        main_dur = max(1.0, float(main_range[1] or audio_duration or 180.0) - float(main_range[0]))
         if normalize_ending_effect_key(style_cfg.get("ending_effect", "none")) != "none":
             W_m, H_m = get_canvas_size(normalize_aspect_key(style_cfg.get("aspect_ratio", "16:9")))
             if W_m >= H_m and bool(style_cfg.get("enable_end_black_tail", False)):

@@ -20,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QUrl, pyqtSignal
-from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtGui import QImage, QImageReader, QPixmap
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -138,6 +138,13 @@ def kind(path):
     )
 
 
+def upright(path):
+    """Phones store a portrait photo sideways with a note to turn it."""
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    return reader.read()
+
+
 @lru_cache(maxsize=128)
 def thumbnail(path, modified):
     if kind(path) == "影片":
@@ -151,7 +158,7 @@ def thumbnail(path, modified):
                 raw, w, h, 3 * w, QImage.Format.Format_RGB888
             ).copy()
     else:
-        image = QImage(path)
+        image = upright(path)
     return image.scaled(
         192,
         108,
@@ -567,6 +574,11 @@ class MediaBin(QWidget):
                  "ent_intro_video", "ent_outro_video", "ent_ending_sfx", "ent_font", "ent_short_brand_logo")
         return [getattr(self.studio, n) for n in names if hasattr(self.studio, n)]
 
+    def prelude_folder(self):
+        """The folder chosen for the opening, while the opening is on."""
+        w = self.studio
+        return w.ent_prelude.text().strip() if hasattr(w, "ent_prelude") and w.sw_prelude.isChecked() else ""
+
     def references(self):
         yield from self.studio.storyboard_items
         yield from self.studio.overlay_items
@@ -597,6 +609,9 @@ class MediaBin(QWidget):
         mix = getattr(self.studio, "audio_mix_cfg", None) or {}
         if mix.get("ambient_preset") == "custom":
             _collect(mix.get("ambient_path"))
+        folder = self.prelude_folder()
+        if folder and not os.path.isdir(folder):
+            by_key[_norm_path(folder)] = folder
         return sorted(by_key.values())
 
     def relink_folder(self):
@@ -621,7 +636,12 @@ class MediaBin(QWidget):
         from collections import Counter
         counts = Counter(os.path.basename(p).casefold() for p in missing)
         found = {}
-        for base, _, names in os.walk(root):
+        folders = {os.path.basename(p).casefold() for p in missing if not p.lower().endswith(SUPPORTED)}
+        for base, inside, names in os.walk(root):
+            for name in inside:
+                key = name.casefold()
+                if key in folders and counts[key] == 1:
+                    found[key] = None if key in found else os.path.join(base, name)
             for name in names:
                 key = name.casefold()
                 if counts[key] == 1 and name.lower().endswith(SUPPORTED + (".ttf", ".otf", ".ttc", ".cube")):
@@ -668,6 +688,9 @@ class MediaBin(QWidget):
             mix["ambient_path"] = new
             w._sync_audio_mix_ui()
             w._apply_audio_mix_to_preview()
+        new = _mapped(self.prelude_folder())
+        if new:
+            w.ent_prelude.setText(new)
         w._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
         w.cached_cd_key = w._watermark_preview_cache_key = None
         w.session_rendered = False
@@ -690,7 +713,7 @@ class MediaBin(QWidget):
             label = QLabel()
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setPixmap(
-                QPixmap(path).scaled(
+                QPixmap.fromImage(upright(path)).scaled(
                     800,
                     500,
                     Qt.AspectRatioMode.KeepAspectRatio,

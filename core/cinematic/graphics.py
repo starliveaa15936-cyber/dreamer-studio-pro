@@ -8,6 +8,8 @@ import moderngl as gl
 import numpy as np
 from PIL import Image, ImageOps
 
+from core.still import open_still
+
 from . import palette
 from .lettering import ART, bitmap, build
 from .prelude import HIT, page_frames, page_slots
@@ -60,9 +62,7 @@ def create_renderer(paths, song_name, width=1920, original=False, on_beat=False,
     tw, th = (2688, 1512) if width >= 2560 else (1920, 1080) if width > 960 else (960, 540)
     shots = ctx.texture_array((tw, th, 20), 3)
     for i, path in zip(slots, paths):
-        with Image.open(path) as image:
-            rgb = ImageOps.exif_transpose(image).convert("RGB")
-            a = np.asarray(ImageOps.fit(rgb, (tw, th), method=Image.Resampling.LANCZOS))
+        a = np.asarray(ImageOps.fit(open_still(path), (tw, th), method=Image.Resampling.LANCZOS))
         # mild print contrast, protect highlights
         lut = np.arange(256, dtype="f") / 255.0
         lut = np.clip(lut * 1.17 - 0.036 + 0.015 * np.sin(lut * np.pi), 0, 1) ** 0.95

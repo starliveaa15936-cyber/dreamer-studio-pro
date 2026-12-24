@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import os
 import random
-import threading
 from typing import Dict, List
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -464,7 +463,7 @@ class CompilationMixin:
         loop_hint = f" × {loop_count} 輪循環" if loop_count > 1 else ""
         self._set_status(f"開始合成長合輯（共 {len(clips)} 首{loop_hint}）...", theme.INFO)
 
-        threading.Thread(
+        self._start_bg_thread(
             target=self._run_compilation_worker,
             args=(
                 clips,
@@ -477,8 +476,8 @@ class CompilationMixin:
                 use_gpu,
                 write_ch,
             ),
-            daemon=True,
-        ).start()
+            name="dreamer-compilation",
+        )
 
     def _run_compilation_worker(
         self,

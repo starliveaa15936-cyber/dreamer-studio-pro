@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from core.config import normalize_color_key
 from core.logging_utils import get_logger
+from core.still import open_still
 from mv_renderer import (
     cover_resize,
     create_default_studio_backdrop,
@@ -43,7 +44,7 @@ def _load_source_image(visual_path: str, W: int, H: int) -> Image.Image:
                 logger.warning("從影片擷取縮圖影格失敗，改用預設極光背景", exc_info=True)
         else:
             try:
-                raw = Image.open(visual_path).convert("RGBA")
+                raw = open_still(visual_path).convert("RGBA")
                 return cover_resize(raw, W, H, resample=Image.LANCZOS)
             except Exception:
                 logger.warning("讀取縮圖背景圖失敗，改用預設極光背景", exc_info=True)

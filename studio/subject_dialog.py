@@ -4,24 +4,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget
 
 import ui_theme as theme
 from core.cinematic.subject import detect, picture_id, subject_of
+from core.still import open_still
 from ui_tools import tool_layout
 
 
 def load(path, side):
-    with Image.open(path) as image:
-        image.draft("RGB", (side, side))
-        image = ImageOps.exif_transpose(image).convert("RGB")
-        image.thumbnail((side, side), Image.Resampling.LANCZOS)
-        data = image.tobytes()
-        return QPixmap.fromImage(QImage(data, image.width, image.height, image.width * 3,
-                                        QImage.Format.Format_RGB888).copy())
+    image = open_still(path, side)
+    image.thumbnail((side, side), Image.Resampling.LANCZOS)
+    data = image.tobytes()
+    return QPixmap.fromImage(QImage(data, image.width, image.height, image.width * 3,
+                                    QImage.Format.Format_RGB888).copy())
 
 
 class SubjectView(QWidget):
@@ -184,10 +183,14 @@ class SubjectDialog(QDialog):
 
     def _refresh(self, n):
         kind = self._caption(n)
+        try:
+            self.view.subject = subject_of(self.paths[n], self.marks) if kind != "無法讀取" else None
+        except (OSError, ValueError):  # Marked before it was damaged.
+            kind, self.view.subject = "無法讀取", None
+            self.list.item(n).setText(f"{self.paths[n].name}\n{kind}")
         if kind == "無法讀取":
             self.state.setText("這張圖片無法讀取。")
         else:
-            self.view.subject = subject_of(self.paths[n], self.marks)
             self.state.setText({"手動": "手動指定的位置。", "自動": "自動找到的位置。",
                                 "看不出主角": "這張看不出主角，鏡頭會取中間較寬的範圍。"}[kind])
         self.view.update()

@@ -122,7 +122,7 @@ class ExportDialog(QDialog):
         pair.addWidget(w.sw_loudnorm, 1)
         adv.addLayout(pair)
         w.btn_fast_burn = QPushButton("極速直壓字幕（不含黑膠與聲浪）")
-        w.btn_fast_burn.setToolTip("FFmpeg 硬壓字幕，約 10~20 秒完工。有選直式短片時一併輸出。")
+        w.btn_fast_burn.setToolTip("FFmpeg 硬壓字幕，約 10~20 秒完工。依上方勾選輸出橫式 MV 與直式短片。")
         w.btn_fast_burn.clicked.connect(w.start_fast_burn_thread)
         adv.addWidget(w.btn_fast_burn, 0, Qt.AlignmentFlag.AlignLeft)
         self.advanced.hide()
@@ -161,6 +161,7 @@ class ExportDialog(QDialog):
         n, busy = self.count(), w.is_rendering or w.is_aligning
         w.btn_convert.setText("處理中…" if busy else f"開始匯出 {n} 支影片" if n else "開始匯出")
         w.btn_convert.setEnabled(bool(n) and not busy)
+        w.btn_fast_burn.setEnabled((w.sw_export_main.isChecked() or w.sw_dual_short.isChecked()) and not busy)
         self.canvas.setEnabled(not busy)
         self.note.setText("" if n else "請先選擇橫式 MV 或直式短片。")
         self.note.setVisible(not n)

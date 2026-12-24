@@ -9,10 +9,12 @@ from pathlib import Path
 import cv2
 import moderngl
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
+
+from core.still import open_still
 
 from . import palette
-from .lettering import ART, ASSETS
+from .lettering import ART, ASSETS, TITLE_LIMIT
 from .op_shots import ASIDE, OP1, OP2, aimed, title_side
 from .subject import CENTRE, framed, subject_of
 
@@ -67,7 +69,7 @@ def _title_rows(name, font, count=None):
 def _title_masks(name, style):
     font = _font(style)
     name = " ".join(name.split()) or "♪"
-    if len(name) > 120:
+    if len(name) > TITLE_LIMIT:
         raise ValueError("前奏歌名過長，請縮短歌名。")
     # The insert cards show three characters. The final title always shows the full name.
     letters = name.replace(" ", "")
@@ -158,10 +160,9 @@ def _setup(ctx, paths, name, style, width, marks, original, colour):
 
     @lru_cache(maxsize=6)
     def picture(path, box):
-        with Image.open(path) as image:
-            rgb = ImageOps.exif_transpose(image).convert("RGB")
-            size = (960, 540) if width <= 960 else (2688, 1512) if rgb.width >= 2400 else (1920, 1080)
-            return texture(np.asarray(rgb.resize(size, Image.Resampling.LANCZOS, box=box)))
+        rgb = open_still(path)
+        size = (960, 540) if width <= 960 else (2688, 1512) if rgb.width >= 2400 else (1920, 1080)
+        return texture(np.asarray(rgb.resize(size, Image.Resampling.LANCZOS, box=box)))
 
     logo, cues = _title_masks(name, style)
     fixed = {2: texture(logo), 3: texture(np.random.default_rng(73).integers(
@@ -192,7 +193,7 @@ def _setup(ctx, paths, name, style, width, marks, original, colour):
         elif shot.start == 6.93:
             p = 0.36 * u + 0.64 * eased
         cx, cy, zoom, roll = (a + (b - a) * p for a, b in zip(shot.initial, shot.final))
-        impact = max((math.exp(-16 * (t - beat)) for beat in IMPACTS if t >= beat), default=0)
+        impact = impact_at(t)
         slash = next(((t - s) / 0.28 for s in SLASHES if s < t < s + 0.28), 0)
         thread = next((math.sin(math.pi * (t - s) / d) for s, d in THREADS if s < t < s + d), 0)
         if style == "op2":
@@ -233,6 +234,11 @@ def _setup(ctx, paths, name, style, width, marks, original, colour):
         return target.read(components=3, alignment=1)
 
     return render
+
+
+def impact_at(t):
+    """How strongly the picture still shakes from the last hit, from 0 to 1."""
+    return max((math.exp(-16 * (t - beat)) for beat in IMPACTS if t >= beat), default=0)
 
 
 def _smooth(x):

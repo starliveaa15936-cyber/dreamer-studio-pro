@@ -349,6 +349,7 @@ def render_single_song_pipeline(
 
     short_ranges: List[Tuple[float, float, str]] = []
     short_cfg = short_style_cfg_from_preset_dict(cfg, preset_doc)
+    cfg["enable_short_cta"] = False  # Only the shorts have it.
     if make_short:
         y_mono, dur_sec = load_audio_mono_ffmpeg(str(audio_p), sr=22050)
         rhythm = analyze_audio_rhythm(y_mono, sr=22050, duration=dur_sec)

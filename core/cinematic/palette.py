@@ -5,7 +5,8 @@ from functools import lru_cache
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+
+from core.still import open_still
 
 COLOURS = {"style": "風格原色", "picture": "取自圖片"}
 BINS = 72  # Five degrees each.
@@ -14,10 +15,8 @@ BINS = 72  # Five degrees each.
 @lru_cache(maxsize=256)
 def _read(path, _stamp):
     """How much of every hue a picture has, and how strong that hue is."""
-    with Image.open(path) as image:
-        image.draft("RGB", (320, 320))
-        image = ImageOps.exif_transpose(image).convert("RGB")
-        image.thumbnail((128, 128))
+    image = open_still(path, 320)
+    image.thumbnail((128, 128))
     h, s, v = cv2.split(cv2.cvtColor(np.asarray(image, np.float32) / 255, cv2.COLOR_RGB2HSV))
     weight = s * v * (s > .22) * (v > .12)
     # Faces and wood are in most pictures and say little about their mood.

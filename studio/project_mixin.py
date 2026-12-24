@@ -350,7 +350,29 @@ class ProjectMixin:
                 if hasattr(self, "_get_normalized_extra_shorts")
                 else []
             ),
+            # Belong to this song, so the settings shared by all songs leave them out.
+            "short_visual_path": self.ent_short_visual.text().strip(),
+            "intro_video_path": self.ent_intro_video.text().strip(),
+            "outro_video_path": self.ent_outro_video.text().strip(),
+            "audio_mix": deepcopy(self.audio_mix_cfg),
         }
+
+    def _restore_song_settings(self, data):
+        """Projects saved before these moved into the session keep what the settings gave them."""
+        for key, field in (("intro_video_path", self.ent_intro_video), ("outro_video_path", self.ent_outro_video)):
+            if key in data:
+                field.setText(str(data[key] or ""))
+        if "short_visual_path" in data:
+            self.ent_short_visual.setText(str(data["short_visual_path"] or ""))
+            self._cached_short_bg_path = ""
+            self.cached_short_bg_raw = self.cached_short_bg_orig = self.cached_short_bg_size = None
+        if isinstance(data.get("audio_mix"), dict):
+            from core.audio_mixer import normalize_audio_mix_config
+            self.audio_mix_cfg = normalize_audio_mix_config(data["audio_mix"])
+            quiet = self._suppress_ui_events
+            self._sync_audio_mix_ui()
+            self._suppress_ui_events = quiet  # The caller is still filling in fields.
+            self._apply_audio_mix_to_preview()
 
     def open_project_manager_dialog(self):
         def _save_cur(name: str):
@@ -564,6 +586,7 @@ class ProjectMixin:
             "short_loop_preview": self.sw_short_loop.isChecked(),
             "short_enable_cta": self.sw_short_cta.isChecked(),
             "short_show_yt_guide": self.sw_short_yt_guide.isChecked(),
+            "short_platform": self.cb_short_platform.currentText(),
             "short_cta_style": self.cb_short_cta_style.currentText(),
             "short_cta_timing": self.cb_short_cta_timing.currentText(),
             "short_cd_offset_x_val": self.short_cd_offset_x_val,
@@ -684,6 +707,8 @@ class ProjectMixin:
                 self.ent_output_dir.setText(get_default_desktop_dir())
             if "short_visual_path" in data and (not data["short_visual_path"] or os.path.exists(data["short_visual_path"])):
                 self.ent_short_visual.setText(str(data["short_visual_path"] or ""))
+            if self.cb_short_platform.findText(str(data.get("short_platform"))) >= 0:
+                self.cb_short_platform.setCurrentText(data["short_platform"])
             if "short_start_str" in data:
                 self.ent_short_start.setText(str(data["short_start_str"]))
             if "short_end_str" in data:
@@ -1085,7 +1110,10 @@ class ProjectMixin:
             self._restore_prelude({})
             self.ent_audio.clear()
             self.ent_visual.clear()
-            self.ent_short_visual.clear()
+            self._restore_song_settings({
+                "short_visual_path": "", "intro_video_path": "", "outro_video_path": "",
+                "audio_mix": dict(self.audio_mix_cfg, curves={}),
+            })
             self.ent_cd_cover.clear()
             self.ent_song_title.clear()
             self.txt_lyrics.clear()
@@ -1168,34 +1196,11 @@ class ProjectMixin:
         self._set_status("已開啟全新工作區（視覺風格設定已保留）" if keep_style else "已開啟全新工作區（已重設預設風格）", theme.OK)
 
     def save_session_state(self):
-        payload = {
-            "storyboard_transition": self.cb_storyboard_transition.currentText(),
-            **self._prelude_settings(),
-            "audio_path": self.ent_audio.text().strip(),
-            "visual_path": self.ent_visual.text().strip(),
-            "cd_cover_path": self.ent_cd_cover.text().strip(),
-            "song_title": self.ent_song_title.text().strip(),
-            "lyrics_text": self.txt_lyrics.toPlainText().strip(),
-            "aligned_lines_cache": self.aligned_lines_cache,
-            "unmatched_lines": sorted(self.unmatched_lines),
-            "supplemented_lines": sorted(self.supplemented_lines),
-            "last_rendered": bool(self.session_rendered),
-            "last_rendered_at": self.session_rendered_at,
-            "auto_background": getattr(self, "_auto_background", False),
-            "shot_patterns": {k:[dict(s) for s in v] for k,v in self.media_bin.patterns.items()},
-            "media_paths": list(self.media_bin.paths),
-            "media_meta": [dict(self.media_bin.meta.get(p, {})) for p in self.media_bin.paths],
-            "storyboard_paths": list(self.storyboard_paths),
-            "main_range": self._accepted_trim,
-            "storyboard_items": [dict(it) for it in self.storyboard_items],
-            "overlay_items": [dict(it) for it in self.overlay_items],
-            "sfx_items": [dict(it) for it in self.sfx_items],
-            "extra_short_clips": (
-                [dict(c) for c in self._get_normalized_extra_shorts()]
-                if hasattr(self, "_get_normalized_extra_shorts")
-                else []
-            ),
-        }
+        payload = dict(
+            self._build_session_snapshot_dict(),
+            last_rendered=bool(self.session_rendered),
+            last_rendered_at=self.session_rendered_at,
+        )
         save_json_atomic(SESSION_FILE, payload, compact=True)
 
     def load_session_state(self, preloaded: Optional[dict] = None):
@@ -1237,6 +1242,7 @@ class ProjectMixin:
                 if data.get("audio_path") and os.path.exists(data["audio_path"]):
                     self.ent_audio.setText(data["audio_path"])
                     self.load_audio_cache(data["audio_path"])
+                self._restore_song_settings(data)
                 self.aligned_lines_cache = list(data.get("aligned_lines_cache") or [])
                 self.unmatched_lines = set()
                 self.supplemented_lines = set()
@@ -1328,27 +1334,7 @@ class ProjectMixin:
         doc = {
             "name": s_title,
             "settings": self._collect_settings_dict(),
-            "session": {
-                "song_title": s_title,
-                "storyboard_transition": self.cb_storyboard_transition.currentText(),
-                **self._prelude_settings(),
-                "audio_path": self.ent_audio.text().strip(),
-                "visual_path": self.ent_visual.text().strip(),
-                "cd_cover_path": self.ent_cd_cover.text().strip(),
-                "lyrics_text": self.txt_lyrics.toPlainText(),
-                "aligned_lines_cache": list(self.aligned_lines_cache),
-                "unmatched_lines": sorted(self.unmatched_lines),
-                "supplemented_lines": sorted(self.supplemented_lines),
-                "auto_background": getattr(self, "_auto_background", False),
-                "shot_patterns": {k:[dict(s) for s in v] for k,v in self.media_bin.patterns.items()},
-                "media_paths": list(self.media_bin.paths),
-                "media_meta": [dict(self.media_bin.meta.get(p, {})) for p in self.media_bin.paths],
-                "storyboard_paths": list(self.storyboard_paths),
-                "main_range": self._accepted_trim,
-                "storyboard_items": [dict(it) for it in self.storyboard_items],
-                "overlay_items": [dict(it) for it in self.overlay_items],
-                "sfx_items": [dict(it) for it in self.sfx_items],
-            },
+            "session": dict(self._build_session_snapshot_dict(), song_title=s_title),
         }
         try:
             res = export_project_bundle_zip(doc, out_zip)

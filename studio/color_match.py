@@ -2,13 +2,14 @@
 
 import threading
 
-from PIL import Image, ImageOps
+from PIL import Image
 from PyQt6.QtCore import QObject, pyqtSignal
 
 import ui_theme as theme
 from core import shot_grade
 from core.logging_utils import get_logger
 from core.preview_video import _Source
+from core.still import open_still
 
 logger = get_logger("color_match")
 VIDEOS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
@@ -17,9 +18,7 @@ VIDEOS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 def frames_of(shot):
     """Small pictures from the part of the source that the shot shows."""
     if not shot["path"].lower().endswith(VIDEOS):
-        with Image.open(shot["path"]) as image:
-            image.draft("RGB", (320, 320))
-            return [ImageOps.exif_transpose(image).convert("RGB")]
+        return [open_still(shot["path"], 320)]
     source = _Source(shot["path"], (160, None), 4)
     try:
         start = float(shot.get("clip_in") or 0)

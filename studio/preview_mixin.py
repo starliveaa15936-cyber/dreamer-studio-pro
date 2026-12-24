@@ -72,6 +72,7 @@ from core.config import (
 )
 from core.gpu_compositor import compute_motion_uv_params, create_gpu_compositor
 from core.logging_utils import get_logger
+from core.still import open_still
 from core.lyrics_ops import build_word_timing_map
 
 logger = get_logger('studio.preview')
@@ -683,6 +684,17 @@ class PreviewMixin:
         gpu_comp.set_background_image(img, key=(id(raw), PW, PH, blur_scaled), slot=slot)
         return view is None, view
 
+    def _main_clock(self, t):
+        """Time and length in the finished video, which starts where the main range starts."""
+        start, end = self._get_main_trim_range()
+        return max(0.0, t - start), max(1.0, (end or self.audio_duration or 180.0) - start)
+
+    def _poster_texts(self, short):
+        """Subtitle, left and right brand. A short uses its own words where it has any."""
+        main = self.ent_poster_subtitle, self.ent_poster_brand_left, self.ent_poster_brand_right
+        own = self.ent_short_subtitle, self.ent_short_brand_left, self.ent_short_brand_right
+        return tuple((short and o.text().strip()) or m.text().strip() for m, o in zip(main, own))
+
     def _get_preview_cd_assets(self, disc_diameter: int, accent_rgb):
         cd_src = self.ent_cd_cover.text().strip() or self.ent_visual.text().strip()
         key = (cd_src, disc_diameter, accent_rgb)
@@ -691,7 +703,7 @@ class PreviewMixin:
         cover_img = None
         try:
             if self.ent_cd_cover.text().strip() and os.path.exists(self.ent_cd_cover.text().strip()):
-                cover_img = Image.open(self.ent_cd_cover.text().strip()).convert("RGBA")
+                cover_img = open_still(self.ent_cd_cover.text().strip()).convert("RGBA")
             elif self.cached_bg_raw is not None:
                 cover_img = self.cached_bg_raw
         except Exception:
@@ -980,8 +992,7 @@ class PreviewMixin:
                 pb_t_show = max(0.0, t - s_rng)
                 pb_dur_show = max(1.0, e_rng - s_rng)
             else:
-                pb_t_show = t if self.audio_duration > 0 else 74.0
-                pb_dur_show = self.audio_duration if self.audio_duration > 0 else 210.0
+                pb_t_show, pb_dur_show = self._main_clock(t) if self.audio_duration > 0 else (74.0, 210.0)
             pb_bbox_s = draw_progress_bar_on_overlay(
                 overlay=overlay,
                 pb_x1=pb_x1,
@@ -1021,7 +1032,7 @@ class PreviewMixin:
                 ic_ox = int(getattr(self, "short_intro_card_offset_x_val", 0))
                 ic_oy = int(getattr(self, "short_intro_card_offset_y_val", 0))
             else:
-                intro_rel_t = t
+                intro_rel_t = self._main_clock(t)[0]
                 ic_ox = int(getattr(self, "intro_card_offset_x_val", 0))
                 ic_oy = int(getattr(self, "intro_card_offset_y_val", 0))
 
@@ -1032,15 +1043,16 @@ class PreviewMixin:
             f_pt = self._get_cached_font(self.ent_font.text().strip(), max(13, int(round(62 * p_scale))), prefer_serif=True)
             f_ps = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(25 * p_scale))), prefer_serif=True)
             f_pb = self._get_cached_font(self.ent_font.text().strip(), max(10, int(round(32 * p_scale))), prefer_serif=True)
+            subtitle, brand_left, brand_right = self._poster_texts(is_short_prev)
             ic_bbox_s = draw_editorial_poster_on_overlay(
                 overlay=overlay,
                 W=PW,
                 H=PH,
                 t=intro_rel_t,
                 song_title=self.ent_song_title.text().strip(),
-                poster_subtitle=self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else "",
-                brand_left=self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else "",
-                brand_right=self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else "",
+                poster_subtitle=subtitle,
+                brand_left=brand_left,
+                brand_right=brand_right,
                 font_title=f_pt,
                 font_sub=f_ps,
                 font_brand=f_pb,
@@ -1058,7 +1070,7 @@ class PreviewMixin:
                 ic_ox = int(getattr(self, "short_intro_card_offset_x_val", 0))
                 ic_oy = int(getattr(self, "short_intro_card_offset_y_val", 0))
             else:
-                intro_rel_t = t
+                intro_rel_t = self._main_clock(t)[0]
                 ic_ox = int(getattr(self, "intro_card_offset_x_val", 0))
                 ic_oy = int(getattr(self, "intro_card_offset_y_val", 0))
 
@@ -1124,15 +1136,10 @@ class PreviewMixin:
             self.last_sub_bbox = None
 
         # 9:16 直式右側「訂閱／按讚」動態引導（暫停預覽時一律顯示以便拖曳排版；播放時依實際時機平滑滑入）
-        if H > W and hasattr(self, "sw_short_cta") and self.sw_short_cta.isChecked():
-            if is_short_prev:
-                _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
-                s_rng, e_rng = _rng_fn(self.audio_duration)
-                cta_t = max(0.0, t - s_rng)
-                cta_dur = max(1.0, e_rng - s_rng)
-            else:
-                cta_t = t
-                cta_dur = self.audio_duration if self.audio_duration > 0 else 30.0
+        if is_short_prev and self.sw_short_cta.isChecked():
+            s_rng, e_rng = self._get_active_short_time_range(self.audio_duration)
+            cta_t = max(0.0, t - s_rng)
+            cta_dur = max(1.0, e_rng - s_rng)
             font_cta = self._get_cached_font(self.ent_font.text().strip(), max(11, int(round(28 * r_scale))))
             cta_bboxes_s = draw_short_cta_on_overlay(
                 overlay=overlay,
@@ -1368,19 +1375,10 @@ class PreviewMixin:
                     )
                     enable_sub = bool(self.sw_subtitles.isChecked()) if hasattr(self, "sw_subtitles") else True
                     enable_wav = bool(use_wave)
-                    rem_total_sec = max(1.0, float(self.audio_duration or 180.0))
-                    rem_prog_t = t
+                    rem_prog_t, rem_total_sec = self._main_clock(t)
 
                 bpm_val = float(self.rhythm_data.get("bpm", 0.0) or 0.0) if isinstance(self.rhythm_data, dict) else 0.0
-                base_brand_left = self.ent_poster_brand_left.text().strip() if hasattr(self, "ent_poster_brand_left") else ""
-                short_brand_left = self.ent_short_brand_left.text().strip() if hasattr(self, "ent_short_brand_left") else ""
-                eff_brand_left = (short_brand_left or base_brand_left) if is_short_prev else base_brand_left
-                base_brand_right = self.ent_poster_brand_right.text().strip() if hasattr(self, "ent_poster_brand_right") else ""
-                short_brand_right = self.ent_short_brand_right.text().strip() if hasattr(self, "ent_short_brand_right") else ""
-                eff_brand_right = (short_brand_right or base_brand_right) if is_short_prev else base_brand_right
-                base_sub = self.ent_poster_subtitle.text().strip() if hasattr(self, "ent_poster_subtitle") else ""
-                short_sub = self.ent_short_subtitle.text().strip() if hasattr(self, "ent_short_subtitle") else ""
-                eff_sub = (short_sub or base_sub) if is_short_prev else base_sub
+                eff_sub, eff_brand_left, eff_brand_right = self._poster_texts(is_short_prev)
                 eff_brand_logo = (
                     self.ent_short_brand_logo.text().strip()
                     if (is_short_prev and hasattr(self, "ent_short_brand_logo"))
@@ -1423,7 +1421,7 @@ class PreviewMixin:
                             _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
                             _, clip_end = _rng_fn(self.audio_duration)
                         else:
-                            clip_end = float(self.audio_duration)
+                            clip_end = float(self._get_main_trim_range()[1] or self.audio_duration)
                         if clip_end > end_fx_dur and t >= (clip_end - end_fx_dur):
                             fx_arr = apply_ending_effect_to_frame(
                                 np.array(composed), t=t, effect_start=(clip_end - end_fx_dur), ending_effect=end_fx_key
@@ -1635,7 +1633,7 @@ class PreviewMixin:
                         _rng_fn = getattr(self, "_get_active_short_time_range", self._get_short_time_range)
                         _, clip_end = _rng_fn(self.audio_duration)
                     else:
-                        clip_end = float(self.audio_duration)
+                        clip_end = float(self._get_main_trim_range()[1] or self.audio_duration)
                     if clip_end > end_fx_dur and t >= (clip_end - end_fx_dur):
                         fx_arr = apply_ending_effect_to_frame(
                             np.array(composed), t=t, effect_start=(clip_end - end_fx_dur), ending_effect=end_fx_key

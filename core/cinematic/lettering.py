@@ -15,20 +15,28 @@ def bitmap(name):
     return c.imdecode(np.fromfile(ART / name, np.uint8), c.IMREAD_UNCHANGED)
 
 
-def lettering(title):
-    if title == "榜首":
-        return bitmap("original.png")
+TITLE_LIMIT = 120  # Letters, in the openings that shrink the title to fit.
+
+
+def title_rows(title):
+    """The classic opening's font and the lines of the title. Refuses one that cannot be read."""
     font = ImageFont.truetype(str(ASSETS / "fonts" / "LXGWWenKaiTC-Bold.ttf"), 420)
-    mask = Image.new("L", (4800, 2200))
     # Split long titles into balanced rows, including titles containing Latin text.
     count = max(1, int(np.ceil(font.getlength(title) / 3350)))
     if count > 5:
-        raise ValueError("歌名過長，請縮短音檔名稱")
+        raise ValueError("歌名過長（經典片頭最多約 39 個中文字），請縮短歌名。")
     rows = [
         title[round(k * len(title) / count) : round((k + 1) * len(title) / count)]
         for k in range(count)
     ]
-    rows = [row.strip() for row in rows if row.strip()]
+    return font, [row.strip() for row in rows if row.strip()]
+
+
+def lettering(title):
+    if title == "榜首":
+        return bitmap("original.png")
+    font, rows = title_rows(title)
+    mask = Image.new("L", (4800, 2200))
     ink = []
     for row in rows:
         x, y, r, b = font.getbbox(row, stroke_width=6)

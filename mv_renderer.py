@@ -10,7 +10,7 @@ from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 # sounddevice 延遲載入：避免開程式當下初始化 PortAudio 列舉藍牙／USB 音效裝置造成 1~8 秒卡頓
 sd = None
@@ -2726,7 +2726,7 @@ def prepare_watermark_asset(
         return None
     try:
         with Image.open(path) as im_raw:
-            im = im_raw.convert("RGBA")
+            im = ImageOps.exif_transpose(im_raw).convert("RGBA")
         ow, oh = im.size
         if ow <= 0 or oh <= 0:
             return None

@@ -380,6 +380,7 @@ class VideoLane(QWidget):
         "split": "分割",
         "copy": "複製",
         "paste": "貼上",
+        "duplicate": "再製一份",
         "delete": "刪除",
         "lock": "鎖定 / 解鎖",
         "group": "群組",
@@ -389,6 +390,7 @@ class VideoLane(QWidget):
         "split": "Ctrl+B",
         "copy": "Ctrl+C",
         "paste": "Ctrl+V",
+        "duplicate": "Ctrl+D",
         "delete": "Del",
         "lock": "Ctrl+L",
         "group": "Ctrl+G",
@@ -464,7 +466,7 @@ class VideoLane(QWidget):
     def more_menu(self, parent):
         menu = QMenu(parent)
         menu.setToolTipsVisible(True)
-        for key in ("paste", "lock", "group", "ungroup"):
+        for key in ("paste", "duplicate", "lock", "group", "ungroup"):
             menu.addAction(f"{self.ACTIONS[key]}\t{self.KEYS[key]}", lambda k=key: self.run(k))
         menu.addSeparator()
         menu.addAction("循環填滿或重複…", self.open_repeat)
@@ -609,6 +611,9 @@ class VideoLane(QWidget):
             elif action == "copy":
                 self.clipboard = [dict(track[i]) for i in sorted(chosen)]
                 self.info.setText(f"已複製 {len(chosen)} 鏡")
+                return
+            elif action == "duplicate":
+                self.place([dict(track[i]) for i in sorted(chosen)], track[max(chosen)]["end_sec"])
                 return
             elif action == "delete":
                 result = edits.erase(track, chosen, w.track_background())

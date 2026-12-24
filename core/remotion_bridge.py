@@ -237,6 +237,7 @@ def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event, overlap
     from core.render_engine import _sample_video_loop_frame
     from core.shot_effects import playback, transform
     from core.shot_grade import apply
+    from core.still import open_still
 
     fps = int(cfg.get("fps") or 30)
     source = shot["path"]
@@ -247,7 +248,7 @@ def _stage_effect_clip(shot, target, seconds, offset, cfg, cancel_event, overlap
             opts = playback(shot, cfg.get("video_loop_mode") or "crossfade",
                             video.duration, local_end=offset + seconds)
         else:
-            raw = stack.enter_context(Image.open(source)).convert("RGB")
+            raw = open_still(source)
 
         def frame(t):
             if cancel_event is not None and cancel_event.is_set():

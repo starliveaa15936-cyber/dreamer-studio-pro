@@ -154,6 +154,7 @@ from core.history import UndoRedoStack
 from core.preflight import run_export_preflight
 from core.preview_video import proxies
 from core.projects import BatchRenderQueue, ProjectLibrary
+from core.still import open_still
 from core.updater import APP_VERSION, check_github_update
 from core.config import (
     clamp_element_offset,
@@ -501,6 +502,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         self.columns.setCollapsible(2, True)
         self.columns.setStretchFactor(1, 1)
         self.columns.setSizes([308, 844, 304])
+        self.columns.splitterMoved.connect(lambda *_: self._sync_panel_buttons())
         self.vertical_split.addWidget(workspace)
 
         # 3. 底部全寬多軌剪輯時間軸 (CapCut Pro 靈魂區)
@@ -603,6 +605,13 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
             sizes = self.columns.sizes()
             sizes[index], sizes[1] = width, max(340, sizes[1] - width)
             self.columns.setSizes(sizes)
+            self._sync_panel_buttons()
+
+    def _sync_panel_buttons(self):
+        """A side panel that is hidden or dragged shut leaves a button that brings it back."""
+        left, _, right = self.columns.sizes()
+        self.btn_show_left.setVisible(left == 0)
+        self.btn_show_settings.setVisible(right == 0)
 
     def _update_steps(self):
         audio = bool(self.ent_audio.text().strip())
@@ -1194,6 +1203,11 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         self.jump_time.returnPressed.connect(self._jump_to_time)
         self.lbl_duration = QLabel("/ 00:00.0")
         self.lbl_duration.setStyleSheet(theme.text(theme.HINT, numbers=True))
+        self.btn_show_left = theme.icon_only(QPushButton(), "menu", "顯示左側面板")
+        self.btn_show_left.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
+        self.btn_show_left.clicked.connect(lambda: self._reopen(self.left_pane, 0, 308))
+        self.btn_show_left.hide()
+        tr_lay.addWidget(self.btn_show_left)
         tr_lay.addWidget(self.jump_time)
         tr_lay.addWidget(self.lbl_duration)
         tr_lay.addStretch()
@@ -1453,7 +1467,6 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         self.btn_ai_align.setEnabled(not busy)
         self.act_missing_lyrics.setEnabled(not busy)
         self.btn_ai_align.setText("AI 處理中..." if self.is_aligning else self._align_btn_idle_label())
-        self.btn_fast_burn.setEnabled(not busy)
         self.btn_export_prelude.setEnabled(not busy)
         if self.compilation_dialog is not None:
             self.compilation_dialog.refresh()
@@ -1724,7 +1737,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
                             arr = vc.get_frame(min(0.5, float(vc.duration or 0.0) * 0.2))
                         raw = Image.fromarray(arr).convert("RGBA")
                     else:
-                        raw = Image.open(p).convert("RGBA")
+                        raw = open_still(p).convert("RGBA")
                     self.cached_storyboard_raws.append(cover_resize(raw, W, H, resample=Image.BILINEAR))
                     new_frames[key] = frames[p] = self.cached_storyboard_raws[-1]
                     valid_items.append(it if isinstance(it, dict) else {"path": p, "start_sec": None})
@@ -3309,7 +3322,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
                 clip.close()
                 raw_img = Image.fromarray(frame).convert("RGBA")
             else:
-                raw_img = Image.open(path).convert("RGBA")
+                raw_img = open_still(path).convert("RGBA")
             self.cached_bg_orig = raw_img.copy()
             self.cached_bg_raw = cover_resize(raw_img, W, H, resample=Image.BILINEAR)
             self.cached_bg_size = (W, H)
@@ -3327,7 +3340,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
                 clip.close()
                 raw_img = Image.fromarray(frame).convert("RGBA")
             else:
-                raw_img = Image.open(path).convert("RGBA")
+                raw_img = open_still(path).convert("RGBA")
             self.cached_short_bg_orig = raw_img.copy()
             self.cached_short_bg_raw = cover_resize(raw_img, W, H, resample=Image.BILINEAR)
             self.cached_short_bg_size = (W, H)
@@ -3477,10 +3490,9 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
                 self.pb_offset_x_val = parse_offset_px(str(cfg.get("pb_offset_x", "0")))
                 self.pb_offset_y_val = parse_offset_px(str(cfg.get("pb_offset_y", "0")))
                 self.wave_offset_y_val = parse_offset_px(str(cfg.get("wave_offset_y", "0")))
-                if "short_wave_offset_y_val" in cfg:
-                    self.short_wave_offset_y_val = int(cfg["short_wave_offset_y_val"])
-                if "short_sub_offset_y_val" in cfg:
-                    self.short_sub_offset_y_val = int(cfg["short_sub_offset_y_val"])
+                self.short_wave_offset_y_val = int(cfg.get("short_wave_offset_y_val", 0))
+                self.sl_short_wave_y.setValue(self.short_wave_offset_y_val)
+                self.short_sub_offset_y_val = int(cfg.get("short_sub_offset_y_val", 0))
         finally:
             self._suppress_ui_events = False
         if not keep_layout:
@@ -3913,7 +3925,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
             act = max(0, min(len(extras), int(getattr(self, "active_short_index", 0))))
             self.active_short_index = act
             self.cb_mon_short_slot.setCurrentIndex(act)
-            self.cb_mon_short_slot.show()
+            self.cb_mon_short_slot.setVisible(self.preview_mode == "short")
         finally:
             self._suppress_ui_events = False
 
@@ -3991,12 +4003,20 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
             self.update_live_preview()
 
     def _export_spotify_canvas_action(self):
+        if self.is_rendering or self.is_aligning:
+            return
         from core.render_engine import export_spotify_canvas
+        from core.safe_output import safe_output
         sv = self.ent_short_visual.text().strip()
         v_path = sv if (sv and os.path.exists(sv)) else self.ent_visual.text().strip()
         out_dir = self._get_valid_output_dir(create_if_missing=True)
         clean_title = self._clean_filename(self.ent_song_title.text().strip() or "Track")
         out_p = os.path.join(out_dir, f"{clean_title}_spotify_canvas.mp4")
+        self.stop_preview_playback()
+        self.cancel_render_event.clear()
+        self.is_rendering = True
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
         self._set_status("正在匯出 8 秒 9:16 Spotify Canvas 無縫循環影片...", theme.INFO)
 
         done = threading.Event()
@@ -4004,27 +4024,36 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
 
         def _worker():
             try:
-                holder["path"] = export_spotify_canvas(visual_path=v_path, output_path=out_p, duration=8.0, fps=30)
+                with safe_output(out_p) as out:
+                    export_spotify_canvas(visual_path=v_path, output_path=out.path, duration=8.0, fps=30,
+                                          cancel_check=self.cancel_render_event.is_set)
+                holder["path"] = out.final
+            except InterruptedError:
+                holder["cancelled"] = True
             except Exception as exc:
-                holder["err"] = str(exc)
+                logger.exception("Spotify Canvas 匯出失敗")
+                holder["err"] = str(exc) or type(exc).__name__
             finally:
                 done.set()
 
         def _poll():
             if done.is_set():
                 self._canvas_poll_timer.stop()
-                if holder.get("err"):
+                self._on_worker_finished("render")
+                if holder.get("cancelled"):
+                    self._set_status("已取消 Spotify Canvas 匯出", theme.WARN)
+                elif holder.get("err"):
                     self._set_status(f"Spotify Canvas 匯出失敗：{holder['err']}", theme.BAD)
                     QMessageBox.critical(self, "匯出失敗", holder["err"])
                 else:
-                    self._set_status(f"Spotify Canvas 已匯出：{os.path.basename(out_p)}", theme.OK)
-                    QMessageBox.information(self, "Spotify Canvas 匯出完成", f"已儲存 8 秒 9:16 無聲循環短片：\n{out_p}")
+                    self._set_status(f"Spotify Canvas 已匯出：{os.path.basename(holder['path'])}", theme.OK)
+                    QMessageBox.information(self, "Spotify Canvas 匯出完成", f"已儲存 8 秒 9:16 無聲循環短片：\n{holder['path']}")
 
         self._canvas_poll_timer = QTimer(self)
         self._canvas_poll_timer.setInterval(150)
         self._canvas_poll_timer.timeout.connect(_poll)
         self._canvas_poll_timer.start()
-        threading.Thread(target=_worker, name="spotify-canvas", daemon=True).start()
+        self._start_bg_thread(_worker, name="spotify-canvas")
 
     def _refresh_dual_short_ui(self, *_args, sync_tl: bool = True):
         if self._suppress_ui_events:
@@ -4075,6 +4104,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         else:
             self.btn_mon_main.setProperty("active", "main")
             self.btn_mon_short.setProperty("active", "")
+            self.cb_mon_short_slot.hide()
             self._set_status("已切回主片預覽模式", theme.INFO)
 
         for row in self.element_rows.values():

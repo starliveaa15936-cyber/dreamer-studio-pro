@@ -11,6 +11,8 @@ from typing import Dict, Optional, Tuple, Union
 import numpy as np
 from PIL import Image
 
+from core.still import open_still
+
 from core.config import normalize_color_key
 
 # 與 mv_renderer.COLOR_THEMES 一致的 8 套主題基準 RGB（用於 HSV 視覺和諧配對）
@@ -47,8 +49,7 @@ def _load_rgb_image(img_or_path: Union[str, Image.Image]) -> Optional[Image.Imag
         except Exception:
             return None
     try:
-        with Image.open(path) as im:
-            return im.convert("RGB")
+        return open_still(path)
     except Exception:
         return None
 

@@ -16,6 +16,7 @@ from core.config import (FONT_SIZES, match_font_size_label, normalize_color_key,
                          normalize_subtitle_effect_key, normalize_wave_style_key, parse_font_size_int, parse_offset_px)
 from core.remotion_preview import render_remotion_live_preview
 from core.shot_effects import transform
+from core.still import open_still
 from mv_renderer import (CD_SIZE_MAP, apply_background_treatment, apply_cpu_color_grade, blend_storyboard_frames,
                          build_atmosphere_overlay, build_vinyl_cd_assets, cover_resize, create_default_studio_backdrop,
                          draw_cd_on_overlay, draw_cinema_letterbox_on_overlay, draw_editorial_poster_on_overlay,
@@ -42,10 +43,8 @@ def _read(path, modified, tall):
         with open_video(path, audio=False, target_resolution=(None, 640)) as clip:
             image = Image.fromarray(clip.get_frame(min(.4, clip.duration / 3)))
     else:
-        with Image.open(path) as source:
-            source.draft("RGB", (960, 960))
-            image = source.convert("RGB")
-            image.thumbnail((960, 960))
+        image = open_still(path, 960)
+        image.thumbnail((960, 960))
     return cover_resize(image, *((270, 480) if tall else (480, 270)), resample=Image.BILINEAR)
 
 
@@ -85,6 +84,8 @@ def styled(settings, preset, keep_layout):
             out[key] = preset.get(key, True)
         for key in ("cd_offset_x", "cd_offset_y", "sub_offset_x", "sub_offset_y", "pb_offset_x", "pb_offset_y", "wave_offset_y"):
             out[key] = preset.get(key, "0")
+        for key in ("short_wave_offset_y_val", "short_sub_offset_y_val"):
+            out[key] = preset.get(key, 0)
     return out
 
 

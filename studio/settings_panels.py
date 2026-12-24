@@ -602,7 +602,7 @@ class SettingsPanels:
             from core.cinematic.prelude import images_for
             from studio.subject_dialog import SubjectDialog
             cfg = self._prelude_settings()
-            cfg["storyboard_items"] = [s for s in self.storyboard_items if not s.get("fill")]
+            cfg["storyboard_items"] = list(self.storyboard_items)
             cfg["storyboard_paths"] = list(self.storyboard_paths)
             try:
                 paths = images_for(cfg, self.ent_audio.text().strip(), self.ent_visual.text().strip())

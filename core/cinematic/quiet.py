@@ -10,11 +10,13 @@ from functools import lru_cache
 import cv2
 import moderngl
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
+
+from core.still import open_still
 
 from . import palette
 from .anime import _font, _title_rows
-from .lettering import ART
+from .lettering import ART, TITLE_LIMIT
 from .subject import framed, subject_of
 
 CREDIT_LIMIT = 60
@@ -91,7 +93,7 @@ def _thin(family, size):
 def lettering(name, credit, box, width, height):
     """Ink, two sizes of shadow, and the moment at which each spot appears (0 to 1)."""
     name = " ".join(name.split()) or "♪"
-    if len(name) > 120:
+    if len(name) > TITLE_LIMIT:
         raise ValueError("前奏歌名過長，請縮短歌名。")
     credit = credit.replace("\n", " ").strip()[:CREDIT_LIMIT]  # Wide spaces are kept as gaps.
     left, top, right, bottom = box[0] * width, box[1] * height, box[2] * width, box[3] * height
@@ -185,10 +187,9 @@ def _setup(ctx, paths, name, credit, seconds, width, marks, colour):
 
     @lru_cache(maxsize=3)
     def picture(path, box):
-        with Image.open(path) as image:
-            rgb = ImageOps.exif_transpose(image).convert("RGB")
-            size = (960, 540) if width <= 960 else (2688, 1512) if rgb.width >= 2400 else (1920, 1080)
-            return texture(np.asarray(rgb.resize(size, Image.Resampling.LANCZOS, box=box)))
+        rgb = open_still(path)
+        size = (960, 540) if width <= 960 else (2688, 1512) if rgb.width >= 2400 else (1920, 1080)
+        return texture(np.asarray(rgb.resize(size, Image.Resampling.LANCZOS, box=box)))
 
     texture(ink).use(2)
     texture(order).use(3)

@@ -14,7 +14,9 @@ from typing import NamedTuple
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
+
+from core.still import open_still
 
 from .lettering import ART
 
@@ -78,15 +80,13 @@ def detect(path):
 
 @lru_cache(maxsize=256)
 def _detect(path, _size, _stamp):
-    with Image.open(path) as image:
-        image.draft("RGB", (FACE_SIDE, FACE_SIDE))
-        image = ImageOps.exif_transpose(image).convert("RGB")
-        image.thumbnail((FACE_SIDE, FACE_SIDE), Image.Resampling.BOX)
-        found = _known_face(np.asarray(image))
-        if found:
-            return found
-        image.thumbnail((SIDE, SIDE), Image.Resampling.BOX)
-        return locate(np.asarray(image))
+    image = open_still(path, FACE_SIDE)
+    image.thumbnail((FACE_SIDE, FACE_SIDE), Image.Resampling.BOX)
+    found = _known_face(np.asarray(image))
+    if found:
+        return found
+    image.thumbnail((SIDE, SIDE), Image.Resampling.BOX)
+    return locate(np.asarray(image))
 
 
 _detector = threading.local()  # The preview and an export may look at pictures at the same time.

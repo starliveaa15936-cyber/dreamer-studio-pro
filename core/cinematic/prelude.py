@@ -114,44 +114,46 @@ def timing(count, fps):
     )
 
 
+def _pictures_in(folder):
+    return sorted((p for p in folder.iterdir()
+                   if p.is_file() and p.suffix.lower() in IMAGES and not p.name.startswith(".")), key=natural)
+
+
+def folder_beside(audio):
+    """The folder next to the song that is used while none is chosen, or None."""
+    source = Path(audio)
+    for name in (source.stem + "_圖片", source.stem, "圖片", "images"):
+        folder = source.parent / name
+        if folder.is_dir() and _pictures_in(folder):
+            return folder
+    return None
+
+
+def check_title(cfg, title):
+    """Raise the error the opening would end with, before any work is done."""
+    from .lettering import TITLE_LIMIT, title_rows
+    if cfg.get("prelude_style", "classic") == "classic":
+        title_rows(title)
+    elif len(" ".join(title.split())) > TITLE_LIMIT:
+        raise ValueError("前奏歌名過長，請縮短歌名。")
+
+
 def images_for(cfg, audio, visual):
     limit = 23 if cfg.get("prelude_style") in ("op1", "op2") else 20
     folder = str(cfg.get("prelude_dir") or "").strip()
     if folder:
         root = Path(folder)
         if not root.is_dir():
-            raise ValueError("找不到前奏圖片資料夾，請在「視覺」重新選擇。")
-        paths = sorted(
-            (
-                p
-                for p in root.iterdir()
-                if p.is_file()
-                and p.suffix.lower() in IMAGES
-                and not p.name.startswith(".")
-            ),
-            key=natural,
-        )
+            raise ValueError("找不到前奏圖片資料夾，請在左側「元素 → 電影前奏」重新選擇。")
+        paths = _pictures_in(root)
     else:
-        source = Path(audio)
-        for name in (source.stem + "_圖片", source.stem, "圖片", "images"):
-            d = source.parent / name
-            if d.is_dir():
-                paths = sorted(
-                    (
-                        p
-                        for p in d.iterdir()
-                        if p.is_file()
-                        and p.suffix.lower() in IMAGES
-                        and not p.name.startswith(".")
-                    ),
-                    key=natural,
-                )
-                if paths:
-                    return pick_images(paths, limit)
+        beside = folder_beside(audio)
+        if beside:
+            return pick_images(_pictures_in(beside), limit)
         storyboard = [
             row.get("path")
             for row in cfg.get("storyboard_items", [])
-            if isinstance(row, dict)
+            if isinstance(row, dict) and not row.get("fill")  # Backdrop between the shots.
         ]
         paths = list(
             dict.fromkeys(
@@ -161,7 +163,7 @@ def images_for(cfg, audio, visual):
             )
         )
     if not paths:
-        raise ValueError("沒有可用的前奏圖片，請在「視覺」選擇圖片資料夾。")
+        raise ValueError("沒有可用的前奏圖片，請在左側「元素 → 電影前奏」選擇圖片資料夾。")
     return pick_images(paths, limit)
 
 

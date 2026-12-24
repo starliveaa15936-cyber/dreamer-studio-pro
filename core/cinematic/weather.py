@@ -17,7 +17,8 @@ def bars(style, t):
     if style == "op1":
         return .1 * (1 - _smooth((t - 24.6) / 2.5))
     if style == "op2":
-        return .07 * (1 - _smooth((t - 24.6) / 2.5))
+        from .anime import impact_at
+        return (.052 + .018 * impact_at(t)) * (1 - _smooth((t - 24.6) / 2.5))
     return 0.0
 
 

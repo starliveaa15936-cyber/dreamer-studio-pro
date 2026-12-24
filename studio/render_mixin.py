@@ -215,7 +215,8 @@ class RenderMixin:
         except (ValueError, TypeError):
             QMessageBox.warning(self, "主片範圍無效", f"專案「{doc.get('name', '')}」的主片起訖時間無法使用，請載入專案修正後再加入佇列。")
             return
-        base_cfg.update(enable_prelude=bool(sess.get("enable_prelude", False)),
+        base_cfg.update(enable_short_cta=False,  # Only the shorts have it.
+                        enable_prelude=bool(sess.get("enable_prelude", False)),
                         prelude_style=sess.get("prelude_style", "classic"),
                         prelude_dir=str(sess.get("prelude_dir") or ""),
                         prelude_gap=float(sess.get("prelude_gap", 1.0)),
@@ -491,7 +492,7 @@ class RenderMixin:
             "wave_width_pct": self.sl_wave_width.value() if hasattr(self, "sl_wave_width") else 86,
             "enable_pb": self.sw_pb.isChecked(),
             "enable_subtitles": self.sw_subtitles.isChecked() if hasattr(self, "sw_subtitles") else True,
-            "enable_short_cta": self.sw_short_cta.isChecked(),
+            "enable_short_cta": False,  # Only the shorts have it; _build_short_style_cfg turns it on for them.
             "short_cta_style": normalize_short_cta_style_key(self.cb_short_cta_style.currentText()),
             "short_cta_timing": normalize_short_cta_timing_key(self.cb_short_cta_timing.currentText()),
             "short_cta_offset_x": self.short_cta_offset_x_val,
@@ -605,6 +606,7 @@ class RenderMixin:
 
     def _execute_preflight_jump(self, action: str, payload):
         """依輸出健檢對話框的「跳到那裡」指令，直接跳轉到出錯的歌詞行、分頁或 9:16 預覽。"""
+        self.export_dialog.hide()  # It stays in front of the main window and would cover the place shown.
         if action == "lyric_line" and payload is not None:
             ln = int(payload)
             self._show_left("歌詞")
@@ -662,6 +664,7 @@ class RenderMixin:
             sfx_items=self.sfx_items,
             include_main=include_main,
             include_short=include_short,
+            main_range=self._get_main_trim_range(),
             short_range=(s_t, e_t),
             short_cfg=short_cfg,
             extra_short_clips=self._get_normalized_extra_shorts() if hasattr(self, "_get_normalized_extra_shorts") else list(getattr(self, "extra_short_clips", None) or ()),
@@ -698,7 +701,7 @@ class RenderMixin:
                 )
 
         if include_main and bool(style_cfg.get("enable_prelude")):
-            from core.cinematic.prelude import frames_before_lyrics, images_for
+            from core.cinematic.prelude import check_title, frames_before_lyrics, images_for
 
             ms_t, me_t = self._get_main_trim_range() if hasattr(self, "_get_main_trim_range") else (0.0, None)
             fps_val = int(style_cfg.get("fps") or 30)
@@ -715,6 +718,24 @@ class RenderMixin:
                             code="prelude_images_missing",
                             title="前奏動畫圖片設定無效",
                             detail=str(exc),
+                            jump_label="前往電影前奏",
+                            jump_action="setting",
+                            jump_payload="ent_prelude",
+                        ),
+                    )
+                try:
+                    check_title(style_cfg, self.ent_song_title.text().strip() or os.path.splitext(os.path.basename(a_path))[0])
+                except ValueError as exc:
+                    report.issues.insert(
+                        0,
+                        PreflightIssue(
+                            severity="error",
+                            code="prelude_title_too_long",
+                            title="前奏動畫放不下歌名",
+                            detail=str(exc),
+                            jump_label="前往修改歌名",
+                            jump_action="setting",
+                            jump_payload="ent_song_title",
                         ),
                     )
 
@@ -741,7 +762,7 @@ class RenderMixin:
             QMessageBox.warning(self, "沒有可用前奏", "請先對齊歌詞，並確認主片起點加上預留秒數早於首句歌詞。")
             return
         audio = self.ent_audio.text().strip()
-        cfg["storyboard_items"] = [s for s in self.storyboard_items if not s.get("fill")]
+        cfg["storyboard_items"] = list(self.storyboard_items)
         try:
             images = images_for(cfg, audio, self.ent_visual.text().strip())
         except (ValueError, OSError) as exc:
@@ -922,7 +943,10 @@ class RenderMixin:
         a_path = self.ent_audio.text().strip()
         v_path = self.ent_visual.text().strip()
         out_dir = self._get_valid_output_dir(create_if_missing=True)
-        if self._run_preflight_and_confirm(include_main=True, include_short=self.sw_dual_short.isChecked(), fast_burn=True) != "proceed":
+        main_on, short_on = self.sw_export_main.isChecked(), self.sw_dual_short.isChecked()
+        if not main_on and not short_on:
+            return
+        if self._run_preflight_and_confirm(include_main=main_on, include_short=short_on, fast_burn=True) != "proceed":
             return
         export_lines = self._build_export_lines()
         if not export_lines:
@@ -934,7 +958,7 @@ class RenderMixin:
         W, H = get_canvas_size(self.cb_aspect.currentText())
         fps = int(self.cb_fps.currentText().replace("fps", "").split()[0])
         clean_title = self._clean_filename(self.ent_song_title.text().strip() or "MV_Subtitled")
-        output_path = os.path.join(out_dir, f"{clean_title}_fastsub.mp4")
+        output_path = os.path.join(out_dir, f"{clean_title}_fastsub.mp4") if main_on else ""
 
         _, _, c_glow = get_theme_colors(self.cb_color.currentText())
         trim_s, trim_e = self._get_main_trim_range()
@@ -1017,7 +1041,9 @@ class RenderMixin:
         self.is_rendering = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
-        if len(short_fast_jobs) > 1:
+        if not main_on:
+            self._set_status(f"啟動極速燒錄（{len(short_fast_jobs)} 支 9:16 短影音）...", theme.WARN)
+        elif len(short_fast_jobs) > 1:
             self._set_status(f"啟動多重極速燒錄（整首主片 + {len(short_fast_jobs)} 支 9:16 短影音）...", theme.WARN)
         elif short_fast_jobs:
             self._set_status("啟動雙重極速燒錄（整首主片 + 9:16 短影音）...", theme.WARN)
@@ -1054,7 +1080,7 @@ class RenderMixin:
             short_jobs_list = [short_fast_job]
         else:
             short_jobs_list = []
-        has_short = bool(short_jobs_list)
+        has_short, has_main = bool(short_jobs_list), bool(output_path)  # No path: only the shorts.
 
         def _on_main(pct, msg):
             mapped = pct * 0.65 if has_short else pct
@@ -1067,48 +1093,51 @@ class RenderMixin:
                 a_path, self.full_audio_mix(), v_path, self._signals.progress.emit)
             eff_a_path = mixed_temp_wav or a_path
 
-            # 前奏動畫是第二道工序，兩道都完成才取代舊檔
-            with safe_output(output_path) as main_out:
-                lyrics_aligner.fast_burn_subtitles_ffmpeg(
-                    audio_path=eff_a_path,
-                    visual_path=v_path,
-                    output_path=main_out.path,
-                    ass_content=ass_content,
-                    width=W,
-                    height=H,
-                    fps=fps,
-                    quality_mode=quality_mode,
-                    use_gpu=use_gpu,
-                    bg_dim_pct=bg_dim,
-                    bg_motion=bg_motion,
-                    start_sec=float(main_start_sec or 0.0),
-                    clip_dur=main_clip_dur,
-                    enable_loudnorm=enable_loudnorm,
-                    cancel_event=self.cancel_render_event,
-                    progress_callback=_on_main,
-                )
-                if prelude and prelude[0].get("enable_prelude"):
-                    from core.cinematic.prelude import apply_external
-                    cfg, title, subs = prelude
-                    apply_external(
-                        main_out.path,
-                        dict(cfg, width=W, height=H, fps=fps),
-                        a_path,
-                        v_path,
-                        title,
-                        subs,
-                        main_start_sec,
-                        main_start_sec + main_clip_dur if main_clip_dur else None,
-                        lambda pct, msg: _on_main(99, msg),
-                        self.cancel_render_event,
+            outputs = []
+            if has_main:
+                # 前奏動畫是第二道工序，兩道都完成才取代舊檔
+                with safe_output(output_path) as main_out:
+                    lyrics_aligner.fast_burn_subtitles_ffmpeg(
+                        audio_path=eff_a_path,
+                        visual_path=v_path,
+                        output_path=main_out.path,
+                        ass_content=ass_content,
+                        width=W,
+                        height=H,
+                        fps=fps,
+                        quality_mode=quality_mode,
+                        use_gpu=use_gpu,
+                        bg_dim_pct=bg_dim,
+                        bg_motion=bg_motion,
+                        start_sec=float(main_start_sec or 0.0),
+                        clip_dur=main_clip_dur,
+                        enable_loudnorm=enable_loudnorm,
+                        cancel_event=self.cancel_render_event,
+                        progress_callback=_on_main,
                     )
-            outputs = [main_out.final]
+                    if prelude and prelude[0].get("enable_prelude"):
+                        from core.cinematic.prelude import apply_external
+                        cfg, title, subs = prelude
+                        apply_external(
+                            main_out.path,
+                            dict(cfg, width=W, height=H, fps=fps),
+                            a_path,
+                            v_path,
+                            title,
+                            subs,
+                            main_start_sec,
+                            main_start_sec + main_clip_dur if main_clip_dur else None,
+                            lambda pct, msg: _on_main(99, msg),
+                            self.cancel_render_event,
+                        )
+                outputs.append(main_out.final)
             if short_jobs_list:
                 n_sh = len(short_jobs_list)
-                span_sh = 35.0 / float(max(1, n_sh))
+                first = 65.0 if has_main else 0.0
+                span_sh = (100.0 - first) / n_sh
                 for idx_sh, sj in enumerate(short_jobs_list):
-                    p_base = 65.0 + idx_sh * span_sh
-                    lbl_sh = f"[{idx_sh + 2}/{n_sh + 1} 9:16短片 S{idx_sh + 1}]" if n_sh > 1 else "[2/2 9:16短片]"
+                    p_base = first + idx_sh * span_sh
+                    lbl_sh = f"[{idx_sh + 1 + has_main}/{n_sh + has_main} 9:16短片{f' S{idx_sh + 1}' if n_sh > 1 else ''}]"
 
                     def _on_short_i(pct, msg, _pb=p_base, _sp=span_sh, _lb=lbl_sh):
                         self._signals.progress.emit(_pb + pct * (_sp / 100.0), f"{_lb} {msg}", theme.INFO)
@@ -1134,7 +1163,7 @@ class RenderMixin:
                         progress_callback=_on_short_i,
                     )
                     outputs.append(short_out)
-            title_ok = "多重極速直壓完成" if len(outputs) > 2 else ("雙重極速直壓完成" if len(outputs) > 1 else "極速直壓完成")
+            title_ok = "短片極速直壓完成" if not has_main else "多重極速直壓完成" if len(outputs) > 2 else ("雙重極速直壓完成" if len(outputs) > 1 else "極速直壓完成")
             self._signals.renderDone.emit(title_ok, outputs)
         except InterruptedError:
             self._signals.renderCancelled.emit("已取消極速壓製")
@@ -1361,7 +1390,7 @@ class RenderMixin:
                 out_dir = os.path.dirname(os.path.abspath(outputs[0]))
             s_title = self.ent_song_title.text().strip() or "MV_Rendered"
             clean_title = self._clean_filename(s_title)
-            is_short_only = (title == "9:16 短片合成完成")
+            is_short_only = title in ("9:16 短片合成完成", "短片極速直壓完成")
             # 主片＋9:16 雙重／多重輸出（高畫質或極速直壓）時，9:16 短片也要連動產出直式封面（排除僅多出 _KTV.mp4 的情況）
             has_short_outputs = any(not str(p).endswith("_KTV.mp4") for p in outputs[1:])
             is_dual_short = title in ("雙重輸出合成完成", "雙重極速直壓完成", "多重極速直壓完成") and has_short_outputs

@@ -890,6 +890,19 @@ def _probe_media_duration(media_path: str) -> float:
     return 0.0
 
 
+def _flatten_filters(path: str) -> List[str]:
+    """透明圖片以黑色為底，與高畫質輸出相同；否則 FFmpeg 會露出透明處底下殘留的顏色。"""
+    from PIL import Image
+
+    from core.still import has_alpha
+
+    try:
+        with Image.open(path) as image:
+            return ["format=gbrap", "premultiply=inplace=1"] if has_alpha(image) else []
+    except OSError:
+        return []
+
+
 @writes_safely
 def fast_burn_subtitles_ffmpeg(
     audio_path: str,
@@ -955,6 +968,8 @@ def fast_burn_subtitles_ffmpeg(
         chain = repair(abs_visual_path).rstrip(",")
         if chain:
             vf_parts.append(chain)
+    else:
+        vf_parts[:0] = _flatten_filters(abs_visual_path)
     dim_clamped = max(0, min(75, int(bg_dim_pct)))
     if dim_clamped > 0:
         factor = max(0.2, 1.0 - dim_clamped / 100.0)
@@ -1119,6 +1134,8 @@ def fast_preview_clip_ffmpeg(
         chain = repair(os.path.abspath(visual_path)).rstrip(",")
         if chain:
             vf_parts.append(chain)
+    elif visual_path:
+        vf_parts[:0] = _flatten_filters(visual_path)
     dim_clamped = max(0, min(75, int(bg_dim_pct)))
     if dim_clamped > 0:
         factor = max(0.2, 1.0 - dim_clamped / 100.0)

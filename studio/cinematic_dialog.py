@@ -9,8 +9,6 @@ from PyQt6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -20,33 +18,26 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
-    QVBoxLayout,
 )
 
 from core.cinematic.jobs import STYLES, look_key, scan
 from core.cinematic.palette import COLOURS
 from core.cinematic.weather import WEATHER
+from studio.workspace import hint
+from ui_tools import tool_layout
+from ui_widgets import PlainComboBox, ToggleSwitch
 
 
 class CinemaDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Dreamer Studio Pro  •  無聲前奏動畫")
-        self.resize(680, 565)
+        self.resize(700, 640)
         self.setMinimumWidth(560)
         self.setAcceptDrops(True)
         self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
-        v = QVBoxLayout(self)
-        v.setContentsMargins(24, 22, 24, 22)
-        v.setSpacing(12)
-        head = QLabel("無聲前奏動畫")
-        head.setProperty("heading", True)
-        v.addWidget(head)
-        intro = QLabel(
-            "每首歌一個資料夾，放入音檔、同名歌詞及圖片。可直接拖入單曲或整批資料夾。"
-        )
-        intro.setWordWrap(True)
-        v.addWidget(intro)
+        v = tool_layout(self, "前奏", "整批製作無聲前奏動畫")
+        v.addWidget(hint("每首歌一個資料夾，放入音檔、同名歌詞及圖片。可直接拖入單曲或整批資料夾。"))
         line = QHBoxLayout()
         v.addLayout(line)
         self.path = QLineEdit()
@@ -57,10 +48,11 @@ class CinemaDialog(QDialog):
         line.addWidget(self.browse)
         self.browse.clicked.connect(self.choose)
         row_gap = QHBoxLayout()
-        self.style_box = QComboBox()
+        self.style_box = PlainComboBox()
         self.style_box.setAccessibleName("前奏動畫風格")
         for key, label in STYLES.items():
             self.style_box.addItem(label, key)
+        self.style_box.setMinimumWidth(210)
         row_gap.addWidget(self.style_box)
         row_gap.addWidget(QLabel("動畫在首句歌詞前結束，預留"))
         self.gap = QDoubleSpinBox()
@@ -72,17 +64,18 @@ class CinemaDialog(QDialog):
         row_gap.addStretch()
         v.addLayout(row_gap)
         row_look = QHBoxLayout()
-        self.colour_box, self.weather_box = QComboBox(), QComboBox()
+        self.colour_box, self.weather_box = PlainComboBox(), PlainComboBox()
         for box, title, choices in ((self.colour_box, "配色", COLOURS), (self.weather_box, "天氣效果", WEATHER)):
             box.setAccessibleName("前奏" + title)
+            box.setMinimumWidth(150)
             for key, label in choices.items():
                 box.addItem(label, key)
             row_look.addWidget(QLabel(title))
             row_look.addWidget(box)
         row_look.addStretch()
         v.addLayout(row_look)
-        v.addWidget(QLabel("只輸出無聲動畫。要套用到原本 MV，請在主視窗左側「元素」開啟「電影前奏」。"))
-        self.watch = QCheckBox("持續監看此資料夾，素材穩定 15 秒後自動製作")
+        v.addWidget(hint("只輸出無聲動畫。要套用到原本 MV，請在主視窗左側「元素」開啟「電影前奏」。"))
+        self.watch = ToggleSwitch("持續監看此資料夾，素材穩定 15 秒後自動製作")
         v.addWidget(self.watch)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -323,7 +316,9 @@ def show_dialog(parent):
 
 
 def standalone(root):
+    from ui_widgets import STUDIO_QSS
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setStyleSheet(STUDIO_QSS)
     dlg = CinemaDialog()
     dlg.show()
     if root:

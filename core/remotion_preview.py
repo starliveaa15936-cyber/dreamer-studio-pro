@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from mv_renderer import resolve_serif_font_path
 
@@ -259,7 +259,7 @@ def _load_font_cached(font_path: str, size: int) -> ImageFont.FreeTypeFont | Ima
 def _load_brand_logo_cached(logo_path: str, max_w: int, max_h: int, mtime_ns: int) -> Optional[Image.Image]:
     try:
         with Image.open(logo_path) as im:
-            rgba = im.convert("RGBA")
+            rgba = ImageOps.exif_transpose(im).convert("RGBA")
         w, h = rgba.size
         if w <= 0 or h <= 0:
             return None

@@ -63,6 +63,7 @@ from core.hdr import curve, filters, repair
 from core import shot_grade
 from core.overlay_track import OverlayTrack
 from core.shot_effects import gpu_view, has_camera, transform, playback
+from core.still import open_still
 from core.beat_analyzer import (
     analyze_audio_rhythm,
     plan_storyboard_schedule,
@@ -380,8 +381,7 @@ def _is_dark_source(path: Optional[str]) -> bool:
         return False
     if path.lower().endswith(_VIDEO_EXTS):
         return _is_black_video(path, float(probe_media_info(path)["duration"]), level=100)
-    with Image.open(path) as im:
-        return max(hi for _, hi in im.convert("RGB").getextrema()) <= 100
+    return max(hi for _, hi in open_still(path).getextrema()) <= 100
 
 
 def verify_rendered_mp4(
@@ -617,8 +617,7 @@ def _load_cover_image(path: str) -> Optional[Image.Image]:
             return Image.fromarray(vc.get_frame(0)).convert("RGBA")
         finally:
             _safe_close_clip(vc)
-    with Image.open(path) as im:
-        return im.convert("RGBA")
+    return open_still(path).convert("RGBA")
 
 
 def _build_frame_renderer(
@@ -670,8 +669,7 @@ def _build_frame_renderer(
             # 影片分鏡不預先開啟 VideoFileClip，等到本分段真正播到該鏡位時才按需開啟！
             return {"type": "video", "asset": None, "dur": 1.0, "path": path}
         try:
-            with Image.open(path) as im:
-                img_raw = im.convert("RGB")
+            img_raw = open_still(path)
         except Exception:
             logger.warning("略過無法辨識的圖片素材：%s", path, exc_info=True)
             return None
@@ -1632,6 +1630,7 @@ def export_spotify_canvas(
     fps: int = 30,
     width: int = 1080,
     height: int = 1920,
+    cancel_check: Callable[[], bool] = lambda: False,
 ) -> str:
     """
     匯出符合 Spotify for Artists 規範的 9:16 無聲無縫循環 Canvas MP4（3~8 秒、yuv420p、無音軌 -an）。
@@ -1657,8 +1656,7 @@ def export_spotify_canvas(
                 return np.asarray(im, dtype=np.uint8)
         else:
             if visual_path and os.path.isfile(visual_path):
-                with Image.open(visual_path) as im:
-                    raw = im.convert("RGB")
+                raw = open_still(visual_path)
             else:
                 raw = create_default_studio_backdrop(W, H).convert("RGB")
             over_img = prepare_animated_bg_base(raw, W, H, blur_radius=0, overscan=1.12).convert("RGB")
@@ -1682,7 +1680,7 @@ def export_spotify_canvas(
             codec="libx264",
             preset="fast",
             ffmpeg_params=["-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an"],
-            cancel_check=lambda: False,
+            cancel_check=cancel_check,
         )
         return output_path
     finally:
