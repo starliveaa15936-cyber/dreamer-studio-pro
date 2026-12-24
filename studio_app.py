@@ -1332,7 +1332,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
 
     # ==================== Worker 信號連結 ====================
     def open_youtube_publish_dialog(self):
-        """開啟 100% 本機免費 YouTube 上架文案與大字縮圖套件視窗。"""
+        """開啟 YouTube 上架文案、大字縮圖與上傳視窗。"""
         from ui_widgets import YouTubePublishDialog
         s_sec = self._parse_time_str(self.ent_short_start.text()) if hasattr(self, "ent_short_start") else 0.0
         e_sec = self._parse_time_str(self.ent_short_end.text()) if hasattr(self, "ent_short_end") else 0.0
