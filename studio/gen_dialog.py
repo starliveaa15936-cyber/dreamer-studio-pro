@@ -499,6 +499,11 @@ class Generator(QDialog):
         self.check_btn = button(bottom, "測試連線", lambda: self.start(check=True))
         self.generate = button(bottom, "生成圖片", lambda: self.start())
         self.generate.setProperty("variant", "primary")
+        self.hint, self.complaint = "", None
+        for changed in (self.key_input.textChanged, self.limit.valueChanged, self.available.valueChanged,
+                        self.exchange.valueChanged, self.prompt.textChanged, self.confirm.toggled,
+                        self.song.changed, self.song.editor.textChanged):
+            changed.connect(self.settle)
         for btn in self.findChildren(QPushButton):
             btn.setAutoDefault(False)  # Enter in an amount field must not press one of these.
         for box in (self.kind, self.provider, self.size, self.duration, self.ratio):
@@ -519,6 +524,15 @@ class Generator(QDialog):
     @property
     def whole_song(self):
         return self.kind.currentIndex() == 2
+
+    def complain(self, problem):
+        self.complaint = str(problem)
+        self.status.setText(self.complaint)
+
+    def settle(self, *_):
+        """What was wrong with the old value does not apply to the new one."""
+        if self.status.text() == self.complaint:
+            self.status.setText(self.hint)
 
     def key_hint(self):
         state = "已載入 Windows 加密金鑰" if self.has_saved_key else "未儲存的金鑰只在此視窗使用"
@@ -545,7 +559,7 @@ class Generator(QDialog):
             self.key_hint()
             self.status.setText("已加密儲存在此 Windows 帳戶。請按測試連線確認模型存取。")
         except Problem as exc:
-            self.status.setText(str(exc))
+            self.complain(exc)
         except Exception:
             self.status.setText("本機儲存失敗，請檢查權限。")
 
@@ -692,11 +706,12 @@ class Generator(QDialog):
             self.ratio.setCurrentIndex(0)
         self.ratio.model().item(2).setEnabled(not video)
         self.confirm.setChecked(False)
-        self.status.setText(
+        self.hint = (
             "影片使用 720p，送出前會再次確認費用。" if video
             else "每句歌詞生成一張，檔名就是歌詞。只傳送上面的文字、參考圖與輸出設定。" if song
             else "預設生成一張圖片。只傳送提示詞、參考圖與輸出設定，不使用 Flow。"
         )
+        self.status.setText(self.hint)
         self.generate.setText("生成影片…" if video else "生成圖片")
         j = self.spec(True)
         if personal:
@@ -801,7 +816,7 @@ class Generator(QDialog):
         job, count = self.spec(True), len(self.song.chosen())
         if song:
             title = "確認整首歌的費用"
-            question = (f"生成 {count} 張圖片，合計約 US$ {job.estimate * count:.2f}。\n"
+            question = (f"生成 {count} 張圖片，合計約 US$ {job.estimate * count:.2f}，實際費用隨模型思考的多寡增減。\n"
                         + ("費用由這把金鑰所屬的專案負擔。" if self.personal
                            else f"費用由末碼 {self.checked_profile[0][-6:]} 的計費帳戶負擔，請先核對抵免額。")
                         + "\n中途可以停止，還沒送出的不計費。確定開始？")
@@ -855,7 +870,7 @@ class Generator(QDialog):
             self.worker.finished.connect(self.finish)
             self.worker.start()
         except Problem as exc:
-            self.status.setText(str(exc))
+            self.complain(exc)
 
     def set_busy(self, on):
         for widget in (self.form_side, self.history_side, self.check_btn, self.generate):
@@ -879,7 +894,7 @@ class Generator(QDialog):
         if not self.worker.stopped:
             self.status.setText(f"已處理 {len(self.tally)} / {len(self.sent)} 張，完成的會直接加入素材庫。")
 
-    def song_result(self, w):
+    def song_result(self, w, spent):
         """What to tell after a whole song, and what is left to do."""
         missed = [detail for status, detail in self.tally.values() if status != "完成"]
         done, unsent = len(self.tally) - len(missed), len(self.sent) - len(self.tally)
@@ -888,7 +903,7 @@ class Generator(QDialog):
                 self.song.mark(row, "沒有送出")
         said = [w.error] if w.error else []
         if done:
-            said.append(f"完成 {done} 張，已加入素材庫。")
+            said.append(f"完成 {done} 張，費用約 US$ {spent:.2f}，已加入素材庫。")
         if missed:
             said.append(f"{len(missed)} 張失敗，最後一次的原因：{missed[-1]}。")
         if unsent and not w.error:
@@ -906,15 +921,16 @@ class Generator(QDialog):
         self.worker = None
         if w.path:
             self.shelf.import_paths([w.path])
+        spent = self.lib.total() - self.checked_total if w.song else 0
         if w.song:  # What is left covers the lines that failed, so they can be tried again at once.
             rate = self.exchange.value() if self.exchange.isVisibleTo(self) else 1
-            self.available.setValue(self.available.value() - (self.lib.total() - self.checked_total) * rate)
+            self.available.setValue(self.available.value() - spent * rate)
         elif not w.check:
             self.available.setValue(0)
         self.load_history()
         self.refresh()
         self.status.setText(
-            self.song_result(w) if w.song
+            self.song_result(w, spent) if w.song
             else w.error
             or (
                 "已加入素材庫，可預覽並拖至時間軸。"

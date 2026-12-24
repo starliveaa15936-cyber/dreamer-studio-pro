@@ -97,7 +97,7 @@ class Generation(unittest.TestCase):
                 with self.assertRaises(g.Problem):
                     self.lib.run(j, 0.08, 1, True)
             req.assert_called_once()
-            self.assertEqual(self.lib.total(), 0.0411)
+            self.assertEqual(self.lib.total(), 0.0561)
             self.assertEqual(self.lib.recent()[0]["status"], "待核帳")
 
     def test_images(self):
@@ -115,7 +115,7 @@ class Generation(unittest.TestCase):
                 self.assertEqual(
                     body["generationConfig"]["imageConfig"]["imageSize"], "2K"
                 )
-            self.assertEqual(self.lib.total(), 0.1264)
+            self.assertEqual(self.lib.total(), 0.1458)
 
     def test_video_and_resume(self):
         import imageio_ffmpeg as ff
@@ -280,7 +280,7 @@ class Generation(unittest.TestCase):
         with Image.open(photo) as image:
             self.assertTrue(image.getexif().get_ifd(0x8825) and image.info["comment"])
         job = g.Job("studio", "海浪", refs=[photo])
-        self.assertEqual(job.estimate, 0.0428)
+        self.assertEqual(job.estimate, 0.0578)
         _, calls = self.google(lambda: self.lib.run(job, 1, 1, True, personal_key=KEY), {"name": "found"}, picture())
         text, sent = calls[1][3]["contents"][0]["parts"]
         self.assertEqual((text, sent["inlineData"]["mimeType"]), ({"text": "海浪"}, "image/jpeg"))
@@ -297,6 +297,22 @@ class Generation(unittest.TestCase):
         with self.assertRaisesRegex(g.Problem, "gone.png"):
             self.google(lambda: self.lib.run(g.Job("studio", "海浪", refs=["gone.png"]), 1, 1, True, personal_key=KEY))
         self.assertEqual(len(self.lib.recent()), 1)
+
+    def test_real_cost_replaces_the_estimate(self):
+        """The first numbers are those of the first real picture, drawn on 2026-12-25 with one reference picture."""
+        real = {"promptTokenCount": 1181, "candidatesTokenCount": 1120, "thoughtsTokenCount": 2740,
+                "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 1120}]}
+        words = {"promptTokenCount": 1000, "candidatesTokenCount": 1320,
+                 "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 200}, *real["candidatesTokensDetails"]]}
+        for usage, cost in ((real, 0.0559), (words, 0.0366), ({"promptTokenCount": 1181}, 0.0561), (None, 0.0561)):
+            for batch in (False, True):
+                with self.subTest(usage=usage, batch=batch):
+                    before, job = self.lib.total(), g.Job("studio", "海浪")
+                    run = (lambda: self.lib.run_all([job], 9, 9, True, personal_key=KEY)) if batch else (
+                        lambda: self.lib.run(job, 9, 9, True, personal_key=KEY))
+                    self.google(run, {"name": "found"}, picture() | {"usageMetadata": usage})
+                    self.assertEqual(self.lib.recent()[0]["status"], "完成")
+                    self.assertAlmostEqual(self.lib.total() - before, cost, 6)
 
     def test_what_may_be_on_the_bill(self):
         """Real sockets, because the difference lies in what the network libraries raise."""
@@ -326,7 +342,7 @@ class Generation(unittest.TestCase):
                 (b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n", "未計費", 0),
                 (b"HTTP/1.1 429 Slow down\r\nContent-Length: 0\r\n\r\n", "未計費", 0),
                 (b"HTTP/1.1 402 Pay\r\nContent-Length: 0\r\n\r\n", "付款遭拒", 0),
-                (b"", "待核帳", 0.0411),  # The line went dead after the request was sent.
+                (b"", "待核帳", 0.0561),  # The line went dead after the request was sent.
             ):
                 with self.subTest(reply=reply[:12]):
                     thread = threading.Thread(target=answer, args=(server, reply))
@@ -334,7 +350,7 @@ class Generation(unittest.TestCase):
                     self.assertEqual(attempt(), (status, total))
                     thread.join()
             server.close()
-            self.assertEqual(attempt(), ("未計費", 0.0411))  # Nobody answered, so nothing was sent.
+            self.assertEqual(attempt(), ("未計費", 0.0561))  # Nobody answered, so nothing was sent.
 
     def test_answers_without_a_picture(self):
         job = g.Job("studio", "海浪")

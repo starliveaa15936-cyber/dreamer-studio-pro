@@ -31,12 +31,13 @@ CLOUD = "https://aiplatform.googleapis.com/"
 VEO = "https://us-central1-aiplatform.googleapis.com/v1/"  # Only for videos started before the move to Omni.
 IMAGE = "gemini-nano-banana-3"
 VIDEO = "gemini-omni-1.2-flash"
-# US dollars, the same on both services. https://ai.google.dev/gemini-api/docs/pricing as of 2026-12-23.
-PRICES = {"1K": 0.0336, "2K": 0.0504, "4K": 0.1134}
-# The model thinks before it draws and Google bills that too, at 7.50 per million tokens. How many it takes is not
-# published. Other users measured medians of 830 (1K) and 1,660 (2K), so this allows 1,000 and 1,700. 4K is a guess.
-THINKING = {"1K": 0.0075, "2K": 0.0128, "4K": 0.0128}
-REFERENCE = 0.00168  # Each reference picture adds 1,120 input tokens at 1.50 per million to every picture.
+# US dollars per token, the same on both services. https://ai.google.dev/gemini-api/docs/pricing as of 2026-12-23.
+INPUT, OUTPUT, DRAWN = 1.5e-6, 7.5e-6, 30e-6
+PRICES = {"1K": 1120 * DRAWN, "2K": 1680 * DRAWN, "4K": 3780 * DRAWN}
+# The model thinks before it draws and Google bills that as output, without saying how much to expect. Others measured
+# medians of 830 tokens at 1K and 1,660 at 2K, but the first real picture here, with a reference, took 2,740.
+THINKING = 3000 * OUTPUT
+REFERENCE = 1120 * INPUT  # Each reference picture is paid for again with every picture.
 SECOND = 0.07  # 720p video with sound.
 MAX_REFS = 14
 AT_ONCE = 3  # Pictures of one batch that are being drawn at the same time.
@@ -95,7 +96,7 @@ class Job:
     def estimate(self):
         if self.seconds:
             return round(self.seconds * SECOND, 4)
-        return round(PRICES[self.size] + THINKING[self.size] + len(self.refs) * REFERENCE, 4)
+        return round(PRICES[self.size] + THINKING + len(self.refs) * REFERENCE, 4)
 
     @property
     def required_credit(self):
@@ -352,6 +353,15 @@ def unpack(job, result):
     raise Problem(f"Google 沒有給出{'影片' if job.seconds else '圖片'}{reason}，請換個說法，並留意帳單")
 
 
+def billed(result):
+    """US dollars for the tokens that Google counted for a picture, or None if the answer does not say."""
+    used = result.get("usageMetadata") or {}
+    parts = used.get("candidatesTokensDetails") or []
+    drawn = sum(part.get("tokenCount", 0) for part in parts if part.get("modality") == "IMAGE")
+    words = used.get("candidatesTokenCount", 0) - drawn + used.get("thoughtsTokenCount", 0)
+    return round(used.get("promptTokenCount", 0) * INPUT + words * OUTPUT + drawn * DRAWN, 4) if drawn else None
+
+
 class Library:
     def __init__(self, root=ROOT):
         self.root = root
@@ -434,11 +444,11 @@ class Library:
                 uids.append(uid)
         return uids
 
-    def update(self, uid, status, operation="", path="", usage=None):
+    def update(self, uid, status, operation="", path="", usage=None, spent=None):
         with self.db:
             self.db.execute(
-                "UPDATE jobs SET status=?,operation=?,path=?,usage=? WHERE id=?",
-                (status, operation, path, json.dumps(public_data(usage or {})), uid),
+                "UPDATE jobs SET status=?,operation=?,path=?,usage=?,estimate=coalesce(?,estimate) WHERE id=?",
+                (status, operation, path, json.dumps(public_data(usage or {})), spent, uid),
             )
 
     def payer(self, jobs, personal_key, expected=None):
@@ -478,7 +488,7 @@ class Library:
         finally:
             tmp.unlink(missing_ok=True)
         usage = None if personal else result.get("usageMetadata", result.get("usage"))
-        self.update(uid, "完成", path=str(path), usage=usage)
+        self.update(uid, "完成", path=str(path), usage=usage, spent=billed(result))
         return str(path)
 
     def failed(self, uid, exc, op=""):
@@ -543,6 +553,7 @@ class Library:
 
         ``stop`` is asked before each picture is sent. Pictures already sent are still collected, because they
         are paid for. ``report`` hears the index of a job, its status, and the saved file or what went wrong.
+        The bill says what a picture really cost. The batch ends when the next one may no longer fit the budget.
         """
         if not confirmed:
             raise Problem("請先確認張數與費用")
@@ -554,13 +565,20 @@ class Library:
             raise Problem("餘額或月預算不足，一張都沒有送出。")
         pictures = reference_parts(jobs[0].refs)
         headers = connect_personal(jobs, personal_key) if personal else connect(jobs[0], cfg)
+        room, price = min(limit, self.total() + available), max(job.estimate for job in jobs)
         uids = self.reserve_all(jobs, project, limit, available, expected_total)
         url = jobs[0].endpoint.format(project=project)
         waiting, running, missed = deque(range(len(jobs))), {}, 0
+
+        def fits():
+            """One more is affordable, even if all that are on their way cost as much as the dearest so far."""
+            settled = self.total() - sum(jobs[i].estimate for i in (*waiting, *running.values()))
+            return settled + (len(running) + 1) * price <= room
+
         try:
             with ThreadPoolExecutor(AT_ONCE) as pool:
                 while True:
-                    while waiting and len(running) < AT_ONCE and missed < GIVE_UP and not stop():
+                    while waiting and len(running) < AT_ONCE and missed < GIVE_UP and fits() and not stop():
                         i = waiting.popleft()
                         self.update(uids[i], "處理中")
                         running[pool.submit(request, url, headers, jobs[i].body(pictures))] = i
@@ -570,13 +588,17 @@ class Library:
                     for reply in wait(running, return_when=FIRST_COMPLETED).done:
                         i = running.pop(reply)
                         try:
-                            status, detail = "完成", self.finish(uids[i], jobs[i], reply.result(), personal)
+                            result = reply.result()
+                            price = max(price, billed(result) or 0)
+                            status, detail = "完成", self.finish(uids[i], jobs[i], result, personal)
                             missed = 0
                         except Exception as exc:  # noqa: BLE001 - one bad picture must not lose the others
                             status = self.failed(uids[i], exc)
                             detail = str(exc) if isinstance(exc, Problem) else "無法儲存這張圖片，請檢查磁碟空間並留意帳單"
                             missed += 1
                         report(i, status, detail)
+            if waiting and missed < GIVE_UP and not fits() and not stop():
+                raise Problem(f"實際費用比估計高，再生成可能超過上限，所以先停下來。{len(waiting)} 張沒有送出、不計費。")
         finally:
             with self.db:  # Never sent, so there is nothing to account for.
                 self.db.executemany("DELETE FROM jobs WHERE id=? AND status='排隊中'", [(uids[i],) for i in waiting])

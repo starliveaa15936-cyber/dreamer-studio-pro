@@ -19,7 +19,7 @@ from core import gen_media as g
 from core.lyric_match import line_keys, match
 
 KEY = "AIza" + "Q" * 35
-ONE = 0.0411  # Estimate of one 1K picture.
+ONE = 0.0561  # Estimate of one 1K picture.
 SONG = [
     "雨停在最後一班車的窗邊", "如果你還記得，那個夏天的歌", "就讓遠方的浪聲帶我回來？", "如果你還記得，那個夏天的歌",
     "[!]Don't let me go || 別讓我走", 'What / if: "we" <run>* \\ away', "愛", "CON", "99個夜晚…", "3", "♪ ♪",
@@ -36,6 +36,7 @@ class Google:
 
     def __init__(self):
         self.sent, self.bodies, self.trouble = [], [], {}
+        self.thoughts = 0  # Tokens the model takes to think. The answer says what a picture cost if this is set.
         self.on_connect = lambda: None
         self.go = threading.Event()  # Clear it to hold back the replies.
         self.go.set()
@@ -53,7 +54,10 @@ class Google:
         data = io.BytesIO()
         Image.new("RGB", (16, 9), colour(lyric)).save(data, "PNG")
         return {"candidates": [{"content": {"parts": [
-            {"inlineData": {"data": base64.b64encode(data.getvalue()).decode()}}]}}]}
+            {"inlineData": {"data": base64.b64encode(data.getvalue()).decode()}}]}}],
+                "usageMetadata": {
+            "thoughtsTokenCount": self.thoughts, "candidatesTokenCount": 1120,
+            "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 1120}]} if self.thoughts else {}}
 
 
 class Batch(unittest.TestCase):
@@ -113,6 +117,25 @@ class Batch(unittest.TestCase):
         self.google.on_connect = lambda: None
         self.draw(jobs, round(need + ONE, 4), need)
         self.assertEqual(len(self.google.sent), len(jobs))
+
+    def test_dearer_than_estimated(self):
+        """The budget holds for what the pictures really cost, and what is left can follow with a new one."""
+        jobs = self.jobs()
+        need = g.credit(jobs)
+        self.google.thoughts = 3360  # A little more than estimated is covered by the margin.
+        self.draw(jobs, available=need)
+        self.assertEqual((len(self.google.sent), self.lib.total()), (11, round(11 * 0.0588, 4)))
+        self.google.thoughts = 9000
+        for limit, available in ((99, need), (need, 99)):
+            with self.subTest(limit=limit, available=available):
+                before = self.lib.total()
+                self.google.sent.clear()
+                with self.assertRaisesRegex(g.Problem, "5 張沒有送出"):
+                    self.draw(jobs, round(before + limit, 4), available)
+                self.assertEqual(self.lib.total(), round(before + 6 * 0.1011, 4))
+                self.assertEqual({row["status"] for row in self.lib.recent()}, {"完成"})
+        self.draw([job for job in jobs if job.name not in self.google.sent])
+        self.assertEqual(Counter(self.google.sent), Counter(job.name for job in jobs))
 
     def test_stop_and_retry_never_pay_twice(self):
         jobs, done = self.jobs(), {}
@@ -258,23 +281,25 @@ class Window(unittest.TestCase):
         window.song.tree.setCurrentItem(window.song.rows[2][2])
         window.song.editor.setPlainText("雨夜的車站")
         self.google.trouble = {song[1]: g.NotBilled("HTTP 503")}
+        self.google.thoughts = 9000
         self.draw(window)
         self.ask.assert_called_once()
-        self.assertIn("4 張圖片，合計約 US$ 0.17", self.ask.call_args.args[2])
+        self.assertIn("4 張圖片，合計約 US$ 0.23", self.ask.call_args.args[2])
         self.assertEqual(sorted(self.google.sent), sorted([song[0], song[1], "雨夜的車站", song[3]]))
         for lyric, body in zip(self.google.sent, self.google.bodies):
             text, picture = body["contents"][0]["parts"]
             self.assertEqual(text["text"].splitlines()[::2], ["水彩", lyric])
             self.assertIn("inlineData", picture)
         self.assertEqual(self.states(window), ["完成", "失敗，未計費", "完成", "完成"])
-        self.assertIn("HTTP 503", window.status.text())
+        self.assertRegex(window.status.text(), "完成 3 張，費用約 US\\$ 0.30.*HTTP 503")
+        self.assertEqual(window.available.value(), round(1 - 3 * 0.1011, 3))
         self.assertEqual(self.ticked(window), [song[1]])
 
         self.draw(window)  # Pressing the button again only sends what is missing.
         self.assertEqual(self.google.sent[4:], [song[1]])
         self.assertEqual(self.states(window), ["完成"] * 4)
         self.assertFalse(window.generate.isEnabled())
-        self.assertEqual(window.lib.total(), round(4 * 0.0428, 4))
+        self.assertEqual(window.lib.total(), round(4 * 0.1011, 4))
         window.close()
 
         again = self.open()
@@ -310,6 +335,39 @@ class Window(unittest.TestCase):
         self.dialog.save_gemini_api_key_secret.assert_not_called()
         self.assertEqual((self.ticked(window), window.generate.isEnabled()), ([], False))
         self.assertEqual((window.worker, self.google.sent, window.lib.recent()), (None, [], []))
+        window.close()
+
+    def test_a_complaint_ends_when_its_cause_is_changed(self):
+        from PyQt6.QtCore import Qt
+        window = self.open()
+        hint, words = window.status.text(), window.song.editor
+        for cause, spoil, mend in (
+            ("4000", lambda: words.setPlainText("長" * 4001), lambda: words.setPlainText("雨夜")),
+            ("金鑰", window.key_input.clear, lambda: window.key_input.setText(KEY)),
+            ("本機月預算", lambda: window.limit.setValue(0.1), lambda: window.limit.setValue(1)),
+            ("本次上限", lambda: window.available.setValue(0.1), lambda: window.available.setValue(1)),
+            ("本次上限", lambda: window.available.setValue(0.1), lambda: window.song.check(Qt.CheckState.Unchecked)),
+        ):
+            with self.subTest(cause):
+                spoil()
+                window.start()
+                self.assertIn(cause, window.status.text())
+                mend()
+                self.assertEqual(window.status.text(), hint)
+        window.song.check(Qt.CheckState.Checked)
+        window.available.setValue(1)
+        self.draw(window)
+        result = window.status.text()
+        window.available.setValue(2)
+        self.assertIn("完成 4 張", result)
+        self.assertEqual(window.status.text(), result)  # This is no complaint, so it stays.
+
+        window.kind.setCurrentIndex(0)
+        window.prompt.setPlainText("海浪")
+        window.start()
+        self.assertIn("費用確認", window.status.text())
+        window.confirm.setChecked(True)
+        self.assertEqual(window.status.text(), window.hint)
         window.close()
 
     def test_stop(self):
