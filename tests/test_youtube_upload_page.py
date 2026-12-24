@@ -131,7 +131,7 @@ class Confirming(PageCase):
         self.assertEqual(video["data"], self.data)
         for part in ("雨夜錄音室", "海邊車站_rendered.mp4", "3:33，1920×1080", about["snippet"]["title"], about["snippet"]["description"],
                      "、".join(about["snippet"]["tags"]), "私人", when.strftime("%Y/%m/%d"), when.strftime("%H:%M"), "會標示",
-                     "否，不是兒童專屬", "海邊車站_thumb.jpg", "海邊車站.srt（繁體中文）", "雨夜歌單", "影片 1 支、其他 500 單位",
+                     "否，不是兒童專屬", "海邊車站_thumb.jpg", "海邊車站.srt（繁體中文，名稱「歌詞」）", "雨夜歌單", "影片 1 支、其他 500 單位",
                      "YouTube 服務條款（包括 YouTube 社群規範）", "https://www.youtube.com/t/terms"):
             self.assertIn(part, shown)
         self.assertEqual((len(self.youtube.captions), len(self.youtube.thumbnails), len(self.youtube.entries)), (1, 1, 1))

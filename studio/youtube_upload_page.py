@@ -134,7 +134,7 @@ def notes(plan, info, standing, used):
                       "就會用新的內容從頭上傳。", False))
     elif standing.state == "extras":
         found.append((f"影片已經在 {when} 上傳{code}，這次只補送缺的部分。"
-                      "標題、說明、標示和公開時間要到 YouTube Studio 修改。", False))
+                      "標題、說明、標示和公開時間要到 YouTube 工作室修改。", False))
     elif standing.state == "done":
         found.append((f"這個檔案在 {when} 已經上傳過{code}。再傳一次，頻道上可能會多一支相同的影片。", True))
     elif standing.state == "unclear":
@@ -155,7 +155,7 @@ class ConfirmUpload(QDialog):
     """Everything that will be sent for one video. Only its upload button makes an Approval."""
 
     AGAIN = {"done": "我知道可能會多一支相同的影片，仍要再傳一次",
-             "unclear": "我已到 YouTube Studio 確認沒有這支影片，要重新上傳"}
+             "unclear": "我已到 YouTube 工作室確認沒有這支影片，要重新上傳"}
 
     def __init__(self, parent, channel, plan, file, seen, info, standing, used):
         super().__init__(parent)
@@ -189,9 +189,9 @@ class ConfirmUpload(QDialog):
             self._row("影片檔", f"{os.path.basename(plan.video)}\n{seconds // 60}:{seconds % 60:02d}，{info['width']}×{info['height']}，"
                                 f"{file_note(plan.video)}" + ("\n直式且不超過 3 分鐘，YouTube 會當成 Shorts。" if plan.short else ""))
             self._row("標題", plan.title, bold=True)
-            self._row("瀏覽權限", "私人，只有你看得到", bold=True)
+            self._row("瀏覽權限", "私人，觀眾看不到", bold=True)
             self._row("公開時間", f"{clock(plan.publish_at)}（UTC{plan.publish_at.astimezone():%:z}）\n到時由 YouTube 自動公開。"
-                      if plan.publish_at else "沒有排定。會一直是私人，直到你自己到 YouTube Studio 修改。", bold=bool(plan.publish_at))
+                      if plan.publish_at else "沒有排定。會一直是私人，直到你自己到 YouTube 工作室修改。", bold=bool(plan.publish_at))
             self._row("AI 標示", "會標示：含有 AI 生成的音樂或逼真畫面" if plan.synthetic else "不標示 AI 內容")
             self._row("兒童製作", "是，兒童專屬" if plan.made_for_kids else "否，不是兒童專屬")
         if "thumbnail" in steps:
@@ -201,7 +201,7 @@ class ConfirmUpload(QDialog):
             self._row("縮圖", f"{os.path.basename(plan.thumbnail)}\n{file_note(plan.thumbnail)}", picture)
         if "captions" in steps:
             name = next(name for name, value in LANGUAGES if value == plan.language)
-            self._row("字幕", f"{os.path.basename(plan.captions)}（{name}）\n{file_note(plan.captions)}")
+            self._row("字幕", f"{os.path.basename(plan.captions)}（{name}，名稱「{y.TRACKS[plan.language]}」）\n{file_note(plan.captions)}")
         if "playlist" in steps:
             self._row("播放清單", plan.playlist_title)
         if not rest:
@@ -299,7 +299,7 @@ class UploadPage(QWidget):
         self.setup = hint(
             f"第一次使用要先準備自己的 Google Cloud 用戶端檔案。1. 到 {link(CLIENT_PAGE, '個人模式設定頁')} 選 Desktop app，"
             f"按 Continue 後下載 JSON。2. 在同一個專案啟用 {link(API_PAGE, 'YouTube Data API v3')}。"
-            "3. 回來選擇這個 JSON 檔。圖文步驟在操作手冊的「上傳到 YouTube」。", links=True)
+            "3. 回來選擇這個 JSON 檔。詳細步驟在操作手冊的「上傳到 YouTube」。", links=True)
         lay.addWidget(self.setup)
         lay.addWidget(hint(
             "這項功能使用 YouTube API 服務。登入後，程式會讀取你的頻道名稱和播放清單。影片、縮圖、字幕和文字只在你逐支確認後"
@@ -341,9 +341,9 @@ class UploadPage(QWidget):
     def _video_card(self):
         card, lay = make_card("這支影片", "一次一支。長片和短片請分開上傳，各自確認。")
         add = self._grid(lay)
-        self.video = PlainComboBox()
+        self.video = QComboBox()
         self.video.setAccessibleName("影片檔")
-        self.video.setSizeAdjustPolicy(PlainComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.video.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.video.currentIndexChanged.connect(self._video_chosen)
         add("影片檔", self.video, push("其他檔案…", self.choose_video))
         self.about = OneLine()
@@ -385,13 +385,13 @@ class UploadPage(QWidget):
     def _publish_card(self):
         card, lay = make_card("公開與標示")
         add = self._grid(lay)
-        self.visibility = choices((("私人", ""), ("不公開（請到 YouTube Studio 設定）", ""), ("公開（請到 YouTube Studio 設定）", "")))
+        self.visibility = choices((("私人", ""), ("不公開（請到 YouTube 工作室設定）", ""), ("公開（請到 YouTube 工作室設定）", "")))
         self.visibility.setAccessibleName("瀏覽權限")
         for i in (1, 2):
             self.visibility.model().item(i).setEnabled(False)
         add("瀏覽權限", self.visibility)
         add("", hint("只能傳成私人影片。這是本程式自己的安全限制，不是 YouTube 的規定。"
-                     f"上傳後可以到 {link(STUDIO, 'YouTube Studio')} 改成其他權限。", links=True))
+                     f"上傳後可以到 {link(STUDIO, 'YouTube 工作室')}改成其他權限。", links=True))
         self.schedule = ToggleSwitch("排定公開時間")
         self.when = QDateTimeEdit(QDateTime(QDateTime.currentDateTime().date().addDays(1), QTime(20, 0)))
         self.when.setDisplayFormat("yyyy/MM/dd HH:mm")
@@ -437,7 +437,7 @@ class UploadPage(QWidget):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.btn_stop = push("暫停", self.stop)
-        self.btn_open = push("到 YouTube Studio 查看", lambda: QDesktopServices.openUrl(QUrl(f"{STUDIO}/video/{self.sent}/edit")))
+        self.btn_open = push("到 YouTube 工作室查看", lambda: QDesktopServices.openUrl(QUrl(f"{STUDIO}/video/{self.sent}/edit")))
         self.btn_copy = push("複製影片網址", lambda: QApplication.clipboard().setText(f"https://youtu.be/{self.sent}"))
         self.btn_check = push("檢查並確認…", self.check, "primary")
         self.btn_close = push("關閉", self.kit.accept)
@@ -805,15 +805,15 @@ class UploadPage(QWidget):
         if rest:
             pass
         elif result.earlier:
-            lines.append("上次其實已經傳完，所以用的是上次確認的標題、說明和公開時間。要修改請到 YouTube Studio。")
+            lines.append("上次其實已經傳完，所以用的是上次確認的標題、說明和公開時間。要修改請到 YouTube 工作室。")
             tone = theme.WARN
         elif not result.private:
-            lines.append("YouTube 回報它不是私人影片，請立刻到 YouTube Studio 檢查瀏覽權限。")
+            lines.append("YouTube 回報它不是私人影片，請立刻到 YouTube 工作室檢查瀏覽權限。")
             tone = theme.BAD
         elif plan.publish_at and plan.publish_at.timestamp() > self.up.web.now():
             lines.append(f"目前是私人，{clock(plan.publish_at)} 由 YouTube 自動公開。")
         else:
-            lines.append("它是私人影片，要公開請到 YouTube Studio 修改。")
+            lines.append("它是私人影片，要公開請到 YouTube 工作室修改。")
         if result.added:
             lines.append("已送出：" + "、".join(STEPS[step] for step in result.added) + "。")
         for step, why in result.failed.items():

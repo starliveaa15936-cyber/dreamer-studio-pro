@@ -49,6 +49,7 @@ MARGIN = 5 * 60  # and the upload must be complete this long before it.
 KEEP = 30 * 86400  # YouTube's policy: what its API returned may be stored for 30 days.
 TRIES = 8
 STEPS = ("captions", "playlist", "thumbnail")  # The thumbnail of a Short has to wait, so it goes last.
+TRACKS = {"zh-Hant": "歌詞", "zh-Hans": "歌词", "en": "Lyrics", "ja": "歌詞", "ko": "가사"}  # YouTube wants a name. Viewers see it.
 
 
 class Problem(Exception):
@@ -268,8 +269,8 @@ class Service:
     sign_in: str = "https://accounts.google.com/o/oauth2/v2/auth"
     token: str = "https://oauth2.googleapis.com/token"
     revoke: str = "https://oauth2.googleapis.com/revoke"
-    api: str = "https://www.googleapis.com/youtube/v3/"
-    upload: str = "https://www.googleapis.com/upload/youtube/v3/"
+    api: str = "https://youtube.googleapis.com/youtube/v3/"
+    upload: str = "https://youtube.googleapis.com/upload/youtube/v3/"
 
     @classmethod
     def local(cls, port):
@@ -702,7 +703,7 @@ def quota_day(now):
 # ---- sending -----------------------------------------------------------------
 DONE_BEFORE = ("captionExists", "videoAlreadyInPlaylist")  # An earlier attempt got through; only its answer was lost.
 UNCLEAR = ("上次影片全部送出後就斷線，YouTube 也不再保留那次上傳的紀錄，所以無法確定有沒有成功。"
-           "請先到 YouTube Studio 查看，確定沒有這支影片再重傳。")
+           "請先到 YouTube 工作室查看，確定沒有這支影片再重傳。")
 MESSAGES = {
     "uploadLimitExceeded": "這個頻道今天能上傳的影片數已滿。這是 YouTube 對頻道的限制，與 API 用量無關，請明天再試。",
     "youtubeSignupRequired": "這個 Google 帳號還沒有 YouTube 頻道，請先到 YouTube 建立頻道。",
@@ -719,7 +720,7 @@ MESSAGES = {
     "videoNotFound": "YouTube 上找不到這支影片，可能已被刪除。",
 }
 FORBIDDEN = {
-    "upload": "YouTube 目前不讓這個頻道上傳影片，請到 YouTube Studio 查看頻道狀態。",
+    "upload": "YouTube 目前不讓這個頻道上傳影片，請到 YouTube 工作室查看頻道狀態。",
     "thumbnail": "這個頻道還不能放自訂縮圖。請先在 YouTube 驗證電話號碼，再補送。",
 }
 
@@ -753,7 +754,10 @@ class _Rest:
             return b""
         size = self.left if size < 0 else min(size, self.left)
         self.look(self.left, size == self.left)
-        data = self.file.read(size)
+        try:
+            data = self.file.read(size)
+        except OSError:  # Not a lost connection, so there is no point in trying again.
+            raise Problem("讀不到影片檔，已經停止。進度有保留，請確認檔案所在的磁碟還連著，再接著傳。") from None
         self.left -= len(data)
         return data
 
@@ -882,7 +886,7 @@ class Uploader:
         name = str(video.get("id") or "")
         if not VIDEO_ID.fullmatch(name):
             self.store.lose_session(file)
-            raise Unclear("YouTube 說收到影片，但沒有給影片代碼。請到 YouTube Studio 查看。")
+            raise Unclear("YouTube 說收到影片，但沒有給影片代碼。請到 YouTube 工作室查看。")
         self.store.finish(file, name)
         logger.info("YouTube：影片已傳完")
         private = (video.get("status") or {}).get("privacyStatus", "private") == "private"
@@ -1036,7 +1040,7 @@ class Uploader:
     def _add_captions(self, plan, video):
         self.report("正在送出字幕", None)
         mark = secrets.token_hex(16)
-        about = json.dumps({"snippet": {"videoId": video, "language": plan.language, "name": ""}})
+        about = json.dumps({"snippet": {"videoId": video, "language": plan.language, "name": TRACKS[plan.language]}})
         with open(plan.captions, "rb") as f:
             text = f.read()
         body = (f"--{mark}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{about}\r\n"
@@ -1072,7 +1076,7 @@ class Uploader:
             if state == "succeeded":
                 return
             if state in ("failed", "terminated"):
-                raise Problem("YouTube 無法處理這支影片，請到 YouTube Studio 查看原因。")
+                raise Problem("YouTube 無法處理這支影片，請到 YouTube 工作室查看原因。")
             if self.stop.wait(30 * self.pace):
                 raise Paused
         raise Problem("YouTube 還在處理影片，縮圖還沒放上去。過一陣子再補送。")

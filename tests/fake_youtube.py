@@ -235,6 +235,8 @@ class _Handler(BaseHTTPRequestHandler):
         mark = re.search(r"boundary=(\S+)", self.headers["Content-Type"])[1].encode()
         about, text = (part.split(b"\r\n\r\n", 1)[1].removesuffix(b"\r\n") for part in body.split(b"--" + mark)[1:3])
         about = json.loads(about)["snippet"]
+        if set(about) != {"videoId", "language", "name"} or not all(about.values()):
+            return self.refuse(400, "invalidMetadata")
         if any(other["videoId"] == about["videoId"] for other, _ in self.server.captions):
             return self.refuse(409, "captionExists")
         self.server.captions.append((about, text))

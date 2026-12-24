@@ -10,7 +10,7 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -155,6 +155,23 @@ class Sending(Case):
         self.assertEqual(ask, f"bytes */{BYTES}")  # What arrived is asked first, never assumed.
         self.assertGreater(int(rest.split()[1].split("-")[0]), 100_000)
 
+    def test_a_drive_that_is_unplugged_is_not_taken_for_a_lost_connection(self):
+        self.sign_in()
+        real, gone = y._Rest.__init__, []
+
+        def init(rest, file, left, look):
+            real(rest, file, left, look)
+            read = file.read
+            rest.file = Mock(read=lambda size: read(size) if gone or rest.left > BYTES // 2 else gone.append(1) or fail())
+
+        def fail():
+            raise OSError("The device is not ready")
+        with patch.object(y._Rest, "__init__", init), self.assertRaisesRegex(y.Problem, "讀不到影片檔"):
+            self.send()
+        self.assertEqual((self.youtube.videos, len(self.youtube.asked("PUT", "/upload/videos"))), ({}, 1))
+        self.send()
+        self.assertEqual((len(self.youtube.inserts), len(self.youtube.videos)), (1, 1))
+
     def test_a_vanished_session_starts_over_only_if_nothing_can_exist(self):
         self.sign_in()
         self.youtube.on_bytes = lambda count: self.up.stop.set()
@@ -182,7 +199,7 @@ class Sending(Case):
         with self.assertRaises(y.Unclear):
             self.send()
         self.assertEqual(len(self.youtube.inserts), 3)
-        self.send(again=True)  # The user looked in YouTube Studio and said so.
+        self.send(again=True)  # The user looked in YouTube 工作室 and said so.
         self.assertEqual(len(self.youtube.inserts), 4)
 
     def test_new_details_after_an_unfinished_upload(self):
@@ -246,6 +263,7 @@ class Confirming(Case):
             "other details": (replace(plan, title="沒有確認過的標題"), approval),
             "made public later than shown": (replace(plan, publish_at=datetime.now(timezone.utc) + timedelta(days=1)), approval),
             "other file": (replace(plan, video=self.file("b.mp4", b"b" * 5000)), approval),
+            "confirmed for another file": (plan, replace(approval, file="0" * 64)),
             "other channel": (plan, replace(approval, channel="UC-other")),
             "no channel": (plan, replace(approval, channel="")),
             "too old": (plan, replace(approval, at=time.monotonic() - 601, key="old")),
@@ -340,7 +358,7 @@ class Extras(Case):
         result = self.send(self.full())
         self.assertEqual((sorted(result.added), result.failed), (["captions", "playlist", "thumbnail"], {}))
         about, text = self.youtube.captions[0]
-        self.assertEqual(about, {"videoId": result.video, "language": "zh-Hant", "name": ""})
+        self.assertEqual(about, {"videoId": result.video, "language": "zh-Hant", "name": "歌詞"})
         self.assertEqual(text, Path(self.srt).read_bytes())
         self.assertEqual(self.youtube.thumbnails, [(result.video, "image/jpeg", Path(self.image).read_bytes())])
         self.assertEqual(self.youtube.entries, [("PL-rain", result.video)])
@@ -376,7 +394,7 @@ class Extras(Case):
                 self.youtube.fail("thumbnail", (403, "forbidden"))
                 first = self.send(plan)
                 self.assertEqual(set(first.failed), {"thumbnail"})
-                self.youtube.videos.clear()  # Deleted by the user in YouTube Studio.
+                self.youtube.videos.clear()  # Deleted by the user in YouTube 工作室.
                 if not short:
                     self.youtube.fail("thumbnail", (404, "videoNotFound"))
                 self.assertIn("找不到這支影片", self.send(plan).failed["thumbnail"])
