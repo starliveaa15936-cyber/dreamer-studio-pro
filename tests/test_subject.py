@@ -119,7 +119,7 @@ class SubjectTests(unittest.TestCase):
     def test_settings_reach_the_renderer(self):
         cfg = {"prelude_style": "op1", "prelude_marks": {"k": [.1, .2], "bad": 3}}
         self.assertEqual(style_options(cfg, "a.wav", 0)["marks"], {"k": [.1, .2]})
-        self.assertEqual(style_options({}, "a.wav", 0), {})
+        self.assertEqual(style_options({}, "a.wav", 0), {"style": "classic", "audio": "a.wav", "start": 0})
 
     def test_dialog_marks_and_restores(self):
         from PyQt6 import sip

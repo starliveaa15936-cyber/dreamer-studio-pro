@@ -12,6 +12,28 @@ from .encoder import run_encoder
 from .jobs import IMAGES, natural, pick_images
 from .subject import marks_from
 
+# The 15-second template of the classic opening: the pages end, the name lands, is in place, and leaves.
+PAGES_END, HIT, IN_PLACE, TITLE_END = 8.36, 11.05, 11.35, 14.24
+PAGES = (0, 32, 49, 69, 80, 93, 105, 115, 125, 134, 146, 163, 171, 180, 188, 202, 210, 217, 224, 231, 251)
+
+
+def page_slots(count):
+    """Which of the 20 designed pages a set of this many pictures uses. The last one always closes."""
+    return [19] if count == 1 else [round(i * 19 / (count - 1)) for i in range(count)]
+
+
+def page_frames(count):
+    """First template frame (30 per second) of every page, and the end of the last one."""
+    if 1 < count < 20:
+        # A small image set needs time on its final photo before the pull-back.
+        return [round(i * (251 / count)) for i in range(count + 1)]
+    return [0, *(PAGES[slot] for slot in page_slots(count)[1:]), 251]
+
+
+def page_edges(count):
+    """The same in template seconds, at the moment the next page lies flat."""
+    return [0.0, *((frame - .42) / 30 for frame in page_frames(count)[1:-1]), PAGES_END]
+
 
 def first_lyric_time(subtitles):
     return min(
@@ -171,7 +193,7 @@ def style_options(cfg, audio, start):
     if style == "quiet":  # Its slow clock does not follow the beat.
         return {"style": style, "marks": marks_from(cfg.get("prelude_marks")),
                 "credit": str(cfg.get("prelude_credit") or "")}
-    return {}
+    return {"style": style, "audio": audio, "start": start}
 
 
 def dissolves(cfg):

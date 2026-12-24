@@ -164,7 +164,7 @@ class WindowTests(unittest.TestCase):
         Image.new("RGB", (64, 36), "blue").save(self.folder / "01.jpeg")
         dest = self.folder / "test.mp4"
 
-        def render(images, title, tmp, count, fps, report, cancel):
+        def render(images, title, tmp, count, fps, report, cancel, **options):
             tmp.write_bytes(b"preview")
 
         with patch("studio.render_mixin.QFileDialog.getSaveFileName", return_value=(str(dest), "")), \

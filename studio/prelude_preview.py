@@ -57,14 +57,12 @@ class PreludePreview(QObject):
             info = os.stat(path)
             return str(path), info.st_size, info.st_mtime_ns
 
-        parts = [2, cfg["prelude_style"], count, cfg["fps"], cfg["width"], cfg["height"], title or Path(audio).stem,
+        parts = [3, cfg["prelude_style"], count, cfg["fps"], cfg["width"], cfg["height"], title or Path(audio).stem,
                  [stamp(p) for p in images_for(cfg, audio, visual)]]
         options = style_options(cfg, audio, start)
-        if options:
-            parts.append(sorted(options["marks"].items()))
-            parts.append(options.get("credit"))
-            if "audio" in options and os.path.isfile(audio):
-                parts += [stamp(audio), start]
+        parts += [sorted(options.get("marks", {}).items()), options.get("credit")]
+        if "audio" in options and os.path.isfile(audio):
+            parts += [stamp(audio), start]
         key = hashlib.sha1(repr(parts).encode()).hexdigest()[:20]
         return key, count, start, cfg, (audio, visual, title, list(subs), start, end)
 
@@ -104,7 +102,7 @@ class PreludePreview(QObject):
             return
         key, count, start, cfg, args = spec
         if key == self.key:
-            self.start = start  # The classic opener does not depend on the trim point.
+            self.start = start  # The quiet opener does not depend on the trim point.
             return
         if self.key:
             self._reset()  # Never show an opener that no longer matches the settings.

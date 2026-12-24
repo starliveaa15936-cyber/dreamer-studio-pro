@@ -56,8 +56,8 @@ class Song:
         for p in (self.audio, self.lyrics, *self.images):
             st = p.stat()
             files.append((str(p), st.st_size, st.st_mtime_ns))
-        # Openings aimed at the subject must not reuse the earlier animation cache.
-        version = 4 if parse_mode(mode)[0] != "classic" else 2
+        # Openings that now aim at the subject or follow the beat must not reuse the earlier files.
+        version = 4 if parse_mode(mode)[0] != "classic" else 3
         return hashlib.sha256(json.dumps([version, mode, files]).encode()).hexdigest()
 
     def destination(self, mode, signature=None):

@@ -24,11 +24,11 @@ def _strength(flux):
     return np.minimum(above / scale, 1.6)
 
 
-def detect_attacks(samples):
+def detect_attacks(samples, rhythm=None):
     """Return (seconds, weight) peaks. A predicted beat alone is not an onset."""
     if len(samples) < SR or np.max(np.abs(samples)) < 1e-4:
         return []
-    rhythm = analyze_audio_rhythm(samples, SR)
+    rhythm = rhythm or analyze_audio_rhythm(samples, SR)
     beats = np.asarray(rhythm["beats"])
     frames = np.lib.stride_tricks.sliding_window_view(samples, WINDOW)[::HOP]
     window = np.hanning(WINDOW).astype(np.float32)

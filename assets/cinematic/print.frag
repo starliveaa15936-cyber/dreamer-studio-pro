@@ -6,6 +6,7 @@ uniform sampler2D wide;
 uniform float t;
 uniform vec2 star;
 uniform float energy;
+uniform bool onBeat;
 out vec4 outcol;
 float bell(float x){return exp(-x*x);}
 float noise(vec2 p){return fract(52.982*fract(dot(p,vec2(.06711056,.00583715))));}
@@ -21,6 +22,8 @@ void main(){
  f+=.75*bell(length(d)*24.)+.35*bell(length(d)*6.);
  col+=vec3(1.,.68,.315)*energy*f;
  float impact=bell((t-11.05)*3.7);
+ // On the beat the light arrives at once and dies away.
+ if(onBeat)impact=t<11.05?0.:1.5*exp(-(t-11.05)*3.2);
  col+=vec3(.19,.094,.036)*impact*(1.-smoothstep(.1,.95,length(p)));
  col*=1.-(.34+.12*k)*dot(p,p);
  col=(col-.10)*1.047+.092;

@@ -242,7 +242,7 @@ class Cinema(unittest.TestCase):
         self.touch("song.mp3", "pics/01.png")
         captured = {}
 
-        def fake_opener(paths, name, out, count, fps, report, cancel, size):
+        def fake_opener(paths, name, out, count, fps, report, cancel, size, **options):
             captured["size"] = size
 
         with patch("core.cinematic.opener.opener", side_effect=fake_opener):
@@ -320,7 +320,7 @@ class Cinema(unittest.TestCase):
         job = scan(self.root)[0][0]
         job.lyrics.write_text("[00:01.00]   \n[00:07.50]真正第一句", encoding="utf-8")
 
-        def fake_opener(selected, name, out, count, fps, report):
+        def fake_opener(selected, name, out, count, fps, report, **options):
             out.write_bytes(b"video")
             return selected
 
@@ -381,7 +381,7 @@ class Cinema(unittest.TestCase):
         job.lyrics.write_text("[00:07.00]歌詞", encoding="utf-8")
         target = job.destination("1.00")
 
-        def fake_opener(selected, name, out, count, fps, report):
+        def fake_opener(selected, name, out, count, fps, report, **options):
             out.write_bytes(b"video")
             return selected
 

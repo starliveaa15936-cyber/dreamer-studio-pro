@@ -9,9 +9,10 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .lettering import ART, bitmap, build
+from .prelude import HIT, page_frames, page_slots
 
 
-def create_renderer(paths, song_name, width=1920, original=False):
+def create_renderer(paths, song_name, width=1920, original=False, on_beat=False):
     try:
         ctx = gl.create_standalone_context(require=330)
     except Exception as exc:
@@ -54,11 +55,7 @@ def create_renderer(paths, song_name, width=1920, original=False):
     bg = ctx.vertex_array(back, [])
     setu(front, res=SZ, shots=0, gilt=1)
     setu(back, fog=2)
-    slots = (
-        [19]
-        if len(paths) == 1
-        else np.linspace(0, 19, len(paths)).round().astype(int).tolist()
-    )
+    slots = page_slots(len(paths))
     tw, th = (2688, 1512) if width >= 2560 else (1920, 1080) if width > 960 else (960, 540)
     shots = ctx.texture_array((tw, th, 20), 3)
     for i, path in zip(slots, paths):
@@ -99,6 +96,8 @@ def create_renderer(paths, song_name, width=1920, original=False):
         def R(u):
             return np.array([[cos(u), -sin(u), 0], [sin(u), cos(u), 0], [0, 0, 1]])
 
+        if on_beat and t >= HIT:
+            z *= 1 - .045 * math.exp(-5.5 * (t - HIT))  # The name takes the hit and settles back.
         M = R(roll) @ np.roll(R(yaw), -1, (0, 1)) @ np.roll(R(pitch), 1, (0, 1))
         return (
             (origin[0] * (1 - k) + 1156 * k) * remaining + center[0] * (1 - remaining),
@@ -118,31 +117,6 @@ def create_renderer(paths, song_name, width=1920, original=False):
         logo.render()
         ctx.disable(gl.DEPTH_TEST)
 
-    frames = np.array(
-        [
-            0,
-            32,
-            49,
-            69,
-            80,
-            93,
-            105,
-            115,
-            125,
-            134,
-            146,
-            163,
-            171,
-            180,
-            188,
-            202,
-            210,
-            217,
-            224,
-            231,
-            251,
-        ]
-    )
     # x,y,scale,roll
     poses = [
         (0.48, 0.46, 1.2, 0.012),
@@ -216,10 +190,8 @@ def create_renderer(paths, song_name, width=1920, original=False):
         poses = [(0.5, 0.5, 1.23, p[3]) for p in poses]
         poses[19] = (0.5, 0.5, 1.42, -0.036)
     # Keep the final reflection in slot 19 even for short sets.
-    edges = [0] + [int(frames[j]) for j in slots[1:]] + [251]
+    edges = page_frames(len(slots))
     if 1 < len(slots) < 20:
-        # A small image set needs time on its final photo before the pull-back.
-        edges = np.linspace(0, 251, len(slots) + 1).round().astype(int).tolist()
         for i, slot in enumerate(slots[:-1]):
             turns[slot] = min(26, max(turns[slot], (edges[i + 1] - edges[i]) * 0.26))
     cuts = [(0, 251)] * 20
@@ -278,7 +250,7 @@ def create_renderer(paths, song_name, width=1920, original=False):
     finish = fbo(SZ)
     setu(add, source=3)
     setu(bloom, source=3)
-    setu(grade, source=3, glow=4, wide=5)
+    setu(grade, source=3, glow=4, wide=5, onBeat=on_beat)
     ctx.blend_func = gl.ONE, gl.ONE
 
     def flare(t):

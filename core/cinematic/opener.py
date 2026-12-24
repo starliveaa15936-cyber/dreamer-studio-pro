@@ -7,7 +7,6 @@ from lyrics_aligner import get_ffmpeg_exe
 from .graphics import create_renderer
 from .encoder import run_encoder
 from .jobs import STYLES, pick_images
-from .prelude import image_limit, timing
 
 ORIGINAL_ID = "a1f8bad3caf931bffa9a4a30e4c6e986f69b8a7f1c466b251499760c4ac95982"
 
@@ -18,8 +17,11 @@ def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 108
         raise ValueError("未知的前奏風格")
     report(0, "建立前奏動畫 · " + STYLES[style])
     if style == "classic":
-        clock = timing(count, fps)
-        selected, render, ctx = _classic(selected, name, count, fps, width)
+        from .page_beats import beat_clock
+        clock, pages, on_beat = beat_clock(count, fps, len(selected), audio, start, report, cancel)
+        # Short sequences use fewer pages, always keeping the opening and closing images.
+        selected = pick_images(selected, pages)
+        render, ctx = create_renderer(selected, name, width, _is_original(selected, name), on_beat)
     elif style == "quiet":
         from . import quiet
         clock = [j / fps for j in range(count)]
@@ -50,13 +52,6 @@ def _is_original(selected, name):
         ).hexdigest()
         == ORIGINAL_ID
     )
-
-
-def _classic(selected, name, count, fps, width):
-    # Short sequences use fewer pages, always keeping the opening and closing images.
-    selected = pick_images(selected, image_limit(count, fps))
-    render, ctx = create_renderer(selected, name, width, _is_original(selected, name))
-    return selected, render, ctx
 
 
 def _encode(out, count, fps, report, cancel, size, render, clock, style, width, gop):

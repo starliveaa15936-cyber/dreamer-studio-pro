@@ -679,6 +679,8 @@ class SettingsPanels:
                     from core.cinematic.quiet import plan
                     label = f"會用到 {len(set(plan(frames / fps, 20)[1]))} 張圖片"
                 detail = "慢鏡頭和細字歌名，適合抒情歌。最後停在第一張圖，再慢慢融入 MV。\n" + detail
+            else:
+                detail = "翻頁對準原曲的拍子，歌名落在最強的一拍。節拍不明顯時沿用原節奏。\n" + detail
             self.prelude_recommendation.setText(label)
             self.prelude_tip.setText(note + detail)
         self.sw_prelude.toggled.connect(refresh_prelude)

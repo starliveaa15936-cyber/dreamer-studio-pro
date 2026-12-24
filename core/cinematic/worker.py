@@ -87,8 +87,8 @@ def produce(job, mode, expected=""):
         folder = Path(scratch) / "result"
         folder.mkdir()
         intro = folder / video_name(job.name, style)
-        options = {} if style == "classic" else {"style": style}
-        if style in ("op1", "op2"):
+        options = {"style": style}
+        if style != "quiet":
             options["audio"] = str(job.audio)
         selected = opener(selected, job.name, intro, frames, 30, report, **options)
         media = probe_media_info(str(intro))
