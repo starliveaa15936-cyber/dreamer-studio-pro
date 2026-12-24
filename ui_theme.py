@@ -135,6 +135,13 @@ ICONS = {
     "合輯": "M3 6h18v14H3z M6 3h12 M10 10l5 3-5 3z",
     "片段": "M3 5h18v14H3z M8 5v14 M16 5v14 M11 9l3 3-3 3z",
     "匯出": "M5 14v6h14v-6 M12 16V3 M7 8l5-5 5 5",
+    "風格": "M12 3a9 9 0 1 0 0 18c1.5 0 2-1 1.6-2-.6-1.600.4-3 2-3H18a3 3 0 0 0 3-3c0-5.500-4-10-9-10z M8 10v.5 M12 7.500v.5 M16 10v.5",
+    "元素": "M4 4h6v6H4z M17 4a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M4 14h6v6H4z M14 14h6v6h-6z",
+    "menu": "M4 7h16 M4 12h16 M4 17h16",
+    "sliders": "M4 7h10 M18 7h2 M16 5v4 M4 17h2 M10 17h10 M8 15v4",
+    "cut": "M6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M6 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M20 4 8.100 15.900 M14.500 14.500 20 20 M8.100 8.100 12 12",
+    "landscape": "M3 6h18v12H3z",
+    "mic": "M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z M5 11a7 7 0 0 0 14 0 M12 18v3",
     "undo": "M9 14 4 9l5-5 M4 9h10a6 6 0 0 1 0 12h-3",
     "redo": "m15 14 5-5-5-5 M20 9H10a6 6 0 0 0 0 12h3",
     "close": "M6 6l12 12 M18 6 6 18",
@@ -269,11 +276,11 @@ QDialog, QMessageBox, QInputDialog { background-color: $PANEL; }
 QToolTip { background-color: $RAISED; color: $TEXT; border: 1px solid $LINE; padding: 4px; font-size: ${SMALL}px; }
 
 /* panels */
-#TitleBar, #InspectorPane, #MediaShelf, #Rail { background-color: $PANEL; border: none; }
+#TitleBar, #InspectorPane, #LeftPane, #MediaShelf { background-color: $PANEL; border: none; }
 #StudioCard, #StudioCardAlt { background-color: $RAISED; border: none; border-radius: ${PANEL_RADIUS}px; }
 #ShortCard { background-color: $BUTTON; border: none; border-radius: ${RADIUS}px; }
 #Notice { background-color: $BUTTON; color: $TEXT; border-radius: ${RADIUS}px; padding: 8px 12px; font-size: ${SMALL}px; }
-#StatusFoot { background-color: $DEEP; border: none; }
+#ElementRow { background-color: $RAISED; border-radius: ${RADIUS}px; }
 #UnmatchedBar { background-color: $BAD_BG; border-radius: ${RADIUS}px; }
 #SupplementedBar { background-color: $BUTTON; border-radius: ${RADIUS}px; }
 QSplitter::handle { background-color: $DEEP; width: 4px; height: 4px; }
@@ -303,6 +310,8 @@ QPushButton:disabled { background-color: $RAISED; color: $DISABLED; border-color
 QPushButton::menu-indicator { image: url($CHEVRON); width: 12px; height: 12px; right: 8px; subcontrol-position: right center; }
 QPushButton[hasMenu="true"] { padding-right: 26px; }
 QPushButton[iconOnly="true"] { padding: 0px; }
+QPushButton[iconOnly="true"]::menu-indicator { image: none; width: 0px; }
+QPushButton[compact="true"] { padding: 0px 4px; font-size: ${SMALL}px; }
 QPushButton[variant="primary"] { background-color: $ACCENT; color: $ON_ACCENT; border-color: $ACCENT; font-weight: 700; }
 QPushButton[variant="primary"]:hover { background-color: $ACCENT_HOVER; border-color: $ACCENT_HOVER; }
 QPushButton[variant="primary"]:focus { border-color: $WHITE; }
@@ -339,6 +348,18 @@ QToolButton { background: transparent; color: $TEXT_2; border: none; border-radi
 QToolButton:hover { background-color: $BUTTON; }
 QToolButton:checked { background-color: $SELECTED; color: $ON_SELECTED; }
 QToolButton:focus { border: 1px solid $ACCENT; }
+#NavTab { border-radius: 0px; border-bottom: 2px solid $PANEL; padding: 4px 0px; }
+#NavTab:hover { background-color: $RAISED; }
+#NavTab:checked { background: transparent; color: $TEXT; border-bottom: 2px solid $ACCENT; }
+#NavTab:focus { border: 1px solid $ACCENT; }
+QPushButton[pageTab="true"] { background: transparent; border-color: transparent; color: $TEXT_2; padding: 0px 8px; }
+QPushButton[pageTab="true"]:hover { background-color: $BUTTON; }
+QPushButton[pageTab="true"]:checked { background-color: $SELECTED; color: $ON_SELECTED; }
+QPushButton[pageTab="true"]:focus { border-color: $ACCENT; }
+QPushButton[rowName="true"] { text-align: left; color: $TEXT; }
+#TimeField { background: transparent; border-color: transparent; font-weight: 700; font-family: "$NUMBERS"; padding: 0px 4px; }
+#TimeField:hover { border-color: $LINE; }
+#TimeField:focus { background-color: $DEEP; border-color: $ACCENT; }
 
 QCheckBox { color: $TEXT_2; spacing: 8px; }
 QCheckBox::indicator, QAbstractItemView::indicator { width: 16px; height: 16px; border-radius: 4px; border: 1px solid $LINE; background-color: $DEEP; }

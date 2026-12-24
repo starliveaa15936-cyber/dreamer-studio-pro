@@ -111,9 +111,9 @@ class MediaTests(unittest.TestCase):
                 w.show()
                 _app.processEvents()
                 self.assertEqual(w.width(), width)
-                for i, key in enumerate(w._tab_btns):
+                for key in w._tab_btns:
                     w._tab_btns[key].click()
-                    self.assertEqual(w.tab_stack.currentIndex(), i)
+                    self.assertIs(w.tab_stack.currentWidget(), w._pages[key])
                     self.assertTrue(w.inspector_pane.isVisible())
             shelf.pool.waitForDone()
 
@@ -147,7 +147,7 @@ class MediaTests(unittest.TestCase):
                 shelf.refresh()
                 shelf.search.setText(" 夜景 ")
                 self.assertFalse(shelf.listing.item(99).isHidden())
-                self.assertIn("1/100", shelf.title.text())
+                self.assertIn("1 / 100", shelf.help.text())
                 shelf.search.clear()
                 with patch(
                     "studio.media_bin.os.path.isfile", side_effect=AssertionError

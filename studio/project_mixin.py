@@ -953,6 +953,7 @@ class ProjectMixin:
                 if old.stem[9:].isdigit():
                     old.unlink(missing_ok=True)
             self.recovery_action.setText("復原自動備份…  ·  " + time.strftime("%H:%M:%S"))
+            self.save_state.setText("已自動備份 " + time.strftime("%H:%M"))
             return True
         except Exception:
             logger.exception("無法自動備份")

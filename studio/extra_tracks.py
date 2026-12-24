@@ -115,6 +115,7 @@ class ItemLane(QWidget):
         self.studio, self.timeline = studio, studio.timeline
         self.timeline.installEventFilter(self)
         self.selected = None
+        self.waiting = False
         self.drag = self.preview = self.ghost = None
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
@@ -145,8 +146,15 @@ class ItemLane(QWidget):
         if self.item() is None:
             self.selected = None
         self.setFixedHeight(max(1, max(self.rows(self.items()), default=0) + 1) * ROW + 5)
+        # An empty track takes no room. It appears while media is being dragged from the shelf.
+        self.setHidden(not self.items() and not self.waiting)
         self.inspector.refresh()
         self.update()
+
+    def offer(self, path):
+        """Show the track as a drop target while ``path`` is being dragged; empty when the drag ends."""
+        self.waiting = path.lower().endswith(self.ACCEPTS) if path else False
+        self.refresh()
 
     def warn(self, message):
         self.studio._set_status(message, theme.WARN)

@@ -234,6 +234,17 @@ class AssetList(QListWidget):
         self.setAcceptDrops(True)
         self.setDragEnabled(True)
 
+    def startDrag(self, actions):
+        item = self.currentItem()
+        lanes = (self.shelf.studio.overlay_lane, self.shelf.studio.sound_lane)
+        for lane in lanes:
+            lane.offer(item.data(Qt.ItemDataRole.UserRole) if item else "")
+        try:
+            super().startDrag(actions)
+        finally:
+            for lane in lanes:
+                lane.offer("")
+
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
@@ -264,19 +275,22 @@ class MediaBin(QWidget):
         self.results = Results()
         self.results.ready.connect(self.receive)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 12, 10, 8)
-        self.title = QLabel("專案素材")
-        self.title.setProperty("heading", True)
-        layout.addWidget(self.title)
+        layout.setContentsMargins(12, 12, 12, 8)
+        layout.setSpacing(8)
         row = QHBoxLayout()
-        for label, fn in [("＋ 匯入", self.choose), ("資料夾", self.folder)]:
-            b = QPushButton(label)
-            b.clicked.connect(fn)
-            row.addWidget(b)
-        layout.addLayout(row)
-        self.gen_button = QPushButton("Gen AI  ·  生成圖片／影片")
+        row.setSpacing(8)
+        add = QPushButton("匯入")
+        theme.set_icon(add, "plus")
+        menu = QMenu(add)
+        menu.addAction("選擇檔案…", self.choose)
+        menu.addAction("整個資料夾…", self.folder)
+        theme.attach_menu(add, menu)
+        row.addWidget(add, 1)
+        self.gen_button = QPushButton("AI 生成")
+        self.gen_button.setToolTip("用 Gen AI 生成圖片或影片")
         self.gen_button.clicked.connect(self.open_generator)
-        layout.addWidget(self.gen_button)
+        row.addWidget(self.gen_button, 1)
+        layout.addLayout(row)
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜尋檔名或群組")
         self.search.setClearButtonEnabled(True)
@@ -292,6 +306,7 @@ class MediaBin(QWidget):
         self.saved.hide()
         self.help = QLabel("拖入圖片、影片或音樂，或從上方匯入")
         self.help.setWordWrap(True)
+        self.help.setObjectName("MutedHint")
         layout.addWidget(self.help)
         self.search.textChanged.connect(self.filter_items)
         self.categories.currentTextChanged.connect(self.filter_items)
@@ -464,16 +479,11 @@ class MediaBin(QWidget):
                 item.setHidden(not visible)
             shown += visible
         total = len(self.paths)
-        self.title.setText(
-            f"專案素材  ·  {shown}/{total}"
-            if shown != total
-            else f"專案素材  ·  {total}"
-        )
         self.help.setText(
             "沒有符合的素材，請清除搜尋或切換分類"
             if not shown and total
             else (
-                "拖入影像軌 · 雙擊預覽 · 右鍵管理"
+                f"{shown} / {total} 個  ·  拖到時間軸  ·  右鍵管理"
                 if total
                 else "拖入圖片、影片或音樂，或從上方匯入"
             )

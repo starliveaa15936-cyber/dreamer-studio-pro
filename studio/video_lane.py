@@ -2,7 +2,7 @@
 
 import os
 from PyQt6.QtCore import Qt, QRectF, QEvent
-from PyQt6.QtGui import QValidator, QPainter, QKeySequence
+from PyQt6.QtGui import QActionGroup, QValidator, QPainter, QKeySequence
 from PyQt6.QtWidgets import (
     QWidget,
     QFileDialog,
@@ -418,35 +418,73 @@ class VideoLane(QWidget):
         self.inspector = ClipInspector(self)
         self.toolbar = QFrame()
         row = QHBoxLayout(self.toolbar)
-        row.setContentsMargins(10, 2, 10, 2)
-        row.setSpacing(5)
-        for key, text in self.ACTIONS.items():
-            btn = QPushButton(text)
-            btn.setToolTip(self.KEYS[key])
+        row.setContentsMargins(12, 4, 12, 4)
+        row.setSpacing(4)
+        for key, icon in (("split", "cut"), ("delete", "trash"), ("copy", "copy")):
+            btn = theme.icon_only(QPushButton(), icon, f"{self.ACTIONS[key]} ({self.KEYS[key]})")
+            btn.setProperty("variant", "ghost")
+            btn.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
             btn.clicked.connect(lambda _, action=key: self.run(action))
             row.addWidget(btn)
-        repeat = QPushButton("循環填滿")
-        repeat.clicked.connect(lambda: self.open_repeat())
-        smart = QPushButton("智慧編排")
-        smart.setProperty("variant", "strong")
+        smart = QPushButton("依節拍自動編排")
         smart.clicked.connect(self.open_arrange)
-        for btn in (repeat, smart):
-            row.addWidget(btn)
+        row.addWidget(smart)
         self.mode = QComboBox()
         self.mode.addItems(["移動 · 自動排序", "時間 · 移動覆寫", "滾動修剪"])
         self.mode.setToolTip("拖中間可移動，拖到另一鏡交換順序並保留切點。拖兩端只改本鏡，滾動修剪會連動鄰鏡。覆寫模式可在切點替換素材。")
         self.mode.setFixedWidth(164)
+        more = theme.icon_only(QPushButton(), "more", "更多剪輯工具")
+        more.setProperty("variant", "ghost")
+        more.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
+        more.setMenu(self.more_menu(more))
+        row.addWidget(more)
+        # Only shown while a special mode is on, as a reminder and a way back.
         row.addWidget(self.mode)
+        self.mode.hide()
+        self.mode.currentIndexChanged.connect(self.mode.setVisible)
         row.addStretch()
         self.info = QLabel("拖入素材建立切點")
+        self.info.setObjectName("MutedHint")
         row.addWidget(self.info)
+        row.addSpacing(8)
         self.snap = QCheckBox("吸附")
         self.snap.setToolTip("吸附播放頭、歌詞邊界、節拍與分鏡切點。拖曳時按住 Alt 可暫停吸附。")
         self.snap.setChecked(False)
         row.addWidget(self.snap)
+        row.addSpacing(8)
+        self.zoom = QSlider(Qt.Orientation.Horizontal)
+        self.zoom.setRange(10, 100)
+        self.zoom.setFixedWidth(110)
+        self.zoom.setAccessibleName("時間軸縮放")
+        self.zoom.setToolTip("縮放時間軸。也可以在時間軸上滾動滑鼠滾輪，Shift + 滾輪左右移動。")
+        self.zoom.valueChanged.connect(lambda v: self.timeline.set_zoom(v / 10))
+        self.timeline.zoomChanged.connect(self.show_zoom)
+        row.addWidget(self.zoom)
         self.setToolTip(
             "拖左右白色把手調整長度。拖中間可移入空位或與其他分鏡排序，Alt + ← / → 前後移動。Alt 點選群組內單鏡。右鍵可將選取片段存為素材庫群組。拖曳素材至此軌。距原切點半秒內會替換該鏡，其餘延續至下一鏡。"
         )
+
+    def more_menu(self, parent):
+        menu = QMenu(parent)
+        menu.setToolTipsVisible(True)
+        for key in ("paste", "lock", "group", "ungroup"):
+            menu.addAction(f"{self.ACTIONS[key]}\t{self.KEYS[key]}", lambda k=key: self.run(k))
+        menu.addSeparator()
+        menu.addAction("循環填滿或重複…", self.open_repeat)
+        sub = menu.addMenu("拖曳方式")
+        choice = QActionGroup(sub)
+        for i in range(self.mode.count()):
+            act = sub.addAction(self.mode.itemText(i), lambda n=i: self.mode.setCurrentIndex(n))
+            act.setCheckable(True)
+            act.setChecked(i == 0)
+            choice.addAction(act)
+        self.mode.currentIndexChanged.connect(lambda i: choice.actions()[i].setChecked(True))
+        return menu
+
+    def show_zoom(self, zoom):
+        self.zoom.blockSignals(True)
+        self.zoom.setValue(round(zoom * 10))
+        self.zoom.blockSignals(False)
 
     def floor(self):
         return self.studio._get_main_trim_range()[0] if self.studio.preview_mode == "main" else 0.0

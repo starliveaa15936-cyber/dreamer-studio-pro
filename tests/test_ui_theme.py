@@ -134,13 +134,12 @@ class Window(unittest.TestCase):
     def test_one_solid_accent_button_per_page(self):
         from PyQt6.QtWidgets import QAbstractButton
         w = self.window
-        for index, tab in enumerate(w._tab_btns):
-            w._switch_tab(tab, index)
+        for tab in w._pages:
+            w._switch_tab(tab)
             solid = [b.text() for b in w.findChildren(QAbstractButton)
                      if b.property("variant") == "primary" and b.isVisibleTo(w)]
-            self.assertEqual(len(solid), 1, (tab, solid))
-            self.assertEqual(w.btn_convert.property("variant") == "primary", tab == "export")
-        w._switch_tab("studio", 0)
+            self.assertEqual(solid, ["匯出"], tab)
+        w._switch_tab("studio")
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ from PyQt6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QMessageBox,
 )
 
 
@@ -635,6 +636,8 @@ class StudioTimelineWidget(QWidget):
     contextDeleteClipRequested = pyqtSignal(int)
     shortRangeChanged = pyqtSignal(float, float)
     extraShortRangeChanged = pyqtSignal(int, float, float)  # extra_idx (0=S2), new_s, new_e
+    trimRequested = pyqtSignal(str, float)  # "start" | "end", seconds
+    zoomChanged = pyqtSignal(float)
     shortSlotClicked = pyqtSignal(int)  # 0=S1, 1=S2, ...
     volumeCurveChanged = pyqtSignal(str, list)   # track_key, [[t, db], ...]
     volumeCurveFinished = pyqtSignal(str, list)  # emitted on mouse release / delete
@@ -655,6 +658,8 @@ class StudioTimelineWidget(QWidget):
         self._theme_c1: Tuple[int, int, int] = (34, 211, 238)
         self._theme_c2: Tuple[int, int, int] = (124, 107, 245)
 
+        self._trim: Tuple[float, Optional[float], bool] = (0.0, None, False)  # start, end (None = song end), locked
+        self._trim_drag: Optional[Tuple[str, float]] = None
         self._show_short_band: bool = False
         self._short_start: float = 30.0
         self._short_end: float = 60.0
@@ -890,6 +895,7 @@ class StudioTimelineWidget(QWidget):
 
     def set_zoom(self, new_zoom: float, anchor_sec: Optional[float] = None):
         if self._duration <= 0.0:
+            self.zoomChanged.emit(self._zoom)
             return
         old_span = self._view_span()
         anchor = self._cur_time if anchor_sec is None else max(0.0, min(self._duration, anchor_sec))
@@ -900,6 +906,27 @@ class StudioTimelineWidget(QWidget):
         self._view_start = anchor - anchor_ratio * new_span
         self._clamp_view_start()
         self.update()
+        self.zoomChanged.emit(self._zoom)
+
+    def set_trim(self, start: float, end: Optional[float], locked: bool = False):
+        """The part of the song used by the wide video. Its ends can be dragged on the ruler."""
+        self._trim = (float(start or 0.0), None if end is None else float(end), bool(locked))
+        self.update()
+
+    def _trim_edges(self) -> Tuple[float, float]:
+        start, end, _ = self._trim
+        end = self._duration if end is None else min(end, self._duration)
+        if self._trim_drag is not None:
+            which, sec = self._trim_drag
+            start, end = (sec, end) if which == "start" else (start, sec)
+        return start, end
+
+    def _hit_trim(self, x: float, y: float) -> str:
+        if self._duration <= 0 or self._trim[2] or not 0 <= y < self._ruler_h:
+            return ""
+        near = {k: abs(self._sec_to_x(t) - x) for k, t in zip(("start", "end"), self._trim_edges())}
+        which = min(near, key=near.get)
+        return which if near[which] <= 6 else ""
 
     def _sec_to_x(self, sec: float) -> float:
         if self._duration <= 0.0:
@@ -914,10 +941,6 @@ class StudioTimelineWidget(QWidget):
         vis = self._view_span()
         ratio = (x - self._track_x0()) / self._track_w()
         return max(0.0, min(self._duration, self._view_start + ratio * vis))
-
-    def _zoom_btn_rects(self) -> Tuple[QRectF, QRectF]:
-        y_btn = self.height() - 22
-        return QRectF(8, y_btn, 22, 16), QRectF(52, y_btn, 22, 16)
 
     def _scrollbar_rect(self) -> QRectF:
         return QRectF(self._track_x0(), self.height() - 10, self._track_w(), 6)
@@ -1050,7 +1073,7 @@ class StudioTimelineWidget(QWidget):
 
         menu = QMenu(self)
         act_ins = menu.addAction(f"在 {ts_label} 插入／指定歌詞...")
-        act_stamp = menu.addAction(f"將左側游標行移到 {ts_label}")
+        act_stamp = menu.addAction(f"將歌詞框游標行移到 {ts_label}")
         act_detect = menu.addAction(f"AI 辨識 {ts_label} 附近人聲補漏詞")
 
         hit = self._hit_lyric_clip(x, y)
@@ -1058,6 +1081,11 @@ class StudioTimelineWidget(QWidget):
         act_realign = None
         act_edit = None
         act_del = None
+        menu.addSeparator()
+        act_start = menu.addAction(f"將 {ts_label} 設為主片起點")
+        act_end = menu.addAction(f"將 {ts_label} 設為主片終點")
+        for act in (act_start, act_end):
+            act.setEnabled(not self._trim[2])
         if hit is not None:
             _, s_c, e_c, ln_no, _ = hit
             self._selected_clip_ln = ln_no
@@ -1071,7 +1099,9 @@ class StudioTimelineWidget(QWidget):
         chosen = menu.exec(event.globalPos())
         if chosen is None:
             return
-        if chosen == act_ins:
+        if chosen in (act_start, act_end):
+            self.trimRequested.emit("start" if chosen == act_start else "end", t_click)
+        elif chosen == act_ins:
             self.contextInsertRequested.emit(t_click)
         elif chosen == act_stamp:
             self.contextStampCursorRequested.emit(t_click)
@@ -1118,15 +1148,6 @@ class StudioTimelineWidget(QWidget):
         x = event.position().x()
         y = event.position().y()
 
-        # 0. 左下角縮放按鈕 (- / +)
-        r_minus, r_plus = self._zoom_btn_rects()
-        if r_minus.contains(x, y):
-            self.set_zoom(self._zoom / 1.4)
-            return
-        if r_plus.contains(x, y):
-            self.set_zoom(self._zoom * 1.4)
-            return
-
         # 0.5 底部水平捲動條（放大時可用滑鼠拖曳平移）
         sb = self._scrollbar_rect()
         if self._zoom > 1.01 and sb.adjusted(0, -4, 0, 4).contains(x, y):
@@ -1136,6 +1157,12 @@ class StudioTimelineWidget(QWidget):
             return
 
         if x < self._track_x0() - 6:
+            return
+
+        which = self._hit_trim(x, y)
+        if which:
+            self._drag_mode = "trim"
+            self._trim_press = (which, x)
             return
 
         # 1. 優先偵測 9:16 切片（S1 及所有額外切片 S2+）左右拉桿與切換標籤
@@ -1214,6 +1241,13 @@ class StudioTimelineWidget(QWidget):
             self._view_start = self._pan_orig_start + dt
             self._clamp_view_start()
             self.update()
+            return
+
+        if self._drag_mode == "trim":
+            which, press_x = self._trim_press
+            if self._trim_drag is not None or abs(x - press_x) >= 3.0:
+                self._trim_drag = (which, round(self._x_to_sec(x), 2))
+                self.update()
             return
 
         if self._drag_mode in ("clip_left", "clip_right", "clip_body"):
@@ -1304,11 +1338,9 @@ class StudioTimelineWidget(QWidget):
             return
 
         # 懸停游標回饋
-        r_minus, r_plus = self._zoom_btn_rects()
-        if r_minus.contains(x, y) or r_plus.contains(x, y):
-            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        if self._hit_trim(x, y):
+            self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
             return
-
         if self._hit_short_handle(x, y) is not None:
             self.setCursor(QCursor(Qt.CursorShape.SizeHorCursor))
             return
@@ -1366,6 +1398,16 @@ class StudioTimelineWidget(QWidget):
                 self.lyricClipRangeChanged.emit(ln_no, new_s, new_e, mode)
             else:
                 self.lyricClipClicked.emit(orig_s, ln_no)
+            return
+        if self._drag_mode == "trim":
+            drag, self._trim_drag, self._drag_mode = self._trim_drag, None, None
+            self.update()
+            if drag is not None:
+                self.trimRequested.emit(*drag)
+            else:  # A plain click on the ruler moves the playhead, also next to a marker.
+                t = self._x_to_sec(event.position().x())
+                self.scrubStarted.emit(t)
+                self.scrubReleased.emit(t)
             return
         if self._drag_mode == "vol_point":
             self._drag_mode = None
@@ -1429,19 +1471,6 @@ class StudioTimelineWidget(QWidget):
         p.setBrush(QBrush(theme.color(theme.PANEL)))
         p.drawRoundedRect(QRectF(x0, l_top, tw, l_h - 4), 6, 6)
 
-        # 左下角迷你縮放列 (- 1.0x +)
-        r_minus, r_plus = self._zoom_btn_rects()
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(theme.color(theme.BUTTON)))
-        p.drawRoundedRect(r_minus, 4, 4)
-        p.drawRoundedRect(r_plus, 4, 4)
-        p.setFont(theme.font(numbers=True))
-        p.setPen(theme.color(theme.TEXT_2))
-        p.drawText(r_minus, Qt.AlignmentFlag.AlignCenter, "-")
-        p.drawText(r_plus, Qt.AlignmentFlag.AlignCenter, "+")
-        p.setPen(theme.color(theme.TEXT if self._zoom > 1.01 else theme.HINT))
-        p.drawText(QRectF(30, r_minus.top(), 22, r_minus.height()), Qt.AlignmentFlag.AlignCenter, f"{self._zoom:.0f}x")
-
         # 1. 時間尺規刻度（依目前可視跨度動態加密刻度，放大後精準到 1~2 秒！）
         p.save()
         p.setClipRect(QRectF(x0, 0, tw + 4, H))
@@ -1477,7 +1506,7 @@ class StudioTimelineWidget(QWidget):
                 t_mark += step
         else:
             p.setPen(theme.color(theme.HINT))
-            p.drawText(QRectF(x0 + 10, w_top, tw - 20, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "請在左上方拖入或選擇音樂檔，即刻展開全曲波形與字幕色塊時間軸...")
+            p.drawText(QRectF(x0 + 10, w_top, tw - 20, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "請先在右側「歌曲」選擇音樂檔")
 
         # 2. 9:16 短片綠框高亮區間（S1，畫在底層不遮字）
         if self._duration > 0 and self._show_short_band:
@@ -1732,6 +1761,23 @@ class StudioTimelineWidget(QWidget):
             p.setPen(theme.color(theme.HINT))
             p.setFont(theme.font())
             p.drawText(QRectF(x0 + 10, l_top, tw - 20, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "貼上歌詞並點擊「AI 強制對齊」後，這裡會出現可拉長縮短、點擊試聽的逐句字幕色塊")
+
+        # The part outside the wide video is dimmed; the markers on the ruler can be dragged.
+        if self._duration > 0:
+            for left, sec in zip((True, False), self._trim_edges()):
+                edge = self._sec_to_x(sec)
+                shade = QRectF(x0, r_h, edge - x0, H - r_h) if left else QRectF(edge, r_h, x0 + tw - edge, H - r_h)
+                if shade.width() > 1:
+                    p.fillRect(shade, theme.color(theme.DEEP, 150))
+                side = 8 if left else -8
+                mark = QPainterPath()
+                mark.moveTo(edge, 2)
+                mark.lineTo(edge + side, 2)
+                mark.lineTo(edge, 12)
+                mark.closeSubpath()
+                p.setPen(QPen(theme.color(theme.HINT), 1.2))
+                p.drawLine(int(edge), 2, int(edge), r_h)
+                p.fillPath(mark, theme.color(theme.DISABLED if self._trim[2] else theme.TEXT_2))
 
         # 5. 全高雷射播頭與頂部鑽石頭
         if self._duration > 0 and x0 - 2 <= play_x <= x0 + tw + 2:

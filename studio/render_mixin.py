@@ -601,10 +601,9 @@ class RenderMixin:
 
     def _execute_preflight_jump(self, action: str, payload):
         """依輸出健檢對話框的「跳到那裡」指令，直接跳轉到出錯的歌詞行、分頁或 9:16 預覽。"""
-        tab_idx_map = {"studio": 0, "visual": 1, "layout": 2, "shorts": 3}
         if action == "lyric_line" and payload is not None:
             ln = int(payload)
-            self._switch_tab("studio", 0)
+            self._show_left("歌詞")
             self.txt_lyrics.scroll_to_line(ln)
             blk = self.txt_lyrics.document().findBlockByNumber(ln - 1)
             if blk.isValid() and HAS_ALIGNER:
@@ -613,15 +612,14 @@ class RenderMixin:
                     self.seek_to(max(0.0, ts - 0.30))
             self._set_status(f"已跳至第 {ln} 行歌詞位置供檢核修正", theme.INFO)
         elif action == "short_preview":
-            self._switch_tab("shorts", 3)
+            self._switch_tab("shorts")
             self.set_preview_mode("short")
             self._set_status("已切換至 9:16 短片預覽，可直接拖曳元件回到安全區", theme.OK)
         elif action == "storyboard_editor":
-            self._switch_tab("studio", 0)
+            self._switch_tab("studio")
             self.open_storyboard_editor()
         elif action == "tab":
-            t_key = str(payload or "studio")
-            self._switch_tab(t_key, tab_idx_map.get(t_key, 0))
+            self._switch_tab(str(payload or "studio"))
             self._set_status("已跳至對應設定分頁供調整", theme.INFO)
 
     def _run_preflight_and_confirm(

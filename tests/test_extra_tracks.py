@@ -237,7 +237,7 @@ class StudioTests(Files):
     def test_add_move_trim_delete_and_undo(self):
         w = self.w
         self.assertTrue(self.over.add(str(self.logo), 2))
-        self.assertEqual(w.tab_stack.currentIndex(), 6)
+        self.assertIs(w.tab_stack.currentWidget(), w._pages["clip"])
         self.assertIs(w.clip_panels.currentWidget(), self.over.inspector)
         self.drag(self.over, 4, 7)
         a = w.overlay_items[0]
@@ -325,7 +325,8 @@ class StudioTests(Files):
         w.sw_remotion_renderer.setChecked(True)
         for template in (0, 1):
             w.cb_remotion_template.setCurrentIndex(template)
-            difference = np.abs(self.picture(3) - self.picture(1)).max(-1) > 8
+            # The card is only 8 or 9 levels apart: decoding rounds differently at some preview sizes.
+            difference = np.abs(self.picture(3) - self.picture(1)).max(-1) > 4
             left, right = difference[:, :difference.shape[1] // 2 - 4], difference[:, difference.shape[1] // 2 + 4:]
             self.assertGreater(left[left.shape[0] // 3].mean(), .8, template)
             self.assertLess(right[right.shape[0] // 3].mean(), .1, template)

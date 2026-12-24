@@ -55,7 +55,7 @@ def _exercise_release(win, work, results):
         win.audio_duration = original_duration
     win.is_aligning = True
     win._set_busy(True)
-    results["exclusive"] = not win.btn_ai_align.isEnabled() and not win.btn_missing_lyrics.isEnabled()
+    results["exclusive"] = not win.btn_ai_align.isEnabled() and not win.act_missing_lyrics.isEnabled()
     win._on_worker_finished("align")
     results["recovery"] = win._checkpoint(True)
     archive = str(work / "transfer.zip")
@@ -188,7 +188,7 @@ def run(extended=False):
                 win.show()
                 app.processEvents()
                 results["workspace"] = (
-                    not win.grab().isNull() and len(win._tab_btns) >= 7
+                    not win.grab().isNull() and len(win._pages) == 6 and len(win._left_pages) == 4
                 )
                 results["image_default"] = Job("studio", "test").seconds == 0
                 if extended:
