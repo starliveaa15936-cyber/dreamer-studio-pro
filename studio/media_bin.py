@@ -1,6 +1,7 @@
 import os
+import ui_theme as theme
 from ui_tools import tool_layout
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import QRect, Qt, QSize
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QWidget,
@@ -19,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QUrl, pyqtSignal
-from PyQt6.QtGui import QImage, QPixmap, QColor
+from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -197,23 +198,22 @@ class CardDelegate(QStyledItemDelegate):
         hover = option.state & QStyle.StateFlag.State_MouseOver
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(
-            QColor("#473D75" if active else "#343446" if hover else "#23262E")
+            theme.color(theme.SELECTED if active else theme.HOVER if hover else theme.RAISED)
         )
         painter.drawRoundedRect(r, 6, 6)
         text = index.data() or ""
         name, _, info = text.partition("\n")
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         area = r.adjusted(4, 3, -4, -43)
-        painter.setPen(QColor("#ADA0FC"))
         if icon and not icon.isNull():
             icon.paint(painter, area)
         else:
-            painter.drawText(
-                area, Qt.AlignmentFlag.AlignCenter, "♫" if "音樂" in info else "◇"
-            )
-        painter.setPen(QColor("#F3F3FA"))
+            mark = QRect(0, 0, 28, 28)
+            mark.moveCenter(area.center())
+            theme.draw_icon(painter, "music" if "音樂" in info else "視覺", mark, theme.HINT)
+        painter.setPen(theme.color(theme.TEXT))
         painter.drawText(r.adjusted(3, 55, -3, -22), Qt.AlignmentFlag.AlignCenter, name)
-        painter.setPen(QColor("#BFB6FA" if active else "#A2B2CB"))
+        painter.setPen(theme.color(theme.ON_SELECTED if active else theme.HINT))
         painter.drawText(r.adjusted(3, 75, -3, -2), Qt.AlignmentFlag.AlignCenter, info)
         painter.restore()
 
@@ -301,7 +301,7 @@ class MediaBin(QWidget):
 
     def refresh_patterns(self):
         self.saved.setVisible(bool(self.patterns))
-        self.saved.setText(f"循環群組  ·  {len(self.patterns)}  ▾")
+        theme.fold(self.saved, False, f"循環群組  ·  {len(self.patterns)}")
 
     def pattern_menu(self):
         menu = QMenu(self)
@@ -398,7 +398,7 @@ class MediaBin(QWidget):
             if self.labels.get(p) == state:
                 continue
             self.labels[p] = state
-            label = "★ " if state[1] else ""
+            label = "收藏 · " if state[1] else ""
             label += media_type if state[0] else "遺失"
             if count:
                 label += f" ×{count}"
@@ -592,7 +592,7 @@ class MediaBin(QWidget):
     def relink_folder(self):
         missing = self.missing_paths()
         if not missing:
-            self.studio._set_status("所有素材均已連結", "#62DCC1")
+            self.studio._set_status("所有素材均已連結", theme.OK)
             return
         root = QFileDialog.getExistingDirectory(self, "選取素材的新位置（包含子資料夾）")
         if not root:
@@ -621,7 +621,7 @@ class MediaBin(QWidget):
     def replace_paths(self, replacements):
         w = self.studio
         if w.is_rendering or w.is_aligning:
-            w._set_status("請等待目前工作結束後再重新連結", "#F5B942")
+            w._set_status("請等待目前工作結束後再重新連結", theme.WARN)
             return
         w.stop_preview_playback()
         norm_map = {_norm_path(old): new for old, new in replacements.items() if _norm_path(old)}
@@ -665,7 +665,7 @@ class MediaBin(QWidget):
         w._refresh_storyboard_schedule()
         w._show_items("overlay_items", "sfx_items")
         w.save_session_state()
-        w._set_status(f"已重連 {len(replacements)} 個素材，仍有 {len(self.missing_paths())} 個待處理", "#62DCC1")
+        w._set_status(f"已重連 {len(replacements)} 個素材，仍有 {len(self.missing_paths())} 個待處理", theme.OK)
 
     def preview(self, item):
         path = item.toolTip()

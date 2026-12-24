@@ -12,6 +12,7 @@ except Exception:
     lyrics_aligner = None
     HAS_ALIGNER = False
 
+import ui_theme as theme
 from core.logging_utils import get_logger
 
 logger = get_logger('studio.align')
@@ -55,7 +56,7 @@ class AlignMixin:
         self.is_aligning = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
-        self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「⏹ 取消」）...", "#F59E0B")
+        self._set_status("準備啟動 AI 強制對齊引擎（可隨時點「取消」）...", theme.WARN)
 
         self._start_bg_thread(
             target=self._run_ai_align,
@@ -64,7 +65,7 @@ class AlignMixin:
 
     def _run_ai_align(self, audio_path, raw_lyrics, language, model_size, only_voice_freq, vocal_sep):
         def _on_prog(pct, msg):
-            self._signals.progress.emit(float(pct), msg, "#F59E0B" if pct < 100 else "#34D399")
+            self._signals.progress.emit(float(pct), msg, theme.WARN if pct < 100 else theme.OK)
 
         try:
             res = lyrics_aligner.align_lyrics(
@@ -109,7 +110,7 @@ class AlignMixin:
         self._apply_supplemented_marks(supplemented)
 
         detail_blocks = [
-            f"✨ 完成歌詞處理共 {len(aligned_lines)} 句（語言：{res['language']}，模型：{res['model']}）！"
+            f"完成歌詞處理共 {len(aligned_lines)} 句（語言：{res['language']}，模型：{res['model']}）！"
         ]
         if not anchors and res.get("onset_review_indices"):
             nums = "、".join(map(str, res["onset_review_indices"]))
@@ -119,10 +120,10 @@ class AlignMixin:
             if len(supplemented) > 8:
                 s_nums += f" 等共 {len(supplemented)} 句"
             detail_blocks.append(
-                f"🟦 【AI 自動補詞 {len(supplemented)} 句】第 {s_nums} 行已在歌詞框與時間軸以「青綠色」標註：\n"
-                f"  • 點上方「⬇ 下個」或雙擊該行即可直接試聽原音\n"
-                f"  • 正確要留 → 點「✔ 保留」或「✔ 全留」\n"
-                f"  • 誤辨／雜音 → 點「🗑 刪除」或「🗑 全刪」"
+                f"【AI 自動補詞 {len(supplemented)} 句】第 {s_nums} 行已在歌詞框與時間軸以「青綠色」標註：\n"
+                f"  • 點上方「下個」或雙擊該行即可直接試聽原音\n"
+                f"  • 正確要留 → 點「保留」或「全留」\n"
+                f"  • 誤辨／雜音 → 點「刪除」或「全刪」"
             )
         if unmatched:
             u_nums = "、".join(str(n) for n in unmatched[:8])
@@ -130,8 +131,8 @@ class AlignMixin:
                 u_nums += f" 等共 {len(unmatched)} 句"
             extra_rec = "（已啟動防斷鏈續接後面全部歌詞）" if recovered else ""
             detail_blocks.append(
-                f"🔴 【疑似未匹配 {len(unmatched)} 句】第 {u_nums} 行以「紅色」標註{extra_rec}：\n"
-                f"  • 多貼／沒唱到 → 點「🗑 刪此行」\n"
+                f"【疑似未匹配 {len(unmatched)} 句】第 {u_nums} 行以「紅色」標註{extra_rec}：\n"
+                f"  • 多貼／沒唱到 → 點「刪此行」\n"
                 f"  • 伴奏太重沒對準 → 邊聽邊按「F2」重新打點"
             )
         if not supplemented and not unmatched:
@@ -140,19 +141,19 @@ class AlignMixin:
         if supplemented:
             self.txt_lyrics.scroll_to_line(supplemented[0])
             self._set_status(
-                f"✨ 對齊完成共 {len(aligned_lines)} 句 · 🟦 AI 補詞 {len(supplemented)} 句待審（點上方「⬇ 下個」試聽確認）"
-                + (f" · 🔴 紅字 {len(unmatched)} 句" if unmatched else ""),
-                "#5EEAD4",
+                f"對齊完成共 {len(aligned_lines)} 句 · AI 補詞 {len(supplemented)} 句待審（點上方「下個」試聽確認）"
+                + (f" · 紅字 {len(unmatched)} 句" if unmatched else ""),
+                theme.INFO,
             )
         elif unmatched:
             self.txt_lyrics.scroll_to_line(unmatched[0])
             extra_rec = "（已啟動防斷鏈續接後面全部歌詞）" if recovered else ""
             self._set_status(
-                f"⚠️ 對齊完成！共 {len(aligned_lines)} 句，已用紅字標出 {len(unmatched)} 句疑似未匹配{extra_rec}",
-                "#FDA4AF",
+                f"對齊完成！共 {len(aligned_lines)} 句，已用紅字標出 {len(unmatched)} 句疑似未匹配{extra_rec}",
+                theme.BAD,
             )
         else:
-            self._set_status(f"✨ AI 對齊完成！共 {len(aligned_lines)} 句（點下方色塊或按空白鍵即可確認對軸）", "#34D399")
+            self._set_status(f"AI 對齊完成！共 {len(aligned_lines)} 句（點下方色塊或按空白鍵即可確認對軸）", theme.OK)
 
         self.save_session_state()
         self._refresh_dual_short_ui()
@@ -161,10 +162,10 @@ class AlignMixin:
 
     def _on_align_cancelled(self):
         self.progress_bar.setValue(0)
-        self._set_status("⏹ 已取消 AI 強制對齊", "#F59E0B")
+        self._set_status("已取消 AI 強制對齊", theme.WARN)
 
     def _on_align_error(self, err: str):
-        self._set_status("AI 對齊失敗", "#F43F5E")
+        self._set_status("AI 對齊失敗", theme.BAD)
         QMessageBox.critical(self, "AI 強制對齊失敗", err)
 
     def start_missing_lyrics_at_time(self, t_click: float):
@@ -219,8 +220,8 @@ class AlignMixin:
                 self,
                 "請先產生時間軸",
                 "目前歌詞框內有純文字歌詞但尚未對齊時間軸。\n\n"
-                "• 建議先點擊「✨ AI 強制對齊」，對齊完成後再按「🎙️ AI 補漏詞」掃描空白漏掉的段落。\n"
-                "• 若想直接整首歌由 AI 從零聽寫歌詞，請先清空歌詞框後再按「🎙️ AI 補漏詞」。",
+                "• 建議先點擊「AI 強制對齊」，對齊完成後再按「AI 補漏詞」掃描空白漏掉的段落。\n"
+                "• 若想直接整首歌由 AI 從零聽寫歌詞，請先清空歌詞框後再按「AI 補漏詞」。",
             )
             return
 
@@ -236,13 +237,13 @@ class AlignMixin:
         self.progress_bar.setValue(0)
         if time_window is not None:
             self._set_status(
-                f"🎙️ 啟動 AI 局部人聲補漏詞（{self._format_mmss_short(time_window[0])} ~ {self._format_mmss_short(time_window[1])}）...",
-                "#38BDF8",
+                f"啟動 AI 局部人聲補漏詞（{self._format_mmss_short(time_window[0])} ~ {self._format_mmss_short(time_window[1])}）...",
+                theme.INFO,
             )
         elif existing_subs:
-            self._set_status("🎙️ 正在掃描空白段落人聲並辨識漏掉的歌詞（可隨時按取消）...", "#38BDF8")
+            self._set_status("正在掃描空白段落人聲並辨識漏掉的歌詞（可隨時按取消）...", theme.INFO)
         else:
-            self._set_status("🎙️ 歌詞欄空白，啟動全曲 AI 人聲聽寫模式（可隨時按取消）...", "#38BDF8")
+            self._set_status("歌詞欄空白，啟動全曲 AI 人聲聽寫模式（可隨時按取消）...", theme.INFO)
 
         self._start_bg_thread(
             target=self._run_missing_lyrics_detect,
@@ -251,7 +252,7 @@ class AlignMixin:
 
     def _run_missing_lyrics_detect(self, audio_path, existing_subs, language, model_size, vocal_sep, time_window):
         def _on_prog(pct, msg):
-            self._signals.progress.emit(float(pct), msg, "#38BDF8" if pct < 100 else "#34D399")
+            self._signals.progress.emit(float(pct), msg, theme.INFO if pct < 100 else theme.OK)
 
         try:
             res = lyrics_aligner.detect_missing_lyrics(
@@ -274,7 +275,7 @@ class AlignMixin:
             self._signals.workerFinished.emit("align")
 
     def _preview_missing_lyric_snippet(self, s_t: float, e_t: float):
-        """供 MissingLyricsDialog 內按「▶ 試聽」即時定位並播放該段原音核對（不與 9:16 循環衝突，播完自動停）。"""
+        """供 MissingLyricsDialog 內按「試聽」即時定位並播放該段原音核對（不與 9:16 循環衝突，播完自動停）。"""
         if self.audio_duration <= 0 or not self.ent_audio.text().strip():
             return
         pre = max(0.0, float(s_t) - 0.25)
@@ -282,7 +283,7 @@ class AlignMixin:
         self.seek_to(pre)
         self._snippet_stop_at = stop_at
         self.start_preview_playback()
-        self._set_status(f"🎧 試聽 AI 辨識句（{self._format_mmss_short(s_t)} ~ {self._format_mmss_short(e_t)}）", "#34D399")
+        self._set_status(f"試聽 AI 辨識句（{self._format_mmss_short(s_t)} ~ {self._format_mmss_short(e_t)}）", theme.OK)
 
     def _insert_detected_missing_lyrics(
         self,
@@ -352,18 +353,18 @@ class AlignMixin:
         if mark_as_supplemented and remapped_supp:
             first_new = min(remapped_supp)
             self.txt_lyrics.scroll_to_line(first_new)
-            self._set_status(f"✨ 已直接補入 {len(chosen_items)} 句青綠標註 AI 補詞（點上方「⬇ 下個」試聽保留或刪除）", "#5EEAD4")
+            self._set_status(f"已直接補入 {len(chosen_items)} 句青綠標註 AI 補詞（點上方「下個」試聽保留或刪除）", theme.INFO)
         else:
             if mark_as_review and remapped_unmatched:
                 first_new = min(remapped_unmatched)
                 self.txt_lyrics.scroll_to_line(first_new)
-            self._set_status(f"🎙️ 已成功補入 {len(chosen_items)} 句 AI 辨識歌詞並依時間排序！", "#34D399")
+            self._set_status(f"已成功補入 {len(chosen_items)} 句 AI 辨識歌詞並依時間排序！", theme.OK)
 
     def _on_missing_lyrics_done(self, res: dict):
         self.progress_bar.setValue(1000)
         candidates = res.get("candidates") or []
         if not candidates:
-            self._set_status("🎙️ 掃描完成：沒有在空白段落偵測到漏掉的人聲歌詞", "#34D399")
+            self._set_status("掃描完成：沒有在空白段落偵測到漏掉的人聲歌詞", theme.OK)
             QMessageBox.information(
                 self,
                 "沒有偵測到漏詞",
@@ -379,7 +380,7 @@ class AlignMixin:
             self.seek_to(max(0.0, first_s - 0.30))
 
     def _on_missing_lyrics_error(self, err: str):
-        self._set_status("AI 補漏詞失敗", "#F43F5E")
+        self._set_status("AI 補漏詞失敗", theme.BAD)
         QMessageBox.critical(self, "AI 補漏詞失敗", err)
 
 
@@ -396,7 +397,7 @@ class AlignMixin:
             self.save_session_state()
             self._refresh_dual_short_ui(sync_tl=False)
             self.update_live_preview()
-            self._set_status(f"✅ 已套用{label}至歌詞編輯框", "#34D399")
+            self._set_status(f"已套用{label}至歌詞編輯框", theme.OK)
 
         def _on_prefs_changed(url: str, model: str, lang: str, bilingual: bool):
             if url:
@@ -457,7 +458,7 @@ class AlignMixin:
     def _run_onset_check(self, path, text, rows, original):
         try:
             vocals = lyrics_aligner.separate_vocals_demucs(
-                path, progress_callback=lambda p, msg: self._signals.progress.emit(float(p), msg, "#38BDF8"),
+                path, progress_callback=lambda p, msg: self._signals.progress.emit(float(p), msg, theme.INFO),
                 cancel_event=self.cancel_align_event)
             review = lyrics_aligner._refine_vocal_starts(rows, vocals)
             if self.cancel_align_event.is_set():
@@ -474,7 +475,7 @@ class AlignMixin:
     def _on_onset_done(self, result):
         if (self.txt_lyrics.toPlainText() != result["text"] or self.ent_audio.text().strip() != result["path"]
                 or self.aligned_lines_cache != result["original"]):
-            self._set_status("素材或歌詞已變動，未套用起唱校正。", "#F59E0B")
+            self._set_status("素材或歌詞已變動，未套用起唱校正。", theme.WARN)
             return
         self.progress_bar.setValue(1000)
         lines = result["text"].splitlines()
@@ -493,7 +494,7 @@ class AlignMixin:
                                           supplemented_set=set(self.supplemented_lines))
         if result["review"]:
             msg += "。保留原時間，建議試聽第 " + "、".join(map(str, result["review"])) + " 行"
-        self._set_status(msg, "#F59E0B" if result["review"] else "#34D399")
+        self._set_status(msg, theme.WARN if result["review"] else theme.OK)
 
     def start_realign_single_line(self, line_no: int):
         """只對指定行號在前後鄰句之間執行極速局部強制對齊，免重跑整首歌。"""
@@ -556,7 +557,7 @@ class AlignMixin:
         self.is_aligning = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
-        self._set_status(f"🎯 正在局部重對齊第 {line_no} 行（{lyrics_aligner.format_timestamp_mmss(ws, False)}~{lyrics_aligner.format_timestamp_mmss(we, False)}）...", "#38BDF8")
+        self._set_status(f"正在局部重對齊第 {line_no} 行（{lyrics_aligner.format_timestamp_mmss(ws, False)}~{lyrics_aligner.format_timestamp_mmss(we, False)}）...", theme.INFO)
 
         self._start_bg_thread(
             target=self._run_realign_single_line,
@@ -566,7 +567,7 @@ class AlignMixin:
 
     def _run_realign_single_line(self, line_no, audio_path, clean_txt, ws, we, language, model_size, only_voice_freq, vocal_sep=False):
         def _on_prog(pct, msg):
-            self._signals.progress.emit(float(pct), msg, "#38BDF8" if pct < 100 else "#34D399")
+            self._signals.progress.emit(float(pct), msg, theme.INFO if pct < 100 else theme.OK)
         try:
             res = lyrics_aligner.realign_single_line(
                 media_path=audio_path,
@@ -634,13 +635,13 @@ class AlignMixin:
         e_str = lyrics_aligner.format_timestamp_mmss(new_e, True)
         self._apply_lines_and_refresh(
             sorted_lines, sorted_u, focus_line_1=new_ln,
-            status_msg=f"🎯 第 {new_ln} 行已局部重對齊：{s_str} → {e_str}",
-            status_col="#34D399",
+            status_msg=f"第 {new_ln} 行已局部重對齊：{s_str} → {e_str}",
+            status_col=theme.OK,
             supplemented_set=sorted_s,
         )
         self.seek_to(max(0.0, new_s - 0.2))
 
     def _on_realign_single_error(self, err: str):
         self.progress_bar.setValue(0)
-        self._set_status("單句局部重對齊失敗", "#F43F5E")
+        self._set_status("單句局部重對齊失敗", theme.BAD)
         QMessageBox.warning(self, "單句局部重對齊失敗", err)

@@ -34,24 +34,11 @@ class CinemaDialog(QDialog):
         self.setMinimumWidth(560)
         self.setAcceptDrops(True)
         self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
-        self.setStyleSheet("""
-        QDialog { background:#101621; color:#eff4ff; }
-        QCheckBox::indicator { width:15px;height:15px;border:1px solid #8095b1;border-radius:3px;background:#132132; }
-        QCheckBox::indicator:checked {background:#f2c782;border:2px solid #ba9157;}
-        QLabel,QCheckBox { color:#dce5f5; font-size:14px; }
-        QLineEdit,QPlainTextEdit,QDoubleSpinBox { background:#080e18;color:#e4ebf6;border:1px solid #364359;padding:8px;border-radius:5px; }
-        QPushButton { background:#243044;color:#e7edfa;padding:9px 15px;border:0;border-radius:5px; }
-        QPushButton:hover { background:#35455c; }
-        QPushButton#start { background:#f2c782;color:#1b1720;font-weight:bold; }
-        QPushButton:disabled,QPushButton#start:disabled { background:#252b36;color:#738096; }
-        QProgressBar { background:#212b3a;color:#ffffff;text-align:center;border:0;height:18px; }
-        QProgressBar::chunk { background:#8d653b; }
-        """)
         v = QVBoxLayout(self)
         v.setContentsMargins(24, 22, 24, 22)
         v.setSpacing(12)
         head = QLabel("無聲前奏動畫")
-        head.setStyleSheet("font-size:23px;font-weight:700;color:#f2c782")
+        head.setProperty("heading", True)
         v.addWidget(head)
         intro = QLabel(
             "每首歌一個資料夾，放入音檔、同名歌詞及圖片。可直接拖入單曲或整批資料夾。"
@@ -111,7 +98,7 @@ class CinemaDialog(QDialog):
         row.addWidget(self.stop)
         self.stop.clicked.connect(self.stop_queue)
         self.go = QPushButton("輸出無聲前奏")
-        self.go.setObjectName("start")
+        self.go.setProperty("variant", "primary")
         row.addWidget(self.go)
         self.go.clicked.connect(self.start)
         self.timer = QTimer(self)

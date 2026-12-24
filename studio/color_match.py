@@ -5,6 +5,7 @@ import threading
 from PIL import Image, ImageOps
 from PyQt6.QtCore import QObject, pyqtSignal
 
+import ui_theme as theme
 from core import shot_grade
 from core.logging_utils import get_logger
 from core.preview_video import _Source
@@ -85,7 +86,7 @@ class ColorMatcher(QObject):
         self.cancel.clear()
         self.before = serialize(track)
         lane.inspector.match_btn.setEnabled(False)
-        lane.studio._set_status(f"正在分析 {len(targets) + 1} 個片段的色彩…", "#7DD3FC")
+        lane.studio._set_status(f"正在分析 {len(targets) + 1} 個片段的色彩…", theme.HINT)
 
         def work():
             values, failed, error = {}, [], ""
@@ -119,6 +120,6 @@ class ColorMatcher(QObject):
             track[i].update(sliders)
         if values and lane.commit(track, "全軌追色", set(lane.selected)):
             note = f"，{len(failed)} 個素材無法讀取" if failed else ""
-            lane.studio._set_status(f"已將 {len(values)} 個片段的色彩調整至基準片段{note}。可個別微調或復原。", "#62DCC1")
+            lane.studio._set_status(f"已將 {len(values)} 個片段的色彩調整至基準片段{note}。可個別微調或復原。", theme.OK)
         elif failed:
             lane.warn("素材無法讀取，沒有套用追色")

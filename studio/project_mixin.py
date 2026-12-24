@@ -12,6 +12,7 @@ from typing import Optional
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QComboBox, QFileDialog, QMessageBox
 
+import ui_theme as theme
 from mv_renderer import BUILT_IN_PRESETS, CD_SIZE_MAP, get_canvas_size
 from ui_widgets import ProjectManagerDialog, SessionChoiceDialog, WordTimingEditorDialog
 from core.config import (
@@ -283,7 +284,7 @@ class ProjectMixin:
         label, prev_state = res
         self._restore_undo_state(prev_state)
         self._refresh_undo_buttons()
-        self._set_status(f"↶ 已復原：{label}", "#38BDF8")
+        self._set_status(f"已復原：{label}", theme.INFO)
 
     def perform_redo(self):
         res = self.undo_stack.redo(self._capture_undo_state())
@@ -293,7 +294,7 @@ class ProjectMixin:
         label, next_state = res
         self._restore_undo_state(next_state)
         self._refresh_undo_buttons()
-        self._set_status(f"↷ 已重做：{label}", "#38BDF8")
+        self._set_status(f"已重做：{label}", theme.INFO)
 
     def _prelude_settings(self):
         if not hasattr(self, "sw_prelude"):
@@ -355,7 +356,7 @@ class ProjectMixin:
                 self._apply_settings_dict(doc["settings"])
             if doc.get("session"):
                 self.load_session_state(preloaded=doc["session"])
-            self._set_status(f"📁 已載入專案：{doc.get('name', '')}", "#34D399")
+            self._set_status(f"已載入專案：{doc.get('name', '')}", theme.OK)
 
         dlg = ProjectManagerDialog(
             library=self.project_library,
@@ -369,7 +370,7 @@ class ProjectMixin:
 
     def open_word_timing_editor(self):
         if not any(it.get("words") for it in (self.aligned_lines_cache or [])):
-            QMessageBox.information(self, "尚無逐字時間軸", "請先執行「✨ AI 對齊歌詞」產生逐字時間戳後，再開啟逐字微調視窗。")
+            QMessageBox.information(self, "尚無逐字時間軸", "請先執行「AI 對齊歌詞」產生逐字時間戳後，再開啟逐字微調視窗。")
             return
         dlg = WordTimingEditorDialog(
             aligned_lines=self.aligned_lines_cache,
@@ -387,13 +388,13 @@ class ProjectMixin:
             self.preview_sub_cache.clear()
             self.save_session_state()
             self.update_live_preview()
-            self._set_status("🔤 已套用卡拉 OK 逐字時間軸微調", "#34D399")
+            self._set_status("已套用卡拉 OK 逐字時間軸微調", theme.OK)
 
     def check_for_updates_action(self):
         if getattr(self, "_update_check_running", False):
             return
         self._update_check_running = True
-        self._set_status("🔄 正在檢查 GitHub 最新版本...", "#38BDF8")
+        self._set_status("正在檢查 GitHub 最新版本...", theme.INFO)
 
         done = threading.Event()
         holder: dict = {}
@@ -421,7 +422,7 @@ class ProjectMixin:
 
     def _on_update_check_done(self, res: dict):
         msg = str(res.get("message") or "")
-        self._set_status(msg, "#34D399" if res.get("ok") else "#FB7185")
+        self._set_status(msg, theme.OK if res.get("ok") else theme.BAD)
         if res.get("has_update"):
             ans = QMessageBox.question(
                 self,
@@ -955,7 +956,7 @@ class ProjectMixin:
             return True
         except Exception:
             logger.exception("無法自動備份")
-            self._set_status("自動備份失敗，請檢查磁碟空間與寫入權限", "#F5B942")
+            self._set_status("自動備份失敗，請檢查磁碟空間與寫入權限", theme.WARN)
             return False
 
     def _load_checkpoint(self, doc):
@@ -966,7 +967,7 @@ class ProjectMixin:
             self._apply_settings_dict(doc["settings"])
         self.load_session_state(preloaded=doc["session"])
         self._recovery_digest = None
-        self._set_status("已復原工作區，請確認素材位置與時間軸", "#62DCC1")
+        self._set_status("已復原工作區，請確認素材位置與時間軸", theme.OK)
         return True
 
     def recover_workspace(self):
@@ -1152,7 +1153,7 @@ class ProjectMixin:
         self.update_live_preview()
         if persist:
             self.save_session_state()
-        self._set_status("✨ 已開啟全新工作區（視覺風格設定已保留）" if keep_style else "✨ 已開啟全新工作區（已重設預設風格）", "#34D399")
+        self._set_status("已開啟全新工作區（視覺風格設定已保留）" if keep_style else "已開啟全新工作區（已重設預設風格）", theme.OK)
 
     def save_session_state(self):
         payload = {
@@ -1338,7 +1339,7 @@ class ProjectMixin:
         }
         try:
             res = export_project_bundle_zip(doc, out_zip)
-            self._set_status(f"📦 已打包專案搬家包（含 {res['asset_count']} 個素材）", "#34D399")
+            self._set_status(f"已打包專案搬家包（含 {res['asset_count']} 個素材）", theme.OK)
             QMessageBox.information(self, "打包完成", f"已將專案設定與 {res['asset_count']} 個素材打包至：\n{out_zip}")
         except Exception as exc:
             logger.exception("專案打包失敗")
@@ -1358,7 +1359,7 @@ class ProjectMixin:
                 self._apply_settings_dict(doc["settings"])
             if doc.get("session"):
                 self.load_session_state(preloaded=doc["session"])
-            self._set_status(f"📥 已還原專案搬家包：{doc.get('name', '')}", "#34D399")
+            self._set_status(f"已還原專案搬家包：{doc.get('name', '')}", theme.OK)
         except Exception as exc:
             logger.exception("還原專案搬家包失敗")
             QMessageBox.critical(self, "還原失敗", str(exc))

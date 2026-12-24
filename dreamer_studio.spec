@@ -33,7 +33,7 @@ if not tbb:
 binaries = [(str(tbb.parent / dll), ".") for dll in ("tbb12.dll", "tcm.dll", "tbbmalloc.dll")]
 hiddenimports = [
     "moderngl",
-    "requests", "ui_tools", "studio.gen_dialog", "core.gen_media",
+    "requests", "ui_tools", "ui_theme", "studio.gen_dialog", "core.gen_media",
     "glcontext",
     "opencc",
     "sounddevice",

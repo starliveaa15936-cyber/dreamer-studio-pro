@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+import ui_theme as theme
 from core.compilation import (
     COMPILATION_MODE_LABELS,
     VIDEO_EXTS,
@@ -120,10 +121,7 @@ class CompilationMixin:
 
         self.lbl_comp_summary = QLabel("尚未匯入 MV · 請點擊下方「＋ 匯入 MV」或直接將檔案拖入清單")
         self.lbl_comp_summary.setWordWrap(True)
-        self.lbl_comp_summary.setStyleSheet(
-            "color: #94A3B8; font-size: 11px; background-color: #101522; "
-            "border: 1px solid #1E293B; border-radius: 6px; padding: 6px 8px;"
-        )
+        self.lbl_comp_summary.setObjectName("Notice")
         i_lay.addWidget(self.lbl_comp_summary)
         lay.addWidget(c_info)
 
@@ -133,36 +131,32 @@ class CompilationMixin:
         tb = QHBoxLayout()
         tb.setSpacing(4)
         btn_add = QPushButton("＋ 匯入 MV")
-        btn_add.setProperty("variant", "primary")
-        btn_add.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        btn_add.setProperty("variant", "strong")
         btn_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_add.clicked.connect(self._comp_add_videos_dialog)
 
-        btn_up = QPushButton("↑")
-        btn_up.setProperty("variant", "chip")
+        btn_up = theme.icon_only(QPushButton(), "up", "將選取曲目上移")
+        btn_up.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
         btn_up.setToolTip("將選取曲目上移")
         btn_up.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_up.clicked.connect(lambda: self._comp_move_selected(-1))
 
-        btn_dn = QPushButton("↓")
-        btn_dn.setProperty("variant", "chip")
+        btn_dn = theme.icon_only(QPushButton(), "down", "將選取曲目下移")
+        btn_dn.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
         btn_dn.setToolTip("將選取曲目下移")
         btn_dn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_dn.clicked.connect(lambda: self._comp_move_selected(1))
 
-        btn_shuf = QPushButton("🔀 隨機")
-        btn_shuf.setProperty("variant", "chip")
+        btn_shuf = QPushButton("隨機")
         btn_shuf.setToolTip("隨機打亂曲目順序")
         btn_shuf.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_shuf.clicked.connect(self._comp_shuffle_tracks)
 
-        btn_rem = QPushButton("✕ 移除")
-        btn_rem.setProperty("variant", "chip")
+        btn_rem = QPushButton("移除")
         btn_rem.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_rem.clicked.connect(self._comp_remove_selected)
 
         btn_clr = QPushButton("清空")
-        btn_clr.setProperty("variant", "chip")
         btn_clr.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_clr.clicked.connect(self._comp_clear_all)
 
@@ -178,19 +172,13 @@ class CompilationMixin:
         self.lst_comp_tracks = _CompilationDropListWidget()
         self.lst_comp_tracks.setMinimumHeight(165)
         self.lst_comp_tracks.setMaximumHeight(240)
-        self.lst_comp_tracks.setStyleSheet(
-            "QListWidget { background-color: #0D111C; border: 1px solid #232D45; "
-            "border-radius: 7px; padding: 4px; color: #E2E8F0; font-size: 11.5px; }"
-            "QListWidget::item { padding: 5px 7px; border-radius: 5px; }"
-            "QListWidget::item:selected { background-color: #1E2D4A; color: #38BDF8; font-weight: 700; }"
-        )
         self.lst_comp_tracks.filesDropped.connect(self._comp_add_video_paths)
         self.lst_comp_tracks.itemDoubleClicked.connect(self._comp_rename_item)
         l_lay.addWidget(self.lst_comp_tracks)
 
         self.lbl_comp_compat = QLabel("")
         self.lbl_comp_compat.setWordWrap(True)
-        self.lbl_comp_compat.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+        self.lbl_comp_compat.setStyleSheet(theme.text(theme.HINT))
         self.lbl_comp_compat.hide()
         l_lay.addWidget(self.lbl_comp_compat)
         lay.addWidget(c_list)
@@ -222,7 +210,7 @@ class CompilationMixin:
         self.sl_comp_trans.valueChanged.connect(self._on_comp_trans_changed)
         self.lbl_comp_trans = QLabel("1.0s")
         self.lbl_comp_trans.setFixedWidth(36)
-        self.lbl_comp_trans.setStyleSheet("color: #38BDF8; font-family: Consolas; font-weight: 700; font-size: 11px;")
+        self.lbl_comp_trans.setStyleSheet(theme.text(theme.TEXT_2, bold=True, numbers=True))
         row_tr.addWidget(ltr)
         row_tr.addWidget(self.sl_comp_trans, 1)
         row_tr.addWidget(self.lbl_comp_trans)
@@ -244,16 +232,16 @@ class CompilationMixin:
         row_lp.addWidget(self.cb_comp_loop, 1)
         o_lay.addLayout(row_lp)
 
-        self.sw_comp_loudnorm = ToggleSwitch("統一各首音量 (-14 LUFS 響度標準化，需重編)", accent="#F59E0B")
+        self.sw_comp_loudnorm = ToggleSwitch("統一各首音量 (-14 LUFS 響度標準化，需重編)")
         self.sw_comp_loudnorm.toggled.connect(lambda: self._refresh_compilation_ui())
         o_lay.addWidget(self.sw_comp_loudnorm)
 
-        self.sw_comp_gpu = ToggleSwitch("啟用 GPU 硬體加速 (NVENC，重編模式適用)", accent="#38BDF8")
+        self.sw_comp_gpu = ToggleSwitch("啟用 GPU 硬體加速 (NVENC，重編模式適用)")
         if hasattr(self, "sw_gpu"):
             self.sw_comp_gpu.setChecked(self.sw_gpu.isChecked())
         o_lay.addWidget(self.sw_comp_gpu)
 
-        self.sw_comp_write_chapters = ToggleSwitch("同步輸出 YouTube 時間軸章節 .txt", accent="#10B981")
+        self.sw_comp_write_chapters = ToggleSwitch("同步輸出 YouTube 時間軸章節 .txt")
         self.sw_comp_write_chapters.setChecked(True)
         o_lay.addWidget(self.sw_comp_write_chapters)
         lay.addWidget(c_opt)
@@ -263,8 +251,7 @@ class CompilationMixin:
 
         ch_hdr = QHBoxLayout()
         ch_hdr.addStretch()
-        btn_copy_ch = QPushButton("📋 一鍵複製歌單章節")
-        btn_copy_ch.setProperty("variant", "chip")
+        btn_copy_ch = QPushButton("一鍵複製歌單章節")
         btn_copy_ch.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_copy_ch.clicked.connect(self._comp_copy_chapters)
         ch_hdr.addWidget(btn_copy_ch)
@@ -275,16 +262,12 @@ class CompilationMixin:
         self.txt_comp_chapters.setMinimumHeight(115)
         self.txt_comp_chapters.setMaximumHeight(180)
         self.txt_comp_chapters.setPlaceholderText("匯入 MV 後，這裡會自動產生可直接貼上 YouTube 說明欄的歌單時間軸...")
-        self.txt_comp_chapters.setStyleSheet(
-            "QTextEdit { background-color: #0D111C; border: 1px solid #232D45; "
-            "border-radius: 7px; padding: 6px; color: #CBD5E1; font-family: Consolas; font-size: 11px; }"
-        )
         ch_lay.addWidget(self.txt_comp_chapters)
         lay.addWidget(c_ch)
 
         # 5. 合成長合輯主按鈕
-        self.btn_render_compilation = QPushButton("🎬 開始合成長合輯 MP4 + 章節清單")
-        self.btn_render_compilation.setProperty("variant", "primary")
+        self.btn_render_compilation = QPushButton("開始合成長合輯 MP4 + 章節清單")
+        self.btn_render_compilation.setProperty("variant", "strong")
         self.btn_render_compilation.setMinimumHeight(40)
         self.btn_render_compilation.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_render_compilation.clicked.connect(self.start_compilation_render_thread)
@@ -319,11 +302,7 @@ class CompilationMixin:
         if hasattr(self, "sl_comp_trans"):
             self.sl_comp_trans.setEnabled(not is_copy)
         if hasattr(self, "lbl_comp_trans"):
-            self.lbl_comp_trans.setStyleSheet(
-                "color: #475569; font-family: Consolas; font-weight: 700; font-size: 11px;"
-                if is_copy
-                else "color: #38BDF8; font-family: Consolas; font-weight: 700; font-size: 11px;"
-            )
+            self.lbl_comp_trans.setStyleSheet(theme.text(theme.DISABLED if is_copy else theme.TEXT_2, numbers=True))
         self._refresh_compilation_ui()
 
     def _on_comp_trans_changed(self, val: int):
@@ -358,12 +337,12 @@ class CompilationMixin:
 
         self._refresh_compilation_ui()
         if added > 0:
-            msg = f"🎬 已匯入 {added} 支 MV 至長合輯（目前共 {len(self.compilation_clips)} 首）"
+            msg = f"已匯入 {added} 支 MV 至長合輯（目前共 {len(self.compilation_clips)} 首）"
             if skipped > 0:
                 msg += f"，略過 {skipped} 個無效檔案"
-            self._set_status(msg, "#38BDF8")
+            self._set_status(msg, theme.INFO)
         elif skipped > 0:
-            self._set_status("⚠ 所選檔案無法讀取有效視訊軌", "#F59E0B")
+            self._set_status("所選檔案無法讀取有效視訊軌", theme.WARN)
 
     def _comp_move_selected(self, delta: int):
         row = self.lst_comp_tracks.currentRow()
@@ -381,7 +360,7 @@ class CompilationMixin:
             return
         random.shuffle(self.compilation_clips)
         self._refresh_compilation_ui(select_row=0)
-        self._set_status(f"🔀 已隨機重排 {len(self.compilation_clips)} 首合輯曲目並更新歌單時間軸", "#38BDF8")
+        self._set_status(f"已隨機重排 {len(self.compilation_clips)} 首合輯曲目並更新歌單時間軸", theme.INFO)
 
     def _comp_remove_selected(self):
         row = self.lst_comp_tracks.currentRow()
@@ -390,14 +369,14 @@ class CompilationMixin:
         removed = self.compilation_clips.pop(row)
         next_sel = min(row, len(self.compilation_clips) - 1)
         self._refresh_compilation_ui(select_row=next_sel)
-        self._set_status(f"🗑 已從長合輯移除：{removed.get('title', '')}", "#94A3B8")
+        self._set_status(f"已從長合輯移除：{removed.get('title', '')}", theme.HINT)
 
     def _comp_clear_all(self):
         if not self.compilation_clips:
             return
         self.compilation_clips.clear()
         self._refresh_compilation_ui()
-        self._set_status("🗑 已清空長合輯曲目清單", "#94A3B8")
+        self._set_status("已清空長合輯曲目清單", theme.HINT)
 
     def _comp_rename_item(self, item: QListWidgetItem):
         row = self.lst_comp_tracks.row(item)
@@ -417,12 +396,12 @@ class CompilationMixin:
     def _comp_copy_chapters(self):
         txt = self.txt_comp_chapters.toPlainText().strip()
         if not txt:
-            self._set_status("⚠ 目前尚無歌單章節可複製", "#F59E0B")
+            self._set_status("目前尚無歌單章節可複製", theme.WARN)
             return
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(txt)
-        self._set_status("📋 已複製 YouTube 合輯時間軸歌單至剪貼簿！", "#34D399")
+        self._set_status("已複製 YouTube 合輯時間軸歌單至剪貼簿！", theme.OK)
 
     def _refresh_compilation_ui(self, select_row: int = -1):
         if not hasattr(self, "lst_comp_tracks"):
@@ -462,19 +441,19 @@ class CompilationMixin:
         total_str = format_chapter_timestamp(total_dur, use_hours=use_hours)
         loop_str = f" × {loop_count} 輪循環" if loop_count > 1 else ""
         self.lbl_comp_summary.setText(
-            f"🎵 共 {len(clips)} 首 MV{loop_str}  ·  預估合輯總長 {total_str}"
+            f"共 {len(clips)} 首 MV{loop_str}  ·  預估合輯總長 {total_str}"
         )
 
         ok_copy, reason = can_stream_copy(clips)
         if mode == "stream_copy" and self.sw_comp_loudnorm.isChecked():
-            self.lbl_comp_compat.setText("ℹ 已開啟 -14 LUFS 音量統一：合成時將自動改為統一規格重編（而非無損直拼）")
-            self.lbl_comp_compat.setStyleSheet("color: #F59E0B; font-size: 10.5px;")
+            self.lbl_comp_compat.setText("已開啟 -14 LUFS 音量統一：合成時將自動改為統一規格重編（而非無損直拼）")
+            self.lbl_comp_compat.setStyleSheet(theme.text(theme.WARN))
         elif ok_copy:
-            self.lbl_comp_compat.setText(f"✅ {reason}")
-            self.lbl_comp_compat.setStyleSheet("color: #34D399; font-size: 10.5px;")
+            self.lbl_comp_compat.setText(reason)
+            self.lbl_comp_compat.setStyleSheet(theme.text(theme.OK))
         else:
-            self.lbl_comp_compat.setText(f"⚠ {reason}（合成時將自動統一規格重編）")
-            self.lbl_comp_compat.setStyleSheet("color: #F59E0B; font-size: 10.5px;")
+            self.lbl_comp_compat.setText(f"{reason}（合成時將自動統一規格重編）")
+            self.lbl_comp_compat.setStyleSheet(theme.text(theme.WARN))
         self.lbl_comp_compat.show()
 
         comp_title = self.ent_comp_title.text().strip() if hasattr(self, "ent_comp_title") else ""
@@ -514,7 +493,7 @@ class CompilationMixin:
         self._set_busy(True)
         self.progress_bar.setValue(0)
         loop_hint = f" × {loop_count} 輪循環" if loop_count > 1 else ""
-        self._set_status(f"🎬 開始合成長合輯（共 {len(clips)} 首{loop_hint}）...", "#38BDF8")
+        self._set_status(f"開始合成長合輯（共 {len(clips)} 首{loop_hint}）...", theme.INFO)
 
         threading.Thread(
             target=self._run_compilation_worker,
@@ -557,14 +536,14 @@ class CompilationMixin:
                 write_chapters_txt=write_ch,
                 merge_subtitles_srt=False,
                 cancel_event=self.cancel_render_event,
-                progress_callback=lambda pct, msg: self._signals.progress.emit(pct, msg, "#38BDF8"),
+                progress_callback=lambda pct, msg: self._signals.progress.emit(pct, msg, theme.INFO),
             )
             outputs = [res["output_path"]]
             if res.get("chapters_path"):
                 outputs.append(res["chapters_path"])
             lp = int(res.get("loop_count", 1) or 1)
             done_hint = f"{res['track_count']} 首 × {lp} 輪循環" if lp > 1 else f"共 {res['track_count']} 首"
-            self._signals.renderDone.emit(f"🎬 長合輯合成完成（{done_hint}）", outputs)
+            self._signals.renderDone.emit(f"長合輯合成完成（{done_hint}）", outputs)
         except InterruptedError:
             self._signals.renderCancelled.emit("已取消長合輯合成")
         except Exception as exc:

@@ -71,7 +71,7 @@ class PreviewDialog(QDialog):
         self.table.header().setStretchLastSection(False)
         self.table.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         split.addWidget(self.table)
-        split.setSizes([450, 530])
+        split.setSizes([500, 480])
         self.note = QLabel("預覽不會改動時間軸。套用後可按 Ctrl+Z 復原。")
         self.note.setWordWrap(True)
         self.note.setMaximumHeight(48)

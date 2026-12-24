@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import ui_theme as theme
 from ui_tools import tool_layout
 from PyQt6.QtCore import QThread, Qt, QSettings
 from PyQt6.QtWidgets import (
@@ -167,7 +168,7 @@ class Generator(QDialog):
         self.available.valueChanged.connect(self.update_budget)
         self.prompt.textChanged.connect(self.reset_confirmation)
         note = QLabel(
-            '請先核對 <a style="color:#74caff" href="https://console.cloud.google.com/billing">Cloud 抵免額</a> 與 <a style="color:#74caff" href="https://aistudio.google.com/spend">AI Studio 計費</a>。僅估算媒體輸出，另有輸入等費用。Google 決定實際抵扣，可能產生自費。'
+            f'請先核對 <a style="color:{theme.ACCENT}" href="https://console.cloud.google.com/billing">Cloud 抵免額</a> 與 <a style="color:{theme.ACCENT}" href="https://aistudio.google.com/spend">AI Studio 計費</a>。僅估算媒體輸出，另有輸入等費用。Google 決定實際抵扣，可能產生自費。'
         )
         self.note = note
         note.setOpenExternalLinks(True)
@@ -189,7 +190,7 @@ class Generator(QDialog):
         button(actions, "測試連線", lambda: self.start(check=True))
         self.generate = button(actions, "生成圖片", lambda: self.start())
         right.addWidget(QLabel("本機生成紀錄  ·  最近 100 筆"))
-        self.generate.setObjectName("generate")
+        self.generate.setProperty("variant", "primary")
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜尋提示詞、來源、狀態…")
         self.search.textChanged.connect(self.filter_history)
@@ -200,7 +201,7 @@ class Generator(QDialog):
         )
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setWordWrap(True)
-        self.empty.setStyleSheet("color:#a2b7d3; background:#121b2b; border-radius:7px")
+        self.empty.setObjectName("Notice")
         right.addWidget(self.empty, 1)
         self.history.setWordWrap(True)
         right.addWidget(self.history)
@@ -224,7 +225,7 @@ class Generator(QDialog):
 
     def key_hint(self):
         state = "已載入 Windows 加密金鑰" if self.has_saved_key else "未儲存的金鑰只在此視窗使用"
-        self.key_help.setText('<a style="color:#74caff" href="https://aistudio.google.com/api-keys">取得 Gemini API 金鑰</a>　' + state)
+        self.key_help.setText('<a style="color:' + theme.ACCENT + '" href="https://aistudio.google.com/api-keys">取得 Gemini API 金鑰</a>　' + state)
 
     def restore_key(self):
         self.key_input.clear()
@@ -336,7 +337,8 @@ class Generator(QDialog):
         amount_title = "本次上限" if self.personal else "手動核對餘額"
         self.cost.setText(f"輸出估計 US$ {cost:.3f}  ·  本月已預留 US$ {total:.3f}\n"
                           f"含緩衝需 US$ {required:.4f}  ·  {amount_title} US$ {self.credit_usd():.3f}")
-        self.cost.setStyleSheet("color:#F5B942" if min(self.credit_usd(), self.limit.value()-total) < required else "color:#62DCC1")
+        self.cost.setStyleSheet(theme.text(
+            theme.WARN if min(self.credit_usd(), self.limit.value()-total) < required else theme.OK))
         return required
 
     def spec(self, check=False):

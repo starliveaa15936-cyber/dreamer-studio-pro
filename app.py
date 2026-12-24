@@ -81,21 +81,22 @@ def main():
         from PyQt6.QtCore import Qt
         from PyQt6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
+        import ui_theme as theme
+
         app = QApplication.instance() or QApplication(sys.argv)
         splash = QWidget(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.SplashScreen)
         splash.setFixedSize(360, 128)
         splash.setStyleSheet(
-            "QWidget { background-color: #0E1320; border: 1px solid #2A3655; border-radius: 14px; }"
-            "QLabel { border: none; background: transparent; }"
+            f"QWidget {{ background-color: {theme.PANEL}; border: 1px solid {theme.LINE}; border-radius: {theme.PANEL_RADIUS}px; }}"
         )
         slay = QVBoxLayout(splash)
         slay.setContentsMargins(24, 20, 24, 20)
         slay.setSpacing(6)
-        t_lbl = QLabel("✨ Dreamer Studio Pro")
-        t_lbl.setStyleSheet("color: #38BDF8; font-size: 18px; font-weight: 800; font-family: 'Microsoft JhengHei UI';")
+        t_lbl = QLabel("Dreamer Studio Pro")
+        t_lbl.setStyleSheet(theme.text(theme.TEXT, theme.LARGE, bold=True))
         t_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         s_lbl = QLabel("正在喚醒 AI 歌詞與 GPU 剪輯工作室...")
-        s_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; font-family: 'Microsoft JhengHei UI';")
+        s_lbl.setStyleSheet(theme.text(theme.HINT))
         s_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         slay.addWidget(t_lbl)
         slay.addWidget(s_lbl)

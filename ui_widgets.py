@@ -2,7 +2,7 @@
 """
 Dreamer Studio Pro — PyQt6 現代影音剪輯工作室元件庫 (CapCut Pro × Suno Studio × Linear 混合設計語言)
 包含：
-- 全域 Obsidian Studio QSS 設計系統
+- 外觀（顏色、字級、圖示）一律取自 ui_theme
 - ToggleSwitch：抗鋸齒 iOS/macOS 滑動開關
 - DropLineEdit：原生拖放檔案發光輸入框
 - ColorSwatchWidget：雙色主題漸層色票膠囊
@@ -20,13 +20,13 @@ from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PIL import Image
+import ui_theme as theme
 from ui_tools import tool_layout
 from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
     QCursor,
-    QFont,
     QImage,
     QLinearGradient,
     QPainter,
@@ -58,33 +58,14 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStyle,
+    QStyledItemDelegate,
+    QStyleOptionComboBox,
+    QStylePainter,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
-
-
-# ==================== 自訂高解析下拉箭頭 SVG 資產 ====================
-def _ensure_combo_chevron_svg() -> str:
-    """產出抗鋸齒向下 V 形箭頭 SVG 快取檔，供 QComboBox::down-arrow 穩定顯示於所有 DPI。"""
-    svg_path = os.path.join(tempfile.gettempdir(), "dreamer_studio_chevron_down.svg")
-    svg_data = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
-        '<path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="#94A3B8" '
-        'stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>'
-        '</svg>'
-    )
-    try:
-        if not os.path.exists(svg_path):
-            with open(svg_path, "w", encoding="utf-8") as f:
-                f.write(svg_data)
-    except Exception:
-        return ""
-    return svg_path.replace("\\", "/")
-
-
-_COMBO_CHEVRON_URL = _ensure_combo_chevron_svg()
 
 
 class StudioProxyStyle(QProxyStyle):
@@ -94,572 +75,7 @@ class StudioProxyStyle(QProxyStyle):
         super().__init__(base_style)
 
 
-# ==================== 主流深空剪輯檯 QSS 設計系統 ====================
-STUDIO_QSS = """
-QWidget {
-    background-color: transparent;
-    color: #EEF2FF;
-    font-family: "Microsoft JhengHei UI", "Segoe UI", sans-serif;
-    font-size: 12px;
-}
-
-QMainWindow, #RootShell {
-    background-color: #0B0D12;
-}
-
-QDialog, QMessageBox, QInputDialog {
-    background-color: #0E121B;
-    color: #EEF2FF;
-}
-
-QCheckBox {
-    color: #CBD5E1;
-    spacing: 8px;
-}
-
-QCheckBox::indicator {
-    width: 15px;
-    height: 15px;
-    border-radius: 4px;
-    border: 1px solid #334155;
-    background-color: #131826;
-}
-
-QCheckBox::indicator:hover {
-    border-color: #38BDF8;
-}
-
-QCheckBox::indicator:checked {
-    background-color: #06B6D4;
-    border-color: #22D3EE;
-}
-
-/* 頂部極簡指令列 */
-#TitleBar {
-    background-color: #10131B;
-    border-bottom: 1px solid #1E2433;
-}
-
-#BrandBadge {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06B6D4, stop:1 #7C6BF5);
-    color: #07090F;
-    font-weight: 800;
-    font-size: 10px;
-    border-radius: 6px;
-    padding: 3px 8px;
-}
-
-#BrandTitle {
-    color: #F8FAFC;
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0.4px;
-}
-
-#BrandSub {
-    color: #6B7694;
-    font-size: 11px;
-}
-
-#StatusPill {
-    background-color: #151A26;
-    border: 1px solid #232B3E;
-    border-radius: 11px;
-    color: #93C5FD;
-    font-size: 11px;
-    padding: 3px 10px;
-}
-
-#VersionBadge {
-    background-color: #151B2B;
-    border: 1px solid #283450;
-    border-radius: 9px;
-    color: #7DD3FC;
-    font-family: "Consolas", "Segoe UI", sans-serif;
-    font-size: 10.5px;
-    font-weight: 700;
-    padding: 2px 7px;
-}
-
-/* 面板與圓角卡片 */
-#InspectorPane {
-    background-color: #0E1118;
-    border-right: 1px solid #1D2230;
-}
-
-#StagePane {
-    background-color: #090B10;
-}
-
-#StudioCard {
-    background-color: #121620;
-    border: 1px solid #1C2232;
-    border-radius: 10px;
-}
-
-#StudioCardAlt {
-    background-color: #141925;
-    border: 1px solid #20283B;
-    border-radius: 10px;
-}
-
-#CardTitle {
-    color: #E2E8F0;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.2px;
-}
-
-#CardSub {
-    color: #64748B;
-    font-size: 10.5px;
-}
-
-#FieldLabel {
-    color: #8E9AB8;
-    font-size: 11px;
-    font-weight: 600;
-}
-
-#MutedHint {
-    color: #6B7794;
-    font-size: 11px;
-}
-
-/* 膠囊分頁切換列 */
-#TabStrip {
-    background-color: #131722;
-    border: 1px solid #1F2638;
-    border-radius: 10px;
-    padding: 3px;
-}
-
-QPushButton[tabBtn="true"] {
-    background-color: transparent;
-    color: #8B96B2;
-    border: none;
-    border-radius: 7px;
-    padding: 6px 4px;
-    font-size: 11.5px;
-    font-weight: 600;
-}
-
-QPushButton[tabBtn="true"]:hover {
-    color: #E2E8F0;
-    background-color: #1B2130;
-}
-
-QPushButton[tabBtn="true"][active="true"] {
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #26314F, stop:1 #1D253C);
-    color: #FFFFFF;
-    border: 1px solid #4F6399;
-    border-bottom: 2px solid #38BDF8;
-}
-
-/* 預覽模式切換膠囊 */
-#ModeSegment {
-    background-color: #121622;
-    border: 1px solid #232B3E;
-    border-radius: 9px;
-    padding: 2px;
-}
-
-QPushButton[segBtn="true"] {
-    background-color: transparent;
-    color: #8B96B2;
-    border: none;
-    border-radius: 7px;
-    padding: 4px 9px;
-    font-size: 11px;
-    font-weight: 700;
-}
-
-QPushButton[segBtn="true"]:hover {
-    color: #F1F5F9;
-}
-
-QPushButton[segBtn="true"][active="main"] {
-    background-color: #6366F1;
-    color: #FFFFFF;
-}
-
-QPushButton[segBtn="true"][active="short"] {
-    background-color: #059669;
-    color: #FFFFFF;
-}
-
-/* 通用按鈕階級 */
-QPushButton {
-    background-color: #1D2333;
-    color: #E2E8F0;
-    border: 1px solid #2B344B;
-    border-radius: 7px;
-    padding: 5px 11px;
-    font-weight: 600;
-}
-
-QPushButton:hover {
-    background-color: #262E44;
-    border-color: #3D4A6B;
-    color: #FFFFFF;
-}
-
-QPushButton:pressed {
-    background-color: #171C29;
-}
-
-QPushButton:disabled {
-    background-color: #151924;
-    color: #4B556D;
-    border-color: #1E2433;
-}
-
-QPushButton[variant="primary"] {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:1 #7C3AED);
-    color: #FFFFFF;
-    border: 1px solid #818CF8;
-    font-weight: 700;
-}
-
-QPushButton[variant="primary"]:hover {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4F46E5, stop:1 #6D28D9);
-}
-
-QPushButton[variant="primary"]:disabled {
-    background-color: #20253A;
-    color: #5C6682;
-    border-color: #262D42;
-}
-
-QPushButton[variant="cyan"] {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06B6D4, stop:1 #10B981);
-    color: #041A18;
-    border: 1px solid #22D3EE;
-    font-weight: 800;
-}
-
-QPushButton[variant="cyan"]:hover {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #22D3EE, stop:1 #34D399);
-}
-
-QPushButton[variant="cyan"]:disabled {
-    background-color: #182529;
-    color: #4D6A70;
-    border-color: #21343A;
-}
-
-QPushButton[variant="teal"] {
-    background-color: #0E4A47;
-    color: #A7F3D0;
-    border: 1px solid #14B8A6;
-    font-weight: 700;
-}
-
-QPushButton[variant="teal"]:hover {
-    background-color: #115E59;
-    color: #FFFFFF;
-}
-
-QPushButton[variant="danger"] {
-    background-color: #3B1522;
-    color: #FDA4AF;
-    border: 1px solid #881337;
-    font-weight: 700;
-}
-
-QPushButton[variant="danger"]:hover {
-    background-color: #E11D48;
-    color: #FFFFFF;
-    border-color: #FB7185;
-}
-
-QPushButton[variant="indigo"] {
-    background-color: #252259;
-    color: #C7D2FE;
-    border: 1px solid #4338CA;
-    font-weight: 700;
-}
-
-QPushButton[variant="indigo"]:hover {
-    background-color: #3730A3;
-    color: #FFFFFF;
-}
-
-QPushButton[variant="ghost"] {
-    background-color: transparent;
-    color: #94A3B8;
-    border: none;
-    border-radius: 6px;
-    padding: 4px 8px;
-}
-
-QPushButton[variant="ghost"]:hover {
-    background-color: #1E2436;
-    color: #FFFFFF;
-}
-
-QPushButton[variant="winClose"] {
-    background-color: transparent;
-    color: #94A3B8;
-    border: none;
-    border-radius: 0px;
-    font-size: 13px;
-}
-
-QPushButton[variant="winClose"]:hover {
-    background-color: #E11D48;
-    color: #FFFFFF;
-}
-
-QPushButton[variant="winCtrl"] {
-    background-color: transparent;
-    color: #94A3B8;
-    border: none;
-    border-radius: 0px;
-    font-size: 13px;
-}
-
-QPushButton[variant="winCtrl"]:hover {
-    background-color: #232A3E;
-    color: #FFFFFF;
-}
-
-QPushButton[variant="chip"] {
-    background-color: #191F2E;
-    color: #CBD5E1;
-    border: 1px solid #283148;
-    border-radius: 6px;
-    padding: 3px 7px;
-    font-family: "Consolas", monospace;
-    font-size: 11px;
-    font-weight: 700;
-}
-
-QPushButton[variant="chip"]:hover {
-    background-color: #26314A;
-    border-color: #38BDF8;
-    color: #FFFFFF;
-}
-
-QPushButton[variant="playBtn"] {
-    background-color: #FFFFFF;
-    color: #0B0D12;
-    border: none;
-    border-radius: 17px;
-    font-size: 13px;
-    font-weight: 800;
-    padding: 0px;
-}
-
-QPushButton[variant="playBtn"]:hover {
-    background-color: #22D3EE;
-    color: #041218;
-}
-
-QPushButton[variant="playBtn"][playing="true"] {
-    background-color: #F43F5E;
-    color: #FFFFFF;
-}
-
-QPushButton[variant="playBtn"][playing="true"]:hover {
-    background-color: #FB7185;
-}
-
-/* 輸入框與下拉選單 */
-QLineEdit {
-    background-color: #0B0E16;
-    color: #F1F5F9;
-    border: 1px solid #232B3E;
-    border-radius: 7px;
-    padding: 5px 9px;
-    selection-background-color: #6366F1;
-}
-
-QLineEdit:focus {
-    border-color: #22D3EE;
-    background-color: #0E1320;
-}
-
-QLineEdit[dropHover="true"] {
-    border: 1.5px solid #22D3EE;
-    background-color: #0D1E2B;
-}
-
-QComboBox {
-    background-color: #0B0E16;
-    color: #F1F5F9;
-    border: 1px solid #242D42;
-    border-radius: 7px;
-    padding: 5px 26px 5px 9px;
-    min-height: 18px;
-}
-
-QComboBox:hover {
-    border-color: #3A4768;
-}
-
-QComboBox:focus, QComboBox:on {
-    border-color: #22D3EE;
-}
-
-QComboBox::drop-down {
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 24px;
-    border: none;
-}
-
-QComboBox::down-arrow {
-    image: url(__CHEVRON_DOWN_URL__);
-    width: 12px;
-    height: 12px;
-    margin-right: 6px;
-}
-
-QComboBox QAbstractItemView {
-    background-color: #141926;
-    color: #F1F5F9;
-    border: 1px solid #2E3852;
-    border-radius: 8px;
-    padding: 4px;
-    selection-background-color: #6366F1;
-    selection-color: #FFFFFF;
-    outline: 0;
-}
-
-/* 滑桿 */
-QSlider::groove:horizontal {
-    height: 5px;
-    background: #1E2538;
-    border-radius: 2px;
-}
-
-QSlider::sub-page:horizontal {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06B6D4, stop:1 #7C6BF5);
-    border-radius: 2px;
-}
-
-QSlider::handle:horizontal {
-    background: #F8FAFC;
-    border: 2px solid #22D3EE;
-    width: 13px;
-    height: 13px;
-    margin: -5px 0;
-    border-radius: 7px;
-}
-
-QSlider::handle:horizontal:hover {
-    background: #22D3EE;
-    border-color: #FFFFFF;
-}
-
-/* 進度條 */
-QProgressBar {
-    background-color: #151A28;
-    border: 1px solid #222B40;
-    border-radius: 4px;
-    height: 7px;
-    text-align: center;
-}
-
-QProgressBar::chunk {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #06B6D4, stop:0.5 #6366F1, stop:1 #10B981);
-    border-radius: 3px;
-}
-
-/* 細緻深色捲軸 */
-QScrollBar:vertical {
-    background: transparent;
-    width: 8px;
-    margin: 2px 1px;
-}
-
-QScrollBar::handle:vertical {
-    background: #2A334B;
-    border-radius: 4px;
-    min-height: 24px;
-}
-
-QScrollBar::handle:vertical:hover {
-    background: #3E4C70;
-}
-
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-    background: none;
-    height: 0px;
-}
-
-QScrollBar:horizontal {
-    background: transparent;
-    height: 8px;
-}
-
-QScrollBar::handle:horizontal {
-    background: #2A334B;
-    border-radius: 4px;
-    min-width: 24px;
-}
-
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
-QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
-    background: none;
-    width: 0px;
-}
-
-/* 紅字未匹配檢核列 */
-#UnmatchedBar {
-    background-color: #2A121D;
-    border: 1px solid #881337;
-    border-radius: 8px;
-}
-
-/* 青綠字 AI 補詞審核列 */
-#SupplementedBar {
-    background-color: #09262E;
-    border: 1px solid #0E7490;
-    border-radius: 8px;
-}
-
-/* 雙重輸出啟用膠囊 */
-#DualBadge {
-    background-color: #082F26;
-    border: 1px solid #10B981;
-    border-radius: 7px;
-    color: #34D399;
-    font-size: 11px;
-    font-weight: 700;
-    padding: 4px 10px;
-}
-
-/* 底部多軌時間軸外框 */
-#TimelineDock {
-    background-color: #0E1118;
-    border-top: 1px solid #1F2638;
-}
-
-/* 分隔條 */
-QSplitter::handle {
-    background-color: #1A2030;
-    width: 2px;
-    height: 2px;
-}
-
-QSplitter::handle:hover {
-    background-color: #22D3EE;
-}
-
-/* 對話框深色美化 */
-QMessageBox {
-    background-color: #131722;
-    color: #F1F5F9;
-}
-
-QMessageBox QLabel {
-    color: #E2E8F0;
-    font-size: 12px;
-}
-""".replace("__CHEVRON_DOWN_URL__", _COMBO_CHEVRON_URL)
+STUDIO_QSS = theme.APP_QSS
 
 
 # ==================== 0. 滾輪防誤觸：下拉選單／滑桿／數字框需先點選才吃滾輪 ====================
@@ -751,7 +167,7 @@ def install_wheel_guard(app=None) -> Optional["WheelGuard"]:
 
 # ==================== 1. 抗鋸齒 iOS/CapCut 滑動開關 ====================
 class ToggleSwitch(QCheckBox):
-    def __init__(self, text: str = "", accent: str = "#06B6D4", parent: Optional[QWidget] = None):
+    def __init__(self, text: str = "", accent: str = theme.ACCENT, parent: Optional[QWidget] = None):
         super().__init__(text, parent)
         self._accent = QColor(accent)
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -776,14 +192,12 @@ class ToggleSwitch(QCheckBox):
 
         if self.isChecked():
             bg = self._accent
-            border = self._accent.lighter(115)
+            border = self._accent
         else:
-            bg = QColor("#20273B")
-            border = QColor("#323C59")
+            bg = border = theme.color(theme.LINE)
 
         if not self.isEnabled():
-            bg = QColor("#181D2B")
-            border = QColor("#252C40")
+            bg = border = theme.color(theme.BUTTON)
 
         p.setPen(QPen(border, 1.0))
         p.setBrush(QBrush(bg))
@@ -794,18 +208,46 @@ class ToggleSwitch(QCheckBox):
         kx = (1 + self._track_w - knob_d - 2) if self.isChecked() else 3
         ky = ty + 2
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(QColor("#FFFFFF" if self.isEnabled() else "#64748B")))
+        p.setBrush(QBrush(theme.color(theme.WHITE if self.isEnabled() else theme.DISABLED)))
         p.drawEllipse(QRectF(kx, ky, knob_d, knob_d))
 
         # 標籤文字
         if self.text():
-            txt_col = QColor("#E2E8F0") if self.isChecked() else QColor("#94A3B8")
+            txt_col = theme.color(theme.TEXT if self.isChecked() else theme.TEXT_2)
             if not self.isEnabled():
-                txt_col = QColor("#505A72")
+                txt_col = theme.color(theme.DISABLED)
             p.setPen(txt_col)
             p.setFont(self.font())
             txt_rect = QRect(self._track_w + 8, 0, self.width() - self._track_w - 8, h)
             p.drawText(txt_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+        if self.hasFocus():
+            p.setPen(QPen(theme.color(theme.TEXT), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(track_rect.adjusted(-0.2, -0.2, 0.2, 0.2), self._track_h / 2.0, self._track_h / 2.0)
+
+
+class _PlainItems(QStyledItemDelegate):
+    def displayText(self, value, locale):
+        return theme.plain(super().displayText(value, locale))
+
+
+class PlainComboBox(QComboBox):
+    """Shows choices without their pictures. currentText() stays as stored in projects."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setItemDelegate(_PlainItems(self))
+
+    def paintEvent(self, event):
+        p = QStylePainter(self)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        room = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxEditField, self).width() - 4
+        option.currentText = option.fontMetrics.elidedText(
+            theme.plain(option.currentText), Qt.TextElideMode.ElideRight, room)
+        p.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+        p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
 
 
 # ==================== 2. 支援系統檔案拖放的發光輸入框 ====================
@@ -863,7 +305,7 @@ class ColorSwatchWidget(QWidget):
         grad = QLinearGradient(0, 0, self.width(), 0)
         grad.setColorAt(0.0, QColor(*self._c1))
         grad.setColorAt(1.0, QColor(*self._c2))
-        p.setPen(QPen(QColor(255, 255, 255, 45), 1))
+        p.setPen(QPen(theme.color(theme.WHITE, 45), 1))
         p.setBrush(QBrush(grad))
         p.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 6, 6)
 
@@ -873,7 +315,7 @@ def make_card(title: str = "", subtitle: str = "", alt: bool = False) -> Tuple[Q
     card = QFrame()
     card.setObjectName("StudioCardAlt" if alt else "StudioCard")
     lay = QVBoxLayout(card)
-    lay.setContentsMargins(14, 11, 14, 11)
+    lay.setContentsMargins(12, 12, 12, 12)
     lay.setSpacing(8)
     if title:
         hdr = QVBoxLayout()
@@ -911,7 +353,7 @@ class CinemaPreviewCanvas(QWidget):
         self._short_platform = "youtube"  # "youtube" | "tiktok" | "reels"
         self._hover_rect_canvas: Optional[Tuple[int, int, int, int]] = None
         self._hover_label: str = ""
-        self._hover_color: str = "#22D3EE"
+        self._hover_color: str = theme.ACCENT
         self._snap_v = False
         self._snap_h = False
         self._is_dragging = False
@@ -988,12 +430,12 @@ class CinemaPreviewCanvas(QWidget):
 
         # 電影監看黑底與圓角細框
         outer = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
-        p.setPen(QPen(QColor("#1F2638"), 1))
-        p.setBrush(QBrush(QColor("#06070B")))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(theme.color(theme.DEEP)))
         p.drawRoundedRect(outer, 10, 10)
 
         if self._pixmap is None or self._pixmap.isNull():
-            p.setPen(QColor("#475569"))
+            p.setPen(theme.color(theme.HINT))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "即時預覽畫布載入中...")
             return
 
@@ -1021,7 +463,7 @@ class CinemaPreviewCanvas(QWidget):
         if self._is_dragging:
             # 9:16 直式額外顯示極淡三分格線，方便構圖對齊
             if ch > cw:
-                third_pen = QPen(QColor(226, 232, 240, 36), 1.0, Qt.PenStyle.DotLine)
+                third_pen = QPen(theme.color(theme.WHITE, 36), 1.0, Qt.PenStyle.DotLine)
                 p.setPen(third_pen)
                 for frac in (1.0 / 3.0, 2.0 / 3.0):
                     tx = int(round(dx + dw * frac))
@@ -1031,99 +473,99 @@ class CinemaPreviewCanvas(QWidget):
 
             # 中央十字格線（未吸附時柔和白灰虛線，讓使用者一眼看出畫布中心位置）
             if not self._snap_v:
-                p.setPen(QPen(QColor(226, 232, 240, 105), 1.0, Qt.PenStyle.DashLine))
+                p.setPen(QPen(theme.color(theme.WHITE, 105), 1.0, Qt.PenStyle.DashLine))
                 p.drawLine(cx, dy, cx, dy + dh)
             if not self._snap_h:
-                p.setPen(QPen(QColor(226, 232, 240, 105), 1.0, Qt.PenStyle.DashLine))
+                p.setPen(QPen(theme.color(theme.WHITE, 105), 1.0, Qt.PenStyle.DashLine))
                 p.drawLine(dx, cy, dx + dw, cy)
 
             # 畫布正中心小十字準心
-            cross_col = QColor("#22D3EE") if (self._snap_v and self._snap_h) else QColor(226, 232, 240, 150)
+            cross_col = theme.color(theme.ACCENT) if (self._snap_v and self._snap_h) else theme.color(theme.WHITE, 150)
             p.setPen(QPen(cross_col, 1.4))
             p.drawLine(cx - 6, cy, cx + 6, cy)
             p.drawLine(cx, cy - 6, cx, cy + 6)
 
         # 磁吸置中雷射高亮線 + 置中徽章提示
         if self._snap_v:
-            p.setPen(QPen(QColor(34, 211, 238, 70), 4.0))
+            p.setPen(QPen(theme.color(theme.ACCENT, 70), 4.0))
             p.drawLine(cx, dy, cx, dy + dh)
-            p.setPen(QPen(QColor("#22D3EE"), 1.6, Qt.PenStyle.DashLine))
+            p.setPen(QPen(theme.color(theme.ACCENT), 1.6, Qt.PenStyle.DashLine))
             p.drawLine(cx, dy, cx, dy + dh)
-            badge_v = QRectF(cx - 28, dy + 8, 56, 17)
-            p.setPen(QPen(QColor("#22D3EE"), 1.0))
-            p.setBrush(QBrush(QColor(8, 28, 40, 225)))
+            badge_v = QRectF(cx - 36, dy + 8, 72, 24)
+            p.setPen(QPen(theme.color(theme.ACCENT), 1.0))
+            p.setBrush(QBrush(theme.color(theme.DEEP, 225)))
             p.drawRoundedRect(badge_v, 4, 4)
-            p.setFont(QFont("Microsoft JhengHei UI", 7, QFont.Weight.Bold))
-            p.setPen(QColor("#67E8F9"))
+            p.setFont(theme.font())
+            p.setPen(theme.color(theme.ACCENT))
             p.drawText(badge_v, Qt.AlignmentFlag.AlignCenter, "水平置中")
 
         if self._snap_h:
-            p.setPen(QPen(QColor(244, 114, 182, 70), 4.0))
+            p.setPen(QPen(theme.color(theme.ACCENT, 70), 4.0))
             p.drawLine(dx, cy, dx + dw, cy)
-            p.setPen(QPen(QColor("#F472B6"), 1.6, Qt.PenStyle.DashLine))
+            p.setPen(QPen(theme.color(theme.ACCENT), 1.6, Qt.PenStyle.DashLine))
             p.drawLine(dx, cy, dx + dw, cy)
-            badge_h = QRectF(dx + 8, cy - 22, 56, 17)
-            p.setPen(QPen(QColor("#F472B6"), 1.0))
-            p.setBrush(QBrush(QColor(42, 12, 32, 225)))
+            badge_h = QRectF(dx + 8, cy - 30, 72, 24)
+            p.setPen(QPen(theme.color(theme.ACCENT), 1.0))
+            p.setBrush(QBrush(theme.color(theme.DEEP, 225)))
             p.drawRoundedRect(badge_h, 4, 4)
-            p.setFont(QFont("Microsoft JhengHei UI", 7, QFont.Weight.Bold))
-            p.setPen(QColor("#F9A8D4"))
+            p.setFont(theme.font())
+            p.setPen(theme.color(theme.ACCENT))
             p.drawText(badge_h, Qt.AlignmentFlag.AlignCenter, "垂直置中")
 
         # 多平台 9:16 手機版原生按鈕參考框（YouTube Shorts / TikTok / IG Reels，僅於預覽顯示、絕不輸出）
         if ch > cw and self._show_yt_guide:
             plat = getattr(self, "_short_platform", "youtube")
-            yt_pen = QPen(QColor(255, 255, 255, 90), 1.0, Qt.PenStyle.DashLine)
-            yt_fill = QBrush(QColor(15, 23, 42, 72))
+            yt_pen = QPen(theme.color(theme.WHITE, 90), 1.0, Qt.PenStyle.DashLine)
+            yt_fill = QBrush(theme.color(theme.DEEP, 72))
             p.setPen(yt_pen)
             p.setBrush(yt_fill)
-            guide_font = QFont("Microsoft JhengHei UI", max(7, int(round(20 * scale))), QFont.Weight.Bold)
+            guide_font = theme.font(max(9, int(round(26 * scale))), bold=True)
             p.setFont(guide_font)
             btn_d = 96 * scale
             btn_cx = dx + (cw - 88) * scale
             if plat == "tiktok":
-                plat_btns = [("👤", 0.44, False), ("❤️", 0.53, True), ("💬", 0.61, False), ("🔖", 0.69, False), ("↗", 0.77, False)]
+                plat_btns = [("person", 0.44, False), ("heart", 0.53, True), ("comment", 0.61, False), ("bookmark", 0.69, False), ("share", 0.77, False)]
                 plat_tag = "TikTok 安全區"
             elif plat == "reels":
-                plat_btns = [("❤️", 0.56, True), ("💬", 0.64, False), ("✈", 0.72, False), ("⋯", 0.79, False)]
+                plat_btns = [("heart", 0.56, True), ("comment", 0.64, False), ("send", 0.72, False), ("more", 0.79, False)]
                 plat_tag = "IG Reels 安全區"
             else:
-                plat_btns = [("👍讚", 0.52, True), ("👎", 0.60, False), ("💬", 0.68, False), ("↗", 0.76, False)]
+                plat_btns = [("like", 0.52, True), ("dislike", 0.60, False), ("comment", 0.68, False), ("share", 0.76, False)]
                 plat_tag = "YT Shorts 安全區"
             # 頂部平台安全區小徽章
-            p.setPen(QColor(148, 163, 184, 185))
+            p.setPen(theme.color(theme.TEXT_2, 185))
             p.drawText(QRectF(dx + 10, dy + 8, dw - 20, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, plat_tag)
-            for lbl_txt, y_frac, is_like in plat_btns:
+            for icon_name, y_frac, is_like in plat_btns:
                 by = dy + (ch * y_frac) * scale
                 r_btn = QRectF(btn_cx - btn_d / 2, by - btn_d / 2, btn_d, btn_d)
-                p.setPen(QPen(QColor(251, 113, 133, 170) if is_like else QColor(255, 255, 255, 78), 1.2, Qt.PenStyle.DashLine))
-                p.setBrush(QBrush(QColor(244, 63, 94, 38) if is_like else QColor(15, 23, 42, 65)))
+                p.setPen(QPen(theme.color(theme.BAD, 170) if is_like else theme.color(theme.WHITE, 78), 1.2, Qt.PenStyle.DashLine))
+                p.setBrush(QBrush(theme.color(theme.BAD, 38) if is_like else theme.color(theme.DEEP, 65)))
                 p.drawEllipse(r_btn)
-                p.setPen(QColor(255, 205, 214, 210) if is_like else QColor(226, 232, 240, 140))
-                p.drawText(r_btn, Qt.AlignmentFlag.AlignCenter, lbl_txt)
+                inset = btn_d * 0.27
+                theme.draw_icon(p, icon_name, r_btn.adjusted(inset, inset, -inset, -inset), theme.BAD if is_like else theme.TEXT_2)
 
             # 左下角頻道名稱 + 原生 [訂閱] 按鈕位置參考
             av_r = 36 * scale
             av_x = dx + 46 * scale
             sub_row_y = dy + (ch * 0.825) * scale
-            p.setPen(QPen(QColor(255, 255, 255, 78), 1.0, Qt.PenStyle.DashLine))
-            p.setBrush(QBrush(QColor(15, 23, 42, 65)))
+            p.setPen(QPen(theme.color(theme.WHITE, 78), 1.0, Qt.PenStyle.DashLine))
+            p.setBrush(QBrush(theme.color(theme.DEEP, 65)))
             p.drawEllipse(QRectF(av_x, sub_row_y - av_r, av_r * 2, av_r * 2))
 
-            p.setPen(QColor(226, 232, 240, 135))
+            p.setPen(theme.color(theme.WHITE, 135))
             p.drawText(QRectF(av_x + av_r * 2 + 12 * scale, sub_row_y - 24 * scale, 165 * scale, 48 * scale), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "@頻道")
 
             yt_sub_rect = QRectF(dx + 292 * scale, sub_row_y - 32 * scale, 178 * scale, 64 * scale)
-            p.setPen(QPen(QColor(255, 110, 128, 180), 1.2, Qt.PenStyle.DashLine))
-            p.setBrush(QBrush(QColor(238, 20, 48, 52)))
+            p.setPen(QPen(theme.color(theme.BAD, 180), 1.2, Qt.PenStyle.DashLine))
+            p.setBrush(QBrush(theme.color(theme.BAD, 52)))
             p.drawRoundedRect(yt_sub_rect, 32 * scale, 32 * scale)
-            p.setPen(QColor(255, 224, 230, 220))
+            p.setPen(theme.color(theme.BAD, 220))
             p.drawText(yt_sub_rect, Qt.AlignmentFlag.AlignCenter, "YT 訂閱鈕")
 
             # 頂部提示小字
-            p.setFont(QFont("Microsoft JhengHei UI", 7))
-            p.setPen(QColor(148, 163, 184, 150))
-            p.drawText(QRectF(dx + 8, dy + dh - 20, dw - 16, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "虛線框為 YT 手機介面參考（不輸出至影片）")
+            p.setFont(theme.font())
+            p.setPen(theme.color(theme.TEXT_2, 150))
+            p.drawText(QRectF(dx + 8, dy + dh - 24, dw - 16, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "虛線框為 YT 手機介面參考（不輸出至影片）")
 
         # 懸停 / 拖曳元件選框
         if self._hover_rect_canvas:
@@ -1139,15 +581,15 @@ class CinemaPreviewCanvas(QWidget):
             p.drawRoundedRect(QRectF(rx1, ry1, rx2 - rx1, ry2 - ry1), 5, 5)
 
             if self._hover_label:
-                tag_f = QFont("Microsoft JhengHei UI", 8, QFont.Weight.Bold)
+                tag_f = theme.font()
                 p.setFont(tag_f)
                 fm = p.fontMetrics()
                 tw = fm.horizontalAdvance(self._hover_label) + 12
-                th = 18
+                th = 24
                 tx = max(dx + 4, min(dx + dw - tw - 4, rx1))
                 ty = max(dy + 4, ry1 - th - 4)
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(QColor(11, 14, 22, 215)))
+                p.setBrush(QBrush(theme.color(theme.DEEP, 215)))
                 p.drawRoundedRect(QRectF(tx, ty, tw, th), 4, 4)
                 p.setPen(col)
                 p.drawText(QRectF(tx, ty, tw, th), Qt.AlignmentFlag.AlignCenter, self._hover_label)
@@ -1155,19 +597,19 @@ class CinemaPreviewCanvas(QWidget):
         p.restore()
 
         # 畫面外細緻描邊
-        p.setPen(QPen(QColor("#28324B"), 1))
+        p.setPen(QPen(theme.color(theme.RAISED), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(QRectF(self._img_rect), 6, 6)
 
         # 9:16 短片預覽模式浮動徽章
         if self._is_short_mode:
-            pill = QRectF(18, 16, 142, 22)
-            p.setPen(QPen(QColor("#10B981"), 1))
-            p.setBrush(QBrush(QColor(6, 46, 38, 220)))
-            p.drawRoundedRect(pill, 11, 11)
-            p.setPen(QColor("#34D399"))
-            p.setFont(QFont("Microsoft JhengHei UI", 8, QFont.Weight.Bold))
-            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, "📱 9:16 短片預覽模式")
+            p.setFont(theme.font())
+            pill = QRectF(18, 16, p.fontMetrics().horizontalAdvance("9:16 短片預覽模式") + 24, 26)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(theme.color(theme.RAISED, 230)))
+            p.drawRoundedRect(pill, 13, 13)
+            p.setPen(theme.color(theme.TEXT))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, "9:16 短片預覽模式")
 
 
 # ==================== 6. CapCut 風格底部全寬多軌剪輯時間軸 ====================
@@ -1273,10 +715,10 @@ class StudioTimelineWidget(QWidget):
 
     def _vol_track_color(self) -> QColor:
         if self._vol_track_key == "vocals":
-            return QColor("#38BDF8")
+            return theme.color(theme.WHITE)
         if self._vol_track_key == "instrumental":
-            return QColor("#A78BFA")
-        return QColor("#F59E0B")
+            return theme.color(theme.TRACK_LYRIC_LINE)
+        return theme.color(theme.WARN)
 
     def _db_to_y(self, db: float) -> float:
         w_top = self._ruler_h + 4
@@ -1363,8 +805,7 @@ class StudioTimelineWidget(QWidget):
 
     @staticmethod
     def _short_slot_color(slot_idx: int) -> QColor:
-        palette = ("#10B981", "#38BDF8", "#A78BFA", "#F59E0B", "#F472B6")
-        return QColor(palette[slot_idx % len(palette)])
+        return theme.color(theme.SHORT_SLOTS[slot_idx % len(theme.SHORT_SLOTS)])
 
     def _short_handle_y(self, slot_idx: int) -> float:
         w_top = self._ruler_h + 4
@@ -1608,33 +1049,9 @@ class StudioTimelineWidget(QWidget):
         ts_label = f"{mm:02d}:{ss:04.1f}"
 
         menu = QMenu(self)
-        menu.setStyleSheet(
-            """
-            QMenu {
-                background-color: #141926;
-                color: #F1F5F9;
-                border: 1px solid #2E3852;
-                border-radius: 8px;
-                padding: 5px;
-            }
-            QMenu::item {
-                padding: 6px 14px;
-                border-radius: 5px;
-            }
-            QMenu::item:selected {
-                background-color: #6366F1;
-                color: #FFFFFF;
-            }
-            QMenu::separator {
-                height: 1px;
-                background: #242E45;
-                margin: 4px 8px;
-            }
-            """
-        )
-        act_ins = menu.addAction(f"➕ 在 {ts_label} 插入／指定歌詞...")
-        act_stamp = menu.addAction(f"📍 將左側游標行移到 {ts_label}")
-        act_detect = menu.addAction(f"🎙️ AI 辨識 {ts_label} 附近人聲補漏詞")
+        act_ins = menu.addAction(f"在 {ts_label} 插入／指定歌詞...")
+        act_stamp = menu.addAction(f"將左側游標行移到 {ts_label}")
+        act_detect = menu.addAction(f"AI 辨識 {ts_label} 附近人聲補漏詞")
 
         hit = self._hit_lyric_clip(x, y)
         act_zoom = None
@@ -1646,10 +1063,10 @@ class StudioTimelineWidget(QWidget):
             self._selected_clip_ln = ln_no
             self.update()
             menu.addSeparator()
-            act_realign = menu.addAction(f"🎯 AI 局部重對齊第 {ln_no} 行")
-            act_zoom = menu.addAction(f"🔍 放大檢視第 {ln_no} 行（方便微調長度）")
-            act_edit = menu.addAction(f"✏️ 編輯第 {ln_no} 行歌詞文字...")
-            act_del = menu.addAction(f"🗑 刪除第 {ln_no} 行歌詞")
+            act_realign = menu.addAction(f"AI 局部重對齊第 {ln_no} 行")
+            act_zoom = menu.addAction(f"放大檢視第 {ln_no} 行（方便微調長度）")
+            act_edit = menu.addAction(f"編輯第 {ln_no} 行歌詞文字...")
+            act_del = menu.addAction(f"刪除第 {ln_no} 行歌詞")
 
         chosen = menu.exec(event.globalPos())
         if chosen is None:
@@ -1982,52 +1399,53 @@ class StudioTimelineWidget(QWidget):
         l_h = self._lyric_h
 
         # 背景底色與左側軌頭欄
-        p.fillRect(0, 0, W, H, QColor("#0C0F16"))
-        p.fillRect(0, 0, int(x0) - 1, H, QColor("#111520"))
-        p.setPen(QPen(QColor("#1F2638"), 1))
+        p.fillRect(0, 0, W, H, theme.color(theme.BG))
+        p.fillRect(0, 0, int(x0) - 1, H, theme.color(theme.PANEL))
+        p.setPen(QPen(theme.color(theme.DEEP), 1))
         p.drawLine(int(x0) - 1, 0, int(x0) - 1, H)
         p.drawLine(0, r_h, W, r_h)
 
         # 左側軌道標籤
-        lbl_font = QFont("Microsoft JhengHei UI", 8, QFont.Weight.Bold)
+        lbl_font = theme.font()
         p.setFont(lbl_font)
-        p.setPen(QColor("#64748B"))
-        p.drawText(QRectF(8, 0, x0 - 14, r_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "TIMELINE")
+        p.setPen(theme.color(theme.HINT))
+        p.drawText(QRectF(8, 0, x0 - 14, r_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "時間")
 
         # 音訊軌標籤徽章
         if self._vol_edit_mode:
             p.setPen(self._vol_track_color())
-            p.drawText(QRectF(10, w_top, x0 - 16, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "🎚️ 音量曲線")
+            p.drawText(QRectF(10, w_top, x0 - 16, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "音量曲線")
         else:
-            p.setPen(QColor("#38BDF8"))
-            p.drawText(QRectF(10, w_top, x0 - 16, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "🎵 音訊波形")
+            p.setPen(theme.color(theme.TEXT_2))
+            p.drawText(QRectF(10, w_top, x0 - 16, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "音樂")
         # 字幕軌標籤徽章
-        p.setPen(QColor("#A78BFA"))
-        p.drawText(QRectF(10, l_top, x0 - 16, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "💬 字幕色塊")
+        p.setPen(theme.color(theme.TEXT_2))
+        p.drawText(QRectF(10, l_top, x0 - 16, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "歌詞")
 
         # 軌道槽圓角底框
-        p.setPen(QPen(QColor("#1B2233"), 1))
-        p.setBrush(QBrush(QColor("#10141F")))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(theme.color(theme.TRACK_MUSIC if self._duration > 0 else theme.PANEL)))
         p.drawRoundedRect(QRectF(x0, w_top, tw, w_h), 6, 6)
+        p.setBrush(QBrush(theme.color(theme.PANEL)))
         p.drawRoundedRect(QRectF(x0, l_top, tw, l_h - 4), 6, 6)
 
         # 左下角迷你縮放列 (- 1.0x +)
         r_minus, r_plus = self._zoom_btn_rects()
-        p.setPen(QPen(QColor("#2A344D"), 1))
-        p.setBrush(QBrush(QColor("#171C2A")))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(theme.color(theme.BUTTON)))
         p.drawRoundedRect(r_minus, 4, 4)
         p.drawRoundedRect(r_plus, 4, 4)
-        p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-        p.setPen(QColor("#CBD5E1"))
+        p.setFont(theme.font(numbers=True))
+        p.setPen(theme.color(theme.TEXT_2))
         p.drawText(r_minus, Qt.AlignmentFlag.AlignCenter, "-")
         p.drawText(r_plus, Qt.AlignmentFlag.AlignCenter, "+")
-        p.setPen(QColor("#38BDF8" if self._zoom > 1.01 else "#64748B"))
+        p.setPen(theme.color(theme.TEXT if self._zoom > 1.01 else theme.HINT))
         p.drawText(QRectF(30, r_minus.top(), 22, r_minus.height()), Qt.AlignmentFlag.AlignCenter, f"{self._zoom:.0f}x")
 
         # 1. 時間尺規刻度（依目前可視跨度動態加密刻度，放大後精準到 1~2 秒！）
         p.save()
         p.setClipRect(QRectF(x0, 0, tw + 4, H))
-        ruler_font = QFont("Consolas", 8)
+        ruler_font = theme.font(numbers=True)
         p.setFont(ruler_font)
         if self._duration > 0:
             vis = self._view_span()
@@ -2045,20 +1463,20 @@ class StudioTimelineWidget(QWidget):
             end_vis = min(self._duration, self._view_start + vis)
             while t_mark <= end_vis + 0.01:
                 mx = self._sec_to_x(t_mark)
-                p.setPen(QPen(QColor("#2E3852"), 1))
+                p.setPen(QPen(theme.color(theme.LINE), 1))
                 p.drawLine(int(mx), r_h - 6, int(mx), r_h)
                 mm = int(t_mark // 60)
                 ss = int(t_mark % 60)
-                p.setPen(QColor("#6B7794"))
+                p.setPen(theme.color(theme.HINT))
                 p.drawText(QRectF(mx + 3, 2, 42, r_h - 6), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{mm:02d}:{ss:02d}")
                 half = t_mark + step / 2.0
                 if half <= end_vis:
                     hx = self._sec_to_x(half)
-                    p.setPen(QPen(QColor("#1E263B"), 1))
+                    p.setPen(QPen(theme.color(theme.BUTTON), 1))
                     p.drawLine(int(hx), r_h - 3, int(hx), r_h)
                 t_mark += step
         else:
-            p.setPen(QColor("#475569"))
+            p.setPen(theme.color(theme.HINT))
             p.drawText(QRectF(x0 + 10, w_top, tw - 20, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "請在左上方拖入或選擇音樂檔，即刻展開全曲波形與字幕色塊時間軸...")
 
         # 2. 9:16 短片綠框高亮區間（S1，畫在底層不遮字）
@@ -2069,7 +1487,7 @@ class StudioTimelineWidget(QWidget):
             is_act_s1 = (self._active_short_slot == 0)
             band_rect = QRectF(xs, w_top, max(6.0, xe - xs), (l_top + l_h - 4) - w_top)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(c_s1.red(), c_s1.green(), c_s1.blue(), 34 if is_act_s1 else 20)))
+            p.setBrush(QBrush(theme.color(c_s1, 34 if is_act_s1 else 20)))
             p.drawRoundedRect(band_rect, 5, 5)
             p.setPen(QPen(c_s1, 2.0 if is_act_s1 else 1.4))
             p.drawLine(int(xs), int(w_top), int(xs), int(l_top + l_h - 4))
@@ -2081,15 +1499,15 @@ class StudioTimelineWidget(QWidget):
             p.drawRoundedRect(QRectF(xe - 4, hy0, 8, 16), 3, 3)
             if self._extra_short_ranges:
                 r_b0 = self._short_badge_rect(0, xs)
-                p.setBrush(QBrush(QColor(16, 185, 129, 210 if is_act_s1 else 125)))
+                p.setBrush(QBrush(theme.color(c_s1, 220 if is_act_s1 else 135)))
                 p.drawRoundedRect(r_b0, 4, 4)
-                p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
-                p.setPen(QColor("#04120C"))
+                p.setFont(theme.font(numbers=True))
+                p.setPen(theme.color(theme.DEEP))
                 p.drawText(r_b0, Qt.AlignmentFlag.AlignCenter, "S1 · 主")
 
         # 2.5 多支 9:16 切片時間軸（S2 以上：各自獨立分色 + 可拖曳左右拉桿 + 可點擊切換預覽）
         if self._duration > 0 and self._extra_short_ranges:
-            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+            p.setFont(theme.font(numbers=True))
             for idx_ex, (es, ee, elbl) in enumerate(self._extra_short_ranges):
                 slot_idx = idx_ex + 1
                 exs = self._sec_to_x(float(es))
@@ -2099,7 +1517,7 @@ class StudioTimelineWidget(QWidget):
                 c_ex = self._short_slot_color(slot_idx)
                 is_act = (self._active_short_slot == slot_idx)
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(QColor(c_ex.red(), c_ex.green(), c_ex.blue(), 36 if is_act else 22)))
+                p.setBrush(QBrush(theme.color(c_ex, 36 if is_act else 22)))
                 p.drawRoundedRect(QRectF(exs, w_top, max(6.0, exe - exs), (l_top + l_h - 4) - w_top), 5, 5)
                 p.setPen(QPen(c_ex, 2.0 if is_act else 1.4))
                 p.drawLine(int(exs), int(w_top), int(exs), int(l_top + l_h - 4))
@@ -2110,9 +1528,9 @@ class StudioTimelineWidget(QWidget):
                 p.drawRoundedRect(QRectF(exs - 4, hy, 8, 16), 3, 3)
                 p.drawRoundedRect(QRectF(exe - 4, hy, 8, 16), 3, 3)
                 r_bi = self._short_badge_rect(slot_idx, exs)
-                p.setBrush(QBrush(QColor(c_ex.red(), c_ex.green(), c_ex.blue(), 220 if is_act else 135)))
+                p.setBrush(QBrush(theme.color(c_ex, 220 if is_act else 135)))
                 p.drawRoundedRect(r_bi, 4, 4)
-                p.setPen(QColor("#06101C"))
+                p.setPen(theme.color(theme.DEEP))
                 short_tag = f"S{slot_idx + 1}"
                 lbl_txt = f"{short_tag} · {elbl[:4]}" if (elbl and elbl != short_tag) else short_tag
                 p.drawText(r_bi, Qt.AlignmentFlag.AlignCenter, lbl_txt)
@@ -2125,11 +1543,8 @@ class StudioTimelineWidget(QWidget):
             full_w = tw * (self._duration / max(0.01, self._view_span()))
             bar_step = full_w / n
             bar_w = max(1.2, min(5.5, bar_step * 0.68))
-            grad_played = QLinearGradient(x0, w_top, x0 + tw, w_top)
-            grad_played.setColorAt(0.0, QColor(*self._theme_c1))
-            grad_played.setColorAt(1.0, QColor(*self._theme_c2))
-            unplayed_brush = QBrush(QColor("#2A3550"))
-            played_brush = QBrush(grad_played)
+            unplayed_brush = QBrush(theme.color(theme.WAVEFORM, 130))
+            played_brush = QBrush(theme.color(theme.WAVEFORM))
             p.setPen(Qt.PenStyle.NoPen)
             for i, amp in enumerate(self._envelope):
                 t_bin = (i / n) * self._duration
@@ -2142,7 +1557,7 @@ class StudioTimelineWidget(QWidget):
 
         # 3.5 重拍刻度點與分鏡切點標記（琥珀色虛線＋鏡位編號）
         if self._duration > 0 and self._beats:
-            p.setPen(QPen(QColor(251, 191, 36, 72), 1))
+            p.setPen(QPen(theme.color(theme.WHITE, 60), 1))
             last_bx = -999.0
             for bt in self._beats:
                 bx = self._sec_to_x(float(bt))
@@ -2153,20 +1568,20 @@ class StudioTimelineWidget(QWidget):
                 p.drawLine(int(bx), int(w_top + w_h - 6), int(bx), int(w_top + w_h - 1))
 
         if self._duration > 0 and self._storyboard_cuts:
-            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+            p.setFont(theme.font(numbers=True))
             for cut_t, sb_idx in self._storyboard_cuts:
                 if cut_t <= 0.05:
                     continue
                 cx_cut = self._sec_to_x(float(cut_t))
                 if cx_cut < x0 or cx_cut > x0 + tw:
                     continue
-                p.setPen(QPen(QColor("#F59E0B"), 1.3, Qt.PenStyle.DashLine))
+                p.setPen(QPen(theme.color(theme.WARN), 1.3, Qt.PenStyle.DashLine))
                 p.drawLine(int(cx_cut), int(w_top), int(cx_cut), int(w_top + w_h))
                 tag_rect = QRectF(cx_cut + 2, w_top + w_h - 14, 22, 12)
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(QColor(245, 158, 11, 210)))
+                p.setBrush(QBrush(theme.color(theme.WARN, 220)))
                 p.drawRoundedRect(tag_rect, 3, 3)
-                p.setPen(QColor("#0F172A"))
+                p.setPen(theme.color(theme.BG))
                 p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, f"#{int(sb_idx) + 1}")
 
         # 3.8 DAW 音量關鍵影格折線（Master / Vocals / Instrumental）
@@ -2174,11 +1589,11 @@ class StudioTimelineWidget(QWidget):
             vcol = self._vol_track_color()
             y_zero = self._db_to_y(0.0)
             # 0 dB 虛線基準線
-            p.setPen(QPen(QColor(vcol.red(), vcol.green(), vcol.blue(), 110 if self._vol_edit_mode else 55), 1.0, Qt.PenStyle.DashLine))
+            p.setPen(QPen(theme.color(vcol, 110 if self._vol_edit_mode else 55), 1.0, Qt.PenStyle.DashLine))
             p.drawLine(int(x0), int(y_zero), int(x0 + tw), int(y_zero))
             if self._vol_edit_mode:
-                p.setFont(QFont("Consolas", 7))
-                p.setPen(QColor(vcol.red(), vcol.green(), vcol.blue(), 175))
+                p.setFont(theme.font(numbers=True))
+                p.setPen(theme.color(vcol, 175))
                 p.drawText(QRectF(x0 + 4, w_top + 1, 34, 11), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "+12dB")
                 p.drawText(QRectF(x0 + 4, y_zero - 6, 30, 11), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "0dB")
                 p.drawText(QRectF(x0 + 4, w_top + w_h - 12, 34, 11), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "-24dB")
@@ -2204,10 +1619,10 @@ class StudioTimelineWidget(QWidget):
                 path_fill.closeSubpath()
 
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(QColor(vcol.red(), vcol.green(), vcol.blue(), 42 if self._vol_edit_mode else 24)))
+                p.setBrush(QBrush(theme.color(vcol, 42 if self._vol_edit_mode else 24)))
                 p.drawPath(path_fill)
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(QColor(vcol.red(), vcol.green(), vcol.blue(), 235 if self._vol_edit_mode else 155), 2.0 if self._vol_edit_mode else 1.5))
+                p.setPen(QPen(theme.color(vcol, 235 if self._vol_edit_mode else 155), 2.0 if self._vol_edit_mode else 1.5))
                 p.drawPath(path_line)
 
                 # 繪製關鍵影格節點與即時數值浮標
@@ -2218,25 +1633,25 @@ class StudioTimelineWidget(QWidget):
                     py = self._db_to_y(pt_db)
                     is_active_node = (i == self._vol_drag_idx or i == self._vol_hover_idx)
                     rad = 5.5 if is_active_node else (4.2 if self._vol_edit_mode else 3.2)
-                    p.setPen(QPen(QColor("#FFFFFF") if is_active_node else QColor("#0B0D14"), 1.6))
+                    p.setPen(QPen(theme.color(theme.WHITE) if is_active_node else theme.color(theme.DEEP), 1.6))
                     p.setBrush(QBrush(vcol))
                     p.drawEllipse(QPoint(int(round(px)), int(round(py))), int(round(rad)), int(round(rad)))
                     if is_active_node:
                         sign = "+" if pt_db > 0 else ""
                         badge_txt = f"{sign}{pt_db:.1f} dB · {int(pt_t // 60):02d}:{pt_t % 60:04.1f}"
-                        p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+                        p.setFont(theme.font(numbers=True))
                         bw = 96.0
                         bx = max(x0 + 2, min(x0 + tw - bw - 2, px - bw / 2.0))
                         by = max(w_top + 2, py - 22.0) if (py - 22.0 >= w_top + 2) else min(w_top + w_h - 17, py + 8.0)
                         p.setPen(QPen(vcol, 1.0))
-                        p.setBrush(QBrush(QColor(15, 23, 42, 235)))
+                        p.setBrush(QBrush(theme.color(theme.DEEP, 235)))
                         p.drawRoundedRect(QRectF(bx, by, bw, 15.0), 4, 4)
-                        p.setPen(QColor("#F8FAFC"))
+                        p.setPen(theme.color(theme.TEXT))
                         p.drawText(QRectF(bx, by, bw, 15.0), Qt.AlignmentFlag.AlignCenter, badge_txt)
 
         # 4. 逐句圓角字幕色塊（支援左右拉長／縮短握把＋防重疊移動＋即時區間長度浮標！）
         if self._duration > 0 and self._subtitles:
-            clip_font = QFont("Microsoft JhengHei UI", 8)
+            clip_font = theme.font()
             p.setFont(clip_font)
             clip_y = l_top + 5
             clip_h = l_h - 14
@@ -2262,46 +1677,29 @@ class StudioTimelineWidget(QWidget):
                 is_hover = idx == self._hover_clip_idx
                 is_selected = ln_no == self._selected_clip_ln
 
-                if is_dragging:
-                    fill = QColor("#065F46")
-                    border = QColor("#34D399")
-                    txt_col = QColor("#FFFFFF")
-                elif is_unmatched:
-                    fill = QColor("#9F1239" if (is_active or is_selected) else "#7F1D3A")
-                    border = QColor("#FFFFFF" if is_selected else "#FB7185")
-                    txt_col = QColor("#FFE4E6")
+                lit = is_active or is_selected or is_dragging
+                if is_unmatched:
+                    fill, border = theme.BAD_LINE if lit else theme.BAD_BG, theme.BAD
                 elif is_supplemented:
-                    fill = QColor("#0F766E" if (is_active or is_selected) else "#115E59")
-                    border = QColor("#FFFFFF" if is_selected else "#2DD4BF")
-                    txt_col = QColor("#CCFBF1")
-                elif is_selected:
-                    fill = QColor("#1D3B63")
-                    border = QColor("#38BDF8")
-                    txt_col = QColor("#FFFFFF")
-                elif is_active:
-                    fill = QColor("#0E4E63")
-                    border = QColor("#22D3EE")
-                    txt_col = QColor("#FFFFFF")
-                elif is_hover:
-                    fill = QColor("#293452")
-                    border = QColor("#818CF8")
-                    txt_col = QColor("#F8FAFC")
+                    fill, border = theme.TRACK_MUSIC if lit else theme.SUGGEST_BG, theme.SUGGEST
                 else:
-                    fill = QColor("#1B2338")
-                    border = QColor("#324066")
-                    txt_col = QColor("#CBD5E1")
+                    fill = theme.TRACK_LYRIC_ON if lit else theme.TRACK_LYRIC
+                    border = theme.TRACK_LYRIC_LINE if is_hover else fill
+                if is_selected or is_dragging:
+                    border = theme.WHITE
+                txt_col = theme.color(theme.WHITE if lit else theme.TEXT)
 
                 rect = QRectF(cx1, clip_y, cw, clip_h)
-                p.setPen(QPen(border, 1.8 if (is_dragging or is_selected) else (1.5 if (is_active or is_hover or is_unmatched or is_supplemented) else 0.9)))
-                p.setBrush(QBrush(fill))
+                p.setPen(QPen(theme.color(border), 1.8 if (is_dragging or is_selected) else (1.5 if (is_active or is_hover or is_unmatched or is_supplemented) else 0.9)))
+                p.setBrush(QBrush(theme.color(fill)))
                 p.drawRoundedRect(rect, 5, 5)
 
                 # 左右縮放拉耳（選取／懸停／拖曳時繪製醒目外耳，窄紅字色塊也能輕鬆拖拉！）
                 if is_selected or is_hover or is_dragging:
                     lh_active = (is_dragging and self._drag_mode == "clip_left") or (is_hover and self._hover_clip_zone == "left")
                     rh_active = (is_dragging and self._drag_mode == "clip_right") or (is_hover and self._hover_clip_zone == "right")
-                    lh_col = QColor("#34D399") if lh_active else QColor("#F8FAFC" if is_selected else "#CBD5E1")
-                    rh_col = QColor("#34D399") if rh_active else QColor("#F8FAFC" if is_selected else "#CBD5E1")
+                    lh_col = theme.color(theme.ACCENT if lh_active else theme.WHITE if is_selected else theme.TEXT_2)
+                    rh_col = theme.color(theme.ACCENT if rh_active else theme.WHITE if is_selected else theme.TEXT_2)
                     ear_w = 5.0 if is_selected else 3.2
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(QBrush(lh_col))
@@ -2311,8 +1709,6 @@ class StudioTimelineWidget(QWidget):
 
                 if cw >= 28:
                     clean_txt = txt.split("||")[0].strip()
-                    if is_supplemented and cw >= 54:
-                        clean_txt = f"✨ {clean_txt}"
                     p.setPen(txt_col)
                     elided = p.fontMetrics().elidedText(clean_txt, Qt.TextElideMode.ElideRight, int(cw - 14))
                     p.drawText(QRectF(cx1 + 7, clip_y, cw - 14, clip_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
@@ -2327,20 +1723,20 @@ class StudioTimelineWidget(QWidget):
                 bw = 166
                 bx = max(x0 + 2, min(x0 + tw - bw - 2, cx1_b))
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(QColor("#059669")))
+                p.setBrush(QBrush(theme.color(theme.RAISED)))
                 p.drawRoundedRect(QRectF(bx, w_top + 2, bw, 19), 5, 5)
-                p.setPen(QColor("#FFFFFF"))
-                p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                p.setPen(theme.color(theme.WHITE))
+                p.setFont(theme.font(numbers=True))
                 p.drawText(QRectF(bx, w_top + 2, bw, 19), Qt.AlignmentFlag.AlignCenter, badge)
         elif self._duration > 0:
-            p.setPen(QColor("#475569"))
-            p.setFont(QFont("Microsoft JhengHei UI", 8))
-            p.drawText(QRectF(x0 + 10, l_top, tw - 20, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "貼上歌詞並點擊「✨ AI 強制對齊」後，這裡會出現可拉長縮短、點擊試聽的逐句字幕色塊")
+            p.setPen(theme.color(theme.HINT))
+            p.setFont(theme.font())
+            p.drawText(QRectF(x0 + 10, l_top, tw - 20, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "貼上歌詞並點擊「AI 強制對齊」後，這裡會出現可拉長縮短、點擊試聽的逐句字幕色塊")
 
         # 5. 全高雷射播頭與頂部鑽石頭
         if self._duration > 0 and x0 - 2 <= play_x <= x0 + tw + 2:
             px = play_x
-            p.setPen(QPen(QColor("#22D3EE"), 1.6))
+            p.setPen(QPen(theme.color(theme.PLAYHEAD), 1.6))
             p.drawLine(int(px), r_h - 2, int(px), H - 12)
             head = QPainterPath()
             head.moveTo(px, r_h + 1)
@@ -2350,7 +1746,7 @@ class StudioTimelineWidget(QWidget):
             head.lineTo(px + 6, r_h - 7)
             head.closeSubpath()
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor("#22D3EE")))
+            p.setBrush(QBrush(theme.color(theme.PLAYHEAD)))
             p.drawPath(head)
 
         p.restore()
@@ -2359,11 +1755,11 @@ class StudioTimelineWidget(QWidget):
         if self._duration > 0 and self._zoom > 1.01:
             sb = self._scrollbar_rect()
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor("#171C2B")))
+            p.setBrush(QBrush(theme.color(theme.BUTTON)))
             p.drawRoundedRect(sb, 3, 3)
             thumb_w = max(28.0, sb.width() * (self._view_span() / self._duration))
             thumb_x = sb.left() + (self._view_start / self._duration) * sb.width()
-            p.setBrush(QBrush(QColor("#38BDF8")))
+            p.setBrush(QBrush(theme.color(theme.LINE)))
             p.drawRoundedRect(QRectF(thumb_x, sb.top(), min(thumb_w, sb.right() - thumb_x), sb.height()), 3, 3)
 
 
@@ -2390,23 +1786,6 @@ class LyricsCodeEditor(QPlainTextEdit):
         self._unmatched_lines: Set[int] = set()
         self._supplemented_lines: Set[int] = set()
 
-        self.setFont(QFont("Microsoft JhengHei UI", 10))
-        self.setStyleSheet(
-            """
-            QPlainTextEdit {
-                background-color: #0A0D14;
-                color: #E2E8F0;
-                border: 1px solid #222B3F;
-                border-radius: 8px;
-                selection-background-color: #6366F1;
-                selection-color: #FFFFFF;
-                padding: 4px 6px 4px 4px;
-            }
-            QPlainTextEdit:focus {
-                border-color: #22D3EE;
-            }
-            """
-        )
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
 
         self.blockCountChanged.connect(self._update_line_number_width)
@@ -2435,29 +1814,29 @@ class LyricsCodeEditor(QPlainTextEdit):
 
     def paint_line_numbers(self, event):
         p = QPainter(self._line_area)
-        p.fillRect(event.rect(), QColor("#0E121C"))
-        p.setPen(QPen(QColor("#1B2336"), 1))
+        p.fillRect(event.rect(), theme.color(theme.DEEP))
+        p.setPen(QPen(theme.color(theme.BUTTON), 1))
         p.drawLine(self._line_area.width() - 1, event.rect().top(), self._line_area.width() - 1, event.rect().bottom())
 
         block = self.firstVisibleBlock()
         block_num = block.blockNumber() + 1
         top = int(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
         bottom = top + int(self.blockBoundingRect(block).height())
-        f = QFont("Consolas", 8)
+        f = theme.font(numbers=True)
         p.setFont(f)
 
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
                 if block_num in self._unmatched_lines:
-                    p.fillRect(0, top + 1, 3, max(1, bottom - top - 2), QColor("#FB7185"))
-                    p.setPen(QColor("#FB7185"))
+                    p.fillRect(0, top + 1, 3, max(1, bottom - top - 2), theme.color(theme.BAD))
+                    p.setPen(theme.color(theme.BAD))
                 elif block_num in self._supplemented_lines:
-                    p.fillRect(0, top + 1, 3, max(1, bottom - top - 2), QColor("#2DD4BF"))
-                    p.setPen(QColor("#2DD4BF"))
+                    p.fillRect(0, top + 1, 3, max(1, bottom - top - 2), theme.color(theme.SUGGEST))
+                    p.setPen(theme.color(theme.SUGGEST))
                 elif block_num == self._active_line:
-                    p.setPen(QColor("#22D3EE"))
+                    p.setPen(theme.color(theme.TEXT))
                 else:
-                    p.setPen(QColor("#4B5775"))
+                    p.setPen(theme.color(theme.HINT))
                 p.drawText(0, top, self._line_area.width() - 6, self.fontMetrics().height(), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(block_num))
             block = block.next()
             top = bottom
@@ -2487,8 +1866,8 @@ class LyricsCodeEditor(QPlainTextEdit):
                 continue
             sel = QTextEdit.ExtraSelection()
             fmt = QTextCharFormat()
-            fmt.setBackground(QColor("#2D1320"))
-            fmt.setForeground(QColor("#FDA4AF"))
+            fmt.setBackground(theme.color(theme.BAD_BG))
+            fmt.setForeground(theme.color(theme.BAD))
             fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
             sel.format = fmt
             cur = self.textCursor()
@@ -2506,8 +1885,8 @@ class LyricsCodeEditor(QPlainTextEdit):
                 continue
             sel = QTextEdit.ExtraSelection()
             fmt = QTextCharFormat()
-            fmt.setBackground(QColor("#0B2E36"))
-            fmt.setForeground(QColor("#5EEAD4"))
+            fmt.setBackground(theme.color(theme.SUGGEST_BG))
+            fmt.setForeground(theme.color(theme.SUGGEST))
             fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
             sel.format = fmt
             cur = self.textCursor()
@@ -2523,8 +1902,8 @@ class LyricsCodeEditor(QPlainTextEdit):
                 sel = QTextEdit.ExtraSelection()
                 fmt = QTextCharFormat()
                 is_supp = self._active_line in self._supplemented_lines
-                fmt.setBackground(QColor("#11474E" if is_supp else "#142C3D"))
-                fmt.setForeground(QColor("#99F6E4" if is_supp else "#38BDF8"))
+                fmt.setBackground(theme.color(theme.TRACK_MUSIC if is_supp else theme.HOVER))
+                fmt.setForeground(theme.color(theme.SUGGEST if is_supp else theme.WHITE))
                 fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
                 sel.format = fmt
                 cur = self.textCursor()
@@ -2571,7 +1950,7 @@ class InsertLyricDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("在目前預覽時間插入／指定歌詞")
         self.setModal(True)
-        self.resize(580, 420)
+        self.resize(580, 460)
 
         self.result_mode: str = "insert"
         self.result_time_str: str = time_str
@@ -2583,32 +1962,31 @@ class InsertLyricDialog(QDialog):
         lay.setSpacing(10)
 
         hdr = QHBoxLayout()
-        lbl_h = QLabel("📍 目標插入時間點")
-        lbl_h.setStyleSheet("color: #22D3EE; font-size: 13px; font-weight: 700;")
+        lbl_h = QLabel("目標插入時間點")
+        lbl_h.setStyleSheet(theme.text(theme.TEXT_2, theme.BASE, bold=True))
         hdr.addWidget(lbl_h)
         hdr.addStretch()
 
         self.ent_time = QLineEdit(time_str)
         self.ent_time.setFixedWidth(108)
         self.ent_time.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.ent_time.setStyleSheet("color: #38BDF8; font-family: Consolas; font-size: 13px; font-weight: 800;")
+        self.ent_time.setStyleSheet(theme.text(theme.TEXT_2, theme.BASE, bold=True, numbers=True))
         hdr.addWidget(self.ent_time)
         lay.addLayout(hdr)
 
         lbl_new = QLabel("方式 A：直接輸入／貼上這一句歌詞（支援雙語：中文 || English）")
-        lbl_new.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
+        lbl_new.setStyleSheet(theme.text(theme.HINT))
         lay.addWidget(lbl_new)
 
         self.ent_text = QLineEdit(initial_text)
         self.ent_text.setPlaceholderText("輸入歌詞內容後按 Enter 立即插入時間軸...")
-        self.ent_text.setFixedHeight(34)
         self.ent_text.returnPressed.connect(self._accept_insert)
         lay.addWidget(self.ent_text)
 
         self.list_existing: Optional[QListWidget] = None
         if existing_items:
-            lbl_pick = QLabel("方式 B：或點選既有歌詞直接「移到此時間」（🔴 紅字未匹配排在最前面，雙擊立即套用）")
-            lbl_pick.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
+            lbl_pick = QLabel("方式 B：或點選既有歌詞直接「移到此時間」（紅字未匹配排在最前面，雙擊立即套用）")
+            lbl_pick.setStyleSheet(theme.text(theme.HINT))
             lay.addWidget(lbl_pick)
 
             self.list_existing = QListWidget()
@@ -2616,11 +1994,11 @@ class InsertLyricDialog(QDialog):
             # 紅字未匹配置頂方便一秒挑出來對位
             sorted_items = sorted(existing_items, key=lambda it: (0 if it[2] else 1, it[0]))
             for ln_no, display_txt, is_unmatched in sorted_items:
-                prefix = "🔴 [未匹配] " if is_unmatched else "    "
+                prefix = "[未匹配] " if is_unmatched else ""
                 item = QListWidgetItem(f"{prefix}第 {ln_no:02d} 行｜{display_txt}")
                 item.setData(Qt.ItemDataRole.UserRole, (ln_no, display_txt))
                 if is_unmatched:
-                    item.setForeground(QColor("#FDA4AF"))
+                    item.setForeground(theme.color(theme.BAD))
                 self.list_existing.addItem(item)
             self.list_existing.itemDoubleClicked.connect(self._accept_move_selected)
             lay.addWidget(self.list_existing)
@@ -2633,14 +2011,13 @@ class InsertLyricDialog(QDialog):
         btns.addStretch()
 
         if self.list_existing is not None:
-            btn_move = QPushButton("📌 將所選歌詞移到此時間")
-            btn_move.setProperty("variant", "indigo")
+            btn_move = QPushButton("將所選歌詞移到此時間")
             btn_move.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             btn_move.clicked.connect(self._accept_move_selected)
             btns.addWidget(btn_move)
 
-        btn_ok = QPushButton("➕ 插入為新歌詞 [Enter]")
-        btn_ok.setProperty("variant", "cyan")
+        btn_ok = QPushButton("插入為新歌詞 [Enter]")
+        btn_ok.setProperty("variant", "primary")
         btn_ok.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_ok.clicked.connect(self._accept_insert)
         btns.addWidget(btn_ok)
@@ -2673,8 +2050,8 @@ class InsertLyricDialog(QDialog):
 class SessionChoiceDialog(QDialog):
     """
     啟動時工作區選擇對話框：
-    - 上次專案「已完成輸出」時，預設高亮推薦「✨ 開啟全新工作區」
-    - 上次專案「尚未輸出（編輯中）」時，預設高亮推薦「📂 繼續上次編輯」
+    - 上次專案「已完成輸出」時，預設高亮推薦「開啟全新工作區」
+    - 上次專案「尚未輸出（編輯中）」時，預設高亮推薦「繼續上次編輯」
     - 預設勾選保留個人視覺風格與排版設定（只清空歌曲素材與歌詞）
     """
 
@@ -2698,8 +2075,8 @@ class SessionChoiceDialog(QDialog):
         lay.setContentsMargins(22, 20, 22, 20)
         lay.setSpacing(14)
 
-        hdr = QLabel("✦ 歡迎回到 Dreamer Studio Pro")
-        hdr.setStyleSheet("color: #F8FAFC; font-size: 16px; font-weight: 700;")
+        hdr = QLabel("歡迎回到 Dreamer Studio Pro")
+        hdr.setStyleSheet(theme.text(theme.TEXT, theme.LARGE, bold=True))
         lay.addWidget(hdr)
 
         # 上次專案摘要卡
@@ -2713,23 +2090,15 @@ class SessionChoiceDialog(QDialog):
         title_row.setSpacing(8)
         display_name = song_title or audio_name or "未命名專案"
         lbl_name = QLabel(f"上次工作區：《{display_name}》")
-        lbl_name.setStyleSheet("color: #F1F5F9; font-size: 13px; font-weight: 700;")
+        lbl_name.setStyleSheet(theme.text(theme.TEXT, theme.BASE, bold=True))
         title_row.addWidget(lbl_name)
         title_row.addStretch()
 
-        badge = QLabel("✅ 已完成輸出" if last_rendered else "📝 編輯中（尚未輸出）")
+        badge = QLabel("已完成輸出" if last_rendered else "編輯中（尚未輸出）")
         if last_rendered:
-            badge.setStyleSheet(
-                "background-color: rgba(16, 185, 129, 0.18); color: #34D399; "
-                "border: 1px solid rgba(52, 211, 153, 0.45); border-radius: 10px; "
-                "padding: 2px 10px; font-size: 11px; font-weight: 700;"
-            )
+            badge.setStyleSheet(theme.tag(theme.OK))
         else:
-            badge.setStyleSheet(
-                "background-color: rgba(245, 158, 11, 0.18); color: #FBBF24; "
-                "border: 1px solid rgba(251, 191, 36, 0.45); border-radius: 10px; "
-                "padding: 2px 10px; font-size: 11px; font-weight: 700;"
-            )
+            badge.setStyleSheet(theme.tag(theme.WARN))
         title_row.addWidget(badge)
         c_lay.addLayout(title_row)
 
@@ -2741,7 +2110,7 @@ class SessionChoiceDialog(QDialog):
         if last_rendered and last_rendered_at:
             meta_parts.append(f"輸出時間：{last_rendered_at}")
         lbl_meta = QLabel("  ·  ".join(meta_parts) if meta_parts else "包含上次編輯內容")
-        lbl_meta.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lbl_meta.setStyleSheet(theme.text(theme.HINT))
         lbl_meta.setWordWrap(True)
         c_lay.addWidget(lbl_meta)
 
@@ -2751,7 +2120,7 @@ class SessionChoiceDialog(QDialog):
             else "偵測到上次尚未輸出完成的草稿，你可以直接接著編輯，或開啟全新工作區。"
         )
         lbl_tip = QLabel(tip_text)
-        lbl_tip.setStyleSheet("color: #CBD5E1; font-size: 12px;")
+        lbl_tip.setStyleSheet(theme.text(theme.TEXT_2))
         lbl_tip.setWordWrap(True)
         c_lay.addWidget(lbl_tip)
         lay.addWidget(card)
@@ -2762,7 +2131,7 @@ class SessionChoiceDialog(QDialog):
         self.chk_keep_style.setChecked(True)
         opt_row.addWidget(self.chk_keep_style)
         lbl_keep = QLabel("開啟全新工作區時保留我的視覺風格與排版設定（字體、色系、CD 與字幕位置）")
-        lbl_keep.setStyleSheet("color: #CBD5E1; font-size: 11.5px;")
+        lbl_keep.setStyleSheet(theme.text(theme.TEXT_2))
         lbl_keep.setWordWrap(True)
         opt_row.addWidget(lbl_keep, 1)
         lay.addLayout(opt_row)
@@ -2771,23 +2140,21 @@ class SessionChoiceDialog(QDialog):
         btns.setSpacing(10)
         btns.addStretch()
 
-        btn_resume = QPushButton("📂 繼續上次編輯" + ("（推薦）" if not last_rendered else ""))
+        btn_resume = QPushButton("繼續上次編輯" + ("（推薦）" if not last_rendered else ""))
         btn_resume.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_resume.setMinimumHeight(34)
         btn_resume.clicked.connect(self._choose_resume)
 
-        btn_new = QPushButton("✨ 開啟全新工作區" + ("（推薦）" if last_rendered else ""))
+        btn_new = QPushButton("開啟全新工作區" + ("（推薦）" if last_rendered else ""))
         btn_new.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_new.setMinimumHeight(34)
         btn_new.clicked.connect(self._choose_new)
 
         if last_rendered:
-            btn_new.setProperty("variant", "cyan")
+            btn_new.setProperty("variant", "primary")
             btn_new.setDefault(True)
             btns.addWidget(btn_resume)
             btns.addWidget(btn_new)
         else:
-            btn_resume.setProperty("variant", "indigo")
+            btn_resume.setProperty("variant", "primary")
             btn_resume.setDefault(True)
             btns.addWidget(btn_new)
             btns.addWidget(btn_resume)
@@ -2815,7 +2182,7 @@ class LrclibSearchDialog(QDialog):
 
     def __init__(self, initial_query: str = "", parent=None):
         super().__init__(parent)
-        self.setWindowTitle("🌐 免費線上搜尋歌詞 (LRCLIB) — Dreamer Studio Pro")
+        self.setWindowTitle("免費線上搜尋歌詞 (LRCLIB) — Dreamer Studio Pro")
         self.setModal(True)
         self.resize(640, 480)
 
@@ -2829,28 +2196,26 @@ class LrclibSearchDialog(QDialog):
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
 
-        hdr = QLabel("🌐 搜尋公開歌詞庫（LRCLIB 免費免 Key · 適合已發行／翻唱歌曲）")
-        hdr.setStyleSheet("color: #38BDF8; font-size: 13px; font-weight: 700;")
+        hdr = QLabel("搜尋公開歌詞庫（LRCLIB 免費免 Key · 適合已發行／翻唱歌曲）")
+        hdr.setStyleSheet(theme.text(theme.TEXT_2, theme.BASE, bold=True))
         lay.addWidget(hdr)
 
         q_row = QHBoxLayout()
         q_row.setSpacing(8)
         self.ent_query = QLineEdit(initial_query)
         self.ent_query.setPlaceholderText("輸入歌名或「歌名 歌手」，按 Enter 搜尋...")
-        self.ent_query.setFixedHeight(32)
         self.ent_query.returnPressed.connect(self._do_search)
         q_row.addWidget(self.ent_query, 1)
 
-        self.btn_search = QPushButton("🔍 搜尋")
-        self.btn_search.setProperty("variant", "cyan")
-        self.btn_search.setFixedHeight(32)
+        self.btn_search = QPushButton("搜尋")
+        self.btn_search.setProperty("variant", "strong")
         self.btn_search.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_search.clicked.connect(self._do_search)
         q_row.addWidget(self.btn_search)
         lay.addLayout(q_row)
 
         self.lbl_info = QLabel("提示：輸入歌名並按搜尋；Suno 原創未發行歌曲不會出現在公開歌詞庫。")
-        self.lbl_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_info.setStyleSheet(theme.text(theme.HINT))
         lay.addWidget(self.lbl_info)
 
         mid = QHBoxLayout()
@@ -2873,15 +2238,14 @@ class LrclibSearchDialog(QDialog):
         btns.addWidget(btn_close)
         btns.addStretch()
 
-        self.btn_use_plain = QPushButton("📝 匯入純歌詞（交給 AI 對齊）")
-        self.btn_use_plain.setProperty("variant", "indigo")
+        self.btn_use_plain = QPushButton("匯入純歌詞（交給 AI 對齊）")
         self.btn_use_plain.setEnabled(False)
         self.btn_use_plain.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_use_plain.clicked.connect(lambda: self._accept_mode("plain"))
         btns.addWidget(self.btn_use_plain)
 
-        self.btn_use_synced = QPushButton("⏱️ 匯入同步 LRC 時間軸")
-        self.btn_use_synced.setProperty("variant", "cyan")
+        self.btn_use_synced = QPushButton("匯入同步 LRC 時間軸")
+        self.btn_use_synced.setProperty("variant", "primary")
         self.btn_use_synced.setEnabled(False)
         self.btn_use_synced.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_use_synced.clicked.connect(lambda: self._accept_mode("synced"))
@@ -2900,8 +2264,8 @@ class LrclibSearchDialog(QDialog):
             return
         self._search_seq += 1
         seq = self._search_seq
-        self.lbl_info.setText(f"⏳ 正在背景搜尋 LRCLIB「{q}」...")
-        self.lbl_info.setStyleSheet("color: #F59E0B; font-size: 11px;")
+        self.lbl_info.setText(f"正在背景搜尋 LRCLIB「{q}」...")
+        self.lbl_info.setStyleSheet(theme.text(theme.WARN))
         self.btn_search.setEnabled(False)
 
         def _worker():
@@ -2928,8 +2292,8 @@ class LrclibSearchDialog(QDialog):
         self.btn_search.setEnabled(True)
         q = self.ent_query.text().strip()
         if err_msg:
-            self.lbl_info.setText(f"❌ 連線 LRCLIB 失敗：{err_msg}")
-            self.lbl_info.setStyleSheet("color: #F43F5E; font-size: 11px;")
+            self.lbl_info.setText(f"連線 LRCLIB 失敗：{err_msg}")
+            self.lbl_info.setStyleSheet(theme.text(theme.BAD))
             return
 
         self._items_data = items
@@ -2940,13 +2304,13 @@ class LrclibSearchDialog(QDialog):
 
         if not items:
             self.lbl_info.setText(f"查無「{q}」的公開歌詞，請嘗試精簡歌名或加上歌手名。")
-            self.lbl_info.setStyleSheet("color: #FDA4AF; font-size: 11px;")
+            self.lbl_info.setStyleSheet(theme.text(theme.BAD))
             return
 
-        self.lbl_info.setText(f"✅ 找到 {len(items)} 筆結果，請點選左側檢視並匯入。")
-        self.lbl_info.setStyleSheet("color: #34D399; font-size: 11px;")
+        self.lbl_info.setText(f"找到 {len(items)} 筆結果，請點選左側檢視並匯入。")
+        self.lbl_info.setStyleSheet(theme.text(theme.OK))
         for it in items:
-            badge = "⏱️[LRC]" if it["has_synced"] else "📝[純文]"
+            badge = "[LRC]" if it["has_synced"] else "[純文]"
             dur = int(it["duration"])
             d_str = f" ({dur // 60:02d}:{dur % 60:02d})" if dur > 0 else ""
             label = f"{badge} {it['track_name']} — {it['artist_name']}{d_str}"
@@ -3000,7 +2364,7 @@ class StoryboardEditorDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("🎞️ 多鏡位分鏡故事板編輯器 — Dreamer Studio Pro")
+        self.setWindowTitle("多鏡位分鏡故事板編輯器 — Dreamer Studio Pro")
         self.setModal(True)
         self.resize(780, 530)
 
@@ -3012,7 +2376,7 @@ class StoryboardEditorDialog(QDialog):
         lay.setSpacing(10)
 
         hdr = QLabel("選取素材後可重複加入，每個鏡位都能獨立設定。")
-        hdr.setStyleSheet("color: #38BDF8; font-size: 12.5px; font-weight: 700;")
+        hdr.setStyleSheet(theme.text(theme.TEXT_2, bold=True))
         hdr.setWordWrap(True)
         lay.addWidget(hdr)
 
@@ -3026,14 +2390,14 @@ class StoryboardEditorDialog(QDialog):
                 c_txt = "、".join(f"{int(s//60):02d}:{s%60:04.1f}~{int(e//60):02d}:{e%60:04.1f}" for s, e in ch[:4])
                 ref_parts.append(f"副歌參考：{c_txt}")
         lbl_ref = QLabel("  ｜  ".join(ref_parts) if ref_parts else "提示：切點留空將自動依歌曲副歌／重拍切分；雙擊項目可手動指定切入時間（如 00:45）。")
-        lbl_ref.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lbl_ref.setStyleSheet(theme.text(theme.HINT))
         lbl_ref.setWordWrap(True)
         lay.addWidget(lbl_ref)
 
         from studio.media_bin import IMAGES, VIDEOS
 
         shelf = getattr(parent, "media_bin", None)
-        self.source = QComboBox()
+        self.source = PlainComboBox()
         self.source.setMinimumContentsLength(18)
         self.source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for path in getattr(shelf, "paths", ()):
@@ -3044,7 +2408,7 @@ class StoryboardEditorDialog(QDialog):
         sources.addWidget(QLabel("專案素材"))
         sources.addWidget(self.source, 1)
         self.append_source = QPushButton("加入分鏡")
-        self.append_source.setProperty("variant", "primary")
+        self.append_source.setProperty("variant", "strong")
         self.append_source.setEnabled(bool(self.source.count()))
         if not self.source.count():
             self.source.setPlaceholderText("請先匯入圖片或影片")
@@ -3056,19 +2420,17 @@ class StoryboardEditorDialog(QDialog):
         bar = QHBoxLayout()
         bar.setSpacing(6)
         btn_add = QPushButton("從電腦匯入")
-        btn_add.setProperty("variant", "cyan")
+        btn_add.setProperty("variant", "strong")
         btn_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_add.clicked.connect(self._add_media)
         bar.addWidget(btn_add)
 
-        btn_time = QPushButton("⏱️ 設定切入時間")
-        btn_time.setProperty("variant", "indigo")
+        btn_time = QPushButton("設定切入時間")
         btn_time.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_time.clicked.connect(self._edit_selected_time)
         bar.addWidget(btn_time)
 
-        btn_trim = QPushButton("✂️ 剪輯短片 (In/Out・播速)")
-        btn_trim.setProperty("variant", "indigo")
+        btn_trim = QPushButton("剪輯短片 (In/Out・播速)")
         btn_trim.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_trim.clicked.connect(self._edit_selected_clip_trim)
         bar.addWidget(btn_trim)
@@ -3076,24 +2438,24 @@ class StoryboardEditorDialog(QDialog):
         lay.addLayout(bar)
         bar = QHBoxLayout()
 
-        btn_up = QPushButton("▲ 上移")
+        btn_up = theme.set_icon(QPushButton("上移"), "up")
         btn_up.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_up.clicked.connect(lambda: self._move_selected(-1))
         bar.addWidget(btn_up)
 
-        btn_dn = QPushButton("▼ 下移")
+        btn_dn = theme.set_icon(QPushButton("下移"), "down")
         btn_dn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_dn.clicked.connect(lambda: self._move_selected(1))
         bar.addWidget(btn_dn)
 
-        btn_del = QPushButton("🗑 移除")
+        btn_del = QPushButton("移除")
         btn_del.setProperty("variant", "danger")
         btn_del.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_del.clicked.connect(self._remove_selected)
         bar.addWidget(btn_del)
         bar.addStretch()
 
-        btn_auto = QPushButton("↺ 全部自動切點")
+        btn_auto = theme.set_icon(QPushButton("全部自動切點"), "reset")
         btn_auto.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_auto.clicked.connect(self._clear_all_times)
         bar.addWidget(btn_auto)
@@ -3110,8 +2472,8 @@ class StoryboardEditorDialog(QDialog):
         btns.addWidget(btn_cancel)
         btns.addStretch()
 
-        btn_ok = QPushButton("✔ 套用分鏡時間軸")
-        btn_ok.setProperty("variant", "cyan")
+        btn_ok = QPushButton("套用分鏡時間軸")
+        btn_ok.setProperty("variant", "primary")
         btn_ok.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_ok.clicked.connect(self.accept)
         btns.addWidget(btn_ok)
@@ -3124,7 +2486,7 @@ class StoryboardEditorDialog(QDialog):
         for idx, it in enumerate(self.result_items):
             p = str(it.get("path") or "")
             is_vid = p.lower().endswith(self.VIDEO_EXTS)
-            kind = "🎬 短片" if is_vid else "🖼️ 圖片"
+            kind = "短片" if is_vid else "圖片"
             st = it.get("start_sec")
             t_tag = f"{int(st // 60):02d}:{st % 60:04.1f}" if st is not None else "自動切分"
             name = os.path.basename(p) if p else "(空)"
@@ -3136,7 +2498,7 @@ class StoryboardEditorDialog(QDialog):
                 parts = []
                 if c_in > 0.0 or c_out is not None:
                     out_s = f"{float(c_out):.1f}s" if c_out is not None else "尾"
-                    parts.append(f"✂️{c_in:.1f}s~{out_s}")
+                    parts.append(f"{c_in:.1f}s~{out_s}")
                 if abs(spd - 1.0) > 0.01:
                     parts.append(f"{spd:g}x")
                 if parts:
@@ -3220,7 +2582,7 @@ class StoryboardEditorDialog(QDialog):
             return
 
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"✂️ 剪輯短片鏡位 {row + 1}")
+        dlg.setWindowTitle(f"剪輯短片鏡位 {row + 1}")
         dlg.setModal(True)
         dlg.resize(420, 280)
         lay = tool_layout(dlg, "片段", "剪輯範圍與播速")
@@ -3241,7 +2603,7 @@ class StoryboardEditorDialog(QDialog):
 
         r3 = QHBoxLayout()
         r3.addWidget(QLabel("播放速度："))
-        cb_spd = QComboBox()
+        cb_spd = PlainComboBox()
         speeds = [("0.5x (慢動作)", 0.5), ("0.75x (微慢)", 0.75), ("1.0x (原速)", 1.0), ("1.25x (微快)", 1.25), ("1.5x (快動作)", 1.5), ("2.0x (雙倍速)", 2.0)]
         cur_spd = float(it.get("speed") or 1.0)
         best_i = 2
@@ -3256,8 +2618,8 @@ class StoryboardEditorDialog(QDialog):
         btns = QHBoxLayout()
         b_cancel = QPushButton("取消")
         b_cancel.clicked.connect(dlg.reject)
-        b_ok = QPushButton("✔ 套用剪輯")
-        b_ok.setProperty("variant", "cyan")
+        b_ok = QPushButton("套用剪輯")
+        b_ok.setProperty("variant", "primary")
         b_ok.clicked.connect(dlg.accept)
         btns.addWidget(b_cancel)
         btns.addStretch()
@@ -3299,18 +2661,18 @@ class PreflightDialog(QDialog):
 
         # 1. 狀態標題列
         if report.has_errors:
-            hdr_txt = f"🔴 發現 {report.error_count} 項必要錯誤（請先修正才能輸出）"
-            hdr_col = "#FB7185"
+            hdr_txt = f"發現 {report.error_count} 項必要錯誤（請先修正才能輸出）"
+            hdr_col = theme.BAD
         elif report.warning_count > 0:
-            hdr_txt = f"⚠️ 健檢發現 {report.warning_count} 項提醒（可點「跳到那裡」修正，或直接輸出）"
-            hdr_col = "#FBBF24"
+            hdr_txt = f"健檢發現 {report.warning_count} 項提醒（可點「跳到那裡」修正，或直接輸出）"
+            hdr_col = theme.WARN
         else:
-            hdr_txt = "✅ 輸出前健檢全數通過！畫面、時間軸與素材狀態良好"
-            hdr_col = "#34D399"
+            hdr_txt = "輸出前健檢全數通過！畫面、時間軸與素材狀態良好"
+            hdr_col = theme.OK
 
         lbl_h = QLabel(hdr_txt)
         lbl_h.setWordWrap(True)
-        lbl_h.setStyleSheet(f"color: {hdr_col}; font-size: 14px; font-weight: 800;")
+        lbl_h.setStyleSheet(theme.text(hdr_col, theme.BASE, bold=True))
         lay.addWidget(lbl_h)
 
         # 2. 預估耗時 & 檔案大小資訊卡
@@ -3326,17 +2688,17 @@ class PreflightDialog(QDialog):
         sz_txt = f"{report.est_size_low_mb:.1f} ～ {report.est_size_high_mb:.1f} MB"
 
         for row, col, span, title_m, val_m, col_m in [
-            (0, 0, 2, "📦 輸出內容", job_txt, "#E2E8F0"),
-            (1, 0, 1, "⏱️ 預估耗時", t_txt, "#38BDF8"),
-            (1, 1, 1, "💾 預估大小", sz_txt, "#34D399"),
+            (0, 0, 2, "輸出內容", job_txt, theme.TEXT),
+            (1, 0, 1, "預估耗時", t_txt, theme.INFO),
+            (1, 1, 1, "預估大小", sz_txt, theme.OK),
         ]:
             box = QVBoxLayout()
             box.setSpacing(2)
             lt = QLabel(title_m)
-            lt.setStyleSheet("color: #94A3B8; font-size: 10.5px;")
+            lt.setStyleSheet(theme.text(theme.HINT))
             lv = QLabel(val_m)
             lv.setWordWrap(True)
-            lv.setStyleSheet(f"color: {col_m}; font-size: 12.5px; font-weight: 700;")
+            lv.setStyleSheet(theme.text(col_m, bold=True))
             box.addWidget(lt)
             box.addWidget(lv)
             el.addLayout(box, row, col, 1, span)
@@ -3357,37 +2719,38 @@ class PreflightDialog(QDialog):
             ok_l = QVBoxLayout(ok_card)
             ok_l.setContentsMargins(14, 14, 14, 14)
             l_ok = QLabel("• 沒有未匹配的紅字歌詞\n• 歌詞時間軸無超時、無重疊\n• 所有素材檔案皆可正常讀取\n• 字幕對比度與安全區檢查無異常")
-            l_ok.setStyleSheet("color: #CBD5E1; font-size: 12px; line-height: 1.6;")
+            l_ok.setStyleSheet(theme.text(theme.TEXT_2))
             ok_l.addWidget(l_ok)
             il.addWidget(ok_card)
         else:
             for iss in report.issues:
                 card = QFrame()
                 card.setObjectName("StudioCard")
-                bdr = "#F43F5E" if iss.severity == "error" else ("#F59E0B" if iss.severity == "warning" else "#38BDF8")
-                card.setStyleSheet(f"QFrame#StudioCard {{ background-color: #141926; border: 1px solid {bdr}; border-radius: 9px; }}")
                 cl = QHBoxLayout(card)
                 cl.setContentsMargins(12, 9, 12, 9)
                 cl.setSpacing(10)
 
                 txt_col = QVBoxLayout()
                 txt_col.setSpacing(3)
-                icon = "🔴" if iss.severity == "error" else ("⚠️" if iss.severity == "warning" else "ℹ️")
-                lt = QLabel(f"{icon}  {iss.title}")
-                lt.setStyleSheet(f"color: {'#FDA4AF' if iss.severity == 'error' else '#FDE68A'}; font-size: 12px; font-weight: 700;")
+                kind = iss.severity if iss.severity in ("error", "warning") else "info"
+                tint = {"error": theme.BAD, "warning": theme.WARN, "info": theme.INFO}[kind]
+                mark = QLabel()
+                mark.setPixmap(theme.pixmap(kind, tint, 22))
+                mark.setAccessibleName({"error": "錯誤", "warning": "提醒", "info": "資訊"}[kind])
+                cl.addWidget(mark, 0, Qt.AlignmentFlag.AlignTop)
+                lt = QLabel(iss.title)
+                lt.setStyleSheet(theme.text(tint, theme.BASE, bold=True))
                 lt.setWordWrap(True)
                 ld = QLabel(iss.detail)
-                ld.setStyleSheet("color: #94A3B8; font-size: 11px;")
+                ld.setStyleSheet(theme.text(theme.HINT))
                 ld.setWordWrap(True)
                 txt_col.addWidget(lt)
                 txt_col.addWidget(ld)
                 cl.addLayout(txt_col, 1)
 
                 if iss.jump_action:
-                    btn_j = QPushButton(iss.jump_label or "🎯 跳到那裡")
-                    btn_j.setProperty("variant", "indigo")
+                    btn_j = QPushButton(theme.plain(iss.jump_label or "跳到那裡"))
                     btn_j.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-                    btn_j.setFixedHeight(30)
                     btn_j.clicked.connect(
                         lambda _=False, act=iss.jump_action, pay=iss.jump_payload: self._trigger_jump(act, pay)
                     )
@@ -3408,7 +2771,7 @@ class PreflightDialog(QDialog):
         btns.addWidget(btn_cancel)
         btns.addStretch()
 
-        go_txt = "🚀 忽略警告繼續輸出" if report.warning_count > 0 else "🚀 立即開始合成"
+        go_txt = "忽略警告繼續輸出" if report.warning_count > 0 else "立即開始合成"
         btn_go = QPushButton(go_txt)
         btn_go.setProperty("variant", "primary")
         btn_go.setEnabled(not report.has_errors)
@@ -3436,7 +2799,7 @@ class MissingLyricsDialog(QDialog):
     """
     AI 人聲補漏詞確認視窗：
     - 列出所有偵測到的漏詞或整首聽寫句（含時間區間、可編輯文字框、勾選開關）
-    - 支援「▶ 試聽」即時播放該句原音核對，並可直接在列表內修正同音錯字
+    - 支援「試聽」即時播放該句原音核對，並可直接在列表內修正同音錯字
     - 確認後只寫入勾選的句子，並可選擇是否標記為紅字方便二次檢核
     """
 
@@ -3449,7 +2812,7 @@ class MissingLyricsDialog(QDialog):
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("🎙️ AI 人聲辨識補漏詞 — 核對與寫入")
+        self.setWindowTitle("AI 人聲辨識補漏詞 — 核對與寫入")
         self.setModal(True)
         self.resize(690, 520)
 
@@ -3464,33 +2827,31 @@ class MissingLyricsDialog(QDialog):
         lay.setSpacing(10)
 
         if mode == "full":
-            title_str = f"🎙️ AI 整首聽寫完成：共辨識出 {len(self._candidates)} 句歌詞"
+            title_str = f"AI 整首聽寫完成：共辨識出 {len(self._candidates)} 句歌詞"
         elif mode == "window":
-            title_str = f"🎙️ AI 局部人聲辨識完成：找到 {len(self._candidates)} 句歌詞"
+            title_str = f"AI 局部人聲辨識完成：找到 {len(self._candidates)} 句歌詞"
         else:
-            title_str = f"🎙️ AI 偵測到 {len(self._candidates)} 句可能漏掉的歌詞"
+            title_str = f"AI 偵測到 {len(self._candidates)} 句可能漏掉的歌詞"
 
         hdr = QLabel(title_str)
-        hdr.setStyleSheet("color: #38BDF8; font-size: 14px; font-weight: 800;")
+        hdr.setStyleSheet(theme.text(theme.TEXT_2, theme.BASE, bold=True))
         lay.addWidget(hdr)
 
-        sub_parts = ["點「▶ 試聽」可即時播放原音核對，並可直接在輸入框內修改錯字後寫入歌詞軸。"]
+        sub_parts = ["點「試聽」可即時播放原音核對，並可直接在輸入框內修改錯字後寫入歌詞軸。"]
         if meta_text:
             sub_parts.append(meta_text)
         lbl_sub = QLabel("  ｜  ".join(sub_parts))
-        lbl_sub.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lbl_sub.setStyleSheet(theme.text(theme.HINT))
         lbl_sub.setWordWrap(True)
         lay.addWidget(lbl_sub)
 
         # 全選 / 全不選 / 紅字待核對選項列
         bar = QHBoxLayout()
         bar.setSpacing(6)
-        btn_all = QPushButton("☑ 全選")
-        btn_all.setProperty("variant", "chip")
+        btn_all = QPushButton("全選")
         btn_all.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_all.clicked.connect(lambda: self._set_all_checked(True))
-        btn_none = QPushButton("☐ 全不選")
-        btn_none.setProperty("variant", "chip")
+        btn_none = QPushButton("全不選")
         btn_none.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_none.clicked.connect(lambda: self._set_all_checked(False))
         bar.addWidget(btn_all)
@@ -3513,9 +2874,7 @@ class MissingLyricsDialog(QDialog):
 
         for idx, item in enumerate(self._candidates, start=1):
             row_card = QFrame()
-            row_card.setStyleSheet(
-                "QFrame { background-color: #141926; border: 1px solid #242E47; border-radius: 8px; }"
-            )
+            row_card.setObjectName("StudioCard")
             rl = QHBoxLayout(row_card)
             rl.setContentsMargins(10, 7, 10, 7)
             rl.setSpacing(8)
@@ -3533,23 +2892,13 @@ class MissingLyricsDialog(QDialog):
             ts_lbl = QLabel(f"{sm:02d}:{ss:05.2f} - {em:02d}:{es:05.2f}")
             ts_lbl.setFixedWidth(138)
             ts_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            ts_lbl.setStyleSheet(
-                "background-color: #1B2236; color: #38BDF8; border: 1px solid #2B3754; "
-                "border-radius: 5px; padding: 3px 5px; font-family: Consolas; font-size: 11px; font-weight: 700;"
-            )
+            ts_lbl.setStyleSheet(theme.text(theme.TEXT_2, numbers=True))
             rl.addWidget(ts_lbl)
 
             ent = QLineEdit(str(item.get("text") or ""))
-            ent.setFixedHeight(30)
-            ent.setStyleSheet(
-                "background-color: #0D111A; color: #F8FAFC; border: 1px solid #2D3852; "
-                "border-radius: 6px; padding: 3px 8px; font-size: 12.5px;"
-            )
             rl.addWidget(ent, 1)
 
-            btn_play = QPushButton("▶ 試聽")
-            btn_play.setProperty("variant", "indigo")
-            btn_play.setFixedHeight(28)
+            btn_play = theme.set_icon(QPushButton("試聽"), "play", size=14)
             btn_play.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             btn_play.setToolTip("即時播放這段原音確認歌詞內容")
             btn_play.clicked.connect(lambda _=False, a=s_t, b=e_t: self._trigger_preview(a, b))
@@ -3572,8 +2921,7 @@ class MissingLyricsDialog(QDialog):
         btns.addStretch()
 
         self.btn_apply = QPushButton("")
-        self.btn_apply.setProperty("variant", "cyan")
-        self.btn_apply.setMinimumHeight(34)
+        self.btn_apply.setProperty("variant", "primary")
         self.btn_apply.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_apply.clicked.connect(self._apply_selection)
         btns.addWidget(self.btn_apply)
@@ -3588,7 +2936,7 @@ class MissingLyricsDialog(QDialog):
 
     def _update_apply_button_text(self):
         cnt = sum(1 for chk, _, _ in self._row_controls if chk.isChecked())
-        self.btn_apply.setText(f"✨ 寫入已勾選的 {cnt} 句歌詞")
+        self.btn_apply.setText(f"寫入已勾選的 {cnt} 句歌詞")
         self.btn_apply.setEnabled(cnt > 0)
 
     def _trigger_preview(self, s_t: float, e_t: float):
@@ -3630,7 +2978,7 @@ class ProjectManagerDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("📁 多歌曲專案庫 — Dreamer Studio Pro")
+        self.setWindowTitle("多歌曲專案庫 — Dreamer Studio Pro")
         self.resize(680, 440)
         self._library = library
         self._on_save_current = on_save_current
@@ -3646,54 +2994,42 @@ class ProjectManagerDialog(QDialog):
         top.setSpacing(8)
         self.ent_name = QLineEdit(current_title or "")
         self.ent_name.setPlaceholderText("輸入專案名稱（預設取歌名）")
-        self.ent_name.setFixedHeight(32)
         top.addWidget(self.ent_name, 1)
 
-        btn_save = QPushButton("💾 將目前歌曲存為專案")
-        btn_save.setProperty("variant", "primary")
-        btn_save.setFixedHeight(32)
+        btn_save = QPushButton("將目前歌曲存為專案")
+        btn_save.setProperty("variant", "strong")
         btn_save.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_save.clicked.connect(self._do_save)
         top.addWidget(btn_save)
         lay.addLayout(top)
 
         self.list_w = QListWidget()
-        self.list_w.setStyleSheet(
-            "QListWidget { background-color: #0B0F18; border: 1px solid #222B42; border-radius: 8px; padding: 6px; }"
-            "QListWidget::item { padding: 8px; border-radius: 6px; color: #E2E8F0; }"
-            "QListWidget::item:selected { background-color: #1E293B; color: #38BDF8; }"
-        )
         self.list_w.itemDoubleClicked.connect(lambda _it: self._do_load())
         lay.addWidget(self.list_w, 1)
 
         self.lbl_info = QLabel("提示：雙擊專案即可載入；可將多個專案加入「批次佇列」一次渲染。")
-        self.lbl_info.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_info.setStyleSheet(theme.text(theme.HINT))
         lay.addWidget(self.lbl_info)
 
         btns = QHBoxLayout()
         btns.setSpacing(8)
-        btn_load = QPushButton("📂 載入選中專案")
-        btn_load.setProperty("variant", "cyan")
-        btn_load.setFixedHeight(32)
+        btn_load = QPushButton("載入選中專案")
+        btn_load.setProperty("variant", "primary")
         btn_load.clicked.connect(self._do_load)
         btns.addWidget(btn_load)
 
-        btn_enq = QPushButton("📦 加入批次佇列")
-        btn_enq.setProperty("variant", "teal")
-        btn_enq.setFixedHeight(32)
+        btn_enq = QPushButton("加入批次佇列")
         btn_enq.clicked.connect(self._do_enqueue)
         btns.addWidget(btn_enq)
 
-        btn_del = QPushButton("🗑 刪除")
+        btn_del = QPushButton("刪除")
         btn_del.setProperty("variant", "danger")
-        btn_del.setFixedHeight(32)
         btn_del.clicked.connect(self._do_delete)
         btns.addWidget(btn_del)
 
         btns.addStretch()
         btn_close = QPushButton("關閉")
         btn_close.setProperty("variant", "ghost")
-        btn_close.setFixedHeight(32)
         btn_close.clicked.connect(self.accept)
         btns.addWidget(btn_close)
         lay.addLayout(btns)
@@ -3705,7 +3041,7 @@ class ProjectManagerDialog(QDialog):
         self.list_w.clear()
         for it in self._items:
             aud = os.path.basename(it["audio_path"]) if it.get("audio_path") else "未選音訊"
-            row_txt = f"🎵 {it['name']}   ·   {aud}   ·   {it['lyric_count']} 句   ·   {it['updated_at']}"
+            row_txt = f"{it['name']}   ·   {aud}   ·   {it['lyric_count']} 句   ·   {it['updated_at']}"
             self.list_w.addItem(row_txt)
 
     def _selected_item(self) -> Optional[Dict]:
@@ -3721,7 +3057,7 @@ class ProjectManagerDialog(QDialog):
         res = self._on_save_current(name)
         if res:
             self._refresh()
-            self.lbl_info.setText(f"✅ 已儲存專案：{res['name']}")
+            self.lbl_info.setText(f"已儲存專案：{res['name']}")
 
     def _do_load(self):
         it = self._selected_item()
@@ -3739,7 +3075,7 @@ class ProjectManagerDialog(QDialog):
         doc = self._library.load_project(it["id"])
         if doc:
             self._on_enqueue_project(doc)
-            self.lbl_info.setText(f"📦 已加入批次佇列：{it['name']}")
+            self.lbl_info.setText(f"已加入批次佇列：{it['name']}")
 
     def _do_delete(self):
         it = self._selected_item()
@@ -3747,7 +3083,7 @@ class ProjectManagerDialog(QDialog):
             return
         if self._library.delete_project(it["id"]):
             self._refresh()
-            self.lbl_info.setText(f"🗑 已刪除專案：{it['name']}")
+            self.lbl_info.setText(f"已刪除專案：{it['name']}")
 
 
 class BatchQueueDialog(QDialog):
@@ -3764,7 +3100,7 @@ class BatchQueueDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("📦 批次佇列渲染 — Dreamer Studio Pro")
+        self.setWindowTitle("批次佇列渲染 — Dreamer Studio Pro")
         self.resize(700, 460)
         self._queue = queue
         self._render_fn = render_fn
@@ -3781,36 +3117,28 @@ class BatchQueueDialog(QDialog):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.btn_add_cur = QPushButton("➕ 加入目前工作區歌曲")
-        self.btn_add_cur.setProperty("variant", "cyan")
-        self.btn_add_cur.setFixedHeight(32)
+        self.btn_add_cur = QPushButton("加入目前工作區歌曲")
+        self.btn_add_cur.setProperty("variant", "strong")
         self.btn_add_cur.clicked.connect(self._add_current)
         top.addWidget(self.btn_add_cur)
 
-        self.btn_rm = QPushButton("🗑 移除選中")
+        self.btn_rm = QPushButton("移除選中")
         self.btn_rm.setProperty("variant", "ghost")
-        self.btn_rm.setFixedHeight(32)
         self.btn_rm.clicked.connect(self._remove_selected)
         top.addWidget(self.btn_rm)
 
-        self.btn_clear_done = QPushButton("🧹 清除已完成")
+        self.btn_clear_done = QPushButton("清除已完成")
         self.btn_clear_done.setProperty("variant", "ghost")
-        self.btn_clear_done.setFixedHeight(32)
         self.btn_clear_done.clicked.connect(self._clear_done)
         top.addWidget(self.btn_clear_done)
         top.addStretch()
         lay.addLayout(top)
 
         self.list_w = QListWidget()
-        self.list_w.setStyleSheet(
-            "QListWidget { background-color: #0B0F18; border: 1px solid #222B42; border-radius: 8px; padding: 6px; }"
-            "QListWidget::item { padding: 8px; border-radius: 6px; color: #E2E8F0; }"
-            "QListWidget::item:selected { background-color: #1E293B; color: #38BDF8; }"
-        )
         lay.addWidget(self.list_w, 1)
 
         self.summary = QLabel()
-        self.summary.setStyleSheet("color:#CFC6FF; font-weight:600;")
+        self.summary.setStyleSheet(theme.text(theme.TEXT_2))
         lay.addWidget(self.summary)
         self.pbar = QProgressBar()
         self.pbar.setRange(0, 1000)
@@ -3820,28 +3148,25 @@ class BatchQueueDialog(QDialog):
         lay.addWidget(self.pbar)
 
         self.lbl_status = QLabel("就緒 — 可加入多首歌曲後一鍵開始依序渲染。")
-        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_status.setStyleSheet(theme.text(theme.HINT))
         self.lbl_status.setWordWrap(True)
         lay.addWidget(self.lbl_status)
 
         bot = QHBoxLayout()
         bot.setSpacing(8)
-        self.btn_run = QPushButton("🚀 開始批次渲染全部")
+        self.btn_run = QPushButton("開始批次渲染全部")
         self.btn_run.setProperty("variant", "primary")
-        self.btn_run.setFixedHeight(34)
         self.btn_run.clicked.connect(self._start_batch)
         bot.addWidget(self.btn_run, 1)
 
-        self.btn_cancel = QPushButton("⏹ 取消")
+        self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setProperty("variant", "danger")
-        self.btn_cancel.setFixedHeight(34)
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._cancel_batch)
         bot.addWidget(self.btn_cancel)
 
         self.btn_close = QPushButton("關閉")
         self.btn_close.setProperty("variant", "ghost")
-        self.btn_close.setFixedHeight(34)
         self.btn_close.clicked.connect(self.accept)
         bot.addWidget(self.btn_close)
         lay.addLayout(bot)
@@ -3850,13 +3175,13 @@ class BatchQueueDialog(QDialog):
 
     def _format_job_row(self, j: dict) -> str:
         icon_map = {
-            "pending": "⏳ 等待",
-            "running": "⚡ 渲染中",
-            "done": "✅ 完成",
-            "error": "❌ 失敗",
-            "cancelled": "⏹ 已取消",
+            "pending": "等待",
+            "running": "渲染中",
+            "done": "完成",
+            "error": "失敗",
+            "cancelled": "已取消",
         }
-        st = icon_map.get(j.get("status", "pending"), "⏳")
+        st = icon_map.get(j.get("status", "pending"), "")
         shorts = len(j["short_jobs"])
         dual = f"（主片+9:16 ×{shorts}）" if shorts > 1 else "（主片+9:16）" if shorts else "（主片）"
         err = f" — {j['error'][:40]}" if j.get("error") else ""
@@ -3901,7 +3226,7 @@ class BatchQueueDialog(QDialog):
             added = self._on_add_current()
             if added:
                 self._refresh()
-                self.lbl_status.setText(f"➕ 已加入佇列：{added['title']}")
+                self.lbl_status.setText(f"已加入佇列：{added['title']}")
 
     def _remove_selected(self):
         if self._running:
@@ -3963,7 +3288,7 @@ class BatchQueueDialog(QDialog):
 
     def _cancel_batch(self):
         self._cancel_ev.set()
-        self.lbl_status.setText("⏹ 正在中止批次渲染...")
+        self.lbl_status.setText("正在中止批次渲染...")
 
     def _on_prog(self, _j_i: int, overall_pct: float, msg: str):
         self.pbar.setValue(int(max(0.0, min(100.0, overall_pct)) * 10))
@@ -3984,28 +3309,28 @@ class BatchQueueDialog(QDialog):
         self.btn_close.setEnabled(True)
         self._refresh()
         if res.get("error"):
-            self.lbl_status.setText(f"❌ 批次渲染異常中止：{res.get('error')}")
+            self.lbl_status.setText(f"批次渲染異常中止：{res.get('error')}")
         elif res.get("cancelled"):
-            self.lbl_status.setText(f"⏹ 批次渲染已中止（已完成 {res.get('done', 0)} 首）")
+            self.lbl_status.setText(f"批次渲染已中止（已完成 {res.get('done', 0)} 首）")
         else:
             self.pbar.setValue(1000)
-            self.lbl_status.setText(f"🎉 批次渲染結束：成功 {res.get('done', 0)} 首、失敗 {res.get('failed', 0)} 首！")
+            self.lbl_status.setText(f"批次渲染結束：成功 {res.get('done', 0)} 首、失敗 {res.get('failed', 0)} 首！")
 
     def accept(self):
         if self._running:
-            self.lbl_status.setText("⚠️ 批次渲染進行中，請先按「⏹ 取消」等待中止後再關閉視窗。")
+            self.lbl_status.setText("批次渲染進行中，請先按「取消」等待中止後再關閉視窗。")
             return
         super().accept()
 
     def reject(self):
         if self._running:
-            self.lbl_status.setText("⚠️ 批次渲染進行中，請先按「⏹ 取消」等待中止後再關閉視窗。")
+            self.lbl_status.setText("批次渲染進行中，請先按「取消」等待中止後再關閉視窗。")
             return
         super().reject()
 
     def closeEvent(self, event):
         if self._running:
-            self.lbl_status.setText("⚠️ 批次渲染進行中，請先按「⏹ 取消」等待中止後再關閉視窗。")
+            self.lbl_status.setText("批次渲染進行中，請先按「取消」等待中止後再關閉視窗。")
             event.ignore()
             return
         super().closeEvent(event)
@@ -4021,7 +3346,7 @@ class WordTimingEditorDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("🔤 卡拉 OK 逐字時間軸微調 — Dreamer Studio Pro")
+        self.setWindowTitle("卡拉 OK 逐字時間軸微調 — Dreamer Studio Pro")
         self.resize(640, 480)
         self._lines = [
             {
@@ -4044,18 +3369,17 @@ class WordTimingEditorDialog(QDialog):
         top = QHBoxLayout()
         top.setSpacing(8)
         lbl = QLabel("選擇歌詞句")
-        lbl.setStyleSheet("color: #CBD5E1; font-weight: 700;")
+        lbl.setStyleSheet(theme.text(theme.TEXT_2, bold=True))
         top.addWidget(lbl)
 
-        self.cb_line = QComboBox()
+        self.cb_line = PlainComboBox()
         for i, ln in enumerate(self._lines):
             self.cb_line.addItem(f"#{i + 1} [{ln['start']:.2f}s] {ln['text'][:32]}")
         self.cb_line.currentIndexChanged.connect(self._load_line_words)
         top.addWidget(self.cb_line, 1)
 
-        btn_play = QPushButton("▶ 試聽此句")
-        btn_play.setProperty("variant", "cyan")
-        btn_play.setFixedHeight(30)
+        btn_play = theme.set_icon(QPushButton("試聽此句"), "play", size=14)
+        btn_play.setProperty("variant", "strong")
         btn_play.clicked.connect(self._audition_line)
         top.addWidget(btn_play)
         lay.addLayout(top)
@@ -4072,13 +3396,11 @@ class WordTimingEditorDialog(QDialog):
         bot.addStretch()
         btn_cancel = QPushButton("取消")
         btn_cancel.setProperty("variant", "ghost")
-        btn_cancel.setFixedHeight(32)
         btn_cancel.clicked.connect(self.reject)
         bot.addWidget(btn_cancel)
 
-        btn_ok = QPushButton("✅ 套用逐字微調")
+        btn_ok = QPushButton("套用逐字微調")
         btn_ok.setProperty("variant", "primary")
-        btn_ok.setFixedHeight(32)
         btn_ok.clicked.connect(self._apply_and_close)
         bot.addWidget(btn_ok)
         lay.addLayout(bot)
@@ -4111,12 +3433,12 @@ class WordTimingEditorDialog(QDialog):
             return
         for c, hdr in enumerate(("字詞", "開始 (秒)", "結束 (秒)")):
             lb = QLabel(hdr)
-            lb.setStyleSheet("color: #94A3B8; font-weight: 700; font-size: 11px;")
+            lb.setStyleSheet(theme.text(theme.HINT, bold=True))
             self.words_lay.addWidget(lb, 0, c)
 
         for r, w in enumerate(self._lines[idx]["words"], start=1):
             lw = QLabel(str(w.get("word") or ""))
-            lw.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 13px;")
+            lw.setStyleSheet(theme.text(theme.TEXT, theme.BASE, bold=True))
             sp_s = QDoubleSpinBox()
             sp_s.setRange(0.0, 7200.0)
             sp_s.setDecimals(2)
@@ -4171,7 +3493,7 @@ class LocalTranslateDialog(QDialog):
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("🌐 本機免費雙語翻譯（Ollama / LM Studio）")
+        self.setWindowTitle("本機免費雙語翻譯（Ollama / LM Studio）")
         self.setModal(True)
         self.resize(680, 520)
 
@@ -4196,16 +3518,15 @@ class LocalTranslateDialog(QDialog):
         lay.setSpacing(9)
 
         hdr = QLabel("100% 免費離線翻譯：直連本機 Ollama / LM Studio（滑動視窗＋ID 防跑版＋自動對半重試）")
-        hdr.setStyleSheet("color: #94A3B8; font-size: 11.5px;")
+        hdr.setStyleSheet(theme.text(theme.HINT))
         lay.addWidget(hdr)
 
         r1 = QHBoxLayout()
         r1.setSpacing(8)
-        self.cb_preset = QComboBox()
+        self.cb_preset = PlainComboBox()
         self.cb_preset.addItems(list(LOCAL_ENDPOINT_PRESETS.keys()))
         init_url = (initial_base_url or "http://localhost:11434/v1").strip()
         self.ent_base_url = QLineEdit(init_url)
-        self.ent_base_url.setFixedHeight(30)
         for p_lbl, p_url in LOCAL_ENDPOINT_PRESETS.items():
             if p_url and p_url.rstrip("/") == init_url.rstrip("/"):
                 self.cb_preset.setCurrentText(p_lbl)
@@ -4216,9 +3537,7 @@ class LocalTranslateDialog(QDialog):
         self.cb_preset.currentTextChanged.connect(
             lambda k: self.ent_base_url.setText(LOCAL_ENDPOINT_PRESETS.get(k, "") or self.ent_base_url.text())
         )
-        self.btn_detect = QPushButton("🔍 偵測本機模型")
-        self.btn_detect.setProperty("variant", "cyan")
-        self.btn_detect.setFixedHeight(30)
+        self.btn_detect = QPushButton("偵測本機模型")
         self.btn_detect.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_detect.clicked.connect(self._start_detect_models)
         r1.addWidget(self.cb_preset)
@@ -4228,7 +3547,7 @@ class LocalTranslateDialog(QDialog):
 
         r2 = QHBoxLayout()
         r2.setSpacing(8)
-        self.cb_model = QComboBox()
+        self.cb_model = PlainComboBox()
         self.cb_model.setEditable(True)
         default_models = ["qwen2.5:7b", "gemma3:4b", "llama3.1:8b"]
         init_mdl = (initial_model or "").strip()
@@ -4237,15 +3556,13 @@ class LocalTranslateDialog(QDialog):
         self.cb_model.addItems(default_models)
         if init_mdl:
             self.cb_model.setCurrentText(init_mdl)
-        self.cb_model.setFixedHeight(30)
-        self.cb_target_lang = QComboBox()
+        self.cb_target_lang = PlainComboBox()
         self.cb_target_lang.addItems(list(TARGET_LANGUAGES.keys()))
         if initial_lang and self.cb_target_lang.findText(initial_lang) >= 0:
             self.cb_target_lang.setCurrentText(initial_lang)
-        self.cb_target_lang.setFixedHeight(30)
         self.chk_bilingual = QCheckBox("雙語對照（原文 || 譯文）")
         self.chk_bilingual.setChecked(bool(initial_bilingual))
-        self.chk_bilingual.setStyleSheet("color: #E2E8F0; font-size: 12px;")
+        self.chk_bilingual.setStyleSheet(theme.text(theme.TEXT))
         r2.addWidget(QLabel("模型"))
         r2.addWidget(self.cb_model, 1)
         r2.addWidget(QLabel("目標語言"))
@@ -4255,32 +3572,26 @@ class LocalTranslateDialog(QDialog):
 
         self.txt_preview = QPlainTextEdit()
         self.txt_preview.setPlaceholderText("點擊下方「開始本機免費翻譯」後，譯文預覽（保留所有時間軸）會顯示在這裡...")
-        self.txt_preview.setStyleSheet(
-            "background-color: #0B0F18; color: #E2E8F0; border: 1px solid #222B42; border-radius: 8px; padding: 10px; font-size: 12px;"
-        )
         lay.addWidget(self.txt_preview, 1)
 
         self.lbl_status = QLabel("就緒：請確認本機 Ollama 或 LM Studio 已啟動")
-        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_status.setStyleSheet(theme.text(theme.HINT))
         lay.addWidget(self.lbl_status)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self.btn_run = QPushButton("🚀 開始本機免費翻譯")
-        self.btn_run.setProperty("variant", "cyan")
-        self.btn_run.setFixedHeight(34)
+        self.btn_run = QPushButton("開始本機免費翻譯")
+        self.btn_run.setProperty("variant", "primary")
         self.btn_run.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_run.clicked.connect(self._start_translate)
 
-        self.btn_apply = QPushButton("✅ 套用至歌詞框")
-        self.btn_apply.setProperty("variant", "teal")
-        self.btn_apply.setFixedHeight(34)
+        self.btn_apply = QPushButton("套用至歌詞框")
+        self.btn_apply.setProperty("variant", "strong")
         self.btn_apply.setEnabled(False)
         self.btn_apply.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_apply.clicked.connect(self._apply_result)
 
         btn_close = QPushButton("關閉")
-        btn_close.setFixedHeight(34)
         btn_close.clicked.connect(self.reject)
 
         btn_row.addWidget(self.btn_run, 1)
@@ -4288,9 +3599,9 @@ class LocalTranslateDialog(QDialog):
         btn_row.addWidget(btn_close)
         lay.addLayout(btn_row)
 
-    def _set_status(self, msg: str, color: str = "#94A3B8"):
-        self.lbl_status.setText(msg)
-        self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+    def _set_status(self, msg: str, color: str = theme.HINT):
+        self.lbl_status.setText(theme.plain(msg))
+        self.lbl_status.setStyleSheet(theme.text(theme.tone(color)))
 
     def _set_busy(self, busy: bool):
         self.btn_detect.setEnabled(not busy)
@@ -4300,7 +3611,7 @@ class LocalTranslateDialog(QDialog):
         from core.local_translator import test_local_connection
         url = self.ent_base_url.text().strip()
         self._set_busy(True)
-        self._set_status("🔍 正在偵測本機端點模型...", "#38BDF8")
+        self._set_status("正在偵測本機端點模型...", theme.INFO)
 
         def _worker():
             ok, msg, models = test_local_connection(url)
@@ -4320,7 +3631,7 @@ class LocalTranslateDialog(QDialog):
             self.cb_model.addItems(models)
             if cur in models:
                 self.cb_model.setCurrentText(cur)
-        self._set_status(f"✅ {msg}" if ok else f"⚠️ {msg}", "#34D399" if ok else "#FBBF24")
+        self._set_status(f"{msg}" if ok else f"{msg}", theme.OK if ok else theme.WARN)
 
     def _emit_prefs(self):
         if self._on_prefs_changed is not None:
@@ -4335,7 +3646,7 @@ class LocalTranslateDialog(QDialog):
         from core.local_translator import translate_lyrics_text
         self._emit_prefs()
         if not self._raw_lyrics.strip():
-            self._set_status("⚠️ 歌詞編輯框目前是空的，請先輸入或對齊歌詞", "#FBBF24")
+            self._set_status("歌詞編輯框目前是空的，請先輸入或對齊歌詞", theme.WARN)
             return
         url = self.ent_base_url.text().strip()
         mdl = self.cb_model.currentText().strip()
@@ -4343,14 +3654,14 @@ class LocalTranslateDialog(QDialog):
         bilingual = self.chk_bilingual.isChecked()
         self._set_busy(True)
         self.btn_apply.setEnabled(False)
-        self._set_status("🌐 正在啟動本機防跑版翻譯...", "#38BDF8")
+        self._set_status("正在啟動本機防跑版翻譯...", theme.INFO)
 
         def _worker():
             try:
                 def _prog(m):
                     if not getattr(self, "_closed", False):
                         try:
-                            self._statusSig.emit(m, "#38BDF8")
+                            self._statusSig.emit(m, theme.INFO)
                         except RuntimeError:
                             pass
 
@@ -4387,11 +3698,11 @@ class LocalTranslateDialog(QDialog):
         self._pending_count = cnt
         self.txt_preview.setPlainText(out_txt)
         self.btn_apply.setEnabled(bool(out_txt.strip()))
-        self._set_status(f"✅ 本機免費翻譯完成（共 {cnt} 句，時間軸 100% 保留），請確認後點「套用至歌詞框」", "#34D399")
+        self._set_status(f"本機免費翻譯完成（共 {cnt} 句，時間軸 100% 保留），請確認後點「套用至歌詞框」", theme.OK)
 
     def _on_translate_error(self, err_msg: str):
         self._set_busy(False)
-        self._set_status(f"❌ 翻譯失敗：{err_msg}", "#FB7185")
+        self._set_status(f"翻譯失敗：{err_msg}", theme.BAD)
 
     def _apply_result(self):
         self._emit_prefs()
@@ -4446,8 +3757,8 @@ class YouTubePublishDialog(QDialog):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
-        hdr = QLabel("📺 YouTube 上架大禮包 — 零雲端費用、本機離線產出")
-        hdr.setStyleSheet("color: #F8FAFC; font-size: 14px; font-weight: 800;")
+        hdr = QLabel("YouTube 上架大禮包 — 零雲端費用、本機離線產出")
+        hdr.setStyleSheet(theme.text(theme.TEXT, theme.BASE, bold=True))
         lay.addWidget(hdr)
 
         # 大字縮圖排版設定列
@@ -4456,7 +3767,7 @@ class YouTubePublishDialog(QDialog):
         )
         th_row = QHBoxLayout()
         th_row.setSpacing(8)
-        self.cb_thumb_style = QComboBox()
+        self.cb_thumb_style = PlainComboBox()
         self.cb_thumb_style.addItems([
             "爆款超大撞色底字 (bold_bottom)",
             "居中電影大字 (center)",
@@ -4480,11 +3791,11 @@ class YouTubePublishDialog(QDialog):
         # 文案產出模式列
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
-        btn_offline = QPushButton("⚡ 離線模板秒生")
+        btn_offline = QPushButton("離線模板秒生")
         btn_offline.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_offline.clicked.connect(self._run_offline)
-        self.btn_ollama = QPushButton("✨ 用本機 AI 潤飾（自動偵測 LM Studio / Ollama）")
-        self.btn_ollama.setProperty("variant", "cyan")
+        self.btn_ollama = QPushButton("用本機 AI 潤飾（自動偵測 LM Studio / Ollama）")
+        self.btn_ollama.setProperty("variant", "strong")
         self.btn_ollama.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_ollama.clicked.connect(self._run_ollama)
         top_row.addWidget(btn_offline)
@@ -4522,7 +3833,7 @@ class YouTubePublishDialog(QDialog):
         lay.addWidget(tabs, 1)
 
         self.lbl_status = QLabel("已自動載入離線模板，點擊下方按鈕即可複製或產生大字縮圖。")
-        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_status.setStyleSheet(theme.text(theme.HINT))
         lay.addWidget(self.lbl_status)
 
         bot = QHBoxLayout()
@@ -4550,8 +3861,8 @@ class YouTubePublishDialog(QDialog):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(text or "")
-            self.lbl_status.setText(f"✅ 已{label}到剪貼簿！")
-            self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
+            self.lbl_status.setText(f"已{label}到剪貼簿！")
+            self.lbl_status.setStyleSheet(theme.text(theme.OK))
 
     def _run_offline(self):
         from core.youtube_kit import build_offline_youtube_kit
@@ -4563,8 +3874,8 @@ class YouTubePublishDialog(QDialog):
     def _run_ollama(self):
         from core.youtube_kit import generate_youtube_kit_with_ollama
         self.btn_ollama.setEnabled(False)
-        self.lbl_status.setText(f"⏳ 正在呼叫本機 Ollama ({self._ollama_model}) 潤飾標題與簡介...")
-        self.lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px;")
+        self.lbl_status.setText(f"正在呼叫本機 Ollama ({self._ollama_model}) 潤飾標題與簡介...")
+        self.lbl_status.setStyleSheet(theme.text(theme.TEXT_2))
 
         def _work():
             kit = generate_youtube_kit_with_ollama(
@@ -4595,17 +3906,17 @@ class YouTubePublishDialog(QDialog):
         self.txt_shorts.setPlainText(kit.get("shorts_caption", ""))
         mode = str(kit.get("mode", "offline"))
         if mode.startswith("ollama:"):
-            self.lbl_status.setText(f"✅ 已由本機 {mode} 完成潤飾並合併精準時間軸章節！")
-            self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
+            self.lbl_status.setText(f"已由本機 {mode} 完成潤飾並合併精準時間軸章節！")
+            self.lbl_status.setStyleSheet(theme.text(theme.OK))
         elif "fallback" in mode:
             if "Timeout" in mode or "timed out" in mode.lower():
-                self.lbl_status.setText("⚠️ 本機模型載入／推論逾時，已先顯示純離線模板文案（建議改選較輕量模型或稍後重試）。")
+                self.lbl_status.setText("本機模型載入／推論逾時，已先顯示純離線模板文案（建議改選較輕量模型或稍後重試）。")
             else:
-                self.lbl_status.setText(f"⚠️ 本機 AI 呼叫失敗（{mode.split(':', 1)[-1][:60]}），已自動顯示純離線模板文案。")
-            self.lbl_status.setStyleSheet("color: #F59E0B; font-size: 11px;")
+                self.lbl_status.setText(f"本機 AI 呼叫失敗（{mode.split(':', 1)[-1][:60]}），已自動顯示純離線模板文案。")
+            self.lbl_status.setStyleSheet(theme.text(theme.WARN))
         else:
-            self.lbl_status.setText("✅ 已產生純離線 YouTube 上架文案（含自動時間軸章節與完整歌詞）。")
-            self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            self.lbl_status.setText("已產生純離線 YouTube 上架文案（含自動時間軸章節與完整歌詞）。")
+            self.lbl_status.setStyleSheet(theme.text(theme.HINT))
 
     def _generate_thumb(self):
         from core.lyrics_ops import clean_filename
@@ -4632,11 +3943,11 @@ class YouTubePublishDialog(QDialog):
                 )
                 for out_path, src, w, h in jobs
             ]
-            self.lbl_status.setText("✅ 大字縮圖已儲存：" + "、".join(saved))
-            self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
+            self.lbl_status.setText("大字縮圖已儲存：" + "、".join(saved))
+            self.lbl_status.setStyleSheet(theme.text(theme.OK))
         except Exception as exc:
-            self.lbl_status.setText(f"❌ 縮圖產生失敗：{exc}")
-            self.lbl_status.setStyleSheet("color: #FB7185; font-size: 11px;")
+            self.lbl_status.setText(f"縮圖產生失敗：{exc}")
+            self.lbl_status.setStyleSheet(theme.text(theme.BAD))
 
 
 class AudioExtendDialog(QDialog):
@@ -4656,8 +3967,8 @@ class AudioExtendDialog(QDialog):
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("🔗 延長音訊（無縫拼接尾奏 / Suno Extend）")
-        self.resize(680, 600)
+        self.setWindowTitle("延長音訊（無縫拼接尾奏 / Suno Extend）")
+        self.resize(680, 660)
         self._main_audio_path = str(main_audio_path or "").strip()
         self._main_duration = max(0.0, float(main_duration or 0.0))
         self._ext_duration: float = 0.0
@@ -4681,11 +3992,11 @@ class AudioExtendDialog(QDialog):
         lay.setSpacing(10)
 
         hdr = QLabel(f"主音訊：{os.path.basename(self._main_audio_path)}（長度 {self._fmt_mmss(self._main_duration)}）")
-        hdr.setStyleSheet("color: #34D399; font-weight: 700; font-size: 12.5px;")
+        hdr.setStyleSheet(theme.text(theme.OK, bold=True))
         lay.addWidget(hdr)
 
         hint = QLabel("當 Suno 生成歌曲結尾突然中斷時，可再加入一段延長音檔（如 Extend Part 2 或尾奏），以等功率交叉淡化無縫接上並自動套用為目前歌曲。")
-        hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        hint.setStyleSheet(theme.text(theme.HINT))
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
@@ -4700,7 +4011,6 @@ class AudioExtendDialog(QDialog):
         self.ent_ext_audio.setPlaceholderText("拖入或點擊右側選擇延長音檔...")
         self.ent_ext_audio.fileDropped.connect(self._on_ext_selected)
         btn_ext_browse = QPushButton("選擇檔案")
-        btn_ext_browse.setProperty("variant", "chip")
         btn_ext_browse.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_ext_browse.clicked.connect(self._browse_ext_audio)
         ext_row.addWidget(self.ent_ext_audio, 1)
@@ -4774,7 +4084,7 @@ class AudioExtendDialog(QDialog):
 
         l_om = QLabel("重疊混合方式")
         l_om.setObjectName("FieldLabel")
-        self.cb_overlap_mode = QComboBox()
+        self.cb_overlap_mode = PlainComboBox()
         self.cb_overlap_mode.addItem("等功率交叉淡化（主音訊淡出＋延長段淡入，最順耳）", "crossfade")
         self.cb_overlap_mode.addItem("直接疊音混合（兩段同時完整播放重疊，不淡入淡出）", "overlay")
         self.cb_overlap_mode.setToolTip("交叉淡化適合平順過渡；直接疊音混合適合主音訊有殘響尾音、延長段直接準拍切入")
@@ -4797,7 +4107,6 @@ class AudioExtendDialog(QDialog):
         out_row.setSpacing(6)
         self.ent_out_path = QLineEdit(default_out)
         btn_out_browse = QPushButton("變更位置")
-        btn_out_browse.setProperty("variant", "chip")
         btn_out_browse.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_out_browse.clicked.connect(self._browse_output_path)
         out_row.addWidget(self.ent_out_path, 1)
@@ -4805,28 +4114,26 @@ class AudioExtendDialog(QDialog):
         lay.addLayout(out_row)
 
         self.lbl_estimate = QLabel("請先選擇要接在後面的延長音檔...")
-        self.lbl_estimate.setStyleSheet("color: #38BDF8; font-weight: 700; font-size: 11.5px;")
+        self.lbl_estimate.setStyleSheet(theme.text(theme.TEXT_2, bold=True))
         lay.addWidget(self.lbl_estimate)
 
         self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_status.setStyleSheet(theme.text(theme.HINT))
         self.lbl_status.setWordWrap(True)
         lay.addWidget(self.lbl_status)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self.btn_preview = QPushButton("🎧 試聽接點 (前後 4 秒)")
-        self.btn_preview.setProperty("variant", "chip")
+        self.btn_preview = QPushButton("試聽接點 (前後 4 秒)")
         self.btn_preview.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_preview.clicked.connect(self._preview_splice)
         btn_row.addWidget(self.btn_preview)
 
         btn_row.addStretch()
         btn_cancel = QPushButton("取消")
-        btn_cancel.setProperty("variant", "chip")
         btn_cancel.clicked.connect(self.reject)
-        self.btn_apply = QPushButton("✨ 拼接並套用為目前音樂")
-        self.btn_apply.setProperty("variant", "cyan")
+        self.btn_apply = QPushButton("拼接並套用為目前音樂")
+        self.btn_apply.setProperty("variant", "primary")
         self.btn_apply.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_apply.clicked.connect(self._run_splice)
         btn_row.addWidget(btn_cancel)
@@ -4925,14 +4232,14 @@ class AudioExtendDialog(QDialog):
     def _preview_splice(self):
         pr = self._collect_params()
         if not pr["ext_path"] or not os.path.isfile(pr["ext_path"]):
-            self.lbl_status.setText("⚠️ 請先選擇有效的延長音檔。")
-            self.lbl_status.setStyleSheet("color: #F59E0B; font-size: 11px;")
+            self.lbl_status.setText("請先選擇有效的延長音檔。")
+            self.lbl_status.setStyleSheet(theme.text(theme.WARN))
             return
         if self._on_stop_preview:
             self._on_stop_preview()
         self.btn_preview.setEnabled(False)
-        self.lbl_status.setText("⏳ 正在合成接點試聽音檔...")
-        self.lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px;")
+        self.lbl_status.setText("正在合成接點試聽音檔...")
+        self.lbl_status.setStyleSheet(theme.text(theme.TEXT_2))
 
         def _work():
             try:
@@ -4963,31 +4270,31 @@ class AudioExtendDialog(QDialog):
     def _on_preview_ready(self, tmp_wav: str, seek_sec: float, err: str):
         self.btn_preview.setEnabled(True)
         if err:
-            self.lbl_status.setText(f"❌ 試聽失敗：{err}")
-            self.lbl_status.setStyleSheet("color: #FB7185; font-size: 11px;")
+            self.lbl_status.setText(f"試聽失敗：{err}")
+            self.lbl_status.setStyleSheet(theme.text(theme.BAD))
             return
         self._preview_tmp_wav = tmp_wav
         if self._on_preview_wav:
             self._on_preview_wav(tmp_wav, seek_sec)
-        self.lbl_status.setText(f"🎧 正在播放接點前後試聽（從 {self._fmt_mmss(seek_sec)} 開始）...")
-        self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px;")
+        self.lbl_status.setText(f"正在播放接點前後試聽（從 {self._fmt_mmss(seek_sec)} 開始）...")
+        self.lbl_status.setStyleSheet(theme.text(theme.OK))
 
     def _run_splice(self):
         pr = self._collect_params()
         if not pr["ext_path"] or not os.path.isfile(pr["ext_path"]):
-            self.lbl_status.setText("⚠️ 請先選擇有效的延長音檔。")
-            self.lbl_status.setStyleSheet("color: #F59E0B; font-size: 11px;")
+            self.lbl_status.setText("請先選擇有效的延長音檔。")
+            self.lbl_status.setStyleSheet(theme.text(theme.WARN))
             return
         if not pr["output_path"]:
-            self.lbl_status.setText("⚠️ 請指定輸出檔案路徑。")
-            self.lbl_status.setStyleSheet("color: #F59E0B; font-size: 11px;")
+            self.lbl_status.setText("請指定輸出檔案路徑。")
+            self.lbl_status.setStyleSheet(theme.text(theme.WARN))
             return
         if self._on_stop_preview:
             self._on_stop_preview()
         self.btn_apply.setEnabled(False)
         self.btn_preview.setEnabled(False)
-        self.lbl_status.setText("⏳ 正在進行 48kHz 無損立體聲拼接與交叉淡化...")
-        self.lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px;")
+        self.lbl_status.setText("正在進行 48kHz 無損立體聲拼接與交叉淡化...")
+        self.lbl_status.setStyleSheet(theme.text(theme.TEXT_2))
 
         def _work():
             try:
@@ -5016,8 +4323,8 @@ class AudioExtendDialog(QDialog):
         self.btn_apply.setEnabled(True)
         self.btn_preview.setEnabled(True)
         if err:
-            self.lbl_status.setText(f"❌ 音訊拼接失敗：{err}")
-            self.lbl_status.setStyleSheet("color: #FB7185; font-size: 11px;")
+            self.lbl_status.setText(f"音訊拼接失敗：{err}")
+            self.lbl_status.setStyleSheet(theme.text(theme.BAD))
             return
         self.result_output_path = out_path
         self.result_duration = total_dur

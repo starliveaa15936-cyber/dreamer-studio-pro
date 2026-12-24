@@ -3,10 +3,11 @@
 import os
 
 from PyQt6.QtCore import QEvent, QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter
+from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QLabel, QMenu, QPushButton,
                              QScrollArea, QToolTip, QVBoxLayout, QWidget)
 
+import ui_theme as theme
 from core.overlay_track import BLENDS, MIN_SECONDS, is_video
 from studio.arrange_dialog import combo, seconds
 from studio.media_bin import AUDIO, IMAGES, VIDEOS, _video_length
@@ -107,7 +108,7 @@ class ItemLane(QWidget):
     KEY = LABEL = HELP = ""
     ACCEPTS = ()
     DEFAULTS = {}
-    COLORS = ("#30445E", "#6652AD")
+    COLOR = theme.TRACK_OVERLAY
 
     def __init__(self, studio):
         super().__init__()
@@ -148,7 +149,7 @@ class ItemLane(QWidget):
         self.update()
 
     def warn(self, message):
-        self.studio._set_status(message, "#F5B942")
+        self.studio._set_status(message, theme.WARN)
         QToolTip.showText(self.mapToGlobal(self.rect().center()), message, self)
 
     def commit(self, items, label, selected, merge=None):
@@ -363,9 +364,9 @@ class ItemLane(QWidget):
     # ---- painting -----------------------------------------------------------------------
     def paintEvent(self, event):
         p, tl = QPainter(self), self.timeline
-        p.fillRect(self.rect(), QColor("#14161D"))
-        p.fillRect(0, self.height() - 1, self.width(), 1, QColor("#262A36"))
-        p.setPen(QColor("#CDD1E6"))
+        p.fillRect(self.rect(), theme.color(theme.PANEL))
+        p.fillRect(0, self.height() - 1, self.width(), 1, theme.color(theme.DEEP))
+        p.setPen(theme.color(theme.TEXT_2))
         p.drawText(10, 16, self.LABEL)
         start = int(tl._track_x0())
         p.setClipRect(start, 0, int(tl._track_w()), self.height())
@@ -373,32 +374,32 @@ class ItemLane(QWidget):
         if self.preview and self.drag:
             items[self.drag[1]] = self.preview
         if not items:
-            p.setPen(QColor("#6D7488"))
+            p.setPen(theme.color(theme.HINT))
             p.drawText(start + 8, 16, f"從素材庫拖入{self.KIND}")
         for i, (item, row) in enumerate(zip(items, self.rows(items))):
             left, right = tl._sec_to_x(item["start_sec"]), tl._sec_to_x(item["end_sec"])
             if right < start or left > self.width():
                 continue
             r = QRectF(left, 2 + min(row, self.height() // ROW - 1) * ROW, max(4, right - left - 1), ROW - 2)
-            p.fillRect(r, QColor(self.COLORS[i == self.selected]))
+            p.fillRect(r, theme.color(self.COLOR))
             if i == self.selected:
-                p.setPen(QColor("#F1E9FF"))
+                p.setPen(theme.color(theme.WHITE))
                 p.drawRect(r.adjusted(.5, .5, -.5, -.5))
-            p.setPen(QColor("#F1F2F5" if os.path.isfile(item["path"]) else "#FF8585"))
+            p.setPen(theme.color(theme.TEXT if os.path.isfile(item["path"]) else theme.BAD))
             if r.width() > 20:
                 p.drawText(r.adjusted(7, 0, -5, 0), Qt.AlignmentFlag.AlignVCenter, p.fontMetrics().elidedText(
                     os.path.basename(item["path"]), Qt.TextElideMode.ElideMiddle, int(r.width() - 12)))
         lane = self.studio.video_lane
         low, high = tl._sec_to_x(lane.floor()), tl._sec_to_x(lane.ceiling())
-        shade = QColor(10, 12, 20, 170)  # Outside the exported range.
+        shade = theme.color(theme.DEEP, 170)  # Outside the exported range.
         if low > start:
             p.fillRect(QRectF(start, 0, low - start, self.height()), shade)
         if high < self.width():
             p.fillRect(QRectF(max(start, high), 0, self.width(), self.height()), shade)
         if self.ghost:
             p.fillRect(QRectF(tl._sec_to_x(self.ghost[0]), 0, 3, self.height()),
-                       QColor("#72F5DA" if self.ghost[1] else "#FF8585"))
-        p.fillRect(int(tl._sec_to_x(tl._cur_time)), 0, 2, self.height(), QColor("#45C8D6"))
+                       theme.color(theme.OK if self.ghost[1] else theme.BAD))
+        p.fillRect(int(tl._sec_to_x(tl._cur_time)), 0, 2, self.height(), theme.color(theme.PLAYHEAD))
         p.end()
 
 
@@ -444,7 +445,7 @@ class SoundLane(ItemLane):
             "拖中間移動，拖兩端改長度，Del 刪除。")
     ACCEPTS = AUDIO
     DEFAULTS = dict(gain_db=0, fade_in=0, fade_out=0, clip_in=0)
-    COLORS = ("#2E5A4C", "#3B8F74")
+    COLOR = theme.TRACK_SOUND
 
     def fields(self):
         gain = QDoubleSpinBox()

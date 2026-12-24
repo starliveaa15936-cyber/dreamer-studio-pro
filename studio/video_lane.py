@@ -2,7 +2,7 @@
 
 import os
 from PyQt6.QtCore import Qt, QRectF, QEvent
-from PyQt6.QtGui import QValidator, QPainter, QColor, QKeySequence
+from PyQt6.QtGui import QValidator, QPainter, QKeySequence
 from PyQt6.QtWidgets import (
     QWidget,
     QFileDialog,
@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QToolTip,
     QScrollArea,
 )
+import ui_theme as theme
 from core import clip_track as edits
 from core.config import STORYBOARD_TRANSITION_KEY_TO_LABEL
 from core import shot_grade
@@ -40,7 +41,7 @@ class ClockBox(QDoubleSpinBox):
 
     def _check(self, text):
         self.invalid = self.validate(text, 0)[0] != QValidator.State.Acceptable
-        self.setStyleSheet("border:1px solid #FB7185" if self.invalid else "")
+        self.lineEdit().setStyleSheet(theme.text(theme.BAD) if self.invalid else "")
 
     def validate(self, text, pos):
         try:
@@ -261,7 +262,6 @@ class ClipInspector(QScrollArea):
         for key, box in self.fields.items():
             if isinstance(box, ClockBox):
                 box.invalid = False
-                box.setStyleSheet("")
             if key != "length":
                 box.setValue(shot.get(key) or (1 if key == "speed" else 0))
             box.setEnabled(
@@ -422,22 +422,20 @@ class VideoLane(QWidget):
         row.setSpacing(5)
         for key, text in self.ACTIONS.items():
             btn = QPushButton(text)
-            btn.setFixedHeight(26)
             btn.setToolTip(self.KEYS[key])
             btn.clicked.connect(lambda _, action=key: self.run(action))
             row.addWidget(btn)
         repeat = QPushButton("循環填滿")
         repeat.clicked.connect(lambda: self.open_repeat())
         smart = QPushButton("智慧編排")
-        smart.setProperty("variant", "primary")
+        smart.setProperty("variant", "strong")
         smart.clicked.connect(self.open_arrange)
         for btn in (repeat, smart):
-            btn.setFixedHeight(26)
             row.addWidget(btn)
         self.mode = QComboBox()
         self.mode.addItems(["移動 · 自動排序", "時間 · 移動覆寫", "滾動修剪"])
         self.mode.setToolTip("拖中間可移動，拖到另一鏡交換順序並保留切點。拖兩端只改本鏡，滾動修剪會連動鄰鏡。覆寫模式可在切點替換素材。")
-        self.mode.setFixedWidth(142)
+        self.mode.setFixedWidth(164)
         row.addWidget(self.mode)
         row.addStretch()
         self.info = QLabel("拖入素材建立切點")
@@ -485,7 +483,7 @@ class VideoLane(QWidget):
         self.update()
 
     def warn(self, message):
-        self.studio._set_status(message, "#F5B942")
+        self.studio._set_status(message, theme.WARN)
         QToolTip.showText(self.mapToGlobal(self.rect().center()), message, self)
 
     def commit(self, track, label, selected, merge=None, trimmed=None):
@@ -708,7 +706,7 @@ class VideoLane(QWidget):
         if w.audio_player.is_playing:
             w.stop_preview_playback()
         w.seek_to(min(points, key=lambda t: abs(t - w.preview_time)))
-        w._set_status("已定位至轉場中點", "#45C8D6")
+        w._set_status("已定位至轉場中點", theme.INFO)
 
     def enable_clip_transitions(self):
         from studio.media_bin import can_transition
@@ -1000,7 +998,7 @@ class VideoLane(QWidget):
             if result != self.track():
                 self.commit(result, "分鏡排序", chosen)
             else:
-                self.studio._set_status("此處沒有空位。拖至另一鏡可排序，拖兩側把手可改長度。", "#7DD3FC")
+                self.studio._set_status("此處沒有空位。拖至另一鏡可排序，拖兩側把手可改長度。", theme.HINT)
             return
         if t is None:
             if self._ctrl_toggle is not None:
@@ -1022,8 +1020,8 @@ class VideoLane(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#181A22"))
-        p.setPen(QColor("#CDD1E6"))
+        p.fillRect(self.rect(), theme.color(theme.PANEL))
+        p.setPen(theme.color(theme.TEXT_2))
         p.drawText(10, 26, "影像")
         tl = self.timeline
         start = int(tl._track_x0())
@@ -1048,23 +1046,23 @@ class VideoLane(QWidget):
             if shot["end_sec"] <= floor or width <= 1 or x + width < start or x >= self.width():
                 continue
             r = QRectF(x, 3, width - 1, 36)
-            shade = "#30313C" if shot.get("fill") else "#413A69" if i % 2 else "#30445E"
-            p.fillRect(r, QColor("#6652AD" if i in selected else shade))
+            shade = theme.BUTTON if shot.get("fill") else theme.TRACK_CLIP_ALT if i % 2 else theme.TRACK_CLIP
+            p.fillRect(r, theme.color(theme.LINE if i in selected else shade))
             if i in selected:
-                p.setPen(QColor("#CEBDFF"))
+                p.setPen(theme.color(theme.WHITE))
                 p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
             if shot.get("group"):
-                p.fillRect(QRectF(x, 3, width - 1, 3), QColor("#45C8D6"))
+                p.fillRect(QRectF(x, 3, width - 1, 3), theme.color(theme.SUGGEST))
             if (active and i and not shot.get("hard_cut") and not track[i - 1].get("fill")
                     and shot["start_sec"] > floor):
                 span = min(.95, .35 * (shot["start_sec"] - track[i - 1]["start_sec"]))
                 left = tl._sec_to_x(shot["start_sec"] - span)
-                p.fillRect(QRectF(left, 35, max(1, x - left), 4), QColor("#F5B942"))
+                p.fillRect(QRectF(left, 35, max(1, x - left), 4), theme.color(theme.WARN))
             if active and not shot.get("locked") and width >= 12:
-                handle = QColor("#FFF4BF" if i in selected else "#B0C1D9")
+                handle = theme.color(theme.WHITE if i in selected else theme.HINT)
                 for px in (x + 2, x + width - 6):
                     p.fillRect(QRectF(px, 11, 3, 20), handle)
-            p.setPen(QColor("#F1F2F5"))
+            p.setPen(theme.color(theme.TEXT))
             label = ("鎖定 " if shot.get("locked") else "") + (
                 "底圖 " if shot.get("fill") else ""
             )
@@ -1077,32 +1075,32 @@ class VideoLane(QWidget):
         if self.ceiling() < self.studio.audio_duration:
             boundary = max(start, int(tl._sec_to_x(self.ceiling())))
             if boundary < self.width():
-                p.fillRect(boundary, 0, self.width() - boundary, 43, QColor(10, 12, 20, 195))
-                p.fillRect(boundary, 0, 2, 43, QColor("#38BDF8"))
+                p.fillRect(boundary, 0, self.width() - boundary, 43, theme.color(theme.DEEP, 195))
+                p.fillRect(boundary, 0, 2, 43, theme.color(theme.LINE))
         if floor > 0:
             boundary = int(tl._sec_to_x(floor))
             if boundary >= start:
-                p.fillRect(start, 0, boundary - start, 43, QColor(10, 12, 20, 195))
-                p.fillRect(boundary - 2, 0, 2, 43, QColor("#38BDF8"))
+                p.fillRect(start, 0, boundary - start, 43, theme.color(theme.DEEP, 195))
+                p.fillRect(boundary - 2, 0, 2, 43, theme.color(theme.LINE))
                 caption = "主片起點 " + self.studio._format_mmss_short(floor)
                 size = p.fontMetrics().horizontalAdvance(caption)
                 if min(boundary, self.width()) - start >= size + 12:
-                    p.setPen(QColor("#7DD3FC"))
+                    p.setPen(theme.color(theme.TEXT_2))
                     p.drawText(start + 8, 26, caption)
-        p.fillRect(int(tl._sec_to_x(tl._cur_time)), 0, 2, 43, QColor("#45C8D6"))
+        p.fillRect(int(tl._sec_to_x(tl._cur_time)), 0, 2, 43, theme.color(theme.PLAYHEAD))
         for a, b in self.ghosts:
             left = tl._sec_to_x(a)
             ghost = QRectF(left, 3, tl._sec_to_x(b) - left, 36)
             valid = not (self.drop_x is not None and getattr(self, "invalid_drop", False)) and a >= self.floor() and b <= self.ceiling() + .001
-            p.fillRect(ghost, QColor(57, 223, 190, 85) if valid else QColor(249, 90, 90, 110))
-            p.setPen(QColor("#72F5DA" if valid else "#FF8585"))
+            p.fillRect(ghost, theme.color(theme.OK, 85) if valid else theme.color(theme.BAD, 110))
+            p.setPen(theme.color(theme.OK if valid else theme.BAD))
             p.drawRect(ghost)
         if self.marker is not None:
             x = int(tl._sec_to_x(self.marker))
-            p.fillRect(x, 0, 2, 43, QColor("#F8DE97"))
+            p.fillRect(x, 0, 2, 43, theme.color(theme.WARN))
             if self.order_preview:
-                p.fillRect(x - 4, 0, 10, 4, QColor("#F8DE97"))
-                p.fillRect(x - 4, 39, 10, 4, QColor("#F8DE97"))
+                p.fillRect(x - 4, 0, 10, 4, theme.color(theme.WARN))
+                p.fillRect(x - 4, 39, 10, 4, theme.color(theme.WARN))
             else:
                 text = f"{self.marker:.2f}s"
                 if self.adjust_preview:
@@ -1114,7 +1112,7 @@ class VideoLane(QWidget):
                     text = ("替換 " if replace else "放置 ") + f"{a:.2f} – {b:.2f} 秒"
                 width = p.fontMetrics().horizontalAdvance(text) + 14
                 label = min(self.width() - width - 4, x + 5)
-                p.fillRect(label, 8, width, 24, QColor("#101114"))
-                p.setPen(QColor("#F8DE97"))
+                p.fillRect(label, 8, width, 24, theme.color(theme.DEEP))
+                p.setPen(theme.color(theme.WARN))
                 p.drawText(label + 6, 25, text)
         p.end()

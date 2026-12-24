@@ -20,6 +20,7 @@ except Exception:
     lyrics_aligner = None
     HAS_ALIGNER = False
 
+import ui_theme as theme
 from mv_renderer import CD_SIZE_MAP, get_canvas_size, get_theme_colors
 from ui_tools import tool_layout
 from ui_widgets import BatchQueueDialog, PreflightDialog
@@ -256,7 +257,7 @@ class RenderMixin:
         """批次佇列的單支輸出：混音與 Remotion 分流和單首輸出一致，設定全部取自該任務。"""
         begin, end = kwargs.get("prog_range") or (0.0, 100.0)
 
-        def mix_progress(pct, message, color="#38BDF8"):  # Within this output's share of the job.
+        def mix_progress(pct, message, color=theme.INFO):  # Within this output's share of the job.
             progress_callback(begin + (end - begin) * pct / 100, message, color)
 
         mixed = self._render_mix_wav(
@@ -281,7 +282,7 @@ class RenderMixin:
     def _separation_options(self, report, cancel_event=None) -> dict:
         return dict(
             cancel_event=cancel_event or self.cancel_render_event,
-            progress=lambda pct: report(3.0, f"🎤 正在分離人聲與伴奏 {pct}%（同一首歌只需一次）", "#38BDF8"),
+            progress=lambda pct: report(3.0, f"正在分離人聲與伴奏 {pct}%（同一首歌只需一次）", theme.INFO),
         )
 
     def _render_mix_wav(self, audio_path, mix_cfg, bg_video_path, report, cancel_event=None) -> Optional[str]:
@@ -294,10 +295,10 @@ class RenderMixin:
         v_stem, i_stem = None, None
         if needs_stems(mix_cfg):
             from core.audio_io import separate_stems_demucs
-            report(3.0, "🎤 正在以 Demucs 準備人聲／伴奏雙軌進行混音...", "#38BDF8")
+            report(3.0, "正在以 Demucs 準備人聲／伴奏雙軌進行混音...", theme.INFO)
             v_stem, i_stem = separate_stems_demucs(
                 audio_path, **self._separation_options(report, cancel_event))
-        report(6.0, "🎚️ 正在渲染 DAW 雙軌混音與時間軸音量曲線...", "#38BDF8")
+        report(6.0, "正在渲染 DAW 雙軌混音與時間軸音量曲線...", theme.INFO)
         fd, out = tempfile.mkstemp(prefix="dreamer_mix_", suffix=".wav")
         os.close(fd)
         try:
@@ -357,7 +358,7 @@ class RenderMixin:
             return
         export_lines = self._build_export_lines()
         if not export_lines:
-            QMessageBox.warning(self, "沒有時間軸", "目前歌詞欄中沒有有效時間軸！請先貼上歌詞並點擊「✨ AI 強制對齊歌詞」。")
+            QMessageBox.warning(self, "沒有時間軸", "目前歌詞欄中沒有有效時間軸！請先貼上歌詞並點擊「AI 強制對齊歌詞」。")
             return
         default_name = (self.ent_song_title.text().strip() or "lyrics") + f".{fmt}"
         path, _ = QFileDialog.getSaveFileName(self, f"匯出 {fmt.upper()} 字幕檔", default_name, f"{fmt.upper()} 字幕檔 (*.{fmt})")
@@ -389,10 +390,10 @@ class RenderMixin:
     def cancel_current_render(self):
         if self.is_rendering:
             self.cancel_render_event.set()
-            self._set_status("⏹ 正在中止渲染任務...", "#F59E0B")
+            self._set_status("正在中止渲染任務...", theme.WARN)
         if self.is_aligning:
             self.cancel_align_event.set()
-            self._set_status("⏹ 正在中止 AI 對齊任務...", "#F59E0B")
+            self._set_status("正在中止 AI 對齊任務...", theme.WARN)
 
     def _clean_filename(self, name: str) -> str:
         return clean_filename(name)
@@ -610,18 +611,18 @@ class RenderMixin:
                 ts = lyrics_aligner.extract_line_timestamp(blk.text())
                 if ts is not None:
                     self.seek_to(max(0.0, ts - 0.30))
-            self._set_status(f"🎯 已跳至第 {ln} 行歌詞位置供檢核修正", "#22D3EE")
+            self._set_status(f"已跳至第 {ln} 行歌詞位置供檢核修正", theme.INFO)
         elif action == "short_preview":
             self._switch_tab("shorts", 3)
             self.set_preview_mode("short")
-            self._set_status("📱 已切換至 9:16 短片預覽，可直接拖曳元件回到安全區", "#34D399")
+            self._set_status("已切換至 9:16 短片預覽，可直接拖曳元件回到安全區", theme.OK)
         elif action == "storyboard_editor":
             self._switch_tab("studio", 0)
             self.open_storyboard_editor()
         elif action == "tab":
             t_key = str(payload or "studio")
             self._switch_tab(t_key, tab_idx_map.get(t_key, 0))
-            self._set_status("🎯 已跳至對應設定分頁供調整", "#22D3EE")
+            self._set_status("已跳至對應設定分頁供調整", theme.INFO)
 
     def _run_preflight_and_confirm(
         self,
@@ -757,7 +758,7 @@ class RenderMixin:
 
         def worker():
             def report(pct, message):
-                self._signals.progress.emit(pct, message, "#38BDF8")
+                self._signals.progress.emit(pct, message, theme.INFO)
             try:
                 from core.cinematic.opener import opener
                 with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
@@ -867,14 +868,14 @@ class RenderMixin:
         out_path = os.path.join(tempfile.gettempdir(), f"Dreamer_10s試看_{clean_title}.mp4")
 
         self._set_status(
-            f"🎬 正在快速渲染 10 秒{mode_tag}試看（{self._format_mmss_short(ps)} ~ {self._format_mmss_short(pe)}）...",
-            "#22D3EE",
+            f"正在快速渲染 10 秒{mode_tag}試看（{self._format_mmss_short(ps)} ~ {self._format_mmss_short(pe)}）...",
+            theme.INFO,
         )
         self._start_bg_thread(
             target=self._process_jobs_worker,
             args=(a_path, self.ent_cd_cover.text().strip(), s_title, self.txt_lyrics.toPlainText().strip(), [
                 {
-                    "label": f"🎬 10秒{mode_tag}試看",
+                    "label": f"10秒{mode_tag}試看",
                     "visual_path": v_path,
                     "output_path": out_path,
                     "style_cfg": cfg,
@@ -922,7 +923,7 @@ class RenderMixin:
             return
         export_lines = self._build_export_lines()
         if not export_lines:
-            QMessageBox.critical(self, "沒有時間軸", "歌詞欄還沒有時間軸！請先按「✨ AI 強制對齊歌詞」。")
+            QMessageBox.critical(self, "沒有時間軸", "歌詞欄還沒有時間軸！請先按「AI 強制對齊歌詞」。")
             return
 
         self.stop_preview_playback()
@@ -1014,11 +1015,11 @@ class RenderMixin:
         self._set_busy(True)
         self.progress_bar.setValue(0)
         if len(short_fast_jobs) > 1:
-            self._set_status(f"🚀 啟動多重極速燒錄（整首主片 + {len(short_fast_jobs)} 支 9:16 短影音）...", "#F59E0B")
+            self._set_status(f"啟動多重極速燒錄（整首主片 + {len(short_fast_jobs)} 支 9:16 短影音）...", theme.WARN)
         elif short_fast_jobs:
-            self._set_status("🚀 啟動雙重極速燒錄（整首主片 + 9:16 短影音）...", "#F59E0B")
+            self._set_status("啟動雙重極速燒錄（整首主片 + 9:16 短影音）...", theme.WARN)
         else:
-            self._set_status("🚀 啟動 FFmpeg 極速燒錄引擎...", "#F59E0B")
+            self._set_status("啟動 FFmpeg 極速燒錄引擎...", theme.WARN)
 
         self._start_bg_thread(
             target=self._run_fast_burn,
@@ -1055,7 +1056,7 @@ class RenderMixin:
         def _on_main(pct, msg):
             mapped = pct * 0.65 if has_short else pct
             prefix = f"[1/{1 + len(short_jobs_list)} 主片] " if has_short else ""
-            self._signals.progress.emit(mapped, f"{prefix}{msg}", "#34D399")
+            self._signals.progress.emit(mapped, f"{prefix}{msg}", theme.OK)
 
         mixed_temp_wav: Optional[str] = None
         try:
@@ -1107,7 +1108,7 @@ class RenderMixin:
                     lbl_sh = f"[{idx_sh + 2}/{n_sh + 1} 9:16短片 S{idx_sh + 1}]" if n_sh > 1 else "[2/2 9:16短片]"
 
                     def _on_short_i(pct, msg, _pb=p_base, _sp=span_sh, _lb=lbl_sh):
-                        self._signals.progress.emit(_pb + pct * (_sp / 100.0), f"{_lb} {msg}", "#38BDF8")
+                        self._signals.progress.emit(_pb + pct * (_sp / 100.0), f"{_lb} {msg}", theme.INFO)
 
                     short_out = lyrics_aligner.fast_burn_subtitles_ffmpeg(
                         audio_path=eff_a_path,
@@ -1133,7 +1134,7 @@ class RenderMixin:
             title_ok = "多重極速直壓完成" if len(outputs) > 2 else ("雙重極速直壓完成" if len(outputs) > 1 else "極速直壓完成")
             self._signals.renderDone.emit(title_ok, outputs)
         except InterruptedError:
-            self._signals.renderCancelled.emit("⏹ 已取消極速壓製")
+            self._signals.renderCancelled.emit("已取消極速壓製")
         except Exception as e:
             logger.exception("FFmpeg 極速燒錄失敗")
             self._signals.renderError.emit("壓製失敗", str(e))
@@ -1164,11 +1165,11 @@ class RenderMixin:
         span = (prog_end - prog_start) / float(total_n)
         for idx, job in enumerate(shorts, start=1):
             if idx > 1:
-                label = f"📱 9:16 短影音 [{idx}/{total_n} · {extras[idx - 2]['label']}]"
+                label = f"9:16 短影音 [{idx}/{total_n} · {extras[idx - 2]['label']}]"
             elif total_n > 1:
-                label = f"📱 9:16 短影音 [1/{total_n}]"
+                label = f"9:16 短影音 [1/{total_n}]"
             else:
-                label = "📱 9:16 短影音切片" if is_short_only else "[2/2 9:16短片]"
+                label = "9:16 短影音切片" if is_short_only else "[2/2 9:16短片]"
             job.update(label=label, is_short_only=is_short_only,
                        prog_range=(prog_start + span * (idx - 1), prog_start + span * idx))
         return shorts
@@ -1188,7 +1189,7 @@ class RenderMixin:
         self.is_rendering = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
-        self._set_status("📱 啟動 9:16 直式短影音切片渲染...", "#38BDF8")
+        self._set_status("啟動 9:16 直式短影音切片渲染...", theme.INFO)
 
         s_title = self.ent_song_title.text().strip()
         out_dir = self._get_valid_output_dir(create_if_missing=True)
@@ -1199,7 +1200,7 @@ class RenderMixin:
             prog_start=0.0, prog_end=100.0, is_short_only=True,
         )
         if len(short_jobs) > 1:
-            self._set_status(f"📱 啟動 {len(short_jobs)} 支 9:16 直式短影音切片渲染...", "#38BDF8")
+            self._set_status(f"啟動 {len(short_jobs)} 支 9:16 直式短影音切片渲染...", theme.INFO)
 
         self._start_bg_thread(
             target=self._process_jobs_worker,
@@ -1253,7 +1254,7 @@ class RenderMixin:
             ktv_cfg["subtitle_effect"] = "karaoke_sweep"
             ktv_cfg["enable_subtitles"] = True
             jobs.append({
-                "label": "🎤 純伴奏 KTV 版",
+                "label": "純伴奏 KTV 版",
                 "visual_path": v_path,
                 "output_path": os.path.join(out_dir, f"{clean_title}_KTV.mp4"),
                 "style_cfg": ktv_cfg,
@@ -1263,7 +1264,7 @@ class RenderMixin:
                 "use_ktv_instrumental": True,
             })
 
-        self._set_status("⚡ 啟動雙重高畫質渲染（整首主片 + 9:16 短片）..." if dual_on else "⚡ 啟動高畫質渲染引擎中...", "#F59E0B")
+        self._set_status("啟動雙重高畫質渲染（整首主片 + 9:16 短片）..." if dual_on else "啟動高畫質渲染引擎中...", theme.WARN)
         self._start_bg_thread(
             target=self._process_jobs_worker,
             args=(a_path, cd_path, s_title, lyrics_text, jobs),
@@ -1289,7 +1290,7 @@ class RenderMixin:
                 eff_audio_path = mixed_temp_wav if (mixed_temp_wav and not job.get("use_ktv_instrumental")) else audio_path
                 if job.get("use_ktv_instrumental"):
                     from core.audio_io import separate_instrumental_demucs
-                    self._signals.progress.emit(5.0, "🎤 正在以 Demucs 分離人聲產生純伴奏音軌...", "#F59E0B")
+                    self._signals.progress.emit(5.0, "正在以 Demucs 分離人聲產生純伴奏音軌...", theme.WARN)
                     eff_audio_path = separate_instrumental_demucs(
                         audio_path, **self._separation_options(self._signals.progress.emit))
                     ktv_wav = self._render_mix_wav(
@@ -1317,7 +1318,7 @@ class RenderMixin:
                 title_ok = "雙重輸出合成完成" if len(outputs) > 1 else "影片合成完成"
             self._signals.renderDone.emit(title_ok, outputs)
         except InterruptedError:
-            self._signals.renderCancelled.emit("⏹ 已取消高畫質合成")
+            self._signals.renderCancelled.emit("已取消高畫質合成")
         except Exception as e:
             logger.exception("高畫質 MV 渲染任務失敗")
             self._signals.renderError.emit("合成失敗", str(e))
@@ -1334,7 +1335,7 @@ class RenderMixin:
         self.progress_bar.setValue(1000)
         if title == "10秒副歌試看完成":
             prev_path = outputs[0] if outputs else ""
-            self._set_status(f"🎬 10 秒副歌試看已產出並開啟播放！滿意即可點擊「🚀 合成高畫質 MV」輸出整首", "#22D3EE")
+            self._set_status(f"10 秒副歌試看已產出並開啟播放！滿意即可點擊「合成高畫質 MV」輸出整首", theme.INFO)
             if prev_path and os.path.exists(prev_path):
                 try:
                     if sys.platform == "win32":
@@ -1342,7 +1343,7 @@ class RenderMixin:
                     else:
                         subprocess.Popen(["xdg-open", prev_path])
                 except Exception:
-                    QMessageBox.information(self, title, f"🎬 10 秒副歌試看已完成：\n{prev_path}")
+                    QMessageBox.information(self, title, f"10 秒副歌試看已完成：\n{prev_path}")
             return
 
         self.session_rendered = True
@@ -1461,9 +1462,9 @@ class RenderMixin:
 
         self.save_session_state()
         all_out = list(outputs) + extra_outputs
-        self._set_status(f"✨ {title}（共輸出 {len(all_out)} 個檔案）！", "#34D399")
+        self._set_status(f"{title}（共輸出 {len(all_out)} 個檔案）！", theme.OK)
         summary = "\n".join(all_out)
-        QMessageBox.information(self, title, f"✨ {title}！\n已儲存至：\n{summary}")
+        QMessageBox.information(self, title, f"{title}！\n已儲存至：\n{summary}")
 
     def _main_cover_source(self) -> str:
         """主片封面來源：CD 封面圖優先，否則主背景。"""
@@ -1491,14 +1492,14 @@ class RenderMixin:
             seen.add(norm)
             out.append((f"{label} · {os.path.basename(p)}", p))
 
-        _add("💿 CD 封面", self.ent_cd_cover.text().strip() if hasattr(self, "ent_cd_cover") else "")
-        _add("🎬 主背景", self.ent_visual.text().strip() if hasattr(self, "ent_visual") else "")
-        _add("📱 9:16 專屬背景", self.ent_short_visual.text().strip() if hasattr(self, "ent_short_visual") else "")
+        _add("CD 封面", self.ent_cd_cover.text().strip() if hasattr(self, "ent_cd_cover") else "")
+        _add("主背景", self.ent_visual.text().strip() if hasattr(self, "ent_visual") else "")
+        _add("9:16 專屬背景", self.ent_short_visual.text().strip() if hasattr(self, "ent_short_visual") else "")
         for idx, it in enumerate(getattr(self, "storyboard_items", None) or (), start=1):
             p = it.get("path") if isinstance(it, dict) else str(it)
-            _add(f"🎞️ 分鏡 #{idx}", p)
+            _add(f"分鏡 #{idx}", p)
         for idx, sp in enumerate(getattr(self, "storyboard_paths", None) or (), start=1):
-            _add(f"🎞️ 分鏡 #{idx}", sp)
+            _add(f"分鏡 #{idx}", sp)
         from studio.media_bin import IMAGES, VIDEOS
         for path in getattr(getattr(self, "media_bin", None), "paths", ()):
             if path.lower().endswith(IMAGES + VIDEOS):
@@ -1530,7 +1531,7 @@ class RenderMixin:
         root = tool_layout(dlg, "匯出", mode_lbl + "底圖")
         root.setSpacing(10)
         hint = QLabel("請點選要作為封面的圖片／分鏡，或點擊下方按鈕另選電腦中的圖片：")
-        hint.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        hint.setStyleSheet(theme.text(theme.HINT))
         root.addWidget(hint)
 
         body = QHBoxLayout()
@@ -1555,12 +1556,12 @@ class RenderMixin:
         lbl_prev = QLabel("預覽載入中...")
         lbl_prev.setFixedSize(pw, ph)
         lbl_prev.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_prev.setStyleSheet("background-color: #0B1120; border: 1px solid #2A3550; border-radius: 8px; color: #64748B;")
+        lbl_prev.setObjectName("Notice")
         prev_box.addWidget(lbl_prev, 0, Qt.AlignmentFlag.AlignCenter)
         lbl_path = QLabel("")
         lbl_path.setWordWrap(True)
         lbl_path.setMaximumWidth(272)
-        lbl_path.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lbl_path.setStyleSheet(theme.text(theme.HINT))
         prev_box.addWidget(lbl_path, 0, Qt.AlignmentFlag.AlignCenter)
         prev_box.addStretch(1)
         body.addLayout(prev_box, 2)
@@ -1595,7 +1596,7 @@ class RenderMixin:
         lw.setCurrentRow(default_row)
 
         btn_row = QHBoxLayout()
-        btn_browse = QPushButton("📂 瀏覽本機其他圖片／影片...")
+        btn_browse = QPushButton("瀏覽本機其他圖片／影片...")
 
         def _on_browse():
             picked, _ = QFileDialog.getOpenFileName(
@@ -1606,7 +1607,7 @@ class RenderMixin:
             )
             if not picked:
                 return
-            item = QListWidgetItem(f"📂 自訂檔案 · {os.path.basename(picked)}")
+            item = QListWidgetItem(f"自訂檔案 · {os.path.basename(picked)}")
             item.setData(Qt.ItemDataRole.UserRole, picked)
             item.setToolTip(picked)
             lw.addItem(item)
@@ -1704,7 +1705,7 @@ class RenderMixin:
 
         if saved:
             names = "、".join(os.path.basename(p) for p in saved)
-            self._set_status(f"🖼️ 封面已單獨匯出：{names}", "#34D399")
+            self._set_status(f"封面已單獨匯出：{names}", theme.OK)
             QMessageBox.information(
                 self,
                 "封面匯出完成",
@@ -1713,10 +1714,10 @@ class RenderMixin:
 
     def _on_render_cancelled(self, msg: str):
         self.progress_bar.setValue(0)
-        self._set_status(msg, "#F59E0B")
+        self._set_status(msg, theme.WARN)
 
     def _on_render_error(self, title: str, err: str):
-        self._set_status(title, "#F43F5E")
+        self._set_status(title, theme.BAD)
         QMessageBox.critical(self, title, f"{title}：{err}")
 
     def _start_remotion_still_preview(self, force_short: bool = False):
@@ -1733,14 +1734,14 @@ class RenderMixin:
 
         if getattr(self, "_remotion_preview_busy", False):
             self._remotion_preview_cancel.set()
-            self._set_status("⏹ 正在取消 Remotion 單幀試看...", "#F59E0B")
+            self._set_status("正在取消 Remotion 單幀試看...", theme.WARN)
             return
         self._remotion_preview_busy = True
         self._remotion_preview_cancel = cancel = threading.Event()
         for bname in ("btn_remotion_preview", "btn_short_remotion_preview"):
             if hasattr(self, bname):
-                getattr(self, bname).setText("⏹ 取消試看")
-        self._set_status("✨ 正在以 Remotion 商業引擎算圖預覽（約 3~5 秒）...", "#A855F7")
+                getattr(self, bname).setText("取消試看")
+        self._set_status("正在以 Remotion 商業引擎算圖預覽（約 3~5 秒）...", theme.INFO)
 
         use_short = bool(force_short)
         style_cfg = self._collect_render_style_cfg()
@@ -1832,14 +1833,14 @@ class RenderMixin:
         self._remotion_preview_busy = False
         if hasattr(self, "btn_remotion_preview"):
             self.btn_remotion_preview.setEnabled(True)
-            self.btn_remotion_preview.setText("📸 單幀試看")
+            self.btn_remotion_preview.setText("單幀試看")
         if hasattr(self, "btn_short_remotion_preview"):
             self.btn_short_remotion_preview.setEnabled(True)
-            self.btn_short_remotion_preview.setText("📸 9:16 單幀試看")
-        self._set_status("✅ Remotion 商業排版單幀預覽已就緒", "#34D399")
+            self.btn_short_remotion_preview.setText("9:16 單幀試看")
+        self._set_status("Remotion 商業排版單幀預覽已就緒", theme.OK)
         try:
             dlg = QDialog(self)
-            dlg.setWindowTitle("✨ Remotion 商業海報單幀實拍預覽")
+            dlg.setWindowTitle("Remotion 商業海報單幀實拍預覽")
             scr = dlg.screen() or self.screen()
             avail_h = scr.availableGeometry().height() if scr is not None else 900
             height = min(920, avail_h - 90)
@@ -1852,7 +1853,7 @@ class RenderMixin:
                 lbl.setPixmap(pix.scaled(560, max(180, height-150), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
             v.addWidget(lbl, 1)
             btn_row = QHBoxLayout()
-            btn_open = QPushButton("📂 以系統檢視器開原圖")
+            btn_open = QPushButton("以系統檢視器開原圖")
             btn_open.clicked.connect(lambda: os.startfile(png_path) if os.name == "nt" else None)
             btn_close = QPushButton("關閉")
             btn_close.clicked.connect(dlg.accept)
@@ -1868,14 +1869,14 @@ class RenderMixin:
         self._remotion_preview_busy = False
         if hasattr(self, "btn_remotion_preview"):
             self.btn_remotion_preview.setEnabled(True)
-            self.btn_remotion_preview.setText("📸 單幀試看")
+            self.btn_remotion_preview.setText("單幀試看")
         if hasattr(self, "btn_short_remotion_preview"):
             self.btn_short_remotion_preview.setEnabled(True)
-            self.btn_short_remotion_preview.setText("📸 9:16 單幀試看")
+            self.btn_short_remotion_preview.setText("9:16 單幀試看")
         if not err:
-            self._set_status("已取消 Remotion 單幀試看", "#94A3B8")
+            self._set_status("已取消 Remotion 單幀試看", theme.HINT)
             return
-        self._set_status("⚠️ Remotion 單幀預覽失敗", "#F43F5E")
+        self._set_status("Remotion 單幀預覽失敗", theme.BAD)
         QMessageBox.warning(self, "Remotion 單幀預覽失敗", err)
 
     def _render_single_mv(
@@ -1917,7 +1918,7 @@ class RenderMixin:
 
             def _rem_prog(msg: str, pct: int):
                 mapped = p0 + (p1 - p0) * (max(0, min(100, int(pct))) / 100.0)
-                report(mapped, f"[{stage_label}] {msg}", "#A855F7")
+                report(mapped, f"[{stage_label}] {msg}", theme.INFO)
 
             return render_mv_with_remotion(
                 audio_path=audio_path,
