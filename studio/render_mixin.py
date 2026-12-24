@@ -1345,11 +1345,13 @@ class RenderMixin:
                     QMessageBox.information(self, title, f"10 秒副歌試看已完成：\n{prev_path}")
             return
 
-        self.session_rendered = True
-        self.session_rendered_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+        compiled = title.startswith("長合輯")  # Made from finished videos: the open song was not rendered.
+        if not compiled:
+            self.session_rendered = True
+            self.session_rendered_at = datetime.now().strftime("%Y-%m-%d %H:%M")
 
         extra_outputs: List[str] = []
-        if hasattr(self, "sw_export_extras") and self.sw_export_extras.isChecked():
+        if not compiled and self.sw_export_extras.isChecked():
             out_dir = self.ent_output_dir.text().strip()
             if (not out_dir or not os.path.isdir(out_dir)) and outputs:
                 out_dir = os.path.dirname(os.path.abspath(outputs[0]))

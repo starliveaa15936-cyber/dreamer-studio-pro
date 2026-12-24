@@ -242,7 +242,7 @@ from studio.pictures import PictureStore, StyleGrid, add_choice_pictures
 from studio.settings_panels import PICTURE_PARTS, SettingsPanels
 from studio.short_panels import ShortPanels
 from studio.start_guide import StartGuide
-from studio.workspace import ElementRow, nav_button, stacked
+from studio.workspace import ElementRow, later, nav_button, stacked
 from studio.export_dialog import ExportDialog
 from studio.prelude_preview import PreludePreview
 from studio.video_lane import VideoLane
@@ -593,7 +593,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         self._show_left("歌詞")
         self.select("video")
         if not self._get_cached_subtitles()[0]:
-            QTimer.singleShot(0, lambda: self._set_status(  # After the message about the file that was just added.
+            later(self, lambda: self._set_status(  # After the message about the file that was just added.
                 "歌詞還沒有時間，按左側的「自動對時」就會跟著音樂出現", theme.INFO))
 
     def _reopen(self, pane, index, width):
@@ -771,7 +771,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         self.step_menu = menu.addMenu("製作步驟")
         self.step_menu.aboutToShow.connect(self._show_steps)
         menu.addAction("批次佇列…", self.open_batch_queue_dialog)
-        menu.addAction("長合輯", lambda: self._switch_tab("compilation"))
+        menu.addAction("長合輯…", self.open_compilation)
         menu.addAction("YouTube 上架文案與大字縮圖…", self.open_youtube_publish_dialog)
         menu.addAction("無聲前奏（資料夾監看）…", lambda: show_dialog(self))
         menu.addAction("儲存目前風格設定…", self.save_preset)
@@ -794,6 +794,8 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
     def open_export(self, advanced=False):
         if advanced:
             self.export_dialog.show_advanced()
+        if self.compilation_dialog is not None:
+            self.compilation_dialog.hide()  # Only one window can hold the progress line.
         self.export_dialog.show()
         self.export_dialog.raise_()
         self.export_dialog.activateWindow()
@@ -1230,7 +1232,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         tr_lay.addWidget(self.btn_show_settings)
         lay.addWidget(trans_card)
 
-        # 狀態、進度與取消。匯出視窗開著時會移到那裡。
+        # 狀態、進度與取消。匯出或合輯視窗開著時會移到那裡。
         self.activity = QWidget()
         line = QHBoxLayout(self.activity)
         line.setContentsMargins(0, 0, 0, 0)
@@ -1453,8 +1455,8 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         self.btn_ai_align.setText("AI 處理中..." if self.is_aligning else self._align_btn_idle_label())
         self.btn_fast_burn.setEnabled(not busy)
         self.btn_export_prelude.setEnabled(not busy)
-        if hasattr(self, "btn_render_compilation"):
-            self.btn_render_compilation.setEnabled(not busy)
+        if self.compilation_dialog is not None:
+            self.compilation_dialog.refresh()
         self.btn_cancel.setEnabled(self.is_rendering or self.is_aligning)
         self.btn_cancel.setVisible(busy)
         self.progress_bar.setVisible(busy)

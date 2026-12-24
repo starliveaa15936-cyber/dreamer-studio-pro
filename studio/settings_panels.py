@@ -6,7 +6,7 @@
 
 import os
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                              QSlider, QStackedWidget, QVBoxLayout)
@@ -17,14 +17,13 @@ from core.config import BILINGUAL_COLOR_KEY_TO_LABEL, COLOR_GRADE_KEY_TO_LABEL, 
 from mv_renderer import (ASPECT_PRESETS, BG_MOTION_STYLES, CD_SIZE_MAP, COLOR_THEMES, ENDING_EFFECTS, PARTICLE_STYLES,
                          STORYBOARD_TRANSITIONS, SUBTITLE_BACKDROPS, SUBTITLE_EFFECTS, WAVE_STYLES)
 from studio.media_bin import MediaBin
-from studio.workspace import SelectionPanel, hint, line, stacked
+from studio.workspace import SelectionPanel, hint, later, line, stacked
 from ui_widgets import ColorSwatchWidget, PlainComboBox, ToggleSwitch
 
 TITLES = {
     "video": "整支影片", "lyrics": "歌詞", "clip": "畫面片段", "music": "音樂", "cd": "黑膠唱片", "wave": "聲浪",
     "progress": "進度條", "particles": "節拍粒子", "title": "開場標題與海報文字", "logo": "頻道 Logo",
     "prelude": "電影前奏", "ending": "片頭與片尾", "cta": "按讚訂閱引導", "overlay": "覆蓋片段", "sound": "音效片段",
-    "compilation": "長合輯",
 }
 # The vertical short keeps its own values for these, on panels of their own (see short_panels).
 SHORT_PAGES = {"video": "short_video", "lyrics": "short_lyrics", "wave": "short_wave", "title": "short_title"}
@@ -32,7 +31,7 @@ SHORT_PAGES = {"video": "short_video", "lyrics": "short_lyrics", "wave": "short_
 PICTURE_PARTS = {"intro_card": "title", "sub": "lyrics", "cd": "cd", "pb": "progress", "cta_like": "cta",
                  "cta_sub": "cta", "watermark": "logo", "wave": "wave"}
 OLD_TABS = {"studio": "music", "visual": "video", "layout": "video", "shorts": "short_video"}
-NARROW, WIDE = 304, 448
+PANEL_WIDTH = 304
 
 
 def _switch(text, on=False, tip=""):
@@ -128,7 +127,7 @@ class SettingsPanels:
         self.btn_whole_video.setText(whole)
         self.btn_whole_video.setToolTip(f"取消選取，回到{whole}的設定 (Esc)")
         self.btn_whole_video.setVisible(kind != "video")
-        self.shared_note.setVisible(short and not own and kind not in ("cta", "progress", "compilation"))
+        self.shared_note.setVisible(short and not own and kind not in ("cta", "progress"))
         if isinstance(page, SelectionPanel):
             page.set_mode(self.preview_mode)
         self.tab_stack.setCurrentWidget(page)
@@ -138,7 +137,6 @@ class SettingsPanels:
             twin.setVisible(mode == self.preview_mode)
         for row in getattr(self, "element_rows", {}).values():
             row.set_selected(row.kind == kind)
-        self._fit_panel()
         if hasattr(self, "canvas"):
             self._update_canvas_guides()
 
@@ -146,7 +144,7 @@ class SettingsPanels:
         def go():
             page.widget().layout().activate()
             page.ensureWidgetVisible(widget, 0, 80)
-        QTimer.singleShot(0, go)
+        later(page, go)
 
     def reveal(self, widget):
         """Open the settings at one control, wherever it lives, in the picture it belongs to."""
@@ -169,6 +167,8 @@ class SettingsPanels:
         """Older callers name a page of settings. ``index`` is accepted for them."""
         if tab_id in ("export", "render"):
             self.open_export(advanced=tab_id == "render")
+        elif tab_id == "compilation":
+            self.open_compilation()
         elif tab_id == "layout":
             self.reveal(self.ent_main_trim_start)
         else:
@@ -188,6 +188,7 @@ class SettingsPanels:
     def _build_inspector_pane(self) -> QFrame:
         pane = self.inspector_pane = QFrame()
         pane.setObjectName("InspectorPane")
+        pane.setMinimumWidth(264)
         lay = QVBoxLayout(pane)
         lay.setContentsMargins(12, 8, 8, 8)
         lay.setSpacing(12)
@@ -220,12 +221,9 @@ class SettingsPanels:
                             ("title", self._build_title_panel), ("logo", self._build_logo_panel),
                             ("ending", self._build_ending_panel), ("cta", self._build_cta_panel),
                             ("short_video", self._build_short_video_panel), ("short_lyrics", self._build_short_lyrics_panel),
-                            ("short_wave", self._build_short_wave_panel), ("short_title", self._build_short_title_panel),
-                            ("compilation", self._build_tab_compilation)):
+                            ("short_wave", self._build_short_wave_panel), ("short_title", self._build_short_title_panel)):
             self._add_page(name, build())
         lay.addWidget(self.tab_stack, 1)
-        self._panel_width = NARROW
-        self._narrow_width = NARROW
         return pane
 
     def _add_page(self, name, page):
@@ -236,31 +234,17 @@ class SettingsPanels:
             cb.setMinimumWidth(90)
         self.tab_stack.addWidget(page)
 
-    def _fit_panel(self):
-        """The page for the compilation is not split up yet and needs more room."""
-        wide = self.selection == "compilation"
-        width = WIDE if wide else self._narrow_width
-        changed = width != self._panel_width
-        if changed and hasattr(self, "columns"):
-            sizes = self.columns.sizes()
-            if wide and sizes[2] > 0 and self._panel_width != WIDE:
-                self._narrow_width = min(sizes[2], WIDE - 1)
-        self.inspector_pane.setMinimumWidth(WIDE - 2 if wide else 264)
-        self._panel_width = width
-        if changed and hasattr(self, "columns") and sizes[2] > 0:
-            self.columns.setSizes([sizes[0], max(340, sizes[1] + sizes[2] - width), width])
-
     def _fold_settings(self):
         self.inspector_pane.hide()
         self.btn_show_settings.show()
 
     def _unfold_settings(self):
         self.show_guide(False)
-        if self.inspector_pane.isHidden():  # The mode may have changed meanwhile.
+        if self.inspector_pane.isHidden():
             self.inspector_pane.show()
             sizes = self.columns.sizes()
-            self.columns.setSizes([sizes[0], max(340, sizes[1] + sizes[2] - self._panel_width), self._panel_width])
-        self._reopen(self.inspector_pane, 2, self._panel_width)
+            self.columns.setSizes([sizes[0], max(340, sizes[1] + sizes[2] - PANEL_WIDTH), PANEL_WIDTH])
+        self._reopen(self.inspector_pane, 2, PANEL_WIDTH)
         self.btn_show_settings.hide()
 
     # ==================== controls shown in the left panel ====================

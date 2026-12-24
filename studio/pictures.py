@@ -42,7 +42,10 @@ class _Job(QRunnable):
                     result = to_qimage(made[0]), [to_qimage(f) for f in made[1]]
             except Exception:  # noqa: BLE001 - a missing thumbnail must not disturb the work
                 logger.warning("縮圖產生失敗", exc_info=True)
-        self.store.made.emit(self.key, result)
+        try:
+            self.store.made.emit(self.key, result)
+        except RuntimeError:  # The window is gone. An error leaving run() would end the whole program.
+            pass
 
 
 class PictureStore(QObject):

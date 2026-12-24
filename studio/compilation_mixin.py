@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Dreamer Studio Pro — 長合輯分頁 Mixin (CompilationMixin)
+Dreamer Studio Pro — 長合輯視窗 (CompilationDialog, CompilationMixin)
 
-在主視窗左欄提供「長合輯」專屬分頁：
+從 ☰ 開啟的獨立視窗：
   - 匯入多支已製作完成的 MV（支援多選或直接拖放）
   - 調整曲目順序（上移／下移／隨機排序／雙擊修改歌名）
   - 即時檢查規格相容性與預覽 YouTube 時間軸歌單章節（一鍵複製）
@@ -21,8 +21,8 @@ from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -31,11 +31,10 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
-    QScrollArea,
+    QSizePolicy,
     QSlider,
     QTextEdit,
     QVBoxLayout,
-    QWidget,
 )
 
 import ui_theme as theme
@@ -49,7 +48,9 @@ from core.compilation import (
     probe_compilation_clip,
     render_compilation_video,
 )
-from ui_widgets import ToggleSwitch, make_card
+from studio.workspace import field_row, line, stacked
+from ui_tools import tool_layout
+from ui_widgets import PlainComboBox, ToggleSwitch
 
 
 class _CompilationDropListWidget(QListWidget):
@@ -88,195 +89,161 @@ class _CompilationDropListWidget(QListWidget):
         super().dropEvent(event)
 
 
-class CompilationMixin:
-    """主視窗「長合輯」分頁 UI 與背景合成邏輯。"""
+class CompilationDialog(QDialog):
+    """Built when first opened and kept, so the list of songs is still there when it is opened again."""
 
-    def _build_tab_compilation(self) -> QWidget:
-        self.compilation_clips: List[Dict] = []
+    def __init__(self, studio):
+        super().__init__(studio)
+        self.studio = w = studio
+        self.setWindowTitle("長合輯")
+        self.resize(960, 660)
+        lay = tool_layout(self, "長合輯", "把做好的 MV 接成一支長影片")
+        lay.setSpacing(12)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        w.ent_comp_title = QLineEdit("精選長合輯")
+        w.ent_comp_title.setPlaceholderText("輸入合輯名稱（將作為輸出檔名與歌單標題）")
+        w.ent_comp_title.textChanged.connect(lambda: w._refresh_compilation_ui())
+        lay.addWidget(field_row("合輯標題", w.ent_comp_title))
 
-        inner = QWidget()
-        lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 0, 4, 0)
-        lay.setSpacing(9)
+        # ---- songs
+        songs = QVBoxLayout()
+        songs.setSpacing(8)
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
+        add = self._button("匯入 MV", w._comp_add_videos_dialog, "可一次選多支，也可以直接把影片拖進清單")
+        add.setProperty("variant", "strong")
+        up = theme.icon_only(self._button("", lambda: w._comp_move_selected(-1)), "up", "將選取曲目上移")
+        down = theme.icon_only(self._button("", lambda: w._comp_move_selected(1)), "down", "將選取曲目下移")
+        for b in (up, down):
+            b.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
+        for b in (add, up, down, self._button("隨機", w._comp_shuffle_tracks, "隨機打亂曲目順序")):
+            tools.addWidget(b)
+        tools.addStretch()
+        tools.addWidget(self._button("移除", w._comp_remove_selected, "移除選取的曲目，不會刪除影片檔"))
+        tools.addWidget(self._button("清空", w._comp_clear_all, "清空清單，不會刪除影片檔"))
+        songs.addLayout(tools)
+        w.lst_comp_tracks = _CompilationDropListWidget()
+        w.lst_comp_tracks.setMinimumSize(360, 180)
+        w.lst_comp_tracks.filesDropped.connect(w._comp_add_video_paths)
+        w.lst_comp_tracks.itemDoubleClicked.connect(w._comp_rename_item)
+        songs.addWidget(w.lst_comp_tracks, 1)
+        w.lbl_comp_summary = QLabel()
+        w.lbl_comp_summary.setWordWrap(True)
+        songs.addWidget(w.lbl_comp_summary)
+        w.lbl_comp_compat = QLabel("")
+        w.lbl_comp_compat.setWordWrap(True)
+        w.lbl_comp_compat.hide()
+        songs.addWidget(w.lbl_comp_compat)
 
-        # 1. 合輯標題與總覽卡片
-        c_info, i_lay = make_card("長合輯設定", "匯入先前已製作好的 MV，一鍵合成完整長合輯與歌單章節")
-
-        row_t = QHBoxLayout()
-        row_t.setSpacing(6)
-        lt = QLabel("合輯標題")
-        lt.setObjectName("FieldLabel")
-        lt.setFixedWidth(56)
-        self.ent_comp_title = QLineEdit("精選長合輯")
-        self.ent_comp_title.setPlaceholderText("輸入合輯名稱（將作為輸出檔名與歌單標題）")
-        self.ent_comp_title.textChanged.connect(lambda: self._refresh_compilation_ui())
-        row_t.addWidget(lt)
-        row_t.addWidget(self.ent_comp_title, 1)
-        i_lay.addLayout(row_t)
-
-        self.lbl_comp_summary = QLabel("尚未匯入 MV · 請點擊下方「＋ 匯入 MV」或直接將檔案拖入清單")
-        self.lbl_comp_summary.setWordWrap(True)
-        self.lbl_comp_summary.setObjectName("Notice")
-        i_lay.addWidget(self.lbl_comp_summary)
-        lay.addWidget(c_info)
-
-        # 2. MV 曲目清單卡片
-        c_list, l_lay = make_card("MV 曲目清單", "支援拖放多支 .mp4/.mov/.mkv · 雙擊曲目可修改歌名")
-
-        tb = QHBoxLayout()
-        tb.setSpacing(4)
-        btn_add = QPushButton("＋ 匯入 MV")
-        btn_add.setProperty("variant", "strong")
-        btn_add.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_add.clicked.connect(self._comp_add_videos_dialog)
-
-        btn_up = theme.icon_only(QPushButton(), "up", "將選取曲目上移")
-        btn_up.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
-        btn_up.setToolTip("將選取曲目上移")
-        btn_up.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_up.clicked.connect(lambda: self._comp_move_selected(-1))
-
-        btn_dn = theme.icon_only(QPushButton(), "down", "將選取曲目下移")
-        btn_dn.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
-        btn_dn.setToolTip("將選取曲目下移")
-        btn_dn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_dn.clicked.connect(lambda: self._comp_move_selected(1))
-
-        btn_shuf = QPushButton("隨機")
-        btn_shuf.setToolTip("隨機打亂曲目順序")
-        btn_shuf.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_shuf.clicked.connect(self._comp_shuffle_tracks)
-
-        btn_rem = QPushButton("移除")
-        btn_rem.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_rem.clicked.connect(self._comp_remove_selected)
-
-        btn_clr = QPushButton("清空")
-        btn_clr.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_clr.clicked.connect(self._comp_clear_all)
-
-        tb.addWidget(btn_add)
-        tb.addWidget(btn_up)
-        tb.addWidget(btn_dn)
-        tb.addWidget(btn_shuf)
-        tb.addStretch()
-        tb.addWidget(btn_rem)
-        tb.addWidget(btn_clr)
-        l_lay.addLayout(tb)
-
-        self.lst_comp_tracks = _CompilationDropListWidget()
-        self.lst_comp_tracks.setMinimumHeight(165)
-        self.lst_comp_tracks.setMaximumHeight(240)
-        self.lst_comp_tracks.filesDropped.connect(self._comp_add_video_paths)
-        self.lst_comp_tracks.itemDoubleClicked.connect(self._comp_rename_item)
-        l_lay.addWidget(self.lst_comp_tracks)
-
-        self.lbl_comp_compat = QLabel("")
-        self.lbl_comp_compat.setWordWrap(True)
-        self.lbl_comp_compat.setStyleSheet(theme.text(theme.HINT))
-        self.lbl_comp_compat.hide()
-        l_lay.addWidget(self.lbl_comp_compat)
-        lay.addWidget(c_list)
-
-        # 3. 銜接模式與輸出選項卡片
-        c_opt, o_lay = make_card("銜接模式與輸出選項")
-
-        row_m = QHBoxLayout()
-        row_m.setSpacing(6)
-        lm = QLabel("銜接模式")
-        lm.setObjectName("FieldLabel")
-        lm.setFixedWidth(56)
-        self.cb_comp_mode = QComboBox()
+        # ---- how they are joined
+        options = QVBoxLayout()
+        options.setSpacing(12)
+        w.cb_comp_mode = PlainComboBox()
         for key in ("stream_copy", "fade_black", "crossfade"):
-            self.cb_comp_mode.addItem(COMPILATION_MODE_LABELS[key], key)
-        self.cb_comp_mode.currentIndexChanged.connect(lambda: self._on_comp_mode_changed())
-        row_m.addWidget(lm)
-        row_m.addWidget(self.cb_comp_mode, 1)
-        o_lay.addLayout(row_m)
+            w.cb_comp_mode.addItem(COMPILATION_MODE_LABELS[key], key)
+        w.cb_comp_mode.currentIndexChanged.connect(lambda: w._on_comp_mode_changed())
+        w.sl_comp_trans = QSlider(Qt.Orientation.Horizontal)
+        w.sl_comp_trans.setRange(5, 30)  # 0.5s ~ 3.0s
+        w.sl_comp_trans.setValue(10)
+        w.sl_comp_trans.valueChanged.connect(w._on_comp_trans_changed)
+        w.lbl_comp_trans = QLabel("1.0s")
+        w.cb_comp_loop = PlainComboBox()
+        w.cb_comp_loop.addItem("1 輪（不循環）", 1)
+        for n in range(2, 6):
+            w.cb_comp_loop.addItem(f"{n} 輪（循環 {n - 1} 次）", n)
+        w.cb_comp_loop.currentIndexChanged.connect(lambda: w._refresh_compilation_ui())
+        for cb in (w.cb_comp_mode, w.cb_comp_loop):
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(16)
+        w.sw_comp_loudnorm = ToggleSwitch("統一各首音量")
+        w.sw_comp_loudnorm.setToolTip("調整至 -14 LUFS，需要重新編碼")
+        w.sw_comp_loudnorm.toggled.connect(lambda: w._refresh_compilation_ui())
+        w.sw_comp_gpu = ToggleSwitch("GPU 加速")
+        w.sw_comp_gpu.setToolTip("需要重新編碼時使用 NVIDIA NVENC")
+        w.sw_comp_gpu.setChecked(w.sw_gpu.isChecked())
+        for widget in (stacked("銜接模式", w.cb_comp_mode), stacked("轉場秒數", w.sl_comp_trans, value=w.lbl_comp_trans),
+                       stacked("循環次數", w.cb_comp_loop), line(w.sw_comp_loudnorm, w.sw_comp_gpu)):
+            options.addWidget(widget)
+        head = QHBoxLayout()
+        caption = QLabel("YouTube 章節")
+        caption.setObjectName("CardTitle")
+        head.addWidget(caption, 1)
+        head.addWidget(self._button("複製章節", w._comp_copy_chapters, "複製後貼到 YouTube 說明欄"))
+        options.addLayout(head)
+        w.txt_comp_chapters = QTextEdit()
+        w.txt_comp_chapters.setReadOnly(True)
+        w.txt_comp_chapters.setMinimumHeight(88)
+        for box in (w.lst_comp_tracks, w.txt_comp_chapters):  # They take the room that is left.
+            box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        w.txt_comp_chapters.setPlaceholderText("匯入 MV 後自動產生")
+        options.addWidget(w.txt_comp_chapters, 1)
+        w.sw_comp_write_chapters = ToggleSwitch("章節另存成 .txt")
+        w.sw_comp_write_chapters.setChecked(True)
+        options.addWidget(w.sw_comp_write_chapters)
 
-        row_tr = QHBoxLayout()
-        row_tr.setSpacing(6)
-        ltr = QLabel("轉場秒數")
-        ltr.setObjectName("FieldLabel")
-        ltr.setFixedWidth(56)
-        self.sl_comp_trans = QSlider(Qt.Orientation.Horizontal)
-        self.sl_comp_trans.setRange(5, 30)  # 0.5s ~ 3.0s
-        self.sl_comp_trans.setValue(10)
-        self.sl_comp_trans.valueChanged.connect(self._on_comp_trans_changed)
-        self.lbl_comp_trans = QLabel("1.0s")
-        self.lbl_comp_trans.setFixedWidth(36)
-        self.lbl_comp_trans.setStyleSheet(theme.text(theme.TEXT_2, bold=True, numbers=True))
-        row_tr.addWidget(ltr)
-        row_tr.addWidget(self.sl_comp_trans, 1)
-        row_tr.addWidget(self.lbl_comp_trans)
-        o_lay.addLayout(row_tr)
+        columns = QHBoxLayout()
+        columns.setSpacing(16)
+        columns.addLayout(songs, 3)
+        columns.addLayout(options, 2)
+        lay.addLayout(columns, 1)
 
-        row_lp = QHBoxLayout()
-        row_lp.setSpacing(6)
-        llp = QLabel("循環次數")
-        llp.setObjectName("FieldLabel")
-        llp.setFixedWidth(56)
-        self.cb_comp_loop = QComboBox()
-        self.cb_comp_loop.addItem("1 輪（不循環）", 1)
-        self.cb_comp_loop.addItem("2 輪（自動接 Loop (Repeat)）", 2)
-        self.cb_comp_loop.addItem("3 輪（循環 2 次）", 3)
-        self.cb_comp_loop.addItem("4 輪（循環 3 次）", 4)
-        self.cb_comp_loop.addItem("5 輪（循環 4 次）", 5)
-        self.cb_comp_loop.currentIndexChanged.connect(lambda: self._refresh_compilation_ui())
-        row_lp.addWidget(llp)
-        row_lp.addWidget(self.cb_comp_loop, 1)
-        o_lay.addLayout(row_lp)
+        # ---- output
+        self.folder = QLineEdit(w.ent_output_dir.text())
+        self.folder.setReadOnly(True)
+        w.ent_output_dir.textChanged.connect(self.folder.setText)  # The same folder as the export window.
+        reveal = theme.icon_only(self._button("", w.open_output_dir), "folder", "開啟輸出資料夾")
+        reveal.setFixedSize(theme.ICON_BUTTON, theme.CONTROL_H)
+        row = field_row("存到", self.folder)
+        row.layout().addWidget(self._button("變更", w.browse_output_dir))
+        row.layout().addWidget(reveal)
+        lay.addWidget(row)
+        w.btn_render_compilation = self._button("開始合成", w.start_compilation_render_thread)
+        w.btn_render_compilation.setProperty("variant", "primary")
+        lay.addWidget(w.btn_render_compilation)
+        # The main window's progress line moves here while this window is open.
+        self.progress_slot = QVBoxLayout()
+        lay.addLayout(self.progress_slot)
+        w._on_comp_mode_changed()
 
-        self.sw_comp_loudnorm = ToggleSwitch("統一各首音量 (-14 LUFS 響度標準化，需重編)")
-        self.sw_comp_loudnorm.toggled.connect(lambda: self._refresh_compilation_ui())
-        o_lay.addWidget(self.sw_comp_loudnorm)
+    @staticmethod
+    def _button(text, action, tip=""):
+        b = QPushButton(text)
+        b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        b.setAutoDefault(False)  # Enter in the title must not press one of these.
+        b.setToolTip(tip)
+        b.clicked.connect(lambda: action())
+        return b
 
-        self.sw_comp_gpu = ToggleSwitch("啟用 GPU 硬體加速 (NVENC，重編模式適用)")
-        if hasattr(self, "sw_gpu"):
-            self.sw_comp_gpu.setChecked(self.sw_gpu.isChecked())
-        o_lay.addWidget(self.sw_comp_gpu)
+    def refresh(self):
+        w = self.studio
+        busy = w.is_rendering or w.is_aligning
+        w.btn_render_compilation.setText("處理中…" if busy else "開始合成")
+        w.btn_render_compilation.setEnabled(bool(w.compilation_clips) and not busy)
 
-        self.sw_comp_write_chapters = ToggleSwitch("同步輸出 YouTube 時間軸章節 .txt")
-        self.sw_comp_write_chapters.setChecked(True)
-        o_lay.addWidget(self.sw_comp_write_chapters)
-        lay.addWidget(c_opt)
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.progress_slot.addWidget(self.studio.activity)
+        self.studio.activity.show()
+        self.refresh()
 
-        # 4. YouTube 時間軸歌單章節即時預覽卡片
-        c_ch, ch_lay = make_card("YouTube 時間軸歌單章節預覽", "排序、改歌名或調轉場秒數時即時更新")
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.studio.dock_activity()
 
-        ch_hdr = QHBoxLayout()
-        ch_hdr.addStretch()
-        btn_copy_ch = QPushButton("一鍵複製歌單章節")
-        btn_copy_ch.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_copy_ch.clicked.connect(self._comp_copy_chapters)
-        ch_hdr.addWidget(btn_copy_ch)
-        ch_lay.addLayout(ch_hdr)
 
-        self.txt_comp_chapters = QTextEdit()
-        self.txt_comp_chapters.setReadOnly(True)
-        self.txt_comp_chapters.setMinimumHeight(115)
-        self.txt_comp_chapters.setMaximumHeight(180)
-        self.txt_comp_chapters.setPlaceholderText("匯入 MV 後，這裡會自動產生可直接貼上 YouTube 說明欄的歌單時間軸...")
-        ch_lay.addWidget(self.txt_comp_chapters)
-        lay.addWidget(c_ch)
+class CompilationMixin:
+    """主視窗的長合輯視窗與背景合成邏輯。"""
 
-        # 5. 合成長合輯主按鈕
-        self.btn_render_compilation = QPushButton("開始合成長合輯 MP4 + 章節清單")
-        self.btn_render_compilation.setProperty("variant", "strong")
-        self.btn_render_compilation.setMinimumHeight(40)
-        self.btn_render_compilation.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_render_compilation.clicked.connect(self.start_compilation_render_thread)
-        lay.addWidget(self.btn_render_compilation)
+    compilation_dialog = None
 
-        lay.addStretch()
-        scroll.setWidget(inner)
-        self._on_comp_mode_changed()
-        return scroll
+    def open_compilation(self):
+        if self.compilation_dialog is None:
+            self.compilation_clips: List[Dict] = []
+            self.compilation_dialog = CompilationDialog(self)
+        self.export_dialog.hide()  # Only one window can hold the progress line.
+        self.compilation_dialog.show()
+        self.compilation_dialog.raise_()
+        self.compilation_dialog.activateWindow()
 
     def _get_comp_mode_key(self) -> str:
         if not hasattr(self, "cb_comp_mode"):
@@ -313,7 +280,7 @@ class CompilationMixin:
     def _comp_add_videos_dialog(self):
         start_dir = self._get_valid_output_dir(create_if_missing=False) if hasattr(self, "_get_valid_output_dir") else ""
         files, _ = QFileDialog.getOpenFileNames(
-            self,
+            self.compilation_dialog,
             "選擇要加入長合輯的 MV 影片（可多選）",
             start_dir,
             "影片檔案 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;所有檔案 (*.*)",
@@ -384,7 +351,7 @@ class CompilationMixin:
             return
         cur_title = str(self.compilation_clips[row].get("title") or "")
         new_title, ok = QInputDialog.getText(
-            self,
+            self.compilation_dialog,
             "修改曲目名稱",
             f"第 {row + 1} 首在 YouTube 章節清單中的顯示歌名：",
             text=cur_title,
@@ -407,6 +374,8 @@ class CompilationMixin:
         if not hasattr(self, "lst_comp_tracks"):
             return
         clips = list(getattr(self, "compilation_clips", None) or ())
+        if self.compilation_dialog is not None:
+            self.compilation_dialog.refresh()
         mode = self._get_comp_mode_key()
         trans_sec = 0.0 if mode == "stream_copy" else self._get_comp_transition_sec()
         loop_count = self._get_comp_loop_count()
@@ -433,7 +402,7 @@ class CompilationMixin:
             self.lst_comp_tracks.setCurrentRow(select_row)
 
         if not clips:
-            self.lbl_comp_summary.setText("尚未匯入 MV · 請點擊下方「＋ 匯入 MV」或直接將檔案拖入清單")
+            self.lbl_comp_summary.setText("按「匯入 MV」，或把影片直接拖進清單。雙擊曲目可以改歌名。")
             self.lbl_comp_compat.hide()
             self.txt_comp_chapters.clear()
             return
@@ -471,7 +440,7 @@ class CompilationMixin:
             return
         clips = list(getattr(self, "compilation_clips", None) or ())
         if not clips:
-            QMessageBox.information(self, "尚未匯入 MV", "請先匯入至少 1 支先前製作好的 MV 影片再開始合成合輯。")
+            QMessageBox.information(self.compilation_dialog, "尚未匯入 MV", "請先匯入至少 1 支先前製作好的 MV 影片再開始合成合輯。")
             return
 
         comp_title = self.ent_comp_title.text().strip() or "Dreamer_Compilation"

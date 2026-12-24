@@ -2916,6 +2916,7 @@ class TestWheelGuard(unittest.TestCase):
         win.save_session_state = lambda: None
         try:
             win.show_guide(False)  # 空白專案先顯示三步，這裡要測編輯畫面
+            win._pages["video"].unfold()  # 進階設定展開後才需要捲動
             win.show()
             app.processEvents()
             # 切到下拉選單最多、且內容超出高度的設定分頁（如視覺特效分頁）

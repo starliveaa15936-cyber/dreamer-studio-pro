@@ -48,6 +48,7 @@ remotion_renderer/out/
 !docs/alpha5-0.png
 !docs/alpha5-1.png
 !docs/alpha6-storyboard.png
+!docs/manual/*.png
 /beta-output/
 /build/
 /dist/

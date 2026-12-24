@@ -149,3 +149,4 @@ for name in ("src", "node_modules"):
 (target / "public").mkdir(exist_ok=True)
 for doc in ("LICENSE", "MANUAL.md", "SECURITY.md", "release_tools/Verify-RC.ps1"):
     shutil.copy2(root / doc, Path(DISTPATH) / "DreamerStudioPro")
+shutil.copytree(root / "docs/manual", Path(DISTPATH) / "DreamerStudioPro/docs/manual", dirs_exist_ok=True)

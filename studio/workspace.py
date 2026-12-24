@@ -1,11 +1,17 @@
 """Shared controls for the desktop editing workspace. Colours and icons come from ui_theme."""
 
-from PyQt6.QtCore import QRectF, QSize, Qt
+from PyQt6 import sip
+from PyQt6.QtCore import QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QPainter, QPen
 from PyQt6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QScrollArea, QSizePolicy, QToolButton,
                              QVBoxLayout, QWidget)
 
 import ui_theme as theme
+
+
+def later(owner, action):
+    """Do something once the present event is handled, unless ``owner`` is closed by then."""
+    QTimer.singleShot(0, lambda: None if sip.isdeleted(owner) else action())
 
 
 def nav_button(name, callback):

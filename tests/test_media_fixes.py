@@ -48,7 +48,8 @@ def alive(pid):
     if not handle:
         return False
     try:
-        return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) != 0
+        # The python.exe of a venv starts a second process, which ends a moment after the first.
+        return ctypes.windll.kernel32.WaitForSingleObject(handle, 5000) != 0
     finally:
         ctypes.windll.kernel32.CloseHandle(handle)
 

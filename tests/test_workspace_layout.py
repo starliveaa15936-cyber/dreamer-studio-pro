@@ -80,7 +80,7 @@ class Layout(unittest.TestCase):
     def test_main_menu_holds_the_project_tools(self):
         labels = {a.text() for m in self.w.findChildren(QMenu) for a in m.actions()}
         for wanted in ("多歌曲專案庫…", "全新工作區（保留風格）", "打包專案與素材搬家 (.zip)…", "匯入專案搬家包 (.zip)…",
-                       "按資料夾重新連結遺失素材…", "批次佇列…", "長合輯", "YouTube 上架文案與大字縮圖…",
+                       "按資料夾重新連結遺失素材…", "批次佇列…", "長合輯…", "YouTube 上架文案與大字縮圖…",
                        "無聲前奏（資料夾監看）…", "儲存目前風格設定…", "載入風格設定…", "檢查版本更新",
                        "AI 補漏詞", "雙語翻譯…", "橫式封面 (1280×720)…", "另選圖片做橫式與直式…"):
             self.assertIn(wanted, labels)

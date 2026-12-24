@@ -217,10 +217,20 @@ class Selection(unittest.TestCase):
         sometimes = {"btn_pick_ambient", "btn_clear_extra_shorts"}  # Only shown when they can do something.
         for name in names:
             widget = getattr(w, name)
-            if name in sometimes or w._pages["compilation"].isAncestorOf(widget):
+            if name in sometimes:
                 continue
             w.reveal(widget)
             self.assertTrue(widget.isVisible(), name)
+
+    def test_nothing_is_done_for_a_closed_panel(self):
+        from PyQt6 import sip
+        from studio.workspace import later
+        done, gone, there = [], QWidget(), QWidget()
+        later(gone, lambda: done.append("gone"))
+        later(there, lambda: done.append("there"))
+        sip.delete(gone)
+        self.app.processEvents()
+        self.assertEqual(done, ["there"])
 
     def test_only_the_common_settings_are_in_sight(self):
         from PyQt6.QtWidgets import QAbstractSlider, QAbstractSpinBox, QComboBox, QLineEdit

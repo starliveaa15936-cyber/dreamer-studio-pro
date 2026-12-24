@@ -1,5 +1,7 @@
 """Pictures of styles and choices (core/thumbs.py, studio/pictures.py) and the first steps of an empty project."""
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import wave
@@ -124,6 +126,28 @@ class Pictures(unittest.TestCase):
             self.assertEqual(combo.currentIndex(), value)
             self.assertTrue(all(combo.itemIcon(i).isNull() for i in range(combo.count())), "the closed list stays plain text")
 
+    def test_a_picture_that_is_finished_after_the_window_is_gone(self):
+        """An error in the background thread would end the program without a message."""
+        code = (
+            "import threading\n"
+            "from PyQt6 import sip\n"
+            "from PyQt6.QtCore import QCoreApplication\n"
+            "from PIL import Image\n"
+            "from studio.pictures import PictureStore\n"
+            "app, started, go = QCoreApplication([]), threading.Event(), threading.Event()\n"
+            "store = PictureStore()\n"
+            "pool = store.pool\n"
+            "pool.setParent(None)\n"
+            "store.ask('k', lambda: (started.set(), go.wait(10), Image.new('RGB', (4, 4)))[2])\n"
+            "assert started.wait(10)\n"
+            "sip.delete(store)\n"
+            "go.set()\n"
+            "assert pool.waitForDone(10000)\n"
+            "print('alive')\n")
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                              cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self.assertIn("alive", done.stdout, done.stderr)
+
     def test_no_pictures_are_made_during_playback(self):
         w = self.w
         player, w.audio_player.is_playing = w.audio_player, True
@@ -204,7 +228,7 @@ class FirstSteps(unittest.TestCase):
 
     def test_other_ways_into_the_editor(self):
         w = self.w
-        for go in (w.guide.skip.click, lambda: w._show_left("風格"), lambda: w._switch_tab("compilation"),
+        for go in (w.guide.skip.click, lambda: w._show_left("風格"), lambda: w._switch_tab("music"),
                    lambda: w.reveal(w.ent_audio)):
             w.show_guide(True)
             self.assertTrue(self.guided())
