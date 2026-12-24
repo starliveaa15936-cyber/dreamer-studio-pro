@@ -358,7 +358,7 @@ class RenderMixin:
             return
         export_lines = self._build_export_lines()
         if not export_lines:
-            QMessageBox.warning(self, "沒有時間軸", "目前歌詞欄中沒有有效時間軸！請先貼上歌詞並點擊「AI 強制對齊歌詞」。")
+            QMessageBox.warning(self, "沒有時間軸", "目前歌詞欄中沒有有效時間軸！請先貼上歌詞並點擊「自動對時」。")
             return
         default_name = (self.ent_song_title.text().strip() or "lyrics") + f".{fmt}"
         path, _ = QFileDialog.getSaveFileName(self, f"匯出 {fmt.upper()} 字幕檔", default_name, f"{fmt.upper()} 字幕檔 (*.{fmt})")
@@ -922,7 +922,7 @@ class RenderMixin:
             return
         export_lines = self._build_export_lines()
         if not export_lines:
-            QMessageBox.critical(self, "沒有時間軸", "歌詞欄還沒有時間軸！請先按「AI 強制對齊歌詞」。")
+            QMessageBox.critical(self, "沒有時間軸", "歌詞欄還沒有時間軸！請先按「自動對時」。")
             return
 
         self.stop_preview_playback()

@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHB
 
 import ui_theme as theme
 from core.ambient_sfx import AMBIENT_PRESETS
-from core.config import BILINGUAL_COLOR_KEY_TO_LABEL, COLOR_GRADE_KEY_TO_LABEL, parse_fps_value
+from core.config import BILINGUAL_COLOR_KEY_TO_LABEL, COLOR_GRADE_KEY_TO_LABEL, FONT_SIZES, parse_fps_value
 from mv_renderer import (ASPECT_PRESETS, BG_MOTION_STYLES, CD_SIZE_MAP, COLOR_THEMES, ENDING_EFFECTS, PARTICLE_STYLES,
                          STORYBOARD_TRANSITIONS, SUBTITLE_BACKDROPS, SUBTITLE_EFFECTS, WAVE_STYLES)
 from studio.media_bin import MediaBin
@@ -248,6 +248,7 @@ class SettingsPanels:
         self.btn_show_settings.show()
 
     def _unfold_settings(self):
+        self.show_guide(False)
         if self.inspector_pane.isHidden():  # The mode may have changed meanwhile.
             self.inspector_pane.show()
             sizes = self.columns.sizes()
@@ -381,7 +382,7 @@ class SettingsPanels:
     def _build_lyrics_panel(self):
         p = SelectionPanel()
         redraw = lambda *_: self.update_live_preview()
-        self.cb_font_size = _combo(["34 (小)", "42 (適中)", "50 (標準)", "56 (大)", "68 (特大)"], "50 (標準)")
+        self.cb_font_size = _combo(FONT_SIZES, "50 (標準)")
         self.cb_sub_effect = _combo(SUBTITLE_EFFECTS)
         self.cb_sub_backdrop = _combo(SUBTITLE_BACKDROPS)
         p.add(stacked("字級大小", self.cb_font_size), stacked("字幕動畫", self.cb_sub_effect), stacked("底框風格", self.cb_sub_backdrop))

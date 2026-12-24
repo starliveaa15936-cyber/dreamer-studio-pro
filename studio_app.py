@@ -245,7 +245,9 @@ class _WorkerSignals(QObject):
 from studio import AlignMixin, CompilationMixin, PreviewMixin, ProjectMixin, RenderMixin
 
 
+from studio.pictures import PictureStore, StyleGrid, add_choice_pictures
 from studio.settings_panels import PICTURE_PARTS, SettingsPanels
+from studio.start_guide import StartGuide
 from studio.workspace import ElementRow, nav_button
 from studio.export_dialog import ExportDialog
 from studio.prelude_preview import PreludePreview
@@ -390,6 +392,7 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         self.snap_guide_h = False
 
         # 音訊播放與渲染執行緒控制
+        self.pictures = PictureStore(self)
         self.preview_sub_cache = SubtitleLayerCache(max_items=32)
         self.preview_peak_tracker = PeakHoldTracker(72)
         self.audio_player = AudioPreviewPlayer()
@@ -452,6 +455,7 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         self._default_settings = normalize_config_for_save(self._collect_settings_dict())
         self.load_last_config()
         self._prepare_startup_session()
+        self.sync_guide()
         self._update_steps()
         self._show_missing()
         for field in (self.ent_audio, self.ent_visual, self.ent_song_title):
@@ -535,6 +539,7 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         self.overlay_lane, self.sound_lane = OverlayLane(self), SoundLane(self)
         for name, lane in (("clip", self.video_lane), ("overlay", self.overlay_lane), ("sound", self.sound_lane)):
             self._add_page(name, lane.inspector)
+        add_choice_pictures(self)
         tl_lay.addWidget(self.video_lane.toolbar)
         tl_lay.addWidget(self.overlay_lane)
         tl_lay.addWidget(self.video_lane)
@@ -544,6 +549,9 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         self.vertical_split.addWidget(timeline_dock)
         self.vertical_split.setStretchFactor(0, 1)
         self.vertical_split.setSizes([650, 275])
+        self.guide = StartGuide(self)
+        root_lay.addWidget(self.guide, 1)
+        self.show_guide(False)
         self.grip = QSizeGrip(self)
         self.grip.setFixedSize(16, 16)
         self._show_left("素材")
@@ -563,10 +571,36 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
 
     def _show_left(self, name):
         """Open one of the four pages for adding things: 素材, 歌詞, 風格 or 元素."""
+        self.show_guide(False)
         self._reopen(self.left_pane, 0, 308)
         self.left_stack.setCurrentWidget(self._left_pages[name])
         for key, btn in self._left_btns.items():
             btn.setChecked(key == name)
+
+    def show_guide(self, on):
+        """An empty project shows three steps instead of the editor."""
+        if on:
+            self.guide.refresh()
+        if on == self.guide.isVisibleTo(self) and on != self.vertical_split.isVisibleTo(self):
+            return
+        for part in (self.vertical_split, self.mode_segment, self.btn_go_export):
+            part.setVisible(not on)
+        self.guide.setVisible(on)
+        if not on:
+            QTimer.singleShot(0, self.update_live_preview)  # The canvas has a size again.
+
+    def sync_guide(self):
+        """Another project is open: guide the way if there is nothing in it yet."""
+        self.show_guide(not (
+            self.ent_audio.text().strip() or self.ent_visual.text().strip() or self.txt_lyrics.toPlainText().strip()
+            or self.storyboard_items or self.overlay_items or self.sfx_items or self.media_bin.paths))
+
+    def finish_guide(self):
+        self._show_left("歌詞")
+        self.select("video")
+        if not self._get_cached_subtitles()[0]:
+            QTimer.singleShot(0, lambda: self._set_status(  # After the message about the file that was just added.
+                "歌詞還沒有時間，按左側的「自動對時」就會跟著音樂出現", theme.INFO))
 
     def _reopen(self, pane, index, width):
         """Bring back a side panel that was hidden or dragged shut."""
@@ -584,6 +618,8 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         title = self.ent_song_title.text().strip() or "未命名作品"
         self.project_name.setText(self.project_name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 220))
         self.project_name.setToolTip(title)
+        if self.guide.isVisibleTo(self) and not self._suppress_ui_events:
+            self.guide.refresh()
 
     def _show_missing(self):
         missing = len(self.media_bin.missing_paths())
@@ -647,7 +683,7 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         self.btn_missing_media.hide()
         lay.addWidget(self.btn_missing_media)
         lay.addStretch()
-        seg = QFrame()
+        seg = self.mode_segment = QFrame()
         seg.setObjectName("ModeSegment")
         seg.setFixedHeight(40)
         seg_lay = QHBoxLayout(seg)
@@ -843,14 +879,8 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         outer.setContentsMargins(0, 0, 0, 8)
         outer.setSpacing(8)
         scroll, lay = self._scroll_page()
-        grid = QGridLayout()
-        grid.setSpacing(8)
-        for i, name in enumerate(BUILT_IN_PRESETS):
-            b = QPushButton(theme.plain(name))
-            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            b.clicked.connect(lambda _=False, n=name: self.apply_builtin_preset(n))
-            grid.addWidget(b, i // 2, i % 2)
-        lay.addLayout(grid)
+        self.style_grid = StyleGrid(self)
+        lay.addWidget(self.style_grid)
         head = QHBoxLayout()
         caption = QLabel("主題配色")
         caption.setObjectName("FieldLabel")
@@ -3006,8 +3036,9 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         self.update_live_preview()
         self._set_status("已清理 Suno 結構標籤（[Verse] / [Chorus] 等）與空行", theme.OK)
 
-    def import_lyrics_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, "匯入字幕或歌詞檔", "", "字幕/歌詞 (*.srt *.lrc *.txt)")
+    def import_lyrics_file(self, path=""):
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "匯入字幕或歌詞檔", "", "字幕/歌詞 (*.srt *.lrc *.txt)")
         if not path or not os.path.exists(path):
             return
         try:
@@ -4990,7 +5021,9 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         self.prelude_preview.stop()
         self.video_lane.matcher.cancel.set()
         self.media_bin.pool.clear()
-        if not self._join_bg_threads(timeout_sec=0) or not self.media_bin.pool.waitForDone(0):
+        self.pictures.stop()
+        if not self._join_bg_threads(timeout_sec=0) or not (
+                self.media_bin.pool.waitForDone(0) and self.pictures.pool.waitForDone(0)):
             event.ignore()
             if not getattr(self, "_close_pending", False):
                 self._close_pending = True

@@ -215,6 +215,7 @@ class ProjectMixin:
         finally:
             self._suppress_ui_events = False
             self._undo_applying = False
+        self._update_steps()
         if hasattr(self, "_refresh_prelude"):
             self._refresh_prelude()
         self._restore_shorts(snap.get("shorts"))
@@ -1151,6 +1152,7 @@ class ProjectMixin:
             self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
         self._sync_timeline()
         self._refresh_dual_short_ui()
+        self.sync_guide()
         self.update_live_preview()
         if persist:
             self.save_session_state()
@@ -1291,6 +1293,7 @@ class ProjectMixin:
                 self._refresh_multi_shorts_label(rebuild_cards=True, sync_tl=False)
             self._sync_timeline()
             self._refresh_dual_short_ui()
+            self.sync_guide()
             self.update_live_preview()
         except Exception:
             logger.exception("載入工作進度檔失敗：%s", SESSION_FILE)

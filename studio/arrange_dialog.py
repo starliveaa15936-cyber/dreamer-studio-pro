@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 from core.arrangement import repeat, pattern, arrange
 from core.shot_effects import CAMERAS
 from studio.media_bin import kind
+from ui_widgets import PlainComboBox
 
 
 def seconds(default, minimum=0, maximum=86400):
@@ -37,7 +38,7 @@ def seconds(default, minimum=0, maximum=86400):
 
 
 def combo(values):
-    widget = QComboBox()
+    widget = PlainComboBox()
     for k, v in values.items():
         widget.addItem(v, k)
     return widget

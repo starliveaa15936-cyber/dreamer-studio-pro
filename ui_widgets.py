@@ -228,16 +228,56 @@ class ToggleSwitch(QCheckBox):
 
 
 class _PlainItems(QStyledItemDelegate):
+    PICTURE = QSize(80, 45)
+    pictures = None  # Set by studio.pictures.ChoicePictures: what each choice looks like.
+
     def displayText(self, value, locale):
         return theme.plain(super().displayText(value, locale))
 
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        if self.pictures:
+            size = QSize(size.width() + self.PICTURE.width() + 20, self.PICTURE.height() + 8)
+        return size
+
+    def paint(self, painter, option, index):
+        if not self.pictures:
+            super().paint(painter, option, index)
+            return
+        on = bool(option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver))
+        painter.save()
+        painter.fillRect(option.rect, theme.color(theme.SELECTED if on else theme.RAISED))
+        place = QRect(option.rect.topLeft() + QPoint(6, 4), self.PICTURE)
+        image = self.pictures.picture(index.row(), on)
+        if image is None:
+            painter.fillRect(place, theme.color(theme.BUTTON))
+        else:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawImage(place, image)
+        painter.setPen(theme.color(theme.ON_SELECTED if on else theme.TEXT))
+        painter.setFont(option.font)
+        text = option.rect.adjusted(self.PICTURE.width() + 16, 0, -6, 0)
+        painter.drawText(text, Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap, self.displayText(index.data(), option.locale))
+        painter.restore()
+
 
 class PlainComboBox(QComboBox):
-    """Shows choices without their pictures. currentText() stays as stored in projects."""
+    """Shows choices without their emoji. currentText() stays as stored in projects."""
+
+    opened = pyqtSignal()
+    closed = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setItemDelegate(_PlainItems(self))
+
+    def showPopup(self):
+        self.opened.emit()
+        super().showPopup()
+
+    def hidePopup(self):
+        super().hidePopup()
+        self.closed.emit()
 
     def paintEvent(self, event):
         p = QStylePainter(self)
@@ -1781,7 +1821,7 @@ class StudioTimelineWidget(QWidget):
         elif self._duration > 0:
             p.setPen(theme.color(theme.HINT))
             p.setFont(theme.font())
-            p.drawText(QRectF(x0 + 10, l_top, tw - 20, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "貼上歌詞並點擊「AI 強制對齊」後，這裡會出現可拉長縮短、點擊試聽的逐句字幕色塊")
+            p.drawText(QRectF(x0 + 10, l_top, tw - 20, l_h - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "貼上歌詞並點擊「自動對時」後，這裡會出現可拉長縮短、點擊試聽的逐句字幕色塊")
 
         # The part outside the wide video is dimmed; the markers on the ruler can be dragged.
         if self._duration > 0:

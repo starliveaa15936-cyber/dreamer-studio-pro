@@ -401,6 +401,9 @@ def parse_font_size_int(val: Any, default: int = 50) -> int:
         return default
 
 
+FONT_SIZES = ("34 (小)", "42 (適中)", "50 (標準)", "56 (大)", "68 (特大)")  # The choices for the wide video.
+
+
 def match_font_size_label(size_int: int, available_labels) -> str:
     prefix = f"{int(size_int)} "
     for lbl in available_labels:

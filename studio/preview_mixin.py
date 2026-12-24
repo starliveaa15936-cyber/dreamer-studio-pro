@@ -1277,6 +1277,8 @@ class PreviewMixin:
         self._last_preview_error_sig = None
 
     def update_live_preview(self):
+        if hasattr(self, "style_grid"):
+            self.style_grid.touch()
         try:
             (
                 aspect_str,
