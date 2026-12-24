@@ -89,6 +89,8 @@
 
 直接雙擊 `更新_DreamerStudio.bat`，會自動 `git pull` 拉取最新版（若 `requirements.txt` 有更新也會提示同步套件）。
 
+GitHub 專案不公開時，第一次執行會要求登入 GitHub，請用有權限的帳號。程式 ☰ 選單的「檢查版本更新」也使用這份 git 登入。
+
 ---
 
 ## 高階 NVIDIA 顯卡（6GB+ VRAM）開啟 GPU 加速對齊（選用）

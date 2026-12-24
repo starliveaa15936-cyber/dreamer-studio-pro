@@ -10,6 +10,8 @@ gcloud 專案模式請使用自己的 Google Cloud CLI 登入。AI Studio 在執
 
 YouTube 上傳使用下載者自己在 Google Cloud 建立的桌面用戶端檔案，並由使用者在瀏覽器登入。用戶端資料與登入憑證以 Windows DPAPI 加密，存在 %LOCALAPPDATA%\DreamerStudioPro\secrets.json 的 youtube_sign_in_enc，無法加密時不會儲存。同一 Windows 帳戶下的程式仍可能解密。同一資料夾的 youtube_uploads.sqlite 保存檔案識別碼、影片代碼、頻道代碼和加密的續傳網址。這些資料不進專案、匯出或日誌，只送往 Google HTTPS 端點，不跟隨重新導向。「登出並刪除憑證」會向 Google 撤銷權限並刪除本機憑證。若懷疑外洩，請到 Google 帳戶移除存取權，並在 Google Cloud 刪除該用戶端。請勿把用戶端 JSON 檔放進專案、截圖或發行包。
 
+GitHub 專案不公開時，「檢查版本更新」會執行 PATH 中的 git 讀取版本標籤，使用 git 自己保存的登入。程式不取得也不保存這份登入，不會跳出登入視窗，也不會執行目前資料夾裡的 git。請確保 PATH 中的 git 來自可信任的安裝。
+
 ## 提交與打包
 
 在專案根目錄執行以下離線檢查。掃描器只印出類別與位置，不印出匹配內容。
