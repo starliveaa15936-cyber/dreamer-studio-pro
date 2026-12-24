@@ -428,6 +428,10 @@ class VideoLane(QWidget):
         smart = QPushButton("依節拍自動編排")
         smart.clicked.connect(self.open_arrange)
         row.addWidget(smart)
+        named = QPushButton("依歌詞檔名排片")
+        named.setToolTip("檔名就是歌詞的圖片和影片，放到那一句的時間")
+        named.clicked.connect(self.open_lyric_match)
+        row.addWidget(named)
         self.mode = QComboBox()
         self.mode.addItems(["移動 · 自動排序", "時間 · 移動覆寫", "滾動修剪"])
         self.mode.setToolTip("拖中間可移動，拖到另一鏡交換順序並保留切點。拖兩端只改本鏡，滾動修剪會連動鄰鏡。覆寫模式可在切點替換素材。")
@@ -561,6 +565,19 @@ class VideoLane(QWidget):
             self.warn("請先載入主音樂")
             return
         dialog = ArrangeDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def open_lyric_match(self):
+        from studio.lyric_match_dialog import LyricMatchDialog
+
+        if self.studio.audio_duration < 0.5:
+            self.warn("請先載入主音樂")
+            return
+        if not self.studio._get_cached_subtitles()[0]:
+            self.warn("請先貼上歌詞並完成對時")
+            return
+        dialog = LyricMatchDialog(self)
         dialog.exec()
         dialog.deleteLater()
 
