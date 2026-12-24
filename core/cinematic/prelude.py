@@ -168,13 +168,23 @@ def style_options(cfg, audio, start):
     style = cfg.get("prelude_style", "classic")
     if style in ("op1", "op2"):
         return {"style": style, "audio": audio, "start": start, "marks": marks_from(cfg.get("prelude_marks"))}
+    if style == "quiet":  # Its slow clock does not follow the beat.
+        return {"style": style, "marks": marks_from(cfg.get("prelude_marks")),
+                "credit": str(cfg.get("prelude_credit") or "")}
     return {}
 
 
+def dissolves(cfg):
+    """Whether the MV grows out of the opener's last picture instead of out of black."""
+    return cfg.get("prelude_style") == "quiet"
+
+
 def return_fade_frames(cfg, fps):
-    """Fade up from the opener's black ending within the reserved lyric gap."""
+    """Frames of the reserved lyric gap in which the MV comes up: from black, or out of the opener's last picture."""
     if cfg.get("prelude_style") in ("op1", "op2"):
         return 0  # Both OPs already transition back to the first image.
+    if dissolves(cfg):
+        return max(0, int(min(1.2, .9 * float(cfg.get("prelude_gap", 1.0))) * fps))
     return max(0, int(min(.4, float(cfg.get("prelude_gap", 1.0))) * fps))
 
 
@@ -194,6 +204,11 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
         temp = Path(scratch) / "merged.mp4"
         fade = return_fade_frames(cfg, int(cfg.get("fps") or 30))
         fade_filter = f",fade=t=in:s={n - 1}:n={fade}" if fade else ""
+        shown, tail = n, ""
+        if fade and dissolves(cfg):
+            shown, fade_filter = n + fade, ""
+            tail = (f"tpad=stop_mode=clone:stop={fade},format=yuva420p,"
+                    f"fade=t=out:s={n}:n={fade + 1}:alpha=1,")
         cmd = [
             get_ffmpeg_exe(),
             "-v",
@@ -204,8 +219,8 @@ def apply_external(output, cfg, audio, visual, title, subs, start, end, report, 
             "-i",
             path,
             "-filter_complex",
-            f"[1:v][0:v]scale2ref[pre][base];[base]{TO_BT709}{fade_filter}[mv];"
-            f"[mv][pre]overlay=enable='lt(n,{n})':eof_action=pass:repeatlast=0,{TAG_BT709}[v]",
+            f"[1:v]{tail}null[op];[op][0:v]scale2ref[pre][base];[base]{TO_BT709}{fade_filter}[mv];"
+            f"[mv][pre]overlay=enable='lt(n,{shown})':eof_action=pass:repeatlast=0,{TAG_BT709}[v]",
             "-map",
             "[v]",
             "-map",

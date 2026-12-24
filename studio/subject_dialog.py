@@ -103,7 +103,7 @@ class SubjectDialog(QDialog):
         self.paths = [Path(p) for p in paths]
         self.marks = {key: list(point) for key, point in marks.items()}
         lay = tool_layout(self, "電影前奏", "主角位置")
-        note = QLabel("OP1、OP2 的鏡頭會對準圓圈。位置不對時，直接在圖上點主角的臉。")
+        note = QLabel("鏡頭會對準圓圈，歌名會避開它。位置不對時，直接在圖上點主角的臉。")
         note.setWordWrap(True)
         lay.addWidget(note)
         row = QHBoxLayout()

@@ -985,15 +985,17 @@ def _build_frame_renderer(
             )
         return ent["asset"].copy()
 
-    prelude_clip = None
+    prelude_clip = prelude_last = None
+    prelude_dissolves = False
     prelude_frames = int(style_cfg.get("_prelude_frames", 0))
     return_fade = 0
     if prelude_frames:
-        from core.cinematic.prelude import return_fade_frames
+        from core.cinematic.prelude import dissolves, return_fade_frames
         return_fade = return_fade_frames(style_cfg, fps)
+        prelude_dissolves = dissolves(style_cfg)
 
     def make_frame(t: float):
-        nonlocal prelude_clip
+        nonlocal prelude_clip, prelude_last
         if cancel_check():
             raise InterruptedError("使用者已取消合成。")
 
@@ -1014,14 +1016,18 @@ def _build_frame_renderer(
 
         # Preserve the original song clock and spectrum history. The normal
         # storyboard, effects and subtitles resume at exactly the same time.
-        if prelude_frames and int(round(t * fps)) < prelude_frames:
+        since_prelude = int(round(t * fps)) - prelude_frames
+        dissolving = prelude_dissolves and 0 <= since_prelude < return_fade
+        if prelude_frames and (since_prelude < 0 or (dissolving and prelude_last is None)):
             if prelude_clip is None:
                 prelude_clip = VideoFileClip(style_cfg["_prelude_path"], audio=False)
                 open_video_clips.append(prelude_clip)
             clip_dur = float(getattr(prelude_clip, "duration", 0.0) or (prelude_frames / float(fps)))
             max_t = max(0.0, clip_dur - 0.5 / float(fps))
             t_sample = max(0.0, min(t + 0.001 / float(fps), max_t))
-            return prelude_clip.get_frame(t_sample)
+            if since_prelude < 0:
+                return prelude_clip.get_frame(t_sample)
+            prelude_last = prelude_clip.get_frame(max_t).astype(np.float32)
 
         if gpu_comp is not None:
             img = None
@@ -1129,7 +1135,7 @@ def _build_frame_renderer(
             elif ending_fx_dur <= 0.0 and t > duration - fd:
                 fade_mul = max(0.0, min(1.0, (duration - t) / fd))
 
-        if return_fade:
+        if return_fade and not prelude_dissolves:
             fade_mul *= min(1.0, (round(t * fps) - prelude_frames + 1) / return_fade)
 
         if gpu_comp is not None:
@@ -1210,6 +1216,10 @@ def _build_frame_renderer(
             frame_rgb = np.array(img)
             if fade_mul < 0.999:
                 frame_rgb = (frame_rgb.astype(np.float32) * fade_mul).astype(np.uint8)
+
+        if dissolving:
+            part = (since_prelude + 1) / (return_fade + 1)
+            frame_rgb = (prelude_last * (1 - part) + frame_rgb * part + .5).astype(np.uint8)
 
         # 套用片尾收束視覺特效（CRT 電視關機 0.45s / 中心漩渦坍縮 0.60s）
         if ending_fx_dur > 0.0 and t >= ending_fx_start:

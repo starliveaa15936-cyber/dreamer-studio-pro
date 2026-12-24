@@ -8,7 +8,8 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
-from core.cinematic.prelude import frames_before_lyrics, images_for, prepare, return_fade_frames, style_options
+from core.cinematic.prelude import (dissolves, frames_before_lyrics, images_for, prepare, return_fade_frames,
+                                    style_options)
 from core.config import normalize_aspect_key, parse_fps_value
 from core.logging_utils import get_logger
 from mv_renderer import get_canvas_size
@@ -26,6 +27,7 @@ class PreludePreview(QObject):
         self.folder = Path(folder or Path(tempfile.gettempdir(), "dreamer_prelude_previews"))
         self.key = self._waiting = ""
         self.reader = None
+        self.dissolves, self._tail = False, None
         self.start = self.fps = self.count = self.fade = 0
         self.cancel = threading.Event()
         self.built.connect(self._on_built)
@@ -60,7 +62,8 @@ class PreludePreview(QObject):
         options = style_options(cfg, audio, start)
         if options:
             parts.append(sorted(options["marks"].items()))
-            if os.path.isfile(audio):
+            parts.append(options.get("credit"))
+            if "audio" in options and os.path.isfile(audio):
                 parts += [stamp(audio), start]
         key = hashlib.sha1(repr(parts).encode()).hexdigest()[:20]
         return key, count, start, cfg, (audio, visual, title, list(subs), start, end)
@@ -110,6 +113,7 @@ class PreludePreview(QObject):
             return
         self.key, self.count, self.start, self.fps = key, count, start, cfg["fps"]
         self.fade = return_fade_frames(cfg, self.fps)
+        self.dissolves, self._tail = dissolves(cfg), None
         if self._file(key).is_file():
             self._on_built(key, "")
             return
@@ -128,9 +132,16 @@ class PreludePreview(QObject):
                 path, _ = prepare(cfg, *args, scratch, lambda *_: None, cancel, width=960, gop=12)
                 if cancel.is_set():
                     return
-                os.replace(path, self._file(key))
+                try:
+                    os.replace(path, self._file(key))
+                except PermissionError:
+                    if not self._file(key).is_file():
+                        raise  # Otherwise another window already made and opened the same one.
             for old in sorted(self.folder.glob("*.mp4"), key=os.path.getmtime)[:-KEEP]:
-                old.unlink(missing_ok=True)
+                try:
+                    old.unlink(missing_ok=True)
+                except PermissionError:
+                    pass  # Open in another window.
         except InterruptedError:
             return
         except Exception as exc:  # noqa: BLE001 - shown beside the switch
@@ -144,8 +155,8 @@ class PreludePreview(QObject):
             pass  # The window has closed.
 
     def _on_built(self, key, error):
-        if key != self.key:
-            return
+        if key != self.key or self.reader is not None:
+            return  # Outdated, or already open.
         if not error:
             from studio.preview_mixin import _AsyncPreviewVideoReader
             path = self._file(key)
@@ -167,12 +178,21 @@ class PreludePreview(QObject):
         if j < 0:
             return None, 1.0
         if j >= self.count:
-            return None, min(1.0, (j - self.count + 1) / self.fade) if self.fade else 1.0
+            return None, min(1.0, (j - self.count + 1) / (self.fade + self.dissolves)) if self.fade else 1.0
         if self.studio.audio_player.is_playing:
             # The reader hands over the picture asked for one tick earlier, so ask for the next one now.
             j = min(self.count - 1, j + round(.045 * self.fps))
         image, _ = self.reader.get_frame_at_bg_time((j + .2) / self.fps, width, height, is_playing=not wait)
         return image, 1.0
+
+    def tail(self, fade, width, height):
+        """The opener's last picture while the MV grows out of it, otherwise None."""
+        if not self.dissolves or fade >= 1 or self.reader is None:
+            return None
+        if self._tail is None or self._tail.size != (width, height):
+            self._tail, _ = self.reader.get_frame_at_bg_time((self.count - .8) / self.fps, width, height,
+                                                             is_playing=False)
+        return self._tail
 
     def stop(self):
         self.timer.stop()

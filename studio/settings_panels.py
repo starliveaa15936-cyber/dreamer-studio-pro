@@ -606,6 +606,10 @@ class SettingsPanels:
                 self.prelude_marks = dialog.marks
                 self._refresh_prelude()
                 self._set_status("已更新主角位置，前奏預覽會重新製作。", theme.OK)
+        self.ent_prelude_credit = QLineEdit()
+        self.ent_prelude_credit.setMaxLength(60)
+        self.ent_prelude_credit.setClearButtonEnabled(True)
+        self.ent_prelude_credit.setPlaceholderText("例如：演唱 歌手名　詞曲 作者名")
         self.prelude_marks = {}
         self.btn_prelude_subjects = _button("查看與修正", edit_subjects)
         self.prelude_recommendation = QLabel()
@@ -618,6 +622,7 @@ class SettingsPanels:
         p.add(hint("在左側「元素」開啟。只覆蓋主片開頭，保留原曲和分鏡時間，啟用後不另拼固定片頭。"),
               stacked("動畫風格", self.cb_prelude_style),
               stacked("圖片資料夾", self.ent_prelude, _button("選擇", choose_prelude)),
+              stacked("歌名下的小字", self.ent_prelude_credit),
               stacked("主角位置", self.btn_prelude_subjects), self.prelude_recommendation, self.prelude_tip, self.prelude_state)
 
         self.sp_prelude_gap = QDoubleSpinBox()
@@ -658,14 +663,22 @@ class SettingsPanels:
             style = self.cb_prelude_style.currentData()
             self.btn_prelude_subjects.setText(
                 f"查看與修正（手動 {len(self.prelude_marks)} 張）" if self.prelude_marks else "查看與修正")
-            self.btn_prelude_subjects.setEnabled(style in ("op1", "op2"))
+            self.ent_prelude_credit.setEnabled(style == "quiet")
+            self.ent_prelude_credit.setToolTip(
+                "可以寫歌手、詞曲或製作名單，留空就不顯示" if style == "quiet" else "只有「安靜」風格會顯示這行字")
+            self.btn_prelude_subjects.setEnabled(style != "classic")
             self.btn_prelude_subjects.setToolTip(
-                "看每張圖的鏡頭對準哪裡，並可用滑鼠點選修正" if style in ("op1", "op2") else "「經典」是整頁漫畫，沒有對準主角的鏡頭")
+                "看每張圖的鏡頭對準哪裡，並可用滑鼠點選修正" if style != "classic" else "「經典」是整頁漫畫，沒有對準主角的鏡頭")
             if style in ("op1", "op2"):
                 if frames:
                     label += "（最多 23 張）"
                 effect = "電影運鏡、刀光與立體歌名" if style == "op1" else "赤黑漫畫分格、逐字出場"
                 detail = effect + "。輸出時自動依原曲鼓點卡拍，節拍不明顯時沿用原節奏。最後回到第一張圖。\n" + detail
+            elif style == "quiet":
+                if frames:
+                    from core.cinematic.quiet import plan
+                    label = f"會用到 {len(set(plan(frames / fps, 20)[1]))} 張圖片"
+                detail = "慢鏡頭和細字歌名，適合抒情歌。最後停在第一張圖，再慢慢融入 MV。\n" + detail
             self.prelude_recommendation.setText(label)
             self.prelude_tip.setText(note + detail)
         self.sw_prelude.toggled.connect(refresh_prelude)

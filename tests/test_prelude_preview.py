@@ -99,6 +99,27 @@ class PreludePreviewTests(unittest.TestCase):
         self.assertLess(np.abs(got - plain * (n - 60 + 1) / fade).mean(), 1.5)
         self.assertEqual(self.p.frame(5, 64, 36, True), (None, 1.0))
 
+    def test_quiet_style_dissolves_like_the_export(self):
+        w = self.w
+        w.sw_prelude.setChecked(True)
+        w.cb_prelude_style.setCurrentIndex(w.cb_prelude_style.findData("quiet"))
+        w.ent_prelude_credit.setText("演唱 某某")
+        self.assertTrue(w.ent_prelude_credit.isEnabled())
+        self.build()
+        first = self.p.key
+        self.assertEqual((self.p.count, self.p.fade), (60, 27))
+        opener, middle, mv = (np.asarray(self.shown(n / 30).convert("RGB"), np.float32) for n in (59, 73, 95))
+        self.assertGreater(np.abs(opener - mv).mean(), 3)
+        w.sw_prelude.setChecked(False)
+        plain = np.asarray(self.shown(73 / 30).convert("RGB"), np.float32)
+        w.sw_prelude.setChecked(True)
+        part = 14 / 28
+        self.assertLess(np.abs(middle - (opener * (1 - part) + plain * part)).mean(), 2)
+        w.ent_prelude_credit.setText("")
+        self.p.poll()
+        self.p.poll()
+        self.assertNotEqual(self.p.key, first)
+
     def test_op_styles_follow_the_trim_point(self):
         w = self.w
         w.sw_prelude.setChecked(True)
@@ -175,6 +196,22 @@ class PreludePreviewTests(unittest.TestCase):
             w.preview_mode = "short"
             w.update_live_preview()
             frame.assert_not_called()
+
+    def test_another_window_may_already_use_the_same_opener(self):
+        w = self.w
+        w.sw_prelude.setChecked(True)
+        self.build()
+        key, target = self.p.key, self.p._file(self.p.key)
+        for n in range(13):
+            (self.p.folder / f"{n}.mp4").touch()
+            os.utime(self.p.folder / f"{n}.mp4", (n, n))
+        problems = []
+        self.p.built.connect(lambda _key, error: problems.append(error))
+        cfg = self.p._spec()
+        with open(self.p.folder / "0.mp4", "rb"):  # Windows refuses to delete or replace an open file.
+            self.p._build(key, cfg[3], cfg[4], self.p.cancel)
+        self.assertEqual(problems, [""])
+        self.assertTrue(target.is_file())
 
     def test_an_export_or_closing_cancels_the_build(self):
         w = self.w

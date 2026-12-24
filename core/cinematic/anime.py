@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .lettering import ART, ASSETS
 from .op_shots import ASIDE, OP1, OP2, aimed, title_side
-from .subject import CENTRE, crop_box, in_crop, subject_of
+from .subject import CENTRE, framed, subject_of
 
 IMPACTS = (0.39, 3.56, 3.77, 3.98, 6.93, 10.49, 11.115, 11.95, 13.425, 13.62,
            14.25, 15.085, 15.925, 16.765, 17.605, 18.03, 18.45, 20.125, 21.8, 23.48)
@@ -45,9 +45,9 @@ def _font(style, size=833):
         return ImageFont.truetype(str(ASSETS / "fonts" / "LXGWWenKaiTC-Bold.ttf"), size)
 
 
-def _title_rows(name, font):
+def _title_rows(name, font, count=None):
     """Balance by rendered width and prefer boundaries between Latin words."""
-    count = min(3, max(1, math.ceil(font.getlength(name) / 6100)))
+    count = count or min(3, max(1, math.ceil(font.getlength(name) / 6100)))
     parts = []
     while count > 1 and len(name) > 1:
         target = font.getlength(name) / count
@@ -123,23 +123,10 @@ def _setup(ctx, paths, name, style, width, marks, original):
     slots = [paths[round(i * (len(paths) - 1) / 22)] for i in range(23)]
     subjects = {path: CENTRE if original else subject_of(path, marks) for path in set(slots)}
 
-    def frame_of(path, centred=False):
-        """The 16:9 part of the picture in use, and where its subject is in there."""
-        with Image.open(path) as image:
-            w, h = image.size
-            if image.getexif().get(274, 1) >= 5:
-                w, h = h, w
-        subject = subjects[path]
-        box = crop_box(w, h, CENTRE if centred else subject)
-        if centred:
-            left, top, right, bottom = box
-            return box, (min(1, max(0, (subject.x * w - left) / (right - left))),
-                         min(1, max(0, (subject.y * h - top) / (bottom - top))))
-        return box, in_crop(w, h, subject)
-
-    boxes, spots = zip(*map(frame_of, slots))
+    boxes, spots = zip(*(framed(path, subjects[path]) for path in slots))
     # The song's own first picture follows, framed from its middle.
-    home_box, home = frame_of(slots[0], centred=True)
+    home_box, home = framed(slots[0], subjects[slots[0]], centred=True)
+    home = home[:2]
     side = 0
     if original:
         spots = [CENTRE._replace(x=x, y=y) for x, y in (ORIGINAL.get(i, (.52, .45)) for i in range(1, 24))]

@@ -223,3 +223,17 @@ def in_crop(width, height, subject):
         x=min(1, max(0, (subject.x * width - left) / (right - left))),
         y=min(1, max(0, (subject.y * height - top) / (bottom - top))),
         size=min(.8, subject.size * height / (bottom - top)))
+
+
+def framed(path, subject, centred=False):
+    """The 16:9 part of a picture to use, and the subject measured on it. centred: as the MV frames it."""
+    with Image.open(path) as image:
+        w, h = image.size
+        if image.getexif().get(274, 1) >= 5:
+            w, h = h, w
+    if not centred:
+        return crop_box(w, h, subject), in_crop(w, h, subject)
+    left, top, right, bottom = box = crop_box(w, h, CENTRE)
+    return box, subject._replace(x=min(1, max(0, (subject.x * w - left) / (right - left))),
+                                 y=min(1, max(0, (subject.y * h - top) / (bottom - top))),
+                                 size=min(.8, subject.size * h / (bottom - top)))

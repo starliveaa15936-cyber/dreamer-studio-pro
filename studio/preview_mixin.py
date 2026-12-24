@@ -1269,7 +1269,10 @@ class PreviewMixin:
         self.last_watermark_bbox = None
 
     def _show_preview(self, picture: Image.Image, fade: float, canvas_wh, is_short_prev: bool) -> None:
-        if fade < 0.999:
+        tail = getattr(self, "_opener_tail", None)
+        if fade < 0.999 and tail is not None:
+            picture = Image.blend(tail.convert("RGB").resize(picture.size), picture.convert("RGB"), fade)
+        elif fade < 0.999:
             picture = picture.convert("RGB").point(lambda v: int(v * fade))
         self.canvas.set_frame_pil(picture, canvas_wh, is_short_mode=is_short_prev)
         if not self.dragging_target:
@@ -1306,8 +1309,10 @@ class PreviewMixin:
             t = float(self.preview_time)
             fade = 1.0
             self._opener_shown = False
+            self._opener_tail = None
             if not is_short_prev and hasattr(self, "prelude_preview"):
                 opener, fade = self.prelude_preview.frame(t, PW, PH, wait=not self._preview_reads_async())
+                self._opener_tail = self.prelude_preview.tail(fade, PW, PH)
                 if opener is not None:
                     self._clear_preview_boxes()
                     self._opener_shown = True

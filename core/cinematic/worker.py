@@ -82,12 +82,14 @@ def produce(job, mode, expected=""):
         2,
         f"前奏 {length:.2f} 秒，推薦準備 {recommended} 張圖片，目前有 {len(job.images)} 張",
     )
-    selected = pick_images(job.images, 20 if style == "classic" else 23)
+    selected = pick_images(job.images, 23 if style in ("op1", "op2") else 20)
     with tempfile.TemporaryDirectory(prefix=".render-", dir=target.parent) as scratch:
         folder = Path(scratch) / "result"
         folder.mkdir()
         intro = folder / video_name(job.name, style)
-        options = {} if style == "classic" else {"style": style, "audio": str(job.audio)}
+        options = {} if style == "classic" else {"style": style}
+        if style in ("op1", "op2"):
+            options["audio"] = str(job.audio)
         selected = opener(selected, job.name, intro, frames, 30, report, **options)
         media = probe_media_info(str(intro))
         if (

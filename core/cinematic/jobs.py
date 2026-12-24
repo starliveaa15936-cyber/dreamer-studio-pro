@@ -10,7 +10,8 @@ AUDIO = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus"}
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 LYRICS = (".lrc", ".srt", ".txt")
 OUT = "前奏動畫輸出"
-STYLES = {"classic": "經典｜漫畫翻頁", "op1": "OP1｜刀光戰陣", "op2": "OP2｜赤黑分鏡"}
+STYLES = {"classic": "經典｜漫畫翻頁", "op1": "OP1｜刀光戰陣", "op2": "OP2｜赤黑分鏡",
+          "quiet": "安靜｜慢鏡淡入"}
 
 
 def parse_mode(mode):

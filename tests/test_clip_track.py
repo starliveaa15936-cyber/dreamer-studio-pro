@@ -138,8 +138,8 @@ class WindowTests(unittest.TestCase):
 
     def test_prelude_style_round_trip_and_legacy_default(self):
         w = self.w
-        self.assertEqual(w.cb_prelude_style.count(), 3)
-        for key in ("op1", "op2"):
+        self.assertEqual(w.cb_prelude_style.count(), 4)
+        for key in ("op1", "op2", "quiet"):
             w.cb_prelude_style.setCurrentIndex(w.cb_prelude_style.findData(key))
             w.sw_prelude.setChecked(True)
             saved = w._prelude_settings()
