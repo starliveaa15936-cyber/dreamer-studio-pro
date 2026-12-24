@@ -224,12 +224,16 @@ class Selection(unittest.TestCase):
 
     def test_only_the_common_settings_are_in_sight(self):
         from PyQt6.QtWidgets import QAbstractSlider, QAbstractSpinBox, QComboBox, QLineEdit
+        from studio.settings_panels import SHORT_PAGES
         from studio.workspace import SelectionPanel
         w = self.w
+        kinds = {own: kind for kind, own in SHORT_PAGES.items()}
         for name, page in w._pages.items():
             if not isinstance(page, SelectionPanel):
                 continue
-            w.select(name)
+            w.set_preview_mode("short" if name in kinds else "main")
+            w.select(kinds.get(name, name))
+            self.assertIs(w.tab_stack.currentWidget(), page)
             page.unfold(False)
             self.app.processEvents()
             controls = [c for c in page.findChildren(QWidget) if c.isVisible() and c is not page.more_button
@@ -240,11 +244,20 @@ class Selection(unittest.TestCase):
 
     def test_the_short_shows_its_own_values(self):
         w = self.w
-        w.select("lyrics")
-        w.set_preview_mode("short")
-        self.assertIs(w.tab_stack.currentWidget(), w._pages["shorts"])
-        self.assertEqual(w.selection, "lyrics")
+        width = w.inspector_pane.width()
+        for kind, control in (("video", w.ent_short_start), ("lyrics", w.cb_short_fsize), ("wave", w.cb_short_wave_style),
+                              ("title", w.sl_short_intro_y)):
+            with self.subTest(kind):
+                w.set_preview_mode("main")
+                w.select(kind)
+                self.assertFalse(control.isVisible())
+                w.set_preview_mode("short")
+                self.assertEqual(w.selection, kind)
+                self.assertTrue(control.isVisible())
+                self.assertFalse(w.shared_note.isVisible())
+                self.assertEqual(w.inspector_pane.width(), width)
         w.select("cd")
+        self.assertTrue(w.shared_note.isVisible())  # Changing the disc changes the wide video too.
         w._pages["cd"].unfold()
         self.assertTrue(w.cb_cd_size.isVisible())
         self.assertFalse(w.cb_cd_x.isVisible())  # Moves the disc in the wide video only.
@@ -253,6 +266,55 @@ class Selection(unittest.TestCase):
         w.set_preview_mode("main")
         self.assertEqual(w.selection, "video")
         self.assertIs(w.tab_stack.currentWidget(), w._pages["video"])
+
+    def test_the_settings_of_the_short_leave_the_wide_video_alone(self):
+        w = self.w
+        w.set_preview_mode("short")
+        wide = lambda: {k: v for k, v in w._collect_render_style_cfg().items() if "short" not in k}
+        before, undone = wide(), w._capture_undo_state()
+        self.addCleanup(w._restore_undo_state, undone)
+        for cb in (w.cb_short_fsize, w.cb_short_backdrop, w.cb_short_wave_style, w.cb_short_remotion_template):
+            cb.setCurrentIndex((cb.currentIndex() + 1) % cb.count())
+        for slider in (w.sl_short_wave_y, w.sl_short_intro_y, w.sl_short_remotion_blur):
+            slider.setValue(slider.value() + 9)
+        for switch in (w.sw_short_cd, w.sw_short_wave, w.sw_short_pb, w.sw_short_cta, w.sw_short_remotion):
+            switch.toggle()
+            self.addCleanup(switch.toggle)
+        self.assertEqual(wide(), before)
+        self.assertNotEqual(w._capture_undo_state(), undone)
+
+    def test_a_setting_opens_in_the_picture_it_belongs_to(self):
+        w = self.w
+        for control, start, end in ((w.cb_short_fsize, "main", "short"), (w.cb_short_cta_style, "main", "short"),
+                                    (w.cb_font_size, "short", "main"), (w.cb_prelude_style, "short", "main"),
+                                    (w.cb_cd_x, "short", "main"), (w.cb_cd_size, "short", "short"), (w.cb_cd_size, "main", "main")):
+            w.set_preview_mode(start)
+            w.reveal(control)
+            self.assertEqual(w.preview_mode, end)
+            self.assertTrue(control.isVisible())
+
+    def test_the_lyrics_of_the_short_have_a_row_but_no_switch(self):
+        w = self.w
+        w._show_left("元素")
+        row = w.element_rows["歌詞"]
+        self.assertTrue(w.sw_subtitles.isVisible())
+        w.set_preview_mode("short")
+        self.assertTrue(row.isVisible())
+        self.assertFalse(w.sw_subtitles.isVisible())  # They are always shown there.
+        row.button.click()
+        self.assertTrue(w.cb_short_fsize.isVisible())
+
+    def test_several_shorts_are_told_apart(self):
+        w = self.w
+        w.set_preview_mode("short")
+        self.assertFalse(w.lbl_short_first.isVisible())
+        w._add_new_extra_short_timeline()
+        self.addCleanup(w._clear_multi_shorts)
+        self.assertTrue(w.lbl_short_first.isVisible())
+        w.reveal(w.btn_clear_extra_shorts)
+        self.assertTrue(w._extra_short_rows[0]["ent_start"].isVisible())
+        w._clear_multi_shorts()
+        self.assertFalse(w.lbl_short_first.isVisible() or w.btn_clear_extra_shorts.isVisible())
 
     def test_the_progress_bar_switch_follows_the_element_list(self):
         w = self.w
@@ -268,7 +330,7 @@ class Selection(unittest.TestCase):
 
     def test_older_names_of_pages_still_work(self):
         w = self.w
-        for old, new in (("studio", "music"), ("visual", "video"), ("layout", "video"), ("clip", "clip"), ("shorts", "shorts")):
+        for old, new in (("studio", "music"), ("visual", "video"), ("layout", "video"), ("clip", "clip"), ("shorts", "short_video")):
             w.set_preview_mode("main")
             w._switch_tab(old, 3)
             self.assertIs(w.tab_stack.currentWidget(), w._pages[new], old)

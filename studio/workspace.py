@@ -26,7 +26,8 @@ def nav_button(name, callback):
 class ElementRow(QFrame):
     """One thing that can appear in the picture: its name opens the settings, its switch shows or hides it.
 
-    The wide video and the vertical short keep separate switches, so a row may hold one of each.
+    The wide video and the vertical short keep separate switches, so a row may hold one of each. ``short=False``
+    means the short has no switch for it: it is always there.
     """
 
     def __init__(self, name, kind, open_settings, wide=None, short=None, state=None, modes=("main", "short")):
@@ -34,7 +35,7 @@ class ElementRow(QFrame):
         self.kind = kind  # What selecting this row selects.
         self.setObjectName("ElementRow")
         self.modes = modes
-        self.switches = {"main": wide, "short": short or wide}
+        self.switches = {"main": wide, "short": wide if short is None else short}
         row = QHBoxLayout(self)
         row.setContentsMargins(4, 4, 12, 4)
         row.setSpacing(8)
@@ -48,14 +49,14 @@ class ElementRow(QFrame):
         if state is not None:
             row.addWidget(state)
         for kind, switch in (("主片", wide), ("短片", short)):
-            if switch is not None:
+            if switch:
                 switch.setText("")
                 switch.setAccessibleName(f"{name}（{kind}）")
                 row.addWidget(switch)
 
     def set_mode(self, mode):
         self.setVisible(mode in self.modes)
-        for switch in {s for s in self.switches.values() if s is not None}:
+        for switch in {s for s in self.switches.values() if s}:
             switch.setVisible(switch is self.switches[mode])
 
     def set_selected(self, on):
@@ -245,3 +246,6 @@ class SelectionPanel(QScrollArea):
 
     def holds_more(self, widget):
         return self.more.isAncestorOf(widget)
+
+    def is_wide_only(self, widget):
+        return any(w.isAncestorOf(widget) for w in self._wide_only)

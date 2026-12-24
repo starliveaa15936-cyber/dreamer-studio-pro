@@ -28,7 +28,6 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -41,7 +40,6 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizeGrip,
     QSizePolicy,
-    QSlider,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
@@ -79,10 +77,6 @@ import ui_theme as theme
 from mv_renderer import (
     BUILT_IN_PRESETS,
     CD_SIZE_MAP,
-    SHORT_CTA_STYLES,
-    SHORT_CTA_TIMINGS,
-    SUBTITLE_BACKDROPS,
-    WAVE_STYLES,
     AudioPreviewPlayer,
     PeakHoldTracker,
     SubtitleLayerCache,
@@ -133,7 +127,6 @@ from ui_widgets import (
     StudioTimelineWidget,
     ToggleSwitch,
     WordTimingEditorDialog,
-    make_card,
 )
 
 
@@ -247,15 +240,16 @@ from studio import AlignMixin, CompilationMixin, PreviewMixin, ProjectMixin, Ren
 
 from studio.pictures import PictureStore, StyleGrid, add_choice_pictures
 from studio.settings_panels import PICTURE_PARTS, SettingsPanels
+from studio.short_panels import ShortPanels
 from studio.start_guide import StartGuide
-from studio.workspace import ElementRow, nav_button
+from studio.workspace import ElementRow, nav_button, stacked
 from studio.export_dialog import ExportDialog
 from studio.prelude_preview import PreludePreview
 from studio.video_lane import VideoLane
 from studio.extra_tracks import OverlayLane, SoundLane
 
 
-class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, QMainWindow):
+class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, ProjectMixin, RenderMixin, AlignMixin, PreviewMixin, QMainWindow):
     def __init__(self, prompt_session: Optional[bool] = None):
         super().__init__()
         self.setWindowTitle("Dreamer Studio Pro — AI 音樂歌詞 MV 工作室")
@@ -918,7 +912,7 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
             ("黑膠唱片", "cd", self.sw_cd, self.sw_short_cd, None, both),
             ("聲浪", "wave", self.sw_wave, self.sw_short_wave, None, both),
             ("進度條", "progress", self.sw_pb, self.sw_short_pb, None, both),
-            ("歌詞", "lyrics", self.sw_subtitles, None, None, ("main",)),
+            ("歌詞", "lyrics", self.sw_subtitles, False, None, both),  # The short always shows them.
             ("節拍粒子", "particles", None, None, particles, both),
             ("開場標題卡", "title", self.sw_intro_card, None, None, both),
             ("海報文字", "title", self.sw_poster_overlay, None, None, both),
@@ -1161,432 +1155,6 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
         self.lyric_tools.layout().setContentsMargins(12, 0, 12, 0)
         outer.addWidget(self.lyric_tools)
         return page
-
-    # ---------- Tab 4: 9:16 短片雙重輸出 ----------
-    def _build_tab_shorts(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        inner = QWidget()
-        lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 0, 4, 0)
-        lay.setSpacing(9)
-
-        c_src, s_lay = make_card("直版視覺素材", "要輸出短片時，在「匯出」選擇「直式短片」")
-        ls = QLabel("專屬直版圖片 / 影片（留空自動智慧裁切主背景）")
-        ls.setObjectName("FieldLabel")
-        s_lay.addWidget(ls)
-        r_sv, self.ent_short_visual = self._make_file_row(
-            "拖入或選擇直版 .mp4 / .jpg / .png",
-            "影片或圖片 (*.mp4 *.mov *.avi *.mkv *.jpg *.png *.jpeg *.webp)",
-            self._on_short_visual_selected,
-            clear_cb=self._clear_short_visual,
-        )
-        s_lay.addLayout(r_sv)
-        lay.addWidget(c_src)
-
-        c_rng, r_lay = make_card("短影音切片區間 (START ~ END)", "也可直接拖曳底部時間軸綠框左右拉桿")
-        st_row = QHBoxLayout()
-        st_row.setSpacing(6)
-        l_st = QLabel("切片起點")
-        l_st.setObjectName("FieldLabel")
-        l_st.setFixedWidth(56)
-        self.ent_short_start = QLineEdit("00:30.0")
-        self.ent_short_start.setStyleSheet(theme.text(theme.TEXT_2, bold=True, numbers=True))
-        self.ent_short_start.textChanged.connect(lambda: self._refresh_dual_short_ui())
-        btn_set_s = QPushButton("設為目前時間")
-        btn_set_s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_set_s.clicked.connect(lambda: self._set_short_boundary("start"))
-        st_row.addWidget(l_st)
-        st_row.addWidget(self.ent_short_start, 1)
-        st_row.addWidget(btn_set_s)
-        r_lay.addLayout(st_row)
-
-        ed_row = QHBoxLayout()
-        ed_row.setSpacing(6)
-        l_ed = QLabel("切片終點")
-        l_ed.setObjectName("FieldLabel")
-        l_ed.setFixedWidth(56)
-        self.ent_short_end = QLineEdit("01:00.0")
-        self.ent_short_end.setStyleSheet(theme.text(theme.TEXT_2, bold=True, numbers=True))
-        self.ent_short_end.textChanged.connect(lambda: self._refresh_dual_short_ui())
-        btn_set_e = QPushButton("設為目前時間")
-        btn_set_e.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_set_e.clicked.connect(lambda: self._set_short_boundary("end"))
-        ed_row.addWidget(l_ed)
-        ed_row.addWidget(self.ent_short_end, 1)
-        ed_row.addWidget(btn_set_e)
-        r_lay.addLayout(ed_row)
-
-        dur_row = QHBoxLayout()
-        dur_row.setSpacing(6)
-        btn_auto_chorus = QPushButton("自動抓副歌")
-        btn_auto_chorus.setProperty("variant", "strong")
-        btn_auto_chorus.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_auto_chorus.setToolTip("自動抓第一段副歌前 1 秒開始、長度 30～45 秒，並對齊到重拍")
-        btn_auto_chorus.clicked.connect(lambda: self.auto_select_short_chorus_range(quiet=False))
-        dur_row.addWidget(btn_auto_chorus, 1)
-
-        btn_short_adv = QPushButton("進階切片")
-        btn_short_adv.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_short_adv.setToolTip("多段 Shorts 精華批次排程")
-        short_adv_menu = QMenu(btn_short_adv)
-        short_adv_menu.addAction("自動抓多段精華 (2~3 支)", self._auto_detect_multi_shorts)
-        short_adv_menu.addAction("＋ 將目前區間加入多段排程", self._add_current_range_to_multi_shorts)
-        short_adv_menu.addAction("清空多段排程", self._clear_multi_shorts)
-        theme.attach_menu(btn_short_adv, short_adv_menu)
-        dur_row.addWidget(btn_short_adv, 1)
-        r_lay.addLayout(dur_row)
-
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(4)
-        l_pre = QLabel("快速長度")
-        l_pre.setObjectName("FieldLabel")
-        l_pre.setFixedWidth(56)
-        preset_row.addWidget(l_pre)
-        for sec in (15, 30, 45, 60):
-            b = QPushButton(f"+{sec}s")
-            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            b.clicked.connect(lambda _=False, s=sec: self._set_short_duration_from_start(s))
-            preset_row.addWidget(b, 1)
-        r_lay.addLayout(preset_row)
-
-        self.lbl_short_summary = QLabel("切片長度：30.0 秒")
-        self.lbl_short_summary.setStyleSheet(theme.text(theme.OK, bold=True))
-        r_lay.addWidget(self.lbl_short_summary)
-
-        self.lbl_multi_shorts = QLabel("多段精華：未額外排程（僅輸出上方主切片）")
-        self.lbl_multi_shorts.setStyleSheet(theme.text(theme.HINT))
-        self.lbl_multi_shorts.setWordWrap(True)
-        r_lay.addWidget(self.lbl_multi_shorts)
-        lay.addWidget(c_rng)
-
-        # 多支 9:16 切片時間軸管理卡片（預設空，需要輸出 2 支以上 9:16 時可新增並各自指定背景與時間軸）
-        c_extra, ex_lay = make_card("多支 9:16 切片時間軸（可各自選背景）", "預設僅輸出 1 支 9:16；有需要輸出 2 支以上時再新增，各自獨立拖曳時間軸與背景")
-        ex_btn_row = QHBoxLayout()
-        ex_btn_row.setSpacing(6)
-        self.btn_add_extra_short = QPushButton("＋ 新增第 2 支 9:16 切片時間軸")
-        self.btn_add_extra_short.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_add_extra_short.setToolTip("新增獨立 9:16 切片時間軸（最多共 5 支），可直接在底部時間軸拖曳拉桿並指定不同影片或圖片背景")
-        self.btn_add_extra_short.clicked.connect(self._add_new_extra_short_timeline)
-        ex_btn_row.addWidget(self.btn_add_extra_short, 1)
-
-        self.btn_clear_extra_shorts = QPushButton("清空額外切片")
-        self.btn_clear_extra_shorts.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_clear_extra_shorts.clicked.connect(self._clear_multi_shorts)
-        self.btn_clear_extra_shorts.hide()
-        ex_btn_row.addWidget(self.btn_clear_extra_shorts)
-        ex_lay.addLayout(ex_btn_row)
-
-        self.extra_shorts_container = QWidget()
-        self.extra_shorts_layout = QVBoxLayout(self.extra_shorts_container)
-        self.extra_shorts_layout.setContentsMargins(0, 2, 0, 0)
-        self.extra_shorts_layout.setSpacing(8)
-        ex_lay.addWidget(self.extra_shorts_container)
-        lay.addWidget(c_extra)
-
-        c_st, st_lay = make_card("9:16 直式專屬排版與安全區", "已內建 Reels / Shorts / TikTok 避開按鈕區排版")
-        guide_row = QHBoxLayout()
-        guide_row.setSpacing(8)
-        lp_lbl = QLabel("平台安全區")
-        lp_lbl.setObjectName("FieldLabel")
-        self.cb_short_platform = PlainComboBox()
-        self.cb_short_platform.addItems(["YouTube Shorts", "TikTok", "IG Reels"])
-        self.cb_short_platform.currentTextChanged.connect(lambda t: self.canvas.set_short_platform(t))
-        self.sw_short_yt_guide = ToggleSwitch("顯示參考框")
-        self.sw_short_yt_guide.setToolTip("於 9:16 預覽畫布顯示半透明平台介面按鈕安全區（僅預覽參考，絕不輸出到影片）")
-        self.sw_short_yt_guide.setChecked(False)
-        self.sw_short_yt_guide.toggled.connect(lambda checked: self.canvas.set_yt_shorts_guide(checked) if hasattr(self, "canvas") else None)
-        guide_row.addWidget(lp_lbl)
-        guide_row.addWidget(self.cb_short_platform, 1)
-        guide_row.addWidget(self.sw_short_yt_guide)
-        st_lay.addLayout(guide_row)
-
-        st_grid = QGridLayout()
-        st_grid.setHorizontalSpacing(10)
-        st_grid.setVerticalSpacing(7)
-        st_grid.setColumnStretch(0, 1)
-        st_grid.setColumnStretch(1, 1)
-
-        self.sw_short_cd = ToggleSwitch("黑膠 CD")
-        self.sw_short_cd.setChecked(True)
-        self.sw_short_cd.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
-        self.sw_short_wave = ToggleSwitch("動態聲浪")
-        self.sw_short_wave.setChecked(True)
-        self.sw_short_wave.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
-        self.sw_short_pb = ToggleSwitch("進度條")
-        self.sw_short_pb.setChecked(True)
-        self.sw_short_pb.toggled.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
-        self.sw_short_fade = ToggleSwitch("頭尾 0.8s 淡入淡出")
-        self.sw_short_fade.setToolTip("在 9:16 短片開頭與結尾套用 0.8 秒音畫淡入淡出")
-        self.sw_short_fade.setChecked(True)
-        self.sw_short_loop = ToggleSwitch("區間循環試聽")
-        self.sw_short_loop.setToolTip("於 9:16 預覽模式下自動循環播放切片區間")
-        self.sw_short_loop.setChecked(True)
-        # 右側按讚＋左下訂閱動態引導設定（對應 YT Shorts 手機版按鈕位置，支援畫布各自拖曳微調）
-        self.sw_short_cta = ToggleSwitch("按讚＋訂閱引導")
-        self.sw_short_cta.setToolTip("對應 YouTube Shorts 手機版按鈕位置：右側「按讚 »」指原生讚鈕、左下「訂閱頻道 ⌄」指左下訂閱鈕，兩者皆可獨立拖曳")
-        self.sw_short_cta.setChecked(False)
-        self.sw_short_cta.toggled.connect(lambda: self.update_live_preview() if (self.preview_mode == "short" or normalize_aspect_key(self.cb_aspect.currentText()) == "9:16") else None)
-
-        st_grid.addWidget(self.sw_short_loop, 0, 0)
-        st_grid.addWidget(self.sw_short_fade, 0, 1)
-        st_lay.addLayout(st_grid)
-
-        self.short_cta_opts_box = QWidget()
-        cta_grid = QGridLayout(self.short_cta_opts_box)
-        cta_grid.setContentsMargins(0, 0, 0, 0)
-        cta_grid.setHorizontalSpacing(10)
-        l_cs = QLabel("引導視覺風格")
-        l_cs.setObjectName("FieldLabel")
-        self.cb_short_cta_style = PlainComboBox()
-        self.cb_short_cta_style.addItems(SHORT_CTA_STYLES)
-        self.cb_short_cta_style.setCurrentText("🔴 YouTube 經典紅白")
-        self.cb_short_cta_style.currentTextChanged.connect(lambda: self.update_live_preview() if (self.preview_mode == "short" or normalize_aspect_key(self.cb_aspect.currentText()) == "9:16") else None)
-        cta_grid.addWidget(l_cs, 0, 0)
-        cta_grid.addWidget(self.cb_short_cta_style, 1, 0)
-
-        l_ct = QLabel("引導出現時機")
-        l_ct.setObjectName("FieldLabel")
-        self.cb_short_cta_timing = PlainComboBox()
-        self.cb_short_cta_timing.addItems(SHORT_CTA_TIMINGS)
-        self.cb_short_cta_timing.setCurrentText("僅在結尾提示 (最後 4 秒)")
-        self.cb_short_cta_timing.setToolTip("結尾 4 秒提示在暫停預覽時仍會顯示方便拖曳排版，按下播放或輸出影片時依實際時機平滑滑入")
-        self.cb_short_cta_timing.currentTextChanged.connect(lambda: self.update_live_preview() if (self.preview_mode == "short" or normalize_aspect_key(self.cb_aspect.currentText()) == "9:16") else None)
-        cta_grid.addWidget(l_ct, 0, 1)
-        cta_grid.addWidget(self.cb_short_cta_timing, 1, 1)
-        self.short_cta_opts_box.setEnabled(self.sw_short_cta.isChecked())
-        self.sw_short_cta.toggled.connect(self.short_cta_opts_box.setEnabled)
-        st_lay.addWidget(self.short_cta_opts_box)
-
-        sg = QGridLayout()
-        sg.setHorizontalSpacing(10)
-        lsf = QLabel("直式字幕字級")
-        lsf.setObjectName("FieldLabel")
-        self.cb_short_fsize = PlainComboBox()
-        self.cb_short_fsize.addItems(["42 (適中)", "50 (標準)", "56 (大)", "64 (特大)"])
-        self.cb_short_fsize.setCurrentText("56 (大)")
-        self.cb_short_fsize.currentTextChanged.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
-        sg.addWidget(lsf, 0, 0)
-        sg.addWidget(self.cb_short_fsize, 1, 0)
-
-        lsb = QLabel("直式字幕底框")
-        lsb.setObjectName("FieldLabel")
-        self.cb_short_backdrop = PlainComboBox()
-        self.cb_short_backdrop.addItems(SUBTITLE_BACKDROPS)
-        self.cb_short_backdrop.setCurrentText("微霧膠囊底框")
-        self.cb_short_backdrop.currentTextChanged.connect(lambda: self.update_live_preview() if self.preview_mode == "short" else None)
-        sg.addWidget(lsb, 0, 1)
-        sg.addWidget(self.cb_short_backdrop, 1, 1)
-        st_lay.addLayout(sg)
-
-        wave_s_row = QHBoxLayout()
-        wave_s_row.setSpacing(8)
-        l_sws = QLabel("直式聲浪樣式")
-        l_sws.setObjectName("FieldLabel")
-        self.cb_short_wave_style = PlainComboBox()
-        self.cb_short_wave_style.addItems(["跟隨主片樣式"] + list(WAVE_STYLES))
-        self.cb_short_wave_style.setCurrentText("跟隨主片樣式")
-        self.cb_short_wave_style.setToolTip("可單獨為 9:16 短片指定專屬聲浪樣式（不受主片與切換主題影響），或維持「跟隨主片樣式」")
-        self.cb_short_wave_style.currentTextChanged.connect(
-            lambda: self.update_live_preview() if self.preview_mode == "short" else None
-        )
-        wave_s_row.addWidget(l_sws)
-        wave_s_row.addWidget(self.cb_short_wave_style, 1)
-        st_lay.addLayout(wave_s_row)
-
-        # 9:16 專屬聲浪上下位置微調滑桿（也可直接在 9:16 預覽畫布上直接上下拖曳聲浪！）
-        sw_hdr = QHBoxLayout()
-        l_swy = QLabel("直式聲浪上下位置偏移")
-        l_swy.setObjectName("FieldLabel")
-        self.lbl_short_wave_y = QLabel("0 px")
-        self.lbl_short_wave_y.setStyleSheet(theme.text(theme.TEXT_2, bold=True, numbers=True))
-        sw_hdr.addWidget(l_swy)
-        sw_hdr.addStretch()
-        sw_hdr.addWidget(self.lbl_short_wave_y)
-        st_lay.addLayout(sw_hdr)
-
-        self.sl_short_wave_y = QSlider(Qt.Orientation.Horizontal)
-        self.sl_short_wave_y.setRange(-650, 550)
-        self.sl_short_wave_y.setValue(0)
-        self.sl_short_wave_y.valueChanged.connect(self._on_short_wave_slider_changed)
-        st_lay.addWidget(self.sl_short_wave_y)
-
-        # 9:16 開場歌名標題卡上下位置微調滑桿（也可直接在 9:16 預覽畫布上自由拖曳 X/Y！）
-        si_hdr = QHBoxLayout()
-        l_siy = QLabel("開場歌名上下位置偏移")
-        l_siy.setObjectName("FieldLabel")
-        l_siy.setToolTip("調整 9:16 直式短片進場 4 秒歌名標題卡的高度；也可直接在右側 9:16 預覽畫布上滑鼠拖曳微調")
-        self.lbl_short_intro_y = QLabel("0 px")
-        self.lbl_short_intro_y.setStyleSheet(theme.text(theme.TEXT_2, bold=True, numbers=True))
-        si_hdr.addWidget(l_siy)
-        si_hdr.addStretch()
-        si_hdr.addWidget(self.lbl_short_intro_y)
-        st_lay.addLayout(si_hdr)
-
-        self.sl_short_intro_y = QSlider(Qt.Orientation.Horizontal)
-        self.sl_short_intro_y.setRange(-380, 960)
-        self.sl_short_intro_y.setValue(0)
-        self.sl_short_intro_y.setToolTip("往左移上、往右移下；也可直接在 9:16 預覽畫布上用滑鼠拖曳開場歌名調整 X/Y 位置")
-        self.sl_short_intro_y.valueChanged.connect(self._on_short_intro_slider_changed)
-        st_lay.addWidget(self.sl_short_intro_y)
-
-        # 9:16 獨立 Remotion 商業排版設定（完全獨立於 16:9 主片，開啟即於主畫布 30fps 即時預覽）
-        srem_top = QHBoxLayout()
-        srem_top.setSpacing(8)
-        self.sw_short_remotion = ToggleSwitch("9:16 獨立使用 Remotion 商業排版（不影響 16:9 主片）")
-        self.sw_short_remotion.setChecked(False)
-        self.sw_short_remotion.setToolTip("開啟後直接於 9:16 主預覽畫布即時顯示（16:9 圓角封面＋動態字舞台＋滾動歌詞），不影響 16:9 主片")
-
-        def _on_short_remotion_toggled(checked: bool):
-            if checked and not getattr(self, "_suppress_ui_events", False) and self.preview_mode != "short":
-                self.set_preview_mode("short")
-            else:
-                self.update_live_preview()
-
-        self.sw_short_remotion.toggled.connect(_on_short_remotion_toggled)
-        srem_top.addWidget(self.sw_short_remotion)
-        srem_top.addStretch()
-        st_lay.addLayout(srem_top)
-
-        srem_grid = QGridLayout()
-        srem_grid.setHorizontalSpacing(8)
-        srem_grid.setVerticalSpacing(6)
-        l_srtpl = QLabel("9:16 專屬模板")
-        l_srtpl.setObjectName("FieldLabel")
-        self.cb_short_remotion_template = PlainComboBox()
-        self.cb_short_remotion_template.addItems([
-            "✨ 奢華金框播放卡（16:9 圓角卡＋動態字舞台＋滾動歌詞）",
-            "🌸 全螢幕日系海報",
-        ])
-        self.cb_short_remotion_template.currentIndexChanged.connect(
-            lambda _=0: self.update_live_preview() if self.preview_mode == "short" else None
-        )
-        l_srfnt = QLabel("9:16 藝術字體")
-        l_srfnt.setObjectName("FieldLabel")
-        self.cb_short_remotion_font = PlainComboBox()
-        self.cb_short_remotion_font.addItems([
-            "日系商業明朝 (Shippori Mincho)",
-            "古風書法文楷 (霞鶩文楷)",
-        ])
-        self.cb_short_remotion_font.currentIndexChanged.connect(
-            lambda _=0: self.update_live_preview() if self.preview_mode == "short" else None
-        )
-        srem_grid.addWidget(l_srtpl, 0, 0)
-        srem_grid.addWidget(self.cb_short_remotion_template, 0, 1)
-        srem_grid.addWidget(l_srfnt, 1, 0)
-        srem_grid.addWidget(self.cb_short_remotion_font, 1, 1)
-
-        l_sr_bleft = QLabel("左上角自訂標籤")
-        l_sr_bleft.setObjectName("FieldLabel")
-        self.ent_short_brand_left = QLineEdit("")
-        self.ent_short_brand_left.setPlaceholderText("例如：國風搖滾 || 140 BPM（留空自動顯示 BPM）")
-        self.ent_short_brand_left.setToolTip("顯示於 9:16 商業排版左上角呼吸燈旁；可自訂曲風、BPM（支援 主標||副標）")
-        self.ent_short_brand_left.textChanged.connect(
-            lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
-        )
-        srem_grid.addWidget(l_sr_bleft, 2, 0)
-        srem_grid.addWidget(self.ent_short_brand_left, 2, 1)
-
-        l_sr_brand = QLabel("右上角頻道文字")
-        l_sr_brand.setObjectName("FieldLabel")
-        self.ent_short_brand_right = QLineEdit("")
-        self.ent_short_brand_right.setPlaceholderText("輸入頻道名稱（支援 主標||副標，留空沿用主海報）")
-        self.ent_short_brand_right.setToolTip("顯示於 9:16 商業排版右上角；可單獨輸入文字，或搭配下方 Logo 圖片一起顯示")
-        self.ent_short_brand_right.textChanged.connect(
-            lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
-        )
-        srem_grid.addWidget(l_sr_brand, 3, 0)
-        srem_grid.addWidget(self.ent_short_brand_right, 3, 1)
-
-        l_sr_sub = QLabel("歌名下方副標")
-        l_sr_sub.setObjectName("FieldLabel")
-        self.ent_short_subtitle = QLineEdit("")
-        self.ent_short_subtitle.setPlaceholderText("選填（留空自動顯示：頻道名 • 曲風標籤）")
-        self.ent_short_subtitle.setToolTip("顯示於 9:16 商業排版歌名正下方的小字副標，例如：矽基千音  •  GUOFENG ELECTRONIC")
-        self.ent_short_subtitle.textChanged.connect(
-            lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
-        )
-        srem_grid.addWidget(l_sr_sub, 4, 0)
-        srem_grid.addWidget(self.ent_short_subtitle, 4, 1)
-
-        l_sr_logo = QLabel("右上角 Logo 圖")
-        l_sr_logo.setObjectName("FieldLabel")
-        sr_logo_row = QHBoxLayout()
-        sr_logo_row.setSpacing(6)
-        self.ent_short_brand_logo = QLineEdit("")
-        self.ent_short_brand_logo.setPlaceholderText("可選：上傳透明底 PNG / Logo 圖片")
-        self.ent_short_brand_logo.setToolTip("上傳頻道 Logo 圖片（推薦透明底 PNG），將自動等比縮放顯示於 9:16 商業排版右上角")
-        self.ent_short_brand_logo.textChanged.connect(
-            lambda _="": self.update_live_preview() if self.preview_mode == "short" else None
-        )
-        btn_sr_logo_pick = QPushButton("上傳 Logo")
-        btn_sr_logo_pick.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-
-        def _pick_short_brand_logo():
-            start_dir = os.path.dirname(self.ent_short_brand_logo.text().strip()) or self.last_dir
-            p, _ = QFileDialog.getOpenFileName(
-                self,
-                "選擇右上角頻道 Logo 圖片",
-                start_dir,
-                "圖片檔案 (*.png *.webp *.jpg *.jpeg *.bmp);;所有檔案 (*.*)",
-            )
-            if p:
-                self.last_dir = os.path.dirname(p)
-                self.ent_short_brand_logo.setText(p)
-
-        btn_sr_logo_pick.clicked.connect(_pick_short_brand_logo)
-        btn_sr_logo_clear = theme.icon_only(QPushButton(), "close", "清除 Logo", size=14)
-        btn_sr_logo_clear.setFixedSize(theme.CONTROL_H, theme.CONTROL_H)
-        btn_sr_logo_clear.setToolTip("清除右上角 Logo 圖片")
-        btn_sr_logo_clear.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_sr_logo_clear.clicked.connect(lambda: self.ent_short_brand_logo.setText(""))
-        sr_logo_row.addWidget(self.ent_short_brand_logo, 1)
-        sr_logo_row.addWidget(btn_sr_logo_pick)
-        sr_logo_row.addWidget(btn_sr_logo_clear)
-        srem_grid.addWidget(l_sr_logo, 5, 0)
-        srem_grid.addLayout(sr_logo_row, 5, 1)
-
-        l_sr_blur = QLabel("背景模糊度")
-        l_sr_blur.setObjectName("FieldLabel")
-        sr_blur_row = QHBoxLayout()
-        sr_blur_row.setSpacing(6)
-        self.sl_short_remotion_blur = QSlider(Qt.Orientation.Horizontal)
-        self.sl_short_remotion_blur.setRange(0, 50)
-        self.sl_short_remotion_blur.setValue(18)
-        self.sl_short_remotion_blur.setToolTip("調整 9:16 商業排版背景的高斯模糊強度（0 = 不模糊，預設 18 px，50 = 強烈柔焦）")
-        self.lbl_short_remotion_blur = QLabel("18 px")
-        self.lbl_short_remotion_blur.setObjectName("FieldLabel")
-        self.lbl_short_remotion_blur.setFixedWidth(40)
-        self.lbl_short_remotion_blur.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-        def _on_sr_blur_changed(val: int):
-            self.lbl_short_remotion_blur.setText(f"{int(val)} px")
-            if self.preview_mode == "short":
-                self.update_live_preview()
-
-        self.sl_short_remotion_blur.valueChanged.connect(_on_sr_blur_changed)
-        sr_blur_row.addWidget(self.sl_short_remotion_blur, 1)
-        sr_blur_row.addWidget(self.lbl_short_remotion_blur)
-        srem_grid.addWidget(l_sr_blur, 6, 0)
-        srem_grid.addLayout(sr_blur_row, 6, 1)
-        st_lay.addLayout(srem_grid)
-
-        # 單排底部動作列（移除與舞台頂部重複的「切換 9:16 預覽」按鈕）
-        act_row = QHBoxLayout()
-        act_row.setSpacing(6)
-        btn_rst_s = QPushButton("重置座標")
-        btn_rst_s.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_rst_s.clicked.connect(self.reset_short_positions)
-        act_row.addWidget(btn_rst_s, 1)
-        st_lay.addLayout(act_row)
-        lay.addWidget(c_st)
-
-        lay.addStretch()
-        scroll.setWidget(inner)
-        return scroll
 
     # ==================== 右欄：沉浸式電影預覽舞台 & 精簡輸出條 ====================
     def _build_stage_pane(self) -> QFrame:
@@ -4278,7 +3846,7 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
 
             hdr = QHBoxLayout()
             hdr.setSpacing(6)
-            lbl_tag = QLabel(f"S{slot_num} · 9:16 切片 #{slot_num}")
+            lbl_tag = QLabel(f"第 {slot_num} 支")
             lbl_tag.setStyleSheet(theme.text(accent, bold=True))
             lbl_sum = QLabel("")
             lbl_sum.setStyleSheet(theme.text(theme.HINT, numbers=True))
@@ -4289,52 +3857,32 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
             btn_del.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             btn_del.clicked.connect(lambda _=False, ex_i=idx: self._remove_extra_short_timeline(ex_i))
             hdr.addWidget(lbl_tag)
-            hdr.addWidget(lbl_sum)
             hdr.addStretch()
             hdr.addWidget(btn_prev)
             hdr.addWidget(btn_del)
             bl.addLayout(hdr)
+            bl.addWidget(lbl_sum)
 
-            t_row = QHBoxLayout()
-            t_row.setSpacing(4)
-            l_s = QLabel("起")
-            l_s.setStyleSheet(theme.text(theme.HINT))
-            ent_s = QLineEdit(self._format_mmss_short(clip["start"]))
-            ent_s.setStyleSheet(theme.text(accent, bold=True, numbers=True))
-            ent_s.textChanged.connect(lambda _t="", ex_i=idx: self._on_extra_short_time_text_changed(ex_i))
-            btn_cs = QPushButton("設目前")
-            btn_cs.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            btn_cs.clicked.connect(lambda _=False, ex_i=idx: self._set_extra_short_boundary(ex_i, "start"))
+            fields = []
+            for which, title in (("start", "起點"), ("end", "終點")):
+                field = QLineEdit(self._format_mmss_short(clip[which]))
+                field.textChanged.connect(lambda _t="", ex_i=idx: self._on_extra_short_time_text_changed(ex_i))
+                here = QPushButton("設為目前時間")
+                here.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+                here.clicked.connect(lambda _=False, ex_i=idx, w=which: self._set_extra_short_boundary(ex_i, w))
+                bl.addWidget(stacked(title, field, here))
+                fields.append(field)
+            ent_s, ent_e = fields
 
-            l_e = QLabel("終")
-            l_e.setStyleSheet(theme.text(theme.HINT))
-            ent_e = QLineEdit(self._format_mmss_short(clip["end"]))
-            ent_e.setStyleSheet(theme.text(theme.TEXT_2, bold=True, numbers=True))
-            ent_e.textChanged.connect(lambda _t="", ex_i=idx: self._on_extra_short_time_text_changed(ex_i))
-            btn_ce = QPushButton("設目前")
-            btn_ce.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            btn_ce.clicked.connect(lambda _=False, ex_i=idx: self._set_extra_short_boundary(ex_i, "end"))
-
-            t_row.addWidget(l_s)
-            t_row.addWidget(ent_s, 1)
-            t_row.addWidget(btn_cs)
-            t_row.addWidget(l_e)
-            t_row.addWidget(ent_e, 1)
-            t_row.addWidget(btn_ce)
-            bl.addLayout(t_row)
-
-            lv = QLabel(f"S{slot_num} 專屬背景影片 / 圖片（留空跟隨第 1 支 9:16 背景）")
-            lv.setStyleSheet(theme.text(theme.HINT))
-            bl.addWidget(lv)
             r_v, ent_v = self._make_file_row(
-                "拖入或選擇 .mp4 / .jpg / .png（留空沿用主 9:16）",
+                "留空沿用第 1 支的背景",
                 "影片或圖片 (*.mp4 *.mov *.avi *.mkv *.jpg *.png *.jpeg *.webp)",
                 lambda p, ex_i=idx: self._on_extra_short_visual_selected(ex_i, p),
                 clear_cb=lambda ex_i=idx: self._clear_extra_short_visual(ex_i),
             )
             if clip.get("visual_path"):
                 ent_v.setText(clip["visual_path"])
-            bl.addLayout(r_v)
+            bl.addWidget(stacked("背景圖片或影片", r_v))
 
             self.extra_shorts_layout.addWidget(box)
             self._extra_short_rows.append({
@@ -4372,26 +3920,21 @@ class DreamerStudioWindow(SettingsPanels, CompilationMixin, ProjectMixin, Render
             return
         clips = self._get_normalized_extra_shorts()
         if not clips:
-            self.lbl_multi_shorts.setText("多段精華：未額外排程（僅輸出上方主切片）")
-            self.lbl_multi_shorts.setStyleSheet(theme.text(theme.HINT))
+            self.lbl_multi_shorts.setText("目前輸出 1 支短片。")
             if hasattr(self, "btn_add_extra_short"):
-                self.btn_add_extra_short.setText("＋ 新增第 2 支 9:16 切片時間軸")
+                self.btn_add_extra_short.setText("新增第 2 支短片")
                 self.btn_add_extra_short.setEnabled(True)
             if hasattr(self, "btn_clear_extra_shorts"):
                 self.btn_clear_extra_shorts.hide()
         else:
-            parts = []
-            for i, c in enumerate(clips, start=2):
-                bg_tag = f"·{os.path.basename(c['visual_path'])[:10]}" if c.get("visual_path") else ""
-                parts.append(f"S{i} {self._format_mmss_short(c['start'])}~{self._format_mmss_short(c['end'])}{bg_tag}")
-            self.lbl_multi_shorts.setText(f"額外排程 {len(clips)} 支（共 {len(clips) + 1} 支 9:16）：" + "、".join(parts))
-            self.lbl_multi_shorts.setStyleSheet(theme.text(theme.TEXT_2, bold=True))
+            self.lbl_multi_shorts.setText(f"共輸出 {len(clips) + 1} 支短片。")
             if hasattr(self, "btn_add_extra_short"):
                 next_n = len(clips) + 2
-                self.btn_add_extra_short.setText(f"＋ 新增第 {next_n} 支 9:16 切片時間軸" if len(clips) < 4 else "已達上限（共 5 支 9:16）")
+                self.btn_add_extra_short.setText(f"新增第 {next_n} 支短片" if len(clips) < 4 else "已達上限（共 5 支）")
                 self.btn_add_extra_short.setEnabled(len(clips) < 4)
             if hasattr(self, "btn_clear_extra_shorts"):
                 self.btn_clear_extra_shorts.show()
+        self.lbl_short_first.setVisible(bool(clips))
         if rebuild_cards:
             self._rebuild_extra_short_cards()
         self._sync_mon_short_slot_combo()

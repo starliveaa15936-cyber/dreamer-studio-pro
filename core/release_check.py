@@ -188,7 +188,7 @@ def run(extended=False):
                 win.show()
                 app.processEvents()
                 results["workspace"] = (
-                    not win.grab().isNull() and len(win._pages) == 16 and len(win._left_pages) == 4
+                    not win.grab().isNull() and len(win._pages) == 20 and len(win._left_pages) == 4
                 )
                 results["image_default"] = Job("studio", "test").seconds == 0
                 if extended:

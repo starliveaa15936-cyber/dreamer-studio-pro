@@ -26,13 +26,12 @@ TITLES = {
     "prelude": "電影前奏", "ending": "片頭與片尾", "cta": "按讚訂閱引導", "overlay": "覆蓋片段", "sound": "音效片段",
     "compilation": "長合輯",
 }
-# The vertical short keeps its own values for these; they still share one page, opened at the control named here.
-ON_SHORT_PAGE = {"video": None, "lyrics": "cb_short_fsize", "wave": "cb_short_wave_style", "title": "sl_short_intro_y",
-                 "cta": "cb_short_cta_style"}
+# The vertical short keeps its own values for these, on panels of their own (see short_panels).
+SHORT_PAGES = {"video": "short_video", "lyrics": "short_lyrics", "wave": "short_wave", "title": "short_title"}
 # What the pointer can hit in the picture, and what that selects.
 PICTURE_PARTS = {"intro_card": "title", "sub": "lyrics", "cd": "cd", "pb": "progress", "cta_like": "cta",
                  "cta_sub": "cta", "watermark": "logo", "wave": "wave"}
-OLD_TABS = {"studio": "music", "visual": "video", "layout": "video"}
+OLD_TABS = {"studio": "music", "visual": "video", "layout": "video", "shorts": "short_video"}
 NARROW, WIDE = 304, 448
 
 
@@ -122,10 +121,14 @@ class SettingsPanels:
 
     def _show_selection(self):
         kind, short = self.selection, self.preview_mode == "short"
-        shared = kind == "cta" or (short and kind in ON_SHORT_PAGE)
-        page = self._pages["shorts" if shared else kind]
-        self.panel_title.setText("直式短片" if short and kind == "video" else TITLES[kind] + ("（直式）" if shared else ""))
+        own = short and kind in SHORT_PAGES
+        page = self._pages[SHORT_PAGES[kind] if own else kind]
+        whole = "整支短片" if short else TITLES["video"]
+        self.panel_title.setText(whole if kind == "video" else TITLES[kind] + ("（直式）" if own else ""))
+        self.btn_whole_video.setText(whole)
+        self.btn_whole_video.setToolTip(f"取消選取，回到{whole}的設定 (Esc)")
         self.btn_whole_video.setVisible(kind != "video")
+        self.shared_note.setVisible(short and not own and kind not in ("cta", "progress", "compilation"))
         if isinstance(page, SelectionPanel):
             page.set_mode(self.preview_mode)
         self.tab_stack.setCurrentWidget(page)
@@ -136,8 +139,6 @@ class SettingsPanels:
         for row in getattr(self, "element_rows", {}).values():
             row.set_selected(row.kind == kind)
         self._fit_panel()
-        if shared and ON_SHORT_PAGE[kind]:
-            self._scroll_to(page, getattr(self, ON_SHORT_PAGE[kind]))
         if hasattr(self, "canvas"):
             self._update_canvas_guides()
 
@@ -148,16 +149,18 @@ class SettingsPanels:
         QTimer.singleShot(0, go)
 
     def reveal(self, widget):
-        """Open the settings at one control, wherever it lives."""
-        name = next(k for k, page in self._pages.items() if page.isAncestorOf(widget))
-        if name == "shorts":
-            self.set_preview_mode("short")
-            self.select("video", reopen=True)
+        """Open the settings at one control, wherever it lives, in the picture it belongs to."""
+        name, page = next((k, p) for k, p in self._pages.items() if p.isAncestorOf(widget))
+        kind = next((k for k, own in SHORT_PAGES.items() if own == name), name)
+        if kind != name or name == "cta":
+            mode = "short"
+        elif name in SHORT_PAGES or name == "prelude" or (isinstance(page, SelectionPanel) and page.is_wide_only(widget)):
+            mode = "main"
         else:
-            if name in ON_SHORT_PAGE and self.preview_mode == "short":
-                self.set_preview_mode("main")
-            self.select(name, reopen=True)
-        page = self._pages[name]
+            mode = self.preview_mode
+        if mode != self.preview_mode:
+            self.set_preview_mode(mode)
+        self.select(kind, reopen=True)
         if isinstance(page, SelectionPanel) and page.holds_more(widget):
             page.unfold()
         self._scroll_to(page, widget)
@@ -166,13 +169,13 @@ class SettingsPanels:
         """Older callers name a page of settings. ``index`` is accepted for them."""
         if tab_id in ("export", "render"):
             self.open_export(advanced=tab_id == "render")
-        elif tab_id == "shorts":
-            self.set_preview_mode("short")
-            self.select("video", reopen=True)
         elif tab_id == "layout":
             self.reveal(self.ent_main_trim_start)
         else:
-            self.select(OLD_TABS.get(tab_id, tab_id), reopen=True)
+            name = OLD_TABS.get(tab_id, tab_id)
+            if name in SHORT_PAGES.values():
+                self.set_preview_mode("short")
+            self.select(next((k for k, own in SHORT_PAGES.items() if own == name), name), reopen=True)
 
     def open_music(self):
         """The music track was clicked; without a song this is where one is chosen."""
@@ -202,20 +205,24 @@ class SettingsPanels:
         fold.clicked.connect(self._fold_settings)
         head.addWidget(fold)
         lay.addLayout(head)
+        self.shared_note = hint("這裡的設定跟橫式主片共用，兩邊會一起改變。")
+        self.shared_note.hide()
+        lay.addWidget(self.shared_note)
 
         self._pages = {}
         self.tab_stack = QStackedWidget()
         self._build_shared_controls()
+        self._build_short_switches()
         for name, build in (("music", self._build_music_panel), ("prelude", self._build_prelude_panel),
                             ("video", self._build_video_panel), ("lyrics", self._build_lyrics_panel),
                             ("cd", self._build_cd_panel), ("wave", self._build_wave_panel),
                             ("progress", self._build_progress_panel), ("particles", self._build_particles_panel),
                             ("title", self._build_title_panel), ("logo", self._build_logo_panel),
-                            ("ending", self._build_ending_panel), ("shorts", self._build_tab_shorts),
+                            ("ending", self._build_ending_panel), ("cta", self._build_cta_panel),
+                            ("short_video", self._build_short_video_panel), ("short_lyrics", self._build_short_lyrics_panel),
+                            ("short_wave", self._build_short_wave_panel), ("short_title", self._build_short_title_panel),
                             ("compilation", self._build_tab_compilation)):
             self._add_page(name, build())
-        self._progress_twins["short"] = _twin("顯示進度條", self.sw_short_pb)
-        self._pages["progress"].add(self._progress_twins["short"])
         lay.addWidget(self.tab_stack, 1)
         self._panel_width = NARROW
         self._narrow_width = NARROW
@@ -230,8 +237,8 @@ class SettingsPanels:
         self.tab_stack.addWidget(page)
 
     def _fit_panel(self):
-        """The pages for the short and the compilation are not split up yet and need more room."""
-        wide = self.preview_mode == "short" or self.selection in ("cta", "compilation")
+        """The page for the compilation is not split up yet and needs more room."""
+        wide = self.selection == "compilation"
         width = WIDE if wide else self._narrow_width
         changed = width != self._panel_width
         if changed and hasattr(self, "columns"):
@@ -514,8 +521,8 @@ class SettingsPanels:
 
     def _build_progress_panel(self):
         p = SelectionPanel()
-        self._progress_twins = {"main": _twin("顯示進度條", self.sw_pb)}
-        p.add(self._progress_twins["main"])
+        self._progress_twins = {"main": _twin("顯示進度條", self.sw_pb), "short": _twin("顯示進度條", self.sw_short_pb)}
+        p.add(*self._progress_twins.values())
         self.cb_pb_x, self.cb_pb_y = self._offset(p, "水平位置", "垂直位置")
         return p
 
