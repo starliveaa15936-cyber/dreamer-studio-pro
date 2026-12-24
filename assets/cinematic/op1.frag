@@ -68,7 +68,7 @@ void main(){
  vec2 delta=vec2(pr*(.75+.2*sin(t)),pr*.32);
  v+=delta*(1.-dep);
  if(idx==4||idx==7||idx==11||idx==8||idx==5||idx==12){
-  float fl=dep*smoothstep(.13,.4,abs(v.x-.52))*smoothstep(.06,.22,v.y);
+  float fl=dep*smoothstep(.13,.4,abs(v.x-aim.x))*smoothstep(.06,.22,v.y);
   v.y+=.011*fl*flow;
  }
  vec3 src=getpic(v);
@@ -105,7 +105,7 @@ void main(){
   color+=vec3(1.,.65,.31)*light*(shaft*.17+.11);
  }
  if(t<1.27){
-  float dist=length((v-vec2(.661,.355))*vec2(1.78,1.));
+  float dist=length((v-aim)*vec2(1.78,1.));
   color+=vec3(1.,.017,.005)*exp(-dist*52.)*(1.2+hit);
   float slit=abs(p.y+p.x*.14);
   color*=1.-smoothstep(.005,.055,slit-.68*smoothstep(.13,.91,t));
@@ -125,7 +125,7 @@ void main(){
  }
  if(t>13.42&&t<14.25){
    float age=t-13.42;
-   vec2 point=(vec2(.662,.199)-cam.xy)*vec2(1.77778,1.)/cam.z;
+   vec2 point=(aim-cam.xy)*vec2(1.77778,1.)/cam.z;
    vec2 d=p-rot(-cam.w)*point;
    float radius=length(d);
    float phase=atan(d.y,d.x);
@@ -139,10 +139,11 @@ void main(){
  if(title>0.){
   vec2 q=rot(.16)*p;
   float cloud=ns(q*vec2(4.,8.)+vec2(-1.,.5)*t);
-  vec3 bg=.015*vec3(.51,.61,1.)+color*.24;
+  vec2 near=(v-aim)*vec2(1.78,1.)/cam.z;
+  vec3 bg=.015*vec3(.51,.61,1.)+color*(.24+(drop==0.?0.:.5*exp(-dot(near,near)*9.)));
   bg+=vec3(.31,.009,.027)*(.16+.74*cloud)*exp(-abs(q.y+.13)*6.);
   for(int i=0;i<6;i++)bg+=blood*filament(q,1.6,float(i)*.06,.0012)*.31;
-  color=mix(color,mark(p,bg),title);
+  color=mix(color,mark((p-vec2(0.,drop))/(drop==0.?1.:.8),bg),title);
  }
  if(tt>0.){
   vec2 q=rot(.29)*p;
@@ -161,7 +162,7 @@ void main(){
  color=clamp(color,0.,1.);
  if(t>24.6){
   float e=smoothstep(24.6,26.55,t);
-  vec2 q=vec2(.438,.352)+(uv-vec2(.438,.352))*(.68+.32*smoothstep(24.6,27.14,t));
+  vec2 q=home+(uv-home)*(.68+.32*smoothstep(24.6,27.14,t));
   vec3 last=texture(second,q).rgb;
   float across=e*1.86-.45-uv.x+.38*(uv.y-.5);float wipe=smoothstep(-.18,.21,across);color+=vec3(.94,.38,.16)*(.36*exp(-abs(across)*7.)+.51*exp(-abs(across)*150.))*sin(e*3.14159);
   color=mix(color,last,wipe);

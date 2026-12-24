@@ -55,10 +55,13 @@ class PreludePreview(QObject):
             info = os.stat(path)
             return str(path), info.st_size, info.st_mtime_ns
 
-        parts = [1, cfg["prelude_style"], count, cfg["fps"], cfg["width"], cfg["height"], title or Path(audio).stem,
+        parts = [2, cfg["prelude_style"], count, cfg["fps"], cfg["width"], cfg["height"], title or Path(audio).stem,
                  [stamp(p) for p in images_for(cfg, audio, visual)]]
-        if style_options(cfg, audio, start) and os.path.isfile(audio):
-            parts += [stamp(audio), start]
+        options = style_options(cfg, audio, start)
+        if options:
+            parts.append(sorted(options["marks"].items()))
+            if os.path.isfile(audio):
+                parts += [stamp(audio), start]
         key = hashlib.sha1(repr(parts).encode()).hexdigest()[:20]
         return key, count, start, cfg, (audio, visual, title, list(subs), start, end)
 
@@ -165,6 +168,9 @@ class PreludePreview(QObject):
             return None, 1.0
         if j >= self.count:
             return None, min(1.0, (j - self.count + 1) / self.fade) if self.fade else 1.0
+        if self.studio.audio_player.is_playing:
+            # The reader hands over the picture asked for one tick earlier, so ask for the next one now.
+            j = min(self.count - 1, j + round(.045 * self.fps))
         image, _ = self.reader.get_frame_at_bg_time((j + .2) / self.fps, width, height, is_playing=not wait)
         return image, 1.0
 

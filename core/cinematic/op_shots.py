@@ -1,4 +1,7 @@
-"""Camera keyframes on a 480×270 design grid. The final handoff is at 27.14s."""
+"""Camera keyframes on a 480×270 design grid. The final handoff is at 27.14s.
+
+The positions below suit one set of stills. `aimed` moves them to the subject of the picture in use.
+"""
 
 from typing import NamedTuple
 
@@ -75,3 +78,53 @@ OP2 = (
     Shot(21.8, 6, (270, 109, 0.664, 0), (240, 135, 0.985, 0)),
     Shot(24.25, 6, (240, 135, 0.985, 0), (240, 135, 1, 0)),
 )
+
+TITLE = 18.45  # From here on the song's name is on screen.
+ASIDE = 0.19  # How far the name and the subject each move away from the middle, in screen heights.
+
+
+def title_side(subject):
+    """1 puts the name below the subject, -1 above it, 0 in the middle of a picture without one."""
+    if not subject.trust:
+        return 0
+    return -1 if subject.y > 0.62 else 1
+
+
+def _beside(subject, side):
+    """The view that keeps most of the subject clear of the name without cutting off its far edge."""
+    best, reach = 0.8, 9
+    for step in range(13):
+        zoom = 0.8 - 0.025 * step
+        middle = min(1 - zoom / 2, max(zoom / 2, subject.y + ASIDE * side * zoom))
+        at, half = side * (subject.y - middle) / zoom, 0.6 * subject.size / zoom
+        if half - at <= 0.45 and at + half < reach - 0.005:
+            best, reach = zoom, at + half
+    return best
+
+
+def aimed(shot, subject, side=0):
+    """The same move, ending or starting on the subject and never leaving the picture."""
+    titled = shot.start >= TITLE
+    # An uncertain guess gets a wider view, so a near miss still shows the subject.
+    widest = 0.55 * subject.size if subject.trust >= 0.75 else 0.3 if subject.trust else 0.5
+    ratio = min(2.2, max(0.6, subject.size / 0.25))
+    tight = min(shot.initial, shot.final, key=lambda pose: pose[2])
+
+    def pose(x, y, zoom, roll):
+        zoom = min(1, zoom * ratio ** (1 - zoom))
+        zoom = widest + (1 - widest) * zoom
+        dx = dy = 0
+        if titled and side:
+            zoom = _beside(subject, side) * (0.92 + 0.08 * zoom)
+            dy = ASIDE * side * zoom
+        elif not titled:
+            split = shot.mode in (3, 4)
+            if split:  # Panels cover both sides, so the subject has to stay in the middle.
+                zoom = min(zoom, max(0.3, 1.5 * subject.size, 2 * min(subject.x, 1 - subject.x)))
+            dx = 0 if split else min(0.24, max(-0.24, (x - tight[0]) / 480 / zoom)) * zoom
+            dy = min(0.2, max(-0.2, (y - tight[1]) / 270 / zoom)) * zoom
+        half = zoom / 2
+        return (480 * min(1 - half, max(half, subject.x + dx)),
+                270 * min(1 - half, max(half, subject.y + dy)), zoom, roll)
+
+    return shot._replace(initial=pose(*shot.initial), final=pose(*shot.final))

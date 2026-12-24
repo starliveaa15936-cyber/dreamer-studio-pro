@@ -110,6 +110,33 @@ class PreludePreviewTests(unittest.TestCase):
             self.assertIsNotNone(self.p.frame(1.0, 64, 36, True)[0])
             self.assertEqual(self.p.frame(2.0, 64, 36, True), (None, 1.0))
 
+    def test_moving_the_subject_rebuilds_the_preview_and_can_be_undone(self):
+        from core.cinematic.subject import picture_id
+        w = self.w
+        w.sw_prelude.setChecked(True)
+        self.assertFalse(w.btn_prelude_subjects.isEnabled())  # The classic pages have no aimed camera.
+        w.cb_prelude_style.setCurrentIndex(w.cb_prelude_style.findData("op2"))
+        self.assertTrue(w.btn_prelude_subjects.isEnabled())
+        self.build()
+        first, before = self.p.key, np.asarray(self.shown(1.0).convert("RGB"), np.float32)
+        marks = {picture_id(p): [.1, .15] for p in self.pictures.glob("*.png")}
+
+        def choose(dialog):
+            dialog.marks = dict(marks)
+            return True
+        with mock.patch("studio.subject_dialog.SubjectDialog.exec", choose):
+            w.btn_prelude_subjects.click()
+        self.assertEqual(w._prelude_settings()["prelude_marks"], marks)
+        self.assertEqual(w._collect_render_style_cfg()["prelude_marks"], marks)
+        self.build()
+        self.assertNotEqual(self.p.key, first)
+        after = np.asarray(self.shown(1.0).convert("RGB"), np.float32)
+        self.assertGreater(np.abs(after - before).mean(), 2)
+        w.perform_undo()
+        self.assertEqual(w.prelude_marks, {})
+        w._restore_prelude({"prelude_marks": marks})
+        self.assertEqual(w.prelude_marks, marks)
+
     def test_changes_drop_the_old_opener_and_the_cache_is_reused(self):
         w = self.w
         w.sw_prelude.setChecked(True)

@@ -13,7 +13,7 @@ ORIGINAL_ID = "a1f8bad3caf931bffa9a4a30e4c6e986f69b8a7f1c466b251499760c4ac95982"
 
 
 def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 1080),
-           style="classic", *, audio=None, start=0, width=1920, gop=None):
+           style="classic", *, audio=None, start=0, width=1920, gop=None, marks=None):
     if style not in STYLES:
         raise ValueError("未知的前奏風格")
     report(0, "建立前奏動畫 · " + STYLES[style])
@@ -26,7 +26,7 @@ def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 108
         clock = music_clock(anime.timeline(count, fps), fps, style, anime.IMPACTS,
                             audio, start, report, cancel)
         selected = pick_images(selected, 23)
-        render, ctx = anime.create_renderer(selected, name, style, width)
+        render, ctx = anime.create_renderer(selected, name, style, width, marks, _is_original(selected, name))
     try:
         _encode(out, count, fps, report, cancel, size, render, clock, style, width, gop)
         if ctx.error != "GL_NO_ERROR":
@@ -36,10 +36,8 @@ def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 108
     return selected
 
 
-def _classic(selected, name, count, fps, width):
-    # Short sequences use fewer pages, always keeping the opening and closing images.
-    selected = pick_images(selected, image_limit(count, fps))
-    original = (
+def _is_original(selected, name):
+    return (
         name == "榜首"
         and len(selected) == 20
         and hashlib.sha256(
@@ -47,7 +45,12 @@ def _classic(selected, name, count, fps, width):
         ).hexdigest()
         == ORIGINAL_ID
     )
-    render, ctx = create_renderer(selected, name, width, original)
+
+
+def _classic(selected, name, count, fps, width):
+    # Short sequences use fewer pages, always keeping the opening and closing images.
+    selected = pick_images(selected, image_limit(count, fps))
+    render, ctx = create_renderer(selected, name, width, _is_original(selected, name))
     return selected, render, ctx
 
 

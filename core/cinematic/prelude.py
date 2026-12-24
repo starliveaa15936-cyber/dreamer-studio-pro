@@ -10,6 +10,7 @@ from core.bt709 import TAG_BT709, TO_BT709
 
 from .encoder import run_encoder
 from .jobs import IMAGES, natural, pick_images
+from .subject import marks_from
 
 
 def first_lyric_time(subtitles):
@@ -166,7 +167,7 @@ def prepare(cfg, audio, visual, title, subs, start, end, directory, report, canc
 def style_options(cfg, audio, start):
     style = cfg.get("prelude_style", "classic")
     if style in ("op1", "op2"):
-        return {"style": style, "audio": audio, "start": start}
+        return {"style": style, "audio": audio, "start": start, "marks": marks_from(cfg.get("prelude_marks"))}
     return {}
 
 

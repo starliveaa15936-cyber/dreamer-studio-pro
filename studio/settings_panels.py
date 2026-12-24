@@ -8,8 +8,8 @@ import os
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QCursor
-from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                             QSlider, QStackedWidget, QVBoxLayout)
+from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                             QMessageBox, QPushButton, QSlider, QStackedWidget, QVBoxLayout)
 
 import ui_theme as theme
 from core.ambient_sfx import AMBIENT_PRESETS
@@ -588,6 +588,26 @@ class SettingsPanels:
             if folder:
                 self.ent_prelude.setText(folder)
                 self.sw_prelude.setChecked(True)
+
+        def edit_subjects():
+            from core.cinematic.prelude import images_for
+            from studio.subject_dialog import SubjectDialog
+            cfg = self._prelude_settings()
+            cfg["storyboard_items"] = [s for s in self.storyboard_items if not s.get("fill")]
+            cfg["storyboard_paths"] = list(self.storyboard_paths)
+            try:
+                paths = images_for(cfg, self.ent_audio.text().strip(), self.ent_visual.text().strip())
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(self, "主角位置", str(exc))
+                return
+            dialog = SubjectDialog(self, paths, self.prelude_marks)
+            if dialog.exec() and dialog.marks != self.prelude_marks:
+                self._push_undo_snapshot("主角位置")
+                self.prelude_marks = dialog.marks
+                self._refresh_prelude()
+                self._set_status("已更新主角位置，前奏預覽會重新製作。", theme.OK)
+        self.prelude_marks = {}
+        self.btn_prelude_subjects = _button("查看與修正", edit_subjects)
         self.prelude_recommendation = QLabel()
         self.prelude_recommendation.setWordWrap(True)
         self.prelude_recommendation.setObjectName("Notice")
@@ -598,7 +618,7 @@ class SettingsPanels:
         p.add(hint("在左側「元素」開啟。只覆蓋主片開頭，保留原曲和分鏡時間，啟用後不另拼固定片頭。"),
               stacked("動畫風格", self.cb_prelude_style),
               stacked("圖片資料夾", self.ent_prelude, _button("選擇", choose_prelude)),
-              self.prelude_recommendation, self.prelude_tip, self.prelude_state)
+              stacked("主角位置", self.btn_prelude_subjects), self.prelude_recommendation, self.prelude_tip, self.prelude_state)
 
         self.sp_prelude_gap = QDoubleSpinBox()
         self.sp_prelude_gap.setRange(0.0, 60.0)
@@ -636,6 +656,11 @@ class SettingsPanels:
                 label = f"推薦準備 {n} 張圖片"
                 detail = f"首句在第 {first:.2f} 秒，扣除 {gap:g} 秒間隔後，前奏約 {first-start-gap:.2f} 秒。"
             style = self.cb_prelude_style.currentData()
+            self.btn_prelude_subjects.setText(
+                f"查看與修正（手動 {len(self.prelude_marks)} 張）" if self.prelude_marks else "查看與修正")
+            self.btn_prelude_subjects.setEnabled(style in ("op1", "op2"))
+            self.btn_prelude_subjects.setToolTip(
+                "看每張圖的鏡頭對準哪裡，並可用滑鼠點選修正" if style in ("op1", "op2") else "「經典」是整頁漫畫，沒有對準主角的鏡頭")
             if style in ("op1", "op2"):
                 if frames:
                     label += "（最多 23 張）"

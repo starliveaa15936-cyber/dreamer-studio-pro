@@ -46,6 +46,7 @@ class OpeningBeatTests(unittest.TestCase):
     def test_clip_origin_and_cancel(self):
         self.assertEqual(style_options({}, "source", 5), {})
         options = style_options({"prelude_style": "op2"}, "source", 5)
+        self.assertEqual(options.pop("marks"), {})  # For the camera, not the clock.
         with patch("core.cinematic.op_beats.load_audio_pcm", return_value=np.zeros(SR)) as decode:
             music_clock(timeline(180, 30), 30, impacts=IMPACTS, report=Mock(), cancel=None, **options)
             decode.assert_called_once_with("source", SR, start=5, duration=6)

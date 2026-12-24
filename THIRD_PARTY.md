@@ -7,3 +7,4 @@
 * Node.js 授權位於 _internal/node。Remotion 4.0.549 隨附的 LICENSE.md 與 THIRD_PARTY_LICENSES.md 位於 _internal/remotion_renderer/node_modules/remotion。分發前須核對使用者所屬實體、使用情境與分發方式是否符合 https://www.remotion.dev/docs/license 。
 * imageio-ffmpeg 內的 FFmpeg 9.0.2 及 Remotion 附帶的 FFmpeg n7.1 都在執行 -L 時自報 GPL。參考 https://ffmpeg.org/legal.html 。公開發布前須核對各版本的建置選項、對應原始碼及提供方式，並確認 Qt、瀏覽器執行檔和其他原生相依項目的通知及來源要求。
 * 語音模型另行下載，未將本機模型快取打入 ZIP。模型來源 https://huggingface.co/Systran/faster-whisper-small 。
+* 人臉偵測模型 YuNet（assets/cinematic/face_yunet.onnx，SHA-256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4）採 MIT 授權，授權文字見同資料夾的 face_yunet.LICENSE.txt。來源為 https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet 。

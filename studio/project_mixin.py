@@ -305,10 +305,13 @@ class ProjectMixin:
             "prelude_style": self.cb_prelude_style.currentData(),
             "prelude_gap": self.sp_prelude_gap.value(),
             "prelude_dir": self.ent_prelude.text().strip(),
+            "prelude_marks": {key: list(point) for key, point in self.prelude_marks.items()},
         }
 
     def _restore_prelude(self, data):
         if hasattr(self, "sw_prelude"):
+            from core.cinematic.subject import marks_from
+            self.prelude_marks = marks_from(data.get("prelude_marks"))
             index = self.cb_prelude_style.findData(data.get("prelude_style", "classic"))
             self.cb_prelude_style.setCurrentIndex(max(0, index))
             self.ent_prelude.setText(str(data.get("prelude_dir") or ""))

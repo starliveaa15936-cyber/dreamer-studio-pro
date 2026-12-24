@@ -15,6 +15,8 @@ uniform int mode, idx;
 #define tt more.x
 #define sw more.y
 #define title more.w
+uniform vec2 aim,home;
+uniform float drop;
 const vec3 blood=vec3(.95,.022,.041);
 const vec3 blue=vec3(.018,.028,.054);
 mat2 rot(float a){return mat2(cos(a),sin(a),-sin(a),cos(a));}

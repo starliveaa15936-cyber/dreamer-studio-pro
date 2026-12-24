@@ -218,7 +218,8 @@ class RenderMixin:
         base_cfg.update(enable_prelude=bool(sess.get("enable_prelude", False)),
                         prelude_style=sess.get("prelude_style", "classic"),
                         prelude_dir=str(sess.get("prelude_dir") or ""),
-                        prelude_gap=float(sess.get("prelude_gap", 1.0)))
+                        prelude_gap=float(sess.get("prelude_gap", 1.0)),
+                        prelude_marks=dict(sess.get("prelude_marks") or {}))
         base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
         base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
         base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])

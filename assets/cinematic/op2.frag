@@ -1,4 +1,6 @@
 uniform sampler2D alt1,alt2,cues;
+uniform vec3 left0,right0;  // Subject and how much of the picture to show. 0 keeps the first layout.
+uniform float card;
 
 const vec3 ink=vec3(.023,.021,.037);
 const vec3 page=vec3(.982,.957,.882);
@@ -40,9 +42,14 @@ void main(){
   float l=-.315+.085*sin(t*2.)+(1.-smoothstep(0.,.28,u))*.84;
   float r=.33+.047*cos(t*2.)+(1.-smoothstep(.23,.49,u))*1.1;
   float s=mode==3?sl:-sl;
-  vec2 qa=vec2(.335,.37)+vec2((s+.56)*.35,-.05+.4*uv.y-.2*u);
-  vec2 qb=vec2(.646,.253)+vec2((s-.57)*.4,.31*q.y+.045*u);
-  if(mode==4){qa=vec2(.46,.26)+vec2((s+.56)*.4,q.y*.33+.04*u);qb=vec2(.62,.22)+vec2((s-.55)*.57,q.y*.41);}
+  vec2 qa=left0.xy+vec2((s+.56)*.35,-.05+.4*uv.y-.2*u);
+  vec2 qb=right0.xy+vec2((s-.57)*.4,.31*q.y+.045*u);
+  if(mode==4){qa=left0.xy+vec2((s+.56)*.4,q.y*.33+.04*u);qb=right0.xy+vec2((s-.55)*.57,q.y*.41);}
+  if(left0.z>0.){
+   float m=mode==3?.6:-.6;
+   qa=left0.xy+vec2((q.x+m)*.5625,q.y+.05-.1*u)*left0.z;
+   qb=right0.xy+vec2((q.x-m)*.5625,q.y-.05+.1*u)*right0.z;
+  }
   vec3 left=texture(alt1,mirrorUV(qa)).rgb;
   vec3 right=texture(alt2,mirrorUV(qb)).rgb;
   if(s<l)color=press(left,p,.97,.64);
@@ -71,7 +78,7 @@ void main(){
  if(t<.39)color=mix(ink,color,smoothstep(0.,.26,t-abs(p.y+.18*p.x)*.73));
  if(t>=10.49&&t<13.425){
   float sel=t<11.115?-1.:t<11.95?0.:1.;
-  vec2 r=rot(.18)*p;
+  vec2 r=rot(.18)*(p-vec2(card,0.));
   r.x+=sel*.565-.035;
   r.y+=.046;
   vec2 bq=r/.99;
@@ -88,7 +95,7 @@ void main(){
   float e=smoothstep(18.45,20.125,t);
   float f=1.-smoothstep(20.125,21.8,t);
   float scale=.844+.065*f+2.13*(1.-e);
-  vec2 z=rot(.16*f+.44*(1.-e))*p/scale;
+  vec2 z=rot(.16*f+.44*(1.-e))*(p-vec2(0.,drop))/(scale*(drop==0.?1.:.8));
   z.x+=.55*(1.-e);
   float rip=z.y+z.x*.205-.023;
   z.x+=sign(rip)*(.009+.12*(1.-e));
@@ -99,7 +106,7 @@ void main(){
   else if(t<21.8){back=press(a,p,.83,.67);fg=page;}
   else{
    back=mix(ink,hot,smoothstep(.25,.65,lum(a))*.56);
-   float slash=p.y+.22*p.x;
+   float slash=p.y-drop+.22*p.x;
    back=mix(back,hot,.71*(1.-smoothstep(.115,.119,abs(slash))));
    back*=.92+.08*ns(p*vec2(120.,800.));
   }
@@ -119,7 +126,7 @@ void main(){
  if(t>24.25){
   float e=smoothstep(24.25,26.84,t);
   float h=p.x+.39*p.y+1.12-2.28*e;
-  vec2 z=vec2(.44,.35)+(uv-vec2(.44,.35))*(.6+.4*smoothstep(24.25,27.14,t));
+  vec2 z=home+(uv-home)*(.6+.4*smoothstep(24.25,27.14,t));
   vec3 last=texture(second,z).rgb;
   if(h<0.)color=mix(press(last,p,.18,.48),last,smoothstep(24.95,26.84,t));
   else if(h<.026)color=ink;
