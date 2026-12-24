@@ -14,6 +14,13 @@ from core.logging_utils import get_logger
 
 logger = get_logger("youtube_kit")
 
+# 只給使用者看的提醒，不可放進 description：那段文字會公開。
+AI_DISCLOSURE = (
+    "AI 標示：歌曲由 AI 生成，或畫面是逼真的 AI 內容時，YouTube 要求上傳時揭露。"
+    "請在 YouTube 工作室「屬性」的「AI 使用情形」選「是」。揭露本身不會限縮觀眾群，也不影響營利資格。"
+)
+LYRICS_HEADING = "📝 完整歌詞 Lyrics"
+
 
 def _fmt_yt_chapter_time(sec: float) -> str:
     s = max(0, int(round(float(sec))))
@@ -99,7 +106,7 @@ def build_offline_youtube_kit(
     if clean_body:
         desc_parts.extend([
             "",
-            "📝 完整歌詞 Lyrics",
+            LYRICS_HEADING,
             clean_body,
         ])
     desc_parts.extend([
@@ -134,8 +141,15 @@ def build_offline_youtube_kit(
         "description": yt_desc,
         "tags": tags,
         "shorts_caption": shorts_caption,
+        "ai_disclosure": AI_DISCLOSURE,
         "mode": "offline",
     }
+
+
+def drop_lyrics(description: str, lyrics_text: str) -> str:
+    """拿掉簡介裡的完整歌詞段落，其餘文字（含使用者改過的）一字不動。找不到該段落就原樣傳回。"""
+    block = f"\n\n{LYRICS_HEADING}\n{extract_clean_lyrics_body(lyrics_text)}"
+    return description.replace(block, "", 1)
 
 
 def detect_local_llm_endpoint(
@@ -253,6 +267,7 @@ def generate_youtube_kit_with_ollama(
             "description": desc_out,
             "tags": tags_out,
             "shorts_caption": base_kit["shorts_caption"],
+            "ai_disclosure": AI_DISCLOSURE,
             "mode": f"ollama:{model}",
         }
     except Exception as exc:

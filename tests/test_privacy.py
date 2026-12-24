@@ -41,6 +41,16 @@ class Privacy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 export_project_bundle_zip(doc, str(out))
 
+    def test_youtube_sign_in_is_never_exported_or_logged(self):
+        from core.credential_guard import public_data, redact
+        secret = "GOCSPX-" + "k" * 28
+        doc = {"youtube_sign_in_enc": "dpapi:secret", "refresh_token": "secret", "note": secret, "title": "雨夜"}
+        self.assertEqual(public_data(doc), {"note": public_data(secret), "title": "雨夜"})
+        self.assertNotIn(secret, json.dumps(public_data(doc)))
+        for line in (f"client_secret={secret}", "GET /?state=x&code=4/secret-code", "PUT /upload?upload_id=secret-session",
+                     "code_verifier=secret-proof", f"oops {secret}"):
+            self.assertNotRegex(redact(line), "secret-|kkkk", line)
+
     def test_no_plaintext_fallback_or_redirect(self):
         from core import config, gen_media as g
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"DREAMER_CONFIG_DIR": d}):

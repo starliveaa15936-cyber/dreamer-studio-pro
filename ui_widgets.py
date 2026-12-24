@@ -3822,9 +3822,12 @@ class LocalTranslateDialog(QDialog):
         super().reject()
 
 
-# ==================== YouTube 上架文案與大字縮圖套件對話框（100% 免費離線） ====================
+# ==================== YouTube 上架文案、大字縮圖與上傳對話框 ====================
 class YouTubePublishDialog(QDialog):
-    """一鍵產出 YouTube 標題、時間軸章節簡介、SEO 標籤、Shorts 文案與大字縮圖（純離線或直連本機 Ollama）。"""
+    """
+    「文案與縮圖」頁：一鍵產出 YouTube 標題、時間軸章節簡介、SEO 標籤、Shorts 文案與大字縮圖（純離線或直連本機 Ollama）。
+    「上傳到 YouTube」頁：見 studio/youtube_upload_page.py。第一次打開該頁才建立，在那之前不連網。
+    """
 
     _doneSig = pyqtSignal(dict)
 
@@ -3845,7 +3848,7 @@ class YouTubePublishDialog(QDialog):
         make_short_cover: bool = False,
     ):
         super().__init__(parent)
-        self.setWindowTitle("YouTube 上架文案與大字縮圖套件（100% 本機免費）")
+        self.setWindowTitle("YouTube 文案、縮圖與上傳")
         self.resize(760, 620)
         self._song_title = (song_title or "原創音樂作品").strip()
         self._lyrics_text = lyrics_text or ""
@@ -3860,8 +3863,31 @@ class YouTubePublishDialog(QDialog):
         self._ollama_url = ollama_url
         self._ollama_model = ollama_model
 
-        lay = tool_layout(self, "匯出", "YouTube 文案與縮圖")
-        lay.setContentsMargins(16, 14, 16, 14)
+        self._pages = tool_layout(self, "匯出", "YouTube 上架")
+        self._pages.setContentsMargins(16, 14, 16, 14)
+        self._pages.setSpacing(10)
+        self.upload = None
+        switch = QFrame()
+        switch.setObjectName("ModeSegment")
+        switch.setFixedHeight(40)
+        sw_lay = QHBoxLayout(switch)
+        sw_lay.setContentsMargins(2, 2, 2, 2)
+        sw_lay.setSpacing(2)
+        self.btn_page_kit = QPushButton("文案與縮圖")
+        self.btn_page_upload = QPushButton("上傳到 YouTube")
+        for button, upload in ((self.btn_page_kit, False), (self.btn_page_upload, True)):
+            button.setProperty("segBtn", True)
+            button.setAutoDefault(False)
+            button.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            button.clicked.connect(lambda _=False, up=upload: self.show_page(up))
+            sw_lay.addWidget(button)
+        header = self.findChild(QFrame, "ToolHeader").layout()  # 放在標題列，捲動時也看得到。
+        header.setContentsMargins(16, 5, 16, 5)
+        header.addWidget(switch)
+        self.kit_page = QWidget()
+        self._pages.addWidget(self.kit_page, 1)
+        lay = QVBoxLayout(self.kit_page)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
         hdr = QLabel("YouTube 上架大禮包 — 零雲端費用、本機離線產出")
@@ -3911,7 +3937,7 @@ class YouTubePublishDialog(QDialog):
         lay.addLayout(top_row)
 
         # 標題 / 簡介 / 標籤 / Shorts 分頁檢視
-        tabs = QTabWidget()
+        tabs = self.tabs = QTabWidget()
         self.txt_title = QPlainTextEdit()
         self.txt_title.setMaximumHeight(90)
         self.txt_desc = QPlainTextEdit()
@@ -3939,6 +3965,12 @@ class YouTubePublishDialog(QDialog):
         tabs.addTab(w_tags, "標籤與 Shorts 文案")
         lay.addWidget(tabs, 1)
 
+        from core.youtube_kit import AI_DISCLOSURE
+        note = QLabel("AI 歌曲上架時，請在 YouTube 工作室「屬性」的「AI 使用情形」選「是」。")
+        note.setObjectName("MutedHint")
+        note.setToolTip(AI_DISCLOSURE)
+        lay.addWidget(note)
+
         self.lbl_status = QLabel("已自動載入離線模板，點擊下方按鈕即可複製或產生大字縮圖。")
         self.lbl_status.setStyleSheet(theme.text(theme.HINT))
         lay.addWidget(self.lbl_status)
@@ -3963,6 +3995,30 @@ class YouTubePublishDialog(QDialog):
 
         self._doneSig.connect(self._apply_kit)
         self._run_offline()
+        self.show_page(False)
+
+    def show_page(self, upload: bool):
+        if upload and self.upload is None:
+            from core.youtube_upload import Problem
+            from studio.youtube_upload_page import UploadPage
+            try:
+                self.upload = UploadPage(self)
+            except Problem as exc:
+                self.lbl_status.setText(str(exc))
+                self.lbl_status.setStyleSheet(theme.text(theme.BAD))
+                return
+            self._pages.addWidget(self.upload)
+            self.layout().addWidget(self.upload.bar)
+        self.kit_page.setVisible(not upload)
+        if self.upload is not None:
+            self.upload.setVisible(upload)
+            self.upload.bar.setVisible(upload)
+        for button, on in ((self.btn_page_kit, not upload), (self.btn_page_upload, upload)):
+            button.setProperty("active", "main" if on else "")
+            button.style().unpolish(button)
+            button.style().polish(button)
+        if upload:
+            self.upload.arrive()
 
     def _copy_text(self, text: str, label: str):
         cb = QApplication.clipboard()
@@ -4002,6 +4058,9 @@ class YouTubePublishDialog(QDialog):
         threading.Thread(target=_work, daemon=True).start()
 
     def done(self, r):
+        if self.upload is not None and not self.upload.may_close():
+            self.show_page(True)  # 影片還在上傳，說明寫在那一頁。
+            return
         self._closed = True
         super().done(r)
 

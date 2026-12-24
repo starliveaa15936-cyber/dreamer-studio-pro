@@ -3,15 +3,15 @@ import logging
 import re
 
 TOKEN = re.compile(
-    r"AIza[\w-]{35}|AQ\.[\w.-]{18,}|ya29\.[\w.-]{15,}|1//[\w-]{20,}|"
+    r"AIza[\w-]{35}|AQ\.[\w.-]{18,}|ya29\.[\w.-]{15,}|1//[\w-]{20,}|GOCSPX-[\w-]{20,}|"
     r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?"
     r"-----END (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
 )
 FIELD = re.compile(
-    r"(?i)(?:.*(?:apikey|accesstoken|refreshtoken|clientsecret|privatekey|password|authorization)|geminiapikeyenc)"
+    r"(?i)(?:.*(?:apikey|accesstoken|refreshtoken|clientsecret|privatekey|password|authorization)|geminiapikeyenc|youtubesigninenc)"
 )
 ASSIGNMENT = re.compile(
-    r"""(?i)((?:x-goog-api-key|api[_-]?key|access_token|refresh_token|client_secret|authorization|password|[?&]key)["']?\s*[:=]\s*["']?(?:bearer\s+)?|bearer\s+)[^\s"',&}]+"""
+    r"""(?i)((?:x-goog-api-key|api[_-]?key|access_token|refresh_token|client_secret|code_verifier|authorization|password|[?&](?:key|code|upload_id))["']?\s*[:=]\s*["']?(?:bearer\s+)?|bearer\s+)[^\s"',&}]+"""
 )
 
 

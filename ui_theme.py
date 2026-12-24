@@ -432,6 +432,7 @@ QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::su
 /* tool windows */
 #StudioTool, #ToolBody, #ToolCanvas { background-color: $PANEL; border: none; }
 #ToolHeader { background-color: $PANEL; border: none; border-bottom: 1px solid $BUTTON; }
+#ToolFooter { background-color: $PANEL; border: none; border-top: 1px solid $BUTTON; }
 QTabWidget::pane { border: none; }
 QTabBar::tab { background: transparent; color: $TEXT_2; padding: 8px 12px; border-bottom: 2px solid transparent; }
 QTabBar::tab:selected { color: $TEXT; border-bottom-color: $ACCENT; }

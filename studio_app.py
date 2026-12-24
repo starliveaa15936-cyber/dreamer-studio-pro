@@ -781,7 +781,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         self.step_menu.aboutToShow.connect(self._show_steps)
         menu.addAction("批次佇列…", self.open_batch_queue_dialog)
         menu.addAction("長合輯…", self.open_compilation)
-        menu.addAction("YouTube 上架文案與大字縮圖…", self.open_youtube_publish_dialog)
+        menu.addAction("YouTube 文案、縮圖與上傳…", self.open_youtube_publish_dialog)
         menu.addAction("無聲前奏（資料夾監看）…", lambda: show_dialog(self))
         menu.addAction("儲存目前風格設定…", self.save_preset)
         menu.addAction("載入風格設定…", self.load_preset)
