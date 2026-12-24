@@ -402,6 +402,7 @@ QListView::item, QTreeView::item { padding: 6px; border-radius: 6px; }
 QListView::item:hover, QTreeView::item:hover { background-color: $BUTTON; }
 QListView::item:selected, QTreeView::item:selected, QTableView::item:selected { background-color: $SELECTED; color: $ON_SELECTED; }
 #MediaShelf QListView { background-color: transparent; padding: 0px; }
+#MediaShelf QListView[dropHover="true"] { border: 1px solid $ACCENT; background-color: $SELECTED; }
 QHeaderView::section { background-color: $RAISED; color: $TEXT_2; padding: 6px; border: none; }
 QComboBox QAbstractItemView, QMenu {
     background-color: $RAISED; color: $TEXT; border: 1px solid $LINE; border-radius: ${RADIUS}px; padding: 4px; outline: 0;

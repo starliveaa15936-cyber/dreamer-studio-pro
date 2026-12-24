@@ -64,6 +64,58 @@ class MediaTests(unittest.TestCase):
             self.assertTrue(all(os.path.isfile(p) for p in win.media_bin.paths))
             self.assertEqual(win.storyboard_paths, win.media_bin.paths[:2] * 5)
 
+    def test_files_and_folders_dropped_anywhere_on_the_panel(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtCore import QMimeData, QPointF, Qt, QUrl
+        from PyQt6.QtGui import QDragEnterEvent, QDropEvent
+        from PyQt6.QtWidgets import QApplication, QPushButton
+        from studio_app import DreamerStudioWindow
+
+        global _app
+        _app = QApplication.instance() or QApplication([])
+        w = DreamerStudioWindow(prompt_session=False)
+        w.save_session_state = w.save_last_config = lambda: None
+        self.addCleanup(dispose, w)
+        shelf = w.media_bin
+        copy, left, none = Qt.DropAction.CopyAction, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+
+        def drop(widget, *paths):
+            # Qt gives a drag to the nearest widget that accepts drops.
+            while not widget.acceptDrops():
+                widget = widget.parentWidget()
+            self.assertIs(widget, shelf)
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+            enter = QDragEnterEvent(QPointF(5, 5).toPoint(), copy, mime, left, none)
+            enter.ignore()
+            _app.sendEvent(widget, enter)
+            self.assertTrue(enter.isAccepted())
+            self.assertTrue(shelf.listing.property("dropHover"))
+            _app.sendEvent(widget, QDropEvent(QPointF(5, 5), copy, mime, left, none))
+            self.assertFalse(shelf.listing.property("dropHover"))
+
+        with tempfile.TemporaryDirectory() as folder:
+            inner = os.path.join(folder, "songs", "inner")
+            os.makedirs(inner)
+            for name in ("a.png", "b.png"):
+                Image.new("RGB", (64, 36)).save(os.path.join(inner, name))
+            single, note = os.path.join(folder, "one.jpg"), os.path.join(folder, "note.pdf")
+            Image.new("RGB", (64, 36)).save(single)
+            open(note, "w").close()
+            for spot in (shelf.findChildren(QPushButton)[0], shelf.search, shelf.categories,
+                         shelf.listing.viewport(), shelf.help):
+                shelf.reset([])
+                drop(spot, single, os.path.join(folder, "songs"))
+                self.assertEqual([os.path.basename(p) for p in shelf.paths], ["one.jpg", "a.png", "b.png"])
+                self.assertEqual(shelf.search.text(), "")
+                self.assertIn("3", w.lbl_status.text())
+            drop(shelf.listing.viewport(), single)
+            self.assertEqual(len(shelf.paths), 3)
+            self.assertIn("已經在素材庫", w.lbl_status.text())
+            drop(shelf.listing.viewport(), note)
+            self.assertEqual(len(shelf.paths), 3)
+            self.assertIn("沒有可以匯入", w.lbl_status.text())
+
     def test_shelf_and_legacy_migration(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtWidgets import QApplication

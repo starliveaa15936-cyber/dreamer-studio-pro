@@ -236,10 +236,9 @@ class AssetList(QListWidget):
         self.setGridSize(QSize(104, 104))
         self.setIconSize(QSize(92, 52))
         self.setUniformItemSizes(True)
-        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        # Files dropped here go to the whole panel, see MediaBin.dropEvent.
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
-        self.setAcceptDrops(True)
-        self.setDragEnabled(True)
 
     def startDrag(self, actions):
         item = self.currentItem()
@@ -252,24 +251,12 @@ class AssetList(QListWidget):
             for lane in lanes:
                 lane.offer("")
 
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-
-    dragMoveEvent = dragEnterEvent
-
-    def dropEvent(self, event):
-        self.shelf.import_paths(
-            [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
-        )
-        event.setDropAction(Qt.DropAction.CopyAction)
-        event.accept()
-
 
 class MediaBin(QWidget):
     def __init__(self, studio):
         super().__init__()
         self.studio = studio
+        self.setAcceptDrops(True)
         self.paths = []
         self.by_path = {}
         self.exists = {}
@@ -301,6 +288,7 @@ class MediaBin(QWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜尋檔名或群組")
         self.search.setClearButtonEnabled(True)
+        self.search.setAcceptDrops(False)  # it would take a dropped file as text
         layout.addWidget(self.search)
         self.categories = QComboBox()
         self.categories.addItems(["全部素材", "圖片", "影片", "音樂", "收藏", "遺失"])
@@ -311,7 +299,7 @@ class MediaBin(QWidget):
         self.saved.clicked.connect(self.pattern_menu)
         layout.addWidget(self.saved)
         self.saved.hide()
-        self.help = QLabel("拖入圖片、影片或音樂，或從上方匯入")
+        self.help = QLabel("拖入檔案或整個資料夾，或從上方匯入")
         self.help.setWordWrap(True)
         self.help.setObjectName("MutedHint")
         layout.addWidget(self.help)
@@ -358,12 +346,59 @@ class MediaBin(QWidget):
         files, _ = QFileDialog.getOpenFileNames(
             self, "匯入素材", "", f"影音素材 ({pattern})"
         )
-        self.import_paths(files)
+        self.bring_in(files)
 
     def folder(self):
         folder = QFileDialog.getExistingDirectory(self, "匯入資料夾與子資料夾")
         if folder:
-            self.import_paths([folder])
+            self.bring_in([folder])
+
+    @staticmethod
+    def _dropped(event):
+        return [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+
+    def dragEnterEvent(self, event):
+        if self._dropped(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            self._show_drop(True)
+
+    def dragMoveEvent(self, event):
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
+    def dragLeaveEvent(self, event):
+        self._show_drop(False)
+
+    def dropEvent(self, event):
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        self._show_drop(False)
+        self.bring_in(self._dropped(event))
+
+    def _show_drop(self, on):
+        self.listing.setProperty("dropHover", on)
+        self.listing.style().unpolish(self.listing)
+        self.listing.style().polish(self.listing)
+        if on:
+            self.help.setText("放開就會匯入，資料夾會連同子資料夾")
+        else:
+            self.filter_items()
+
+    def bring_in(self, paths):
+        """Import what the user picked or dropped, and say what came of it."""
+        if not paths:
+            return
+        before = len(self.paths)
+        usable = self.import_paths(paths)
+        added = len(self.paths) - before
+        if added:
+            self.listing.scrollToItem(self.by_path[self.paths[before]])
+            self.studio._set_status(f"已匯入 {added} 個素材", theme.OK)
+        elif usable:
+            self.studio._set_status("這些素材已經在素材庫裡", theme.INFO)
+        else:
+            self.studio._set_status("裡面沒有可以匯入的圖片、影片或音樂", theme.WARN)
 
     def import_paths(self, paths):
         sources = []
@@ -376,7 +411,9 @@ class MediaBin(QWidget):
                 sources.append(p)
         self.categories.setCurrentIndex(0)
         self.search.clear()
-        self.add([p for p in sources if p.lower().endswith(SUPPORTED)])
+        usable = [p for p in sources if p.lower().endswith(SUPPORTED)]
+        self.add(usable)
+        return len(usable)
 
     def add(self, paths):
         seen = set(map(os.path.normcase, self.paths))
@@ -492,7 +529,7 @@ class MediaBin(QWidget):
             else (
                 f"{shown} / {total} 個  ·  拖到時間軸  ·  右鍵管理"
                 if total
-                else "拖入圖片、影片或音樂，或從上方匯入"
+                else "拖入檔案或整個資料夾，或從上方匯入"
             )
         )
 
