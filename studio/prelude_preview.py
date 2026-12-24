@@ -61,6 +61,7 @@ class PreludePreview(QObject):
                  [stamp(p) for p in images_for(cfg, audio, visual)]]
         options = style_options(cfg, audio, start)
         parts += [sorted(options.get("marks", {}).items()), options.get("credit")]
+        parts += [options[key] for key in ("colour", "weather") if key in options]
         if "audio" in options and os.path.isfile(audio):
             parts += [stamp(audio), start]
         key = hashlib.sha1(repr(parts).encode()).hexdigest()[:20]

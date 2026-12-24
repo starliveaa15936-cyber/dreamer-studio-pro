@@ -12,6 +12,7 @@ import moderngl
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from . import palette
 from .anime import _font, _title_rows
 from .lettering import ART
 from .subject import framed, subject_of
@@ -144,19 +145,20 @@ def lettering(name, credit, box, width, height):
     return np.dstack([ink, *shade]), np.uint8(np.dstack([order, cv2.GaussianBlur(order, (0, 0), .05 * height)]) * 255)
 
 
-def create_renderer(paths, name, credit, seconds, width=1920, marks=None):
+def create_renderer(paths, name, credit, seconds, width=1920, marks=None, colour=None):
     ctx = moderngl.create_standalone_context(require=330)
     try:
-        return _setup(ctx, paths, name, credit, seconds, width, marks), ctx
+        return _setup(ctx, paths, name, credit, seconds, width, marks, colour), ctx
     except Exception:
         ctx.release()
         raise
 
 
-def _setup(ctx, paths, name, credit, seconds, width, marks):
+def _setup(ctx, paths, name, credit, seconds, width, marks, colour):
     height = width * 9 // 16
     prog = ctx.program(vertex_shader=(ART / "quad.vert").read_text(encoding="utf-8-sig"),
                        fragment_shader=(ART / "quiet.frag").read_text(encoding="utf-8-sig"))
+    palette.apply(colour, prog)
     target = ctx.simple_framebuffer((width, height), components=3)
     target.use()
     quad = ctx.vertex_array(prog, [])
@@ -205,7 +207,7 @@ def _setup(ctx, paths, name, credit, seconds, width, marks):
             p = 1 - (1 - p) ** 2  # Comes to rest before the MV takes over.
         return picture(path, box), tuple(m + (n - m) * p for m, n in zip(a, b))
 
-    def render(t):
+    def render(t, over=None):
         t = min(max(0.0, t), seconds)
         i = max(0, bisect_right(starts, t) - 1)
         first, second, mixed = i, i, 0.0
@@ -224,6 +226,8 @@ def _setup(ctx, paths, name, credit, seconds, width, marks):
         prog["span"].value = span / min(1.0, long / 4)
         prog["leave"].value = 1 - _smooth((t - (seconds - min(1.0, .18 * long))) / (min(1.0, .18 * long) * .9))
         quad.render(vertices=3)
+        if over:
+            over()
         return target.read(components=3, alignment=1)
 
     return render

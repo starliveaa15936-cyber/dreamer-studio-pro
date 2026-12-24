@@ -9,6 +9,7 @@ uniform int idx,nextId;
 uniform bool original;
 uniform float turn;
 uniform vec2 axis;
+uniform mat3 tint=mat3(1.);
 in vec2 uv;
 out vec4 outcol;
 const float A=1.7777777778;
@@ -132,7 +133,7 @@ void main(){
    color=panel(q,idx,0.)*(1.-.75*exp((d+backLen)*16.));
   }
  }
- // wine-red glaze across the entire comic
- color=mix(color,vec3(.28,.06,.024),.22);
+ // One glaze across the entire comic, wine-red by design.
+ color=mix(color,tint*vec3(.28,.06,.024),.22);
  outcol=vec4(color,1.);
 }

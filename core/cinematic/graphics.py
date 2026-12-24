@@ -8,11 +8,12 @@ import moderngl as gl
 import numpy as np
 from PIL import Image, ImageOps
 
+from . import palette
 from .lettering import ART, bitmap, build
 from .prelude import HIT, page_frames, page_slots
 
 
-def create_renderer(paths, song_name, width=1920, original=False, on_beat=False):
+def create_renderer(paths, song_name, width=1920, original=False, on_beat=False, colour=None):
     try:
         ctx = gl.create_standalone_context(require=330)
     except Exception as exc:
@@ -251,6 +252,9 @@ def create_renderer(paths, song_name, width=1920, original=False, on_beat=False)
     setu(add, source=3)
     setu(bloom, source=3)
     setu(grade, source=3, glow=4, wide=5, onBeat=on_beat)
+    palette.apply(colour, front, back, comic, grade)
+    if colour:
+        drift["hue"].value = palette.tint(colour)
     ctx.blend_func = gl.ONE, gl.ONE
 
     def flare(t):
@@ -321,9 +325,12 @@ def create_renderer(paths, song_name, width=1920, original=False, on_beat=False)
         film.render(vertices=3)
         return finish
 
-    def render(t):
+    def render(t, over=None):
         _gilt.use(1)
         _fog.use(2)
-        return draw(t).read(components=3)
+        picture = draw(t)
+        if over:
+            over()
+        return picture.read(components=3)
 
     return render, ctx

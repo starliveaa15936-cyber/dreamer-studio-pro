@@ -186,7 +186,17 @@ def prepare(cfg, audio, visual, title, subs, start, end, directory, report, canc
     return str(path), n
 
 
+def look_options(cfg):
+    """Colour and weather, named only when they differ from the designed look."""
+    look = {"colour": cfg.get("prelude_colour") or "style", "weather": cfg.get("prelude_weather") or "none"}
+    return {key: value for key, value in look.items() if value not in ("style", "none")}
+
+
 def style_options(cfg, audio, start):
+    return {**_style_options(cfg, audio, start), **look_options(cfg)}
+
+
+def _style_options(cfg, audio, start):
     style = cfg.get("prelude_style", "classic")
     if style in ("op1", "op2"):
         return {"style": style, "audio": audio, "start": start, "marks": marks_from(cfg.get("prelude_marks"))}

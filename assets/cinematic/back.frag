@@ -1,6 +1,7 @@
 #version 330
 uniform float t;
 uniform sampler2D fog;
+uniform mat3 tint=mat3(1.);
 in vec2 uv;
 out vec4 outcol;
 float bell(float x){return exp(-x*x);}
@@ -27,5 +28,5 @@ void main(){
  col+=vec3(.80,.46,.166)*ring;
  col+=vec3(.8,.42,.13)*bell((r-.4273)*1310.)*smoothstep(.22,.61,b.x)*.52*e;
  col+=vec3(.055,.031,.018)*(b.y-.48);
- outcol=vec4(col,1.);
+ outcol=vec4(tint*col,1.);
 }

@@ -573,11 +573,20 @@ class SettingsPanels:
     # ==================== cinematic opener ====================
     def _build_prelude_panel(self):
         from core.cinematic.jobs import STYLES
+        from core.cinematic.palette import COLOURS
+        from core.cinematic.weather import WEATHER
         p = SelectionPanel()
         self.cb_prelude_style = PlainComboBox()
         self.cb_prelude_style.setAccessibleName("前奏動畫風格")
         for key, title in STYLES.items():
             self.cb_prelude_style.addItem(title, key)
+        self.cb_prelude_colour, self.cb_prelude_weather = PlainComboBox(), PlainComboBox()
+        for box, name, choices in ((self.cb_prelude_colour, "前奏配色", COLOURS),
+                                   (self.cb_prelude_weather, "前奏天氣效果", WEATHER)):
+            box.setAccessibleName(name)
+            for key, title in choices.items():
+                box.addItem(title, key)
+        self.cb_prelude_weather.setToolTip("飄在前奏畫面最前面，開頭漸入，回到 MV 前淡出")
         self.ent_prelude = QLineEdit()
         self.ent_prelude.setClearButtonEnabled(True)
         self.ent_prelude.setPlaceholderText("留空自動取圖")
@@ -621,8 +630,8 @@ class SettingsPanels:
         self.prelude_state.hide()
         p.add(hint("在左側「元素」開啟。只覆蓋主片開頭，保留原曲和分鏡時間，啟用後不另拼固定片頭。"),
               stacked("動畫風格", self.cb_prelude_style),
+              stacked("配色", self.cb_prelude_colour), stacked("天氣效果", self.cb_prelude_weather),
               stacked("圖片資料夾", self.ent_prelude, _button("選擇", choose_prelude)),
-              stacked("歌名下的小字", self.ent_prelude_credit),
               stacked("主角位置", self.btn_prelude_subjects), self.prelude_recommendation, self.prelude_tip, self.prelude_state)
 
         self.sp_prelude_gap = QDoubleSpinBox()
@@ -636,7 +645,8 @@ class SettingsPanels:
             self.ent_main_trim_start.setText("00:00.0")
             self._accept_trim()
         self.prelude_start_zero = _button("從歌曲開頭播放", reset_prelude_start, "主片起點改回 0 秒，保留結尾裁切")
-        p.add_more(stacked("首句歌詞前，先回到 MV", self.sp_prelude_gap), self.prelude_start_zero)
+        p.add_more(stacked("歌名下的小字", self.ent_prelude_credit),
+                   stacked("首句歌詞前，先回到 MV", self.sp_prelude_gap), self.prelude_start_zero)
 
         def refresh_prelude(*_):
             from core.cinematic.prelude import first_lyric_time, frames_before_lyrics, recommended_images
@@ -666,6 +676,9 @@ class SettingsPanels:
             self.ent_prelude_credit.setEnabled(style == "quiet")
             self.ent_prelude_credit.setToolTip(
                 "可以寫歌手、詞曲或製作名單，留空就不顯示" if style == "quiet" else "只有「安靜」風格會顯示這行字")
+            self.cb_prelude_colour.setToolTip(
+                ("歌名帶一點圖片的主色" if style == "quiet" else "把風格原本的紅色換成圖片的主色")
+                + "。圖片接近黑白時沿用原色")
             self.btn_prelude_subjects.setEnabled(style != "classic")
             self.btn_prelude_subjects.setToolTip(
                 "看每張圖的鏡頭對準哪裡，並可用滑鼠點選修正" if style != "classic" else "「經典」是整頁漫畫，沒有對準主角的鏡頭")

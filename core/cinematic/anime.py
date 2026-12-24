@@ -11,6 +11,7 @@ import moderngl
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from . import palette
 from .lettering import ART, ASSETS
 from .op_shots import ASIDE, OP1, OP2, aimed, title_side
 from .subject import CENTRE, framed, subject_of
@@ -99,22 +100,23 @@ def _title_masks(name, style):
     return np.uint8(np.clip(field * 255, 0, 255)), None
 
 
-def create_renderer(paths, name, style, width=1920, marks=None, original=False):
+def create_renderer(paths, name, style, width=1920, marks=None, original=False, colour=None):
     """marks: subjects the user pointed out. original: the stills the camera was first drawn for."""
     ctx = moderngl.create_standalone_context(require=330)
     try:
-        return _setup(ctx, paths, name, style, width, marks, original), ctx
+        return _setup(ctx, paths, name, style, width, marks, original, colour), ctx
     except Exception:
         ctx.release()
         raise
 
 
-def _setup(ctx, paths, name, style, width, marks, original):
+def _setup(ctx, paths, name, style, width, marks, original, colour):
     def shader(file):
         return (ART / file).read_text(encoding="utf-8-sig")
 
     prog = ctx.program(vertex_shader=shader("quad.vert"),
                        fragment_shader=shader("op_common.glsl") + "\n" + shader(style + ".frag"))
+    palette.apply(colour, prog)
     target = ctx.simple_framebuffer((width, width * 9 // 16), components=3)
     target.use()
     quad = ctx.vertex_array(prog, [])
@@ -176,7 +178,7 @@ def _setup(ctx, paths, name, style, width, marks, original):
             focal[shot] = texture(np.uint8(np.clip(1.45 - radius, 0, 1) * 255))
     flat = texture(np.zeros((2, 2), dtype=np.uint8))
 
-    def render(t):
+    def render(t, over=None):
         j = bisect_right(starts, t) - 1
         shot = shots[j]
         end = starts[j + 1] if j + 1 < len(starts) else 30
@@ -226,6 +228,8 @@ def _setup(ctx, paths, name, style, width, marks, original):
         prog["more"].value = thread, slash, 0, _smooth((t - 18.45) / 0.42)
         prog["mode"].value = shot.mode
         quad.render(vertices=3)
+        if over:
+            over()
         return target.read(components=3, alignment=1)
 
     return render

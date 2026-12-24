@@ -17,7 +17,8 @@ uniform int mode, idx;
 #define title more.w
 uniform vec2 aim,home;
 uniform float drop;
-const vec3 blood=vec3(.95,.022,.041);
+uniform mat3 tint=mat3(1.);
+#define blood (tint*vec3(.95,.022,.041))
 const vec3 blue=vec3(.018,.028,.054);
 mat2 rot(float a){return mat2(cos(a),sin(a),-sin(a),cos(a));}
 float rnd(vec2 p){vec3 v=fract(vec3(p.xyx)*vec3(.1031,.103,.0973));v+=dot(v,v.yzx+33.33);return fract((v.x+v.y)*v.z);}

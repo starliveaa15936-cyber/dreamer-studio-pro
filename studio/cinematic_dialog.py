@@ -23,14 +23,16 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from core.cinematic.jobs import STYLES, scan
+from core.cinematic.jobs import STYLES, look_key, scan
+from core.cinematic.palette import COLOURS
+from core.cinematic.weather import WEATHER
 
 
 class CinemaDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Dreamer Studio Pro  •  無聲前奏動畫")
-        self.resize(680, 515)
+        self.resize(680, 565)
         self.setMinimumWidth(560)
         self.setAcceptDrops(True)
         self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
@@ -69,6 +71,16 @@ class CinemaDialog(QDialog):
         row_gap.addWidget(self.gap)
         row_gap.addStretch()
         v.addLayout(row_gap)
+        row_look = QHBoxLayout()
+        self.colour_box, self.weather_box = QComboBox(), QComboBox()
+        for box, title, choices in ((self.colour_box, "配色", COLOURS), (self.weather_box, "天氣效果", WEATHER)):
+            box.setAccessibleName("前奏" + title)
+            for key, label in choices.items():
+                box.addItem(label, key)
+            row_look.addWidget(QLabel(title))
+            row_look.addWidget(box)
+        row_look.addStretch()
+        v.addLayout(row_look)
         v.addWidget(QLabel("只輸出無聲動畫。要套用到原本 MV，請在主視窗左側「元素」開啟「電影前奏」。"))
         self.watch = QCheckBox("持續監看此資料夾，素材穩定 15 秒後自動製作")
         v.addWidget(self.watch)
@@ -137,7 +149,7 @@ class CinemaDialog(QDialog):
 
     def busy(self, on):
         self.running = on
-        for widget in [self.path, self.go, self.gap, self.style_box, self.watch, self.browse]:
+        for widget in [self.path, self.go, self.gap, self.style_box, self.colour_box, self.weather_box, self.watch, self.browse]:
             widget.setEnabled(not on)
         self.stop.setEnabled(on)
 
@@ -150,8 +162,9 @@ class CinemaDialog(QDialog):
             return
         self.root = Path(s)
         self.key = f"{self.gap.value():.2f}"
-        if self.style_box.currentData() != "classic":
-            self.key = self.style_box.currentData() + ":" + self.key
+        look = look_key(self.colour_box.currentData(), self.weather_box.currentData())
+        if look or self.style_box.currentData() != "classic":
+            self.key = self.style_box.currentData() + look + ":" + self.key
         self.busy(True)
         self.log.clear()
         self.last = None

@@ -120,6 +120,28 @@ class PreludePreviewTests(unittest.TestCase):
         self.p.poll()
         self.assertNotEqual(self.p.key, first)
 
+    def test_colour_and_weather_rebuild_the_preview_and_are_saved(self):
+        w = self.w
+        w.sw_prelude.setChecked(True)
+        self.build()
+        keys = [self.p.key]
+        before = np.asarray(self.shown(1.0).convert("RGB"), np.float32)
+        for box, value in ((w.cb_prelude_colour, "picture"), (w.cb_prelude_weather, "snow")):
+            box.setCurrentIndex(box.findData(value))
+            self.build()
+            keys.append(self.p.key)
+            after = np.asarray(self.shown(1.0).convert("RGB"), np.float32)
+            self.assertGreater(np.abs(after - before).mean(), .1, value)
+            before = after
+        self.assertEqual(len(set(keys)), 3)
+        saved = w._build_session_snapshot_dict()
+        self.assertEqual((saved["prelude_colour"], saved["prelude_weather"]), ("picture", "snow"))
+        self.assertEqual(w._collect_render_style_cfg()["prelude_weather"], "snow")
+        w._restore_prelude({})  # Projects from before keep the designed look.
+        self.assertEqual((w.cb_prelude_colour.currentData(), w.cb_prelude_weather.currentData()), ("style", "none"))
+        w._restore_prelude(saved)
+        self.assertEqual((w.cb_prelude_colour.currentData(), w.cb_prelude_weather.currentData()), ("picture", "snow"))
+
     def test_op_styles_follow_the_trim_point(self):
         w = self.w
         w.sw_prelude.setChecked(True)

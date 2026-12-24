@@ -17,9 +17,28 @@ STYLES = {"classic": "經典｜漫畫翻頁", "op1": "OP1｜刀光戰陣", "op2"
 def parse_mode(mode):
     """Legacy batch keys contain just the gap. New keys include the template."""
     style, _, gap = str(mode).rpartition(":")
+    style = style.split("+")[0]
     if style and style not in STYLES:
         raise ValueError("未知的前奏風格")
     return style or "classic", float(gap)
+
+
+def look_key(colour="style", weather="none"):
+    """The part of a batch mode that names a changed look. Empty for the designed one."""
+    return ("+" + colour if colour != "style" else "") + ("+" + weather if weather != "none" else "")
+
+
+def parse_look(mode):
+    """Options for the opener from a mode such as classic+picture+rain:1.00."""
+    from .palette import COLOURS
+    from .weather import WEATHER
+    look = {}
+    for part in str(mode).rpartition(":")[0].split("+")[1:]:
+        kind = "colour" if part in COLOURS else "weather" if part in WEATHER else None
+        if kind is None or kind in look:
+            raise ValueError("未知的前奏配色或天氣效果")
+        look[kind] = part
+    return look
 
 
 def video_name(title, style):

@@ -13,7 +13,7 @@ vec3 flecks(vec2 p,float z,float speed,float snow){
  g.x+=.18*g.y;
  float m=length(g*vec2(1.,mix(.34,.87,snow)));
  float b=.005+.033*pow(a,6.);
- return smoothstep(.35,.96,a)*(.55+.45*cos(3.1*t+78.*a))*(exp(-m/b)*2.1+.14*exp(-m/(b*4.)))*mix(vec3(1.9,.49,.113),vec3(.71,.84,1.),snow);
+ return smoothstep(.35,.96,a)*(.55+.45*cos(3.1*t+78.*a))*(exp(-m/b)*2.1+.14*exp(-m/(b*4.)))*mix(tint*vec3(1.9,.49,.113),vec3(.71,.84,1.),snow);
 }
 vec3 mark(vec2 p,vec3 bg){
  float flight=1.-smoothstep(18.45,21.8,t);
@@ -50,10 +50,10 @@ vec3 mark(vec2 p,vec3 bg){
  metal*=1.+rim*(edge*1.28-.41);
  metal+=rim*max(0.,-edge)*blood*.61;
  if(t<20.125){metal=mix(metal,blood,.84);metal*=.64+rim*1.36;}
- vec3 q=mix(bg,vec3(.29,.016,.028)+.4*vec3(.6,.11,.09)*scratch,side);
+ vec3 q=mix(bg,tint*(vec3(.29,.016,.028)+.4*vec3(.6,.11,.09)*scratch),side);
  q=mix(q,metal,a);
  float sword=exp(-abs(cut)*175.)+.23*exp(-abs(cut)*29.);
- q+=vec3(1.,.23,.13)*sword*(.1+1.45*shine)*smoothstep(20.9,21.8,t);
+ q+=tint*vec3(1.,.23,.13)*sword*(.1+1.45*shine)*smoothstep(20.9,21.8,t);
  return q;
 }
 void main(){
@@ -91,7 +91,7 @@ void main(){
   color=mix(blue*.36,mix(blood,vec3(.98,.91,.79),g),h);
   if(mode==2)color=mix(vec3(.94,.9,.79),blue,h)+blood*g*.91;
  }
- if(mode==3)color=mix(vec3(.012,.007,.026),vec3(.84,.009,.017),smoothstep(.1,.82,l));
+ if(mode==3)color=mix(vec3(.012,.007,.026),tint*vec3(.84,.009,.017),smoothstep(.1,.82,l));
  if(mode==4)color=vec3(.006,.004,.013)+blood*smoothstep(.18,.59,l)*.32;
  if(mode==5)color=movie(src,.84)*.7;
  if(idx==10){
@@ -102,11 +102,11 @@ void main(){
  }
  if(idx==23||idx==2||idx==17||idx==1||idx==16){
   float shaft=ns(vec2((v.x+v.y*.52)*24.+t*.87,3.7));
-  color+=vec3(1.,.65,.31)*light*(shaft*.17+.11);
+  color+=tint*vec3(1.,.65,.31)*light*(shaft*.17+.11);
  }
  if(t<1.27){
   float dist=length((v-aim)*vec2(1.78,1.));
-  color+=vec3(1.,.017,.005)*exp(-dist*52.)*(1.2+hit);
+  color+=tint*vec3(1.,.017,.005)*exp(-dist*52.)*(1.2+hit);
   float slit=abs(p.y+p.x*.14);
   color*=1.-smoothstep(.005,.055,slit-.68*smoothstep(.13,.91,t));
  }
@@ -132,8 +132,8 @@ void main(){
    float seed=rnd(vec2(floor(phase*15.),.78));
    float aim=(fract(phase*15.)-.5)*radius;
    float burst=exp(-abs(aim)*124.)*exp(-abs(radius-1.65*age*(.33+seed))*(14.+seed*25.));
-   color+=vec3(1.,.46,.125)*burst*3.1*exp(-3.*age);
-   color+=vec3(1.,.78,.44)*(2.*exp(-radius*9.)+.4*exp(-abs(d.y)*110.))*exp(-5.*age);
+   color+=tint*vec3(1.,.46,.125)*burst*3.1*exp(-3.*age);
+   color+=tint*vec3(1.,.78,.44)*(2.*exp(-radius*9.)+.4*exp(-abs(d.y)*110.))*exp(-5.*age);
  }
  color+=hit*.102*vec3(1.,.79,.61);
  if(title>0.){
@@ -141,7 +141,7 @@ void main(){
   float cloud=ns(q*vec2(4.,8.)+vec2(-1.,.5)*t);
   vec2 near=(v-aim)*vec2(1.78,1.)/cam.z;
   vec3 bg=.015*vec3(.51,.61,1.)+color*(.24+(drop==0.?0.:.5*exp(-dot(near,near)*9.)));
-  bg+=vec3(.31,.009,.027)*(.16+.74*cloud)*exp(-abs(q.y+.13)*6.);
+  bg+=tint*vec3(.31,.009,.027)*(.16+.74*cloud)*exp(-abs(q.y+.13)*6.);
   for(int i=0;i<6;i++)bg+=blood*filament(q,1.6,float(i)*.06,.0012)*.31;
   color=mix(color,mark((p-vec2(0.,drop))/(drop==0.?1.:.8),bg),title);
  }
@@ -150,7 +150,7 @@ void main(){
   float shift=.78*(1.-tt);
   for(int i=0;i<7;i++){
    float l=float(i);
-   color+=vec3(.99,.022,.032)*filament(q+vec2(0,shift+l*.01),2.3,l*.11,.0016)*tt*.69;
+   color+=tint*vec3(.99,.022,.032)*filament(q+vec2(0,shift+l*.01),2.3,l*.11,.0016)*tt*.69;
   }
  }
  if(fog>0.){
@@ -164,7 +164,7 @@ void main(){
   float e=smoothstep(24.6,26.55,t);
   vec2 q=home+(uv-home)*(.68+.32*smoothstep(24.6,27.14,t));
   vec3 last=texture(second,q).rgb;
-  float across=e*1.86-.45-uv.x+.38*(uv.y-.5);float wipe=smoothstep(-.18,.21,across);color+=vec3(.94,.38,.16)*(.36*exp(-abs(across)*7.)+.51*exp(-abs(across)*150.))*sin(e*3.14159);
+  float across=e*1.86-.45-uv.x+.38*(uv.y-.5);float wipe=smoothstep(-.18,.21,across);color+=tint*vec3(.94,.38,.16)*(.36*exp(-abs(across)*7.)+.51*exp(-abs(across)*150.))*sin(e*3.14159);
   color=mix(color,last,wipe);
  }
  float bar=mix(.1,0.,smoothstep(24.6,27.1,t));

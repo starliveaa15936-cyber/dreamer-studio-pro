@@ -4,38 +4,48 @@ import hashlib
 
 from lyrics_aligner import get_ffmpeg_exe
 
+from . import palette
 from .graphics import create_renderer
 from .encoder import run_encoder
 from .jobs import STYLES, pick_images
+from .weather import WEATHER, bars, layer
 
 ORIGINAL_ID = "a1f8bad3caf931bffa9a4a30e4c6e986f69b8a7f1c466b251499760c4ac95982"
 
 
 def opener(selected, name, out, count, fps, report, cancel=None, size=(1920, 1080),
-           style="classic", *, audio=None, start=0, width=1920, gop=None, marks=None, credit=""):
+           style="classic", *, audio=None, start=0, width=1920, gop=None, marks=None, credit="",
+           colour="style", weather="none"):
     if style not in STYLES:
         raise ValueError("未知的前奏風格")
+    if colour not in palette.COLOURS or weather not in WEATHER:
+        raise ValueError("未知的前奏配色或天氣效果")
+    shade = palette.accent(selected) if colour == "picture" else None
     report(0, "建立前奏動畫 · " + STYLES[style])
     if style == "classic":
         from .page_beats import beat_clock
         clock, pages, on_beat = beat_clock(count, fps, len(selected), audio, start, report, cancel)
         # Short sequences use fewer pages, always keeping the opening and closing images.
         selected = pick_images(selected, pages)
-        render, ctx = create_renderer(selected, name, width, _is_original(selected, name), on_beat)
+        render, ctx = create_renderer(selected, name, width, _is_original(selected, name), on_beat, shade)
     elif style == "quiet":
         from . import quiet
         clock = [j / fps for j in range(count)]
         selected = pick_images(selected, 20)
-        render, ctx = quiet.create_renderer(selected, name, credit, max(1, count - 1) / fps, width, marks)
+        render, ctx = quiet.create_renderer(selected, name, credit, max(1, count - 1) / fps, width, marks, shade)
     else:
         from . import anime
         from .op_beats import music_clock
         clock = music_clock(anime.timeline(count, fps), fps, style, anime.IMPACTS,
                             audio, start, report, cancel)
         selected = pick_images(selected, 23)
-        render, ctx = anime.create_renderer(selected, name, style, width, marks, _is_original(selected, name))
+        render, ctx = anime.create_renderer(selected, name, style, width, marks, _is_original(selected, name), shade)
     try:
-        _encode(out, count, fps, report, cancel, size, render, clock, style, width, gop)
+        frame = lambda j: render(clock[j])
+        if weather != "none":
+            paint = layer(ctx, weather, (width, width * 9 // 16), count / fps, shade)
+            frame = lambda j: render(clock[j], lambda: paint(j / fps, bars(style, clock[j])))
+        _encode(out, count, fps, report, cancel, size, frame, style, width, gop)
         if ctx.error != "GL_NO_ERROR":
             raise RuntimeError("前奏動畫 GPU 渲染出錯")
     finally:
@@ -54,7 +64,7 @@ def _is_original(selected, name):
     )
 
 
-def _encode(out, count, fps, report, cancel, size, render, clock, style, width, gop):
+def _encode(out, count, fps, report, cancel, size, frame, style, width, gop):
     w, h = size
     # No audio input, no synthesized sounds. Only the master renderer owns the song.
     filters = "scale=out_color_matrix=bt709,format=yuv420p"
@@ -110,7 +120,7 @@ def _encode(out, count, fps, report, cancel, size, render, clock, style, width, 
         for j in range(count):
             if cancel and cancel.is_set():
                 raise InterruptedError("使用者已取消前奏")
-            stream.write(render(clock[j]))
+            stream.write(frame(j))
             if j % max(1, fps // 2) == 0:
                 report(100 * j / count, "前奏動畫 · " + STYLES[style])
 

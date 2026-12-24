@@ -306,6 +306,8 @@ class ProjectMixin:
             "prelude_gap": self.sp_prelude_gap.value(),
             "prelude_dir": self.ent_prelude.text().strip(),
             "prelude_credit": self.ent_prelude_credit.text().strip(),
+            "prelude_colour": self.cb_prelude_colour.currentData(),
+            "prelude_weather": self.cb_prelude_weather.currentData(),
             "prelude_marks": {key: list(point) for key, point in self.prelude_marks.items()},
         }
 
@@ -315,6 +317,8 @@ class ProjectMixin:
             self.prelude_marks = marks_from(data.get("prelude_marks"))
             index = self.cb_prelude_style.findData(data.get("prelude_style", "classic"))
             self.cb_prelude_style.setCurrentIndex(max(0, index))
+            for box, key in ((self.cb_prelude_colour, "prelude_colour"), (self.cb_prelude_weather, "prelude_weather")):
+                box.setCurrentIndex(max(0, box.findData(data.get(key))))
             self.ent_prelude.setText(str(data.get("prelude_dir") or ""))
             self.ent_prelude_credit.setText(str(data.get("prelude_credit") or ""))
             self.sp_prelude_gap.setValue(float(data.get("prelude_gap", 1.0)))

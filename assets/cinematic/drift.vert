@@ -1,6 +1,7 @@
 #version 330
 in vec4 seed;
 uniform float t;
+uniform mat3 hue=mat3(1.);
 out vec2 lens;
 out vec3 tint;
 float sat(float x){return clamp(x,0.,1.);}
@@ -21,7 +22,7 @@ void main(){
    size.x+=length(speed)*.009;
    float intensity=(.30+.39*cos(4.*time+a)+.24*sin(11.*time+r*41.))*(1.+.7*flow);
    if(r>.93){size*=4.6;intensity*=.143;}
-   tint=vec3(1.,.49+.28*r,.22)*max(0.,intensity)*smoothstep(8.42,9.42,t);
+   tint=hue*vec3(1.,.49+.28*r,.22)*max(0.,intensity)*smoothstep(8.42,9.42,t);
  }else if(t>4.855&&t<5.4){
    float age=max(0.,t-4.87-r*.115);
    speed=vec2(cos(a),-abs(sin(a))+.06)*(.18+pow(d,2.)*2.84);

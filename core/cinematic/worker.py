@@ -6,7 +6,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
-from .jobs import parse_mode, pick_images, scan, video_name
+from .jobs import parse_look, parse_mode, pick_images, scan, video_name
 from .prelude import first_lyric_time, frames_before_lyrics, recommended_images
 
 
@@ -87,7 +87,8 @@ def produce(job, mode, expected=""):
         folder = Path(scratch) / "result"
         folder.mkdir()
         intro = folder / video_name(job.name, style)
-        options = {"style": style}
+        look = parse_look(mode)
+        options = {"style": style, **look}
         if style != "quiet":
             options["audio"] = str(job.audio)
         selected = opener(selected, job.name, intro, frames, 30, report, **options)
@@ -102,6 +103,7 @@ def produce(job, mode, expected=""):
             "title": job.name,
             "input_id": fingerprint,
             "prelude_style": style,
+            **{"prelude_" + key: value for key, value in look.items()},
             "images": [p.name for p in selected],
             "first_lyric": first_lyric_time(subs),
             "gap_seconds": gap,

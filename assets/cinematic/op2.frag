@@ -4,18 +4,21 @@ uniform float card;
 
 const vec3 ink=vec3(.023,.021,.037);
 const vec3 page=vec3(.982,.957,.882);
-const vec3 hot=vec3(.999,.035,.092);
+#define hot (tint*vec3(.999,.035,.092))
+uniform vec3 key=vec3(.8164966,-.4082483,-.4082483);  // The colour that is printed in place of black.
+uniform float relief=0.;  // Keeps the light and dark of a colour that fills much of the pictures.
+float keyed(vec3 a){float k=dot(a,key);return 1.2247449*k-.7071068*length(a-dot(a,vec3(1./3.))-key*k);}
 vec3 press(vec3 a,vec2 q,float red,float fine){
  float l=lum(a);
  float dots=length(fract(rot(.7)*q*vec2(142.,142.))-.5);
  float val=smoothstep(.09,.96,l);
  float tone=smoothstep(.37,.46,dots+val*.61-.24);
- float r=max(smoothstep(.06,.27,a.r-max(a.g,a.b)),red*smoothstep(.2,.34,l)*(1.-smoothstep(.59,.69,l)));
+ float r=max(smoothstep(.06,.27,keyed(a)),red*smoothstep(.2,.34,l)*(1.-smoothstep(.59,.69,l)));
  float white=mix(val,tone,fine);
  float shoulder=smoothstep(.55,.92,l);
  white=mix(white,.62*white+.30*l,shoulder);
  vec3 b=mix(ink,page,white);
- return mix(b,hot,r*.96);
+ return mix(b,hot*(1.-relief*(1.-val)),r*.96);
 }
 float glyph(vec2 p){
  vec2 v=p*vec2(.5,1.5)+.5;

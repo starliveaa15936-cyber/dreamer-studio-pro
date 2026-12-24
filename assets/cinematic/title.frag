@@ -5,6 +5,7 @@ uniform mat3 rot;
 uniform vec3 cam;
 uniform vec2 res;
 uniform float t;
+uniform mat3 tint=mat3(1.);
 in vec3 loc;
 in vec3 rel;
 in vec2 side;
@@ -50,7 +51,7 @@ void main(){
     // reflected final panel on the gilded surface
     vec2 coords=mix(p,(p-.5)*1.205+vec2(.50,.45)+.06*R.xy+vec2(.16,.01)*sin(2.8*(t-8.36)),smoothstep(8.4,10.3,t));
     vec3 img=textureLod(shots,vec3(1.-abs(1.-abs(coords)),19.),.22).rgb;
-    img=mix(img*1.16,vec3(.28,.06,.024),.22);
+    img=mix(img*1.16,tint*vec3(.28,.06,.024),.22);
     float blend=smoothstep(8.87,10.42,t);
     vec3 bronze=dot(img,vec3(.29,.62,.09))*vec3(1.34,.89,.48);
     vec3 refl=mix(img,bronze,blend);
