@@ -1272,6 +1272,8 @@ class PreviewMixin:
         if fade < 0.999:
             picture = picture.convert("RGB").point(lambda v: int(v * fade))
         self.canvas.set_frame_pil(picture, canvas_wh, is_short_mode=is_short_prev)
+        if not self.dragging_target:
+            self._update_canvas_guides()  # The selected part may have moved or gone.
         self._last_preview_error_sig = None
 
     def update_live_preview(self):
@@ -1301,10 +1303,12 @@ class PreviewMixin:
 
             t = float(self.preview_time)
             fade = 1.0
+            self._opener_shown = False
             if not is_short_prev and hasattr(self, "prelude_preview"):
                 opener, fade = self.prelude_preview.frame(t, PW, PH, wait=not self._preview_reads_async())
                 if opener is not None:
                     self._clear_preview_boxes()
+                    self._opener_shown = True
                     self._show_preview(opener, 1.0, (W, H), False)
                     return
             dim_val = self.sl_dim.value()

@@ -237,8 +237,8 @@ class StudioTests(Files):
     def test_add_move_trim_delete_and_undo(self):
         w = self.w
         self.assertTrue(self.over.add(str(self.logo), 2))
-        self.assertIs(w.tab_stack.currentWidget(), w._pages["clip"])
-        self.assertIs(w.clip_panels.currentWidget(), self.over.inspector)
+        self.assertEqual(w.selection, "overlay")
+        self.assertIs(w.tab_stack.currentWidget(), self.over.inspector)
         self.drag(self.over, 4, 7)
         a = w.overlay_items[0]
         self.assertAlmostEqual(a["start_sec"], 5, delta=.05)
@@ -281,7 +281,7 @@ class StudioTests(Files):
         self.assertIsNone(self.over.selected)
         self.drag(w.video_lane, 5, 5)
         self.assertIsNone(self.sound.selected)
-        self.assertIs(w.clip_panels.currentWidget(), w.video_lane.inspector)
+        self.assertIs(w.tab_stack.currentWidget(), w.video_lane.inspector)
 
     def test_panel_edits_reach_picture_and_sound_and_share_one_undo(self):
         w = self.w

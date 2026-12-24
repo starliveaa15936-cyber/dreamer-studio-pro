@@ -9,7 +9,6 @@ from PyQt6.QtWidgets import (
     QFrame,
     QSlider,
     QHBoxLayout,
-    QVBoxLayout,
     QFormLayout,
     QCheckBox,
     QComboBox,
@@ -18,7 +17,6 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QMenu,
     QToolTip,
-    QScrollArea,
 )
 import ui_theme as theme
 from core import clip_track as edits
@@ -28,6 +26,7 @@ from core.shot_effects import LOOPS, CAMERAS
 from core.arrangement import pattern
 from studio.color_match import ColorMatcher
 from studio.arrange_dialog import combo, seconds, ArrangeDialog, RepeatDialog
+from studio.workspace import SelectionPanel, hint
 from PyQt6.QtWidgets import QInputDialog
 
 
@@ -61,20 +60,13 @@ class ClockBox(QDoubleSpinBox):
         return edits.clock_text(value)
 
 
-class ClipInspector(QScrollArea):
+class ClipInspector(SelectionPanel):
     def __init__(self, lane):
         super().__init__()
         self.lane = lane
-        self.setWidgetResizable(True)
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        content = QWidget()
-        self.setWidget(content)
-        layout = QVBoxLayout(content)
-        self.name = QLabel()
-        self.name.setWordWrap(True)
-        self.name.setProperty("heading", True)
-        layout.addWidget(self.name)
-        form = QFormLayout()
+        self.name = hint()
+        self.add(self.name)
+        near, form = QFormLayout(), QFormLayout()
         self.fields = {}
         for key, label in [
             ("start_sec", "片段起點"),
@@ -95,7 +87,7 @@ class ClipInspector(QScrollArea):
             if key == "clip_out":
                 box.setSpecialValueText("原片結尾")
             self.fields[key] = box
-            form.addRow(label, box)
+            (near if key == "speed" else form).addRow(label, box)
         for key in ("start_sec", "end_sec", "length"):
             self.fields[key].valueChanged.connect(lambda _, k=key: self.sync_length(k))
         self.loop = combo(LOOPS)
@@ -116,18 +108,22 @@ class ClipInspector(QScrollArea):
         form.addRow("接縫淡化", self.fade)
         form.addRow("", self.reverse)
         form.addRow("畫面縮放", self.zoom)
-        form.addRow("獨立運鏡", self.camera)
+        near.addRow("獨立運鏡", self.camera)
         form.addRow("運鏡幅度", self.travel)
         form.addRow("運鏡時長", self.period)
         form.addRow(self.mx, self.my)
         self.loop.currentIndexChanged.connect(self.update_enabled)
         self.camera.currentIndexChanged.connect(self.update_enabled)
-        layout.addLayout(form)
         self.transition = combo({"": "跟隨專案", "cut": "直接切入（硬切）",
                                  **STORYBOARD_TRANSITION_KEY_TO_LABEL})
         self.transition.setToolTip("選擇從上一鏡進入本鏡的效果。暫停時會定位到轉場中點。")
-        form.addRow("本鏡進場轉場", self.transition)
-        self._build_color(form)
+        near.addRow("進場轉場", self.transition)
+        self._build_color(near, form)
+        for part, put in ((near, self.add), (form, self.add_more)):
+            box = QWidget()
+            part.setContentsMargins(0, 0, 0, 0)
+            box.setLayout(part)
+            put(box)
         self.editable = self._loading = False
         self._loaded = {}
         for box in (*self.fields.values(), self.fade, self.zoom, self.travel, self.period):
@@ -139,17 +135,14 @@ class ClipInspector(QScrollArea):
             box.toggled.connect(self.apply)
         for slider in (*self.sliders.values(), self.lut_strength):
             slider.valueChanged.connect(self.apply)
-        tip = QLabel(
+        self.add_more(hint(
             "設定變更會立即生效，可按 Ctrl+Z 復原。拖曳中央移動並覆寫目標區間，空位回到主背景。拖曳邊界調整相鄰兩鏡。Shift 多選，Ctrl 拖曳複製。"
-        )
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
-        layout.addStretch()
+        ))
         self.refresh()
 
-    def _build_color(self, form):
+    def _build_color(self, near, form):
         title = QLabel("本鏡調色")
-        title.setProperty("heading", True)
+        title.setObjectName("CardTitle")
         form.addRow(title)
         self.sliders = {}
 
@@ -167,7 +160,11 @@ class ClipInspector(QScrollArea):
         for key, label in shot_grade.SLIDERS.items():
             self.sliders[key], row = slider(-100, 100, 0)
             self.sliders[key].setAccessibleName(label)
-            form.addRow(label, row)
+            if key == "exposure":
+                near.insertRow(0, "亮度", row)
+            else:
+                form.addRow(label.split("（")[0], row)
+                self.sliders[key].setToolTip(label)
         self.lut_path = ""
         self.lut_btn = QPushButton("選擇 .cube")
         self.lut_btn.clicked.connect(self.choose_lut)
@@ -519,6 +516,14 @@ class VideoLane(QWidget):
         count = sum(1 for s in track if not s.get("fill") and s["end_sec"] > floor and s["start_sec"] < ceiling)
         self.info.setText(f"{count} 鏡   ·   已選 {len(self.selected)}")
         self.update()
+        self.studio.lane_changed(self)
+
+    def has_selection(self):
+        return bool(self.selected)
+
+    def clear_selection(self):
+        self.selected = set()
+        self.refresh()
 
     def warn(self, message):
         self.studio._set_status(message, theme.WARN)
@@ -887,6 +892,8 @@ class VideoLane(QWidget):
         x = event.position().x()
         i, edge = self.hit(x)
         if i is None:
+            if event.button() == Qt.MouseButton.LeftButton and not event.modifiers():
+                self.clear_selection()
             return
         track = self.track()
         token = track[i].get("group")
@@ -1042,8 +1049,6 @@ class VideoLane(QWidget):
             if self._ctrl_toggle is not None:
                 self.selected = self._ctrl_toggle
                 self.refresh()
-            if not event.modifiers():
-                self.studio.show_clip_panel(self)
             return
         track = self.track()
         try:

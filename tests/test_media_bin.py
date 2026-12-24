@@ -111,10 +111,13 @@ class MediaTests(unittest.TestCase):
                 w.show()
                 _app.processEvents()
                 self.assertEqual(w.width(), width)
-                for key in w._tab_btns:
-                    w._tab_btns[key].click()
+                for key in w._pages:
+                    w._switch_tab(key)
+                    _app.processEvents()
                     self.assertIs(w.tab_stack.currentWidget(), w._pages[key])
                     self.assertTrue(w.inspector_pane.isVisible())
+                    self.assertEqual(w.width(), width)
+                w.set_preview_mode("main")
             shelf.pool.waitForDone()
 
     def test_beta_large_library_search_and_thumbnails(self):

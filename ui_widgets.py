@@ -339,11 +339,14 @@ class CinemaPreviewCanvas(QWidget):
     dragStarted = pyqtSignal(int, int)
     dragMoved = pyqtSignal(int, int)
     dragReleased = pyqtSignal()
+    clicked = pyqtSignal(int, int)  # Pressed and released in place; nothing was dragged.
     hovered = pyqtSignal(int, int)
     leftCanvas = pyqtSignal()
+    DRAG_FROM = 4  # Pixels the pointer must travel before a press becomes a drag.
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self._press, self._moving = None, False
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(460, 270)
@@ -407,19 +410,27 @@ class CinemaPreviewCanvas(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.position()
-            self.dragStarted.emit(int(pos.x()), int(pos.y()))
+            self._press, self._moving = event.position().toPoint(), False
 
     def mouseMoveEvent(self, event):
-        pos = event.position()
-        if event.buttons() & Qt.MouseButton.LeftButton:
-            self.dragMoved.emit(int(pos.x()), int(pos.y()))
-        else:
-            self.hovered.emit(int(pos.x()), int(pos.y()))
+        pos = event.position().toPoint()
+        if not event.buttons() & Qt.MouseButton.LeftButton:
+            self.hovered.emit(pos.x(), pos.y())
+        elif self._press is not None:
+            if not self._moving:
+                if (pos - self._press).manhattanLength() < self.DRAG_FROM:
+                    return  # Still a click with an unsteady hand.
+                self._moving = True
+                self.dragStarted.emit(self._press.x(), self._press.y())
+            self.dragMoved.emit(pos.x(), pos.y())
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.dragReleased.emit()
+        if event.button() == Qt.MouseButton.LeftButton and self._press is not None:
+            press, self._press = self._press, None
+            if self._moving:
+                self.dragReleased.emit()
+            else:
+                self.clicked.emit(press.x(), press.y())
 
     def leaveEvent(self, event):
         self.leftCanvas.emit()
@@ -627,6 +638,7 @@ class StudioTimelineWidget(QWidget):
     scrubMoved = pyqtSignal(float)
     scrubReleased = pyqtSignal(float)
     lyricClipClicked = pyqtSignal(float, int)
+    musicClicked = pyqtSignal()  # The wave or its name was clicked without dragging.
     lyricClipRangeChanged = pyqtSignal(int, float, float, str)  # line_no, new_s, new_e, mode("left"|"right"|"body")
     contextInsertRequested = pyqtSignal(float)
     contextStampCursorRequested = pyqtSignal(float)
@@ -644,6 +656,7 @@ class StudioTimelineWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self._music_press = None
         self.setMouseTracking(True)
         self.setMinimumHeight(124)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -1143,10 +1156,14 @@ class StudioTimelineWidget(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton or self._duration <= 0:
+        if event.button() != Qt.MouseButton.LeftButton:
             return
         x = event.position().x()
         y = event.position().y()
+        wave_top = self._ruler_h + 4
+        self._music_press = x if wave_top <= y <= wave_top + self._wave_h else None
+        if self._duration <= 0:
+            return
 
         # 0.5 底部水平捲動條（放大時可用滑鼠拖曳平移）
         sb = self._scrollbar_rect()
@@ -1175,6 +1192,7 @@ class StudioTimelineWidget(QWidget):
         badge_slot = self._hit_short_badge(x, y)
         if badge_slot >= 0:
             self._active_short_slot = badge_slot
+            self._music_press = None
             self.update()
             self.shortSlotClicked.emit(badge_slot)
             return
@@ -1380,6 +1398,9 @@ class StudioTimelineWidget(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        press, self._music_press = self._music_press, None
+        if press is not None and self._drag_mode in (None, "scrub") and abs(event.position().x() - press) < 4:
+            self.musicClicked.emit()
         if self._drag_mode in ("clip_left", "clip_right", "clip_body"):
             is_ripple = bool(getattr(self, "_drag_clip_ripple", False)) and self._drag_mode == "clip_body"
             mode = "body_ripple" if is_ripple else self._drag_mode.replace("clip_", "")
@@ -1506,7 +1527,7 @@ class StudioTimelineWidget(QWidget):
                 t_mark += step
         else:
             p.setPen(theme.color(theme.HINT))
-            p.drawText(QRectF(x0 + 10, w_top, tw - 20, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "請先在右側「歌曲」選擇音樂檔")
+            p.drawText(QRectF(x0 + 10, w_top, tw - 20, w_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "點這裡選擇音樂檔")
 
         # 2. 9:16 短片綠框高亮區間（S1，畫在底層不遮字）
         if self._duration > 0 and self._show_short_band:

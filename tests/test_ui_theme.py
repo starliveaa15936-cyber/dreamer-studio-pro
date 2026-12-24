@@ -139,7 +139,8 @@ class Window(unittest.TestCase):
             solid = [b.text() for b in w.findChildren(QAbstractButton)
                      if b.property("variant") == "primary" and b.isVisibleTo(w)]
             self.assertEqual(solid, ["匯出"], tab)
-        w._switch_tab("studio")
+        w.set_preview_mode("main")
+        w.select("video")
 
 
 if __name__ == "__main__":

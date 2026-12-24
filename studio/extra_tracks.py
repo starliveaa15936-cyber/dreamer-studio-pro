@@ -4,13 +4,14 @@ import os
 
 from PyQt6.QtCore import QEvent, QRectF, Qt
 from PyQt6.QtGui import QPainter
-from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QLabel, QMenu, QPushButton,
-                             QScrollArea, QToolTip, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QMenu, QPushButton,
+                             QToolTip, QWidget)
 
 import ui_theme as theme
 from core.overlay_track import BLENDS, MIN_SECONDS, is_video
 from studio.arrange_dialog import combo, seconds
 from studio.media_bin import AUDIO, IMAGES, VIDEOS, _video_length
+from studio.workspace import SelectionPanel, hint
 
 ROW, ROWS = 19, 4
 
@@ -29,41 +30,37 @@ def media_length(path):
     return round(length, 3)
 
 
-class ItemInspector(QScrollArea):
+class ItemInspector(SelectionPanel):
     """Every change takes effect at once, like the clip settings."""
 
     def __init__(self, lane):
         super().__init__()
         self.lane = lane
-        self.setWidgetResizable(True)
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        content = QWidget()
-        self.setWidget(content)
-        layout = QVBoxLayout(content)
-        self.name = QLabel()
-        self.name.setProperty("heading", True)
-        self.name.setWordWrap(True)
-        layout.addWidget(self.name)
-        form = QFormLayout()
+        self.name = hint()
+        self.add(self.name)
+        near, far = QFormLayout(), QFormLayout()
         self.boxes = {}
         for key, label, box in lane.fields():
             box.setAccessibleName(label)
+            if key in ("x", "y"):
+                box.setToolTip("0 為置中")
             self.boxes[key] = box
-            form.addRow(label, box)
+            (near if key in lane.COMMON else far).addRow(label, box)
             if isinstance(box, QComboBox):
                 box.currentIndexChanged.connect(self.apply)
             else:
                 box.setKeyboardTracking(False)
                 box.valueChanged.connect(self.apply)
-        layout.addLayout(form)
+        for form, put in ((near, self.add), (far, self.add_more)):
+            part = QWidget()
+            form.setContentsMargins(0, 0, 0, 0)
+            part.setLayout(form)
+            put(part)
         for label, action in lane.actions():
             button = QPushButton(label)
             button.clicked.connect(action)
-            layout.addWidget(button)
-        tip = QLabel(lane.HELP)
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
-        layout.addStretch()
+            self.add_more(button)
+        self.add_more(hint(lane.HELP))
         self._loading = False
         self.refresh()
 
@@ -106,7 +103,7 @@ class ItemInspector(QScrollArea):
 
 class ItemLane(QWidget):
     KEY = LABEL = HELP = ""
-    ACCEPTS = ()
+    ACCEPTS = COMMON = ()
     DEFAULTS = {}
     COLOR = theme.TRACK_OVERLAY
 
@@ -150,6 +147,14 @@ class ItemLane(QWidget):
         self.setHidden(not self.items() and not self.waiting)
         self.inspector.refresh()
         self.update()
+        self.studio.lane_changed(self)
+
+    def has_selection(self):
+        return self.item() is not None
+
+    def clear_selection(self):
+        self.selected = None
+        self.refresh()
 
     def offer(self, path):
         """Show the track as a drop target while ``path`` is being dragged; empty when the drag ends."""
@@ -302,9 +307,7 @@ class ItemLane(QWidget):
         (_, index, edge), new = self.drag, self.preview
         self.drag = self.preview = None
         self.timeline._video_drag_active = False
-        if new is None:
-            self.show_panel()
-        elif new != self.items()[index]:
+        if new is not None and new != self.items()[index]:
             items = [dict(i) for i in self.items()]
             items[index] = new
             self.commit(items, f"調整{self.LABEL}長度" if edge else f"移動{self.LABEL}", index)
@@ -424,12 +427,13 @@ class OverlayLane(ItemLane):
     HELP = ("疊在畫面上方、歌詞與 CD 下方的圖片或影片。透明 PNG／WebP、含透明的 MOV／WebM 會保留透明；"
             "黑底光效請選「去除黑底」。影片較短時自動循環，聲音不會放入。拖中間移動，拖兩端改長度，Del 刪除。")
     ACCEPTS = IMAGES + VIDEOS
+    COMMON = ("scale", "opacity", "blend")
     DEFAULTS = dict(x=0, y=0, scale=100, opacity=100, fade_in=0.3, fade_out=0.3, blend="normal", clip_in=0)
 
     def fields(self):
         return [("start_sec", "起點", seconds(0)), ("end_sec", "終點", seconds(0)),
-                ("clip_in", "素材起點", seconds(0)), ("scale", "寬度（佔畫面）", _percent(1, 400)),
-                ("x", "水平位置（0 為置中）", _percent(-150, 150)), ("y", "垂直位置（0 為置中）", _percent(-150, 150)),
+                ("clip_in", "素材起點", seconds(0)), ("scale", "畫面寬度", _percent(1, 400)),
+                ("x", "水平位置", _percent(-150, 150)), ("y", "垂直位置", _percent(-150, 150)),
                 ("opacity", "不透明度", _percent(0, 100, 5)), ("fade_in", "淡入", seconds(0)),
                 ("fade_out", "淡出", seconds(0)), ("blend", "疊加方式", combo(BLENDS))]
 
@@ -452,6 +456,7 @@ class SoundLane(ItemLane):
     HELP = ("疊加在主音樂上的音效，不受歌曲音量曲線影響，主片、短片與批次都會包含。"
             "拖中間移動，拖兩端改長度，Del 刪除。")
     ACCEPTS = AUDIO
+    COMMON = ("gain_db", "fade_in", "fade_out")
     DEFAULTS = dict(gain_db=0, fade_in=0, fade_out=0, clip_in=0)
     COLOR = theme.TRACK_SOUND
 

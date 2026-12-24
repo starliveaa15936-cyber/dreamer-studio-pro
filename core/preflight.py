@@ -298,9 +298,9 @@ def run_export_preflight(
             code="missing_audio",
             title="找不到音樂檔案",
             detail=f"指定音訊不存在或已被移動：{audio_path or '(未選擇)'}",
-            jump_label="🎵 去素材頁選擇",
-            jump_action="tab",
-            jump_payload="studio",
+            jump_label="🎵 選擇音樂檔",
+            jump_action="setting",
+            jump_payload="ent_audio",
         ))
     if not visual_path or not os.path.exists(visual_path):
         issues.append(PreflightIssue(
@@ -308,28 +308,28 @@ def run_export_preflight(
             code="missing_visual",
             title="找不到 9:16 背景素材檔案" if short_only else "找不到主背景素材檔案",
             detail=f"指定背景圖片或影片不存在或已被移動：{visual_path or '(未選擇)'}",
-            jump_label="📱 去短片頁選擇" if short_only else "🎵 去素材頁選擇",
-            jump_action="tab",
-            jump_payload="shorts" if short_only else "studio",
+            jump_label="🎵 選擇背景",
+            jump_action="setting",
+            jump_payload="ent_short_visual" if short_only else "ent_visual",
         ))
 
     optional_files = [
-        (cd_cover_path, "CD 自訂封面圖", "studio"),
-        (str(style_cfg.get("custom_font") or "").strip(), "自訂字體檔", "visual"),
-        (str(style_cfg.get("ending_sfx_path") or "").strip(), "自訂片尾音效檔", "visual"),
+        (cd_cover_path, "CD 自訂封面圖", "ent_cd_cover"),
+        (str(style_cfg.get("custom_font") or "").strip(), "自訂字體檔", "ent_font"),
+        (str(style_cfg.get("ending_sfx_path") or "").strip(), "自訂片尾音效檔", "ent_ending_sfx"),
     ]
     mix = style_cfg.get("audio_mix") or {}
     if mix.get("ambient_preset") == "custom":
-        optional_files.append((str(mix.get("ambient_path") or "").strip(), "自訂環境音檔", "studio"))
+        optional_files.append((str(mix.get("ambient_path") or "").strip(), "自訂環境音檔", "cb_ambient_preset"))
     if include_short and short_cfg:
-        optional_files.append((str(short_cfg.get("brand_right_logo_path") or "").strip(), "9:16 頻道 Logo", "shorts"))
+        optional_files.append((str(short_cfg.get("brand_right_logo_path") or "").strip(), "9:16 頻道 Logo", "ent_short_brand_logo"))
     if include_short and short_visual_path:
-        optional_files.append((short_visual_path, "9:16 專屬直版素材", "shorts"))
+        optional_files.append((short_visual_path, "9:16 專屬直版素材", "ent_short_visual"))
     if include_short and extra_short_clips:
         for idx_ex, ex_item in enumerate(extra_short_clips, start=2):
             ex_vp = str(ex_item.get("visual_path") or "").strip() if isinstance(ex_item, dict) else ""
             if ex_vp:
-                optional_files.append((ex_vp, f"9:16 切片 S{idx_ex} 專屬背景素材", "shorts"))
+                optional_files.append((ex_vp, f"9:16 切片 S{idx_ex} 專屬背景素材", "btn_add_extra_short"))
 
     for fpath, flabel, ftab in optional_files:
         if fpath and not os.path.exists(fpath):
@@ -339,7 +339,7 @@ def run_export_preflight(
                 title=f"找不到{flabel}",
                 detail=f"檔案可能被搬移或刪除：{os.path.basename(fpath)}（輸出時將自動改用預設替代方案）。",
                 jump_label="📂 前往修正",
-                jump_action="tab",
+                jump_action="setting",
                 jump_payload=ftab,
             ))
 
@@ -467,8 +467,8 @@ def run_export_preflight(
                     title=f"字幕區背景偏亮（亮度 {luma:.0f}/255），白字可能看不清楚",
                     detail="目前設定為「無底框」，建議調高背景壓暗、開啟底部護眼暗幕，或改用「微霧膠囊底框」。",
                     jump_label="📱 前往加直式底框" if short_only else "🎨 前往調暗／加底框",
-                    jump_action="tab",
-                    jump_payload="shorts" if short_only else "visual",
+                    jump_action="setting",
+                    jump_payload="cb_short_backdrop" if short_only else "sl_dim",
                 ))
 
     # 5. 9:16 Shorts 介面安全區檢查

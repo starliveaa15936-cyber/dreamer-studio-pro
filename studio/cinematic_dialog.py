@@ -69,7 +69,7 @@ class CinemaDialog(QDialog):
         row_gap.addWidget(self.gap)
         row_gap.addStretch()
         v.addLayout(row_gap)
-        v.addWidget(QLabel("只輸出無聲動畫。要套用到原本 MV，請用工作室「視覺」分頁。"))
+        v.addWidget(QLabel("只輸出無聲動畫。要套用到原本 MV，請在主視窗左側「元素」開啟「電影前奏」。"))
         self.watch = QCheckBox("持續監看此資料夾，素材穩定 15 秒後自動製作")
         v.addWidget(self.watch)
         self.log = QPlainTextEdit()

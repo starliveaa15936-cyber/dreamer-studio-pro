@@ -37,7 +37,7 @@ class Layout(unittest.TestCase):
         w.sw_dual_short.setChecked(False)
         w.sw_ktv_instrumental.setChecked(False)
         w.set_preview_mode("main")
-        w._switch_tab("studio")
+        w.select("video", reopen=True)
         w._show_left("素材")
 
     # ---- panels -----------------------------------------------------------------------
@@ -70,7 +70,7 @@ class Layout(unittest.TestCase):
     def test_every_setting_can_be_reached(self):
         """Nothing that is saved may sit in a widget that no page shows."""
         w = self.w
-        homes = [*w._pages.values(), *w._left_pages.values(), w.export_dialog, w.stage_pane]
+        homes = [w.inspector_pane, *w._left_pages.values(), w.export_dialog, w.stage_pane]
         names = [n for n in vars(w) if n.startswith(("sw_", "cb_", "sl_", "btn_", "ent_")) and hasattr(getattr(w, n), "isVisibleTo")]
         self.assertGreater(len(names), 100)
         bar = w.btn_undo.parentWidget()
@@ -91,12 +91,12 @@ class Layout(unittest.TestCase):
         row = w.element_rows["黑膠唱片"]
         self.assertTrue(w.sw_cd.isVisibleTo(w) and not w.sw_short_cd.isVisibleTo(w))
         row.button.click()
-        self.assertIs(w.tab_stack.currentWidget(), w._pages["visual"])
+        self.assertIs(w.tab_stack.currentWidget(), w._pages["cd"])
         w.set_preview_mode("short")
         self.assertTrue(w.sw_short_cd.isVisibleTo(w) and not w.sw_cd.isVisibleTo(w))
         self.assertTrue(w.sw_short_cta.isVisibleTo(w))
 
-    def test_a_folded_card_opens_from_its_element(self):
+    def test_the_logo_settings_open_from_its_element(self):
         self.w.element_rows["頻道 Logo"].button.click()
         self.assertTrue(self.w.ent_watermark.isVisibleTo(self.w))
 

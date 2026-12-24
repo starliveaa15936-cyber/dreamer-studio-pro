@@ -280,7 +280,8 @@ QToolTip { background-color: $RAISED; color: $TEXT; border: 1px solid $LINE; pad
 #StudioCard, #StudioCardAlt { background-color: $RAISED; border: none; border-radius: ${PANEL_RADIUS}px; }
 #ShortCard { background-color: $BUTTON; border: none; border-radius: ${RADIUS}px; }
 #Notice { background-color: $BUTTON; color: $TEXT; border-radius: ${RADIUS}px; padding: 8px 12px; font-size: ${SMALL}px; }
-#ElementRow { background-color: $RAISED; border-radius: ${RADIUS}px; }
+#ElementRow { background-color: $RAISED; border: 1px solid $RAISED; border-radius: ${RADIUS}px; }
+#ElementRow[selected="true"] { border-color: $ACCENT; }
 #UnmatchedBar { background-color: $BAD_BG; border-radius: ${RADIUS}px; }
 #SupplementedBar { background-color: $BUTTON; border-radius: ${RADIUS}px; }
 QSplitter::handle { background-color: $DEEP; width: 4px; height: 4px; }
@@ -352,10 +353,6 @@ QToolButton:focus { border: 1px solid $ACCENT; }
 #NavTab:hover { background-color: $RAISED; }
 #NavTab:checked { background: transparent; color: $TEXT; border-bottom: 2px solid $ACCENT; }
 #NavTab:focus { border: 1px solid $ACCENT; }
-QPushButton[pageTab="true"] { background: transparent; border-color: transparent; color: $TEXT_2; padding: 0px 8px; }
-QPushButton[pageTab="true"]:hover { background-color: $BUTTON; }
-QPushButton[pageTab="true"]:checked { background-color: $SELECTED; color: $ON_SELECTED; }
-QPushButton[pageTab="true"]:focus { border-color: $ACCENT; }
 QPushButton[rowName="true"] { text-align: left; color: $TEXT; }
 #TimeField { background: transparent; border-color: transparent; font-weight: 700; font-family: "$NUMBERS"; padding: 0px 4px; }
 #TimeField:hover { border-color: $LINE; }

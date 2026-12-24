@@ -613,14 +613,15 @@ class RenderMixin:
             self._set_status(f"已跳至第 {ln} 行歌詞位置供檢核修正", theme.INFO)
         elif action == "short_preview":
             self._switch_tab("shorts")
-            self.set_preview_mode("short")
             self._set_status("已切換至 9:16 短片預覽，可直接拖曳元件回到安全區", theme.OK)
         elif action == "storyboard_editor":
-            self._switch_tab("studio")
             self.open_storyboard_editor()
+        elif action == "setting":
+            self.reveal(getattr(self, payload))
+            self._set_status("已開啟對應的設定供調整", theme.INFO)
         elif action == "tab":
             self._switch_tab(str(payload or "studio"))
-            self._set_status("已跳至對應設定分頁供調整", theme.INFO)
+            self._set_status("已開啟對應的設定供調整", theme.INFO)
 
     def _run_preflight_and_confirm(
         self,
