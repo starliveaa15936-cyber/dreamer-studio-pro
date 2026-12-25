@@ -48,6 +48,9 @@ set /p "PRESET_FILE=選配：貼上工作室儲存的風格模板 .json 路徑 [
 set "MAKE_COMP=Y"
 set /p "MAKE_COMP=完成後是否自動將所有過關單曲組裝成一支長合輯 MV？(Y/N) [Y]: "
 
+set "KEEP_WATCH=N"
+set /p "KEEP_WATCH=做完後是否繼續監控資料夾，放入新歌就自動製作？(Y/N) [N]: "
+
 set "EXTRA_ARGS=--align --short --srt --thumb --yt-kit --register-review"
 set "PRESET_ARG=--auto-theme"
 if not defined PRESET_FILE goto :preset_ready
@@ -56,6 +59,10 @@ set PRESET_ARG=--preset "%PRESET_FILE%"
 :preset_ready
 if /i "%MAKE_COMP%"=="Y" (
     set "EXTRA_ARGS=%EXTRA_ARGS% --auto-compile"
+)
+
+if /i "%KEEP_WATCH%"=="Y" (
+    set "EXTRA_ARGS=%EXTRA_ARGS% --watch"
 )
 
 echo.
@@ -67,7 +74,7 @@ if errorlevel 2 goto :bad_input
 
 echo.
 echo ============================================================
-echo   批次執行完畢！請至輸出資料夾審核影片與 _youtube_kit.txt 文案。
+echo   批次執行完畢！請先看輸出資料夾裡的「批次總結.txt」。
 echo ============================================================
 pause
 exit /b 0

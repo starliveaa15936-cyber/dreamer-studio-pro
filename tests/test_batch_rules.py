@@ -309,7 +309,7 @@ class LauncherTests(Case):
         copy = self.dir / name
         shutil.copy(Path(cli.__file__).with_name(name), copy)  # Without cli.py beside it, nothing is made.
         hidden = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=0)
-        done = subprocess.run(["cmd", "/c", str(copy)], input=f"{self.dir}\r\n\r\n\r\n\r\nN\r\n\r\n".encode(), timeout=60,
+        done = subprocess.run(["cmd", "/c", str(copy)], input=f"{self.dir}\r\n\r\n\r\n\r\nN\r\nY\r\n\r\n".encode(), timeout=60,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=hidden)
         text = done.stdout.decode("utf-8", "replace")

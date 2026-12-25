@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from core.audio_io import load_audio_mono_ffmpeg
@@ -53,6 +54,7 @@ from core.automation_pipeline import (
     write_song_youtube_kit_files,
 )
 from core.audio_mixer import mix_to_temp_wav
+from core.batch_watch import AlreadyRunning, FolderWatch, keep_awake, only_one, write_summary
 from core.beat_analyzer import (
     analyze_audio_rhythm,
     suggest_multi_short_ranges,
@@ -926,12 +928,39 @@ def _cmd_translate(args: argparse.Namespace) -> int:
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
+    if args.watch is not None and args.json:
+        raise PresetError("--watch 會一直執行，不能和 --json 一起用。")
+    if not Path(args.input_dir).is_dir():
+        raise FileNotFoundError(f"找不到輸入資料夾：{args.input_dir}")
+    _build_cli_style_cfg(args)  # 模板有問題時，先停下來，不留下空的輸出資料夾
+    out_dir = Path(args.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with only_one(str(out_dir)):
+        if args.watch is None:
+            with keep_awake():
+                return _batch_round(args)
+        folder = FolderWatch(args.input_dir, str(out_dir), [args.review_dir or str(out_dir / "needs_review")])
+        told: Dict[str, str] = {}  # 這次已經看過、還在等人處理的歌，不必每一輪都重新對時
+        try:
+            while True:
+                before = folder.state()  # 製作途中放進來的，下一輪接著做
+                with keep_awake():
+                    _batch_round(args, told)
+                args.force = False
+                print(f"\n👀 監控中：{args.input_dir}　放入歌曲或修好待審專案就會自動製作。按 Ctrl+C 結束。", flush=True)
+                folder.wait(before, max(1, args.watch), time.sleep)
+        except KeyboardInterrupt:
+            print("\n已停止監控。做到一半的歌下次會重新做，做好的不受影響。", flush=True)
+            return 0
+
+
+def _batch_round(args: argparse.Namespace, told: Optional[Dict[str, str]] = None) -> int:
+    """跑完整個資料夾一次。told：監控時記住哪些歌還在等人處理（歌名 → 指紋）。"""
     cfg, preset_doc = _build_cli_style_cfg(args)
     align_opts = _align_options(args, preset_doc)
     skipped: List[str] = []
     jobs = discover_batch_songs(args.input_dir, default_bg=args.default_bg or "", skipped=skipped)
     out_dir = Path(args.output_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_path = str(out_dir / "batch_manifest.json")
     manifest = load_batch_manifest(manifest_path)
@@ -1017,6 +1046,12 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 green_clip_paths.append(str(prev_entry["main_mp4"]))
             continue
 
+        if told and told.get(name) == fp and prev_entry and prev_entry.get("status") == "needs_review":
+            if not args.json:
+                print("⏸ 還在等你處理，這一輪先不重做", flush=True)
+            results.append(prev_entry)
+            continue
+
         out_mp4 = out_dir / f"{clean_filename(name)}_MV.mp4"
         try:
             res = render_single_song_pipeline(
@@ -1065,6 +1100,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             manifest["items"][name] = entry_to_save
             save_batch_manifest(manifest_path, manifest)
             results.append(res)
+            if told is not None:
+                told[name] = fp
             if res.get("status") == "ok":
                 discard_review_project(prev_entry)
                 if fixed and Path(fixed["path"]).parent != fixed_dir:
@@ -1087,9 +1124,10 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 print(f"❌ 失敗 ({title})：{exc}", file=sys.stderr)
 
     compilation_res: Optional[Dict] = None
-    if args.auto_compile and len(green_clip_paths) >= max(1, int(args.compile_min_tracks)):
-        comp_title = (args.compile_title or f"{Path(args.input_dir).resolve().name}_精選合輯").strip()
-        comp_out_p = out_dir / f"{clean_filename(comp_title)}.mp4"
+    comp_title = (args.compile_title or f"{Path(args.input_dir).resolve().name}_精選合輯").strip()
+    comp_out_p = out_dir / f"{clean_filename(comp_title)}.mp4"
+    nothing_new = told is not None and comp_out_p.is_file() and not any(r.get("status") == "ok" for r in results)
+    if args.auto_compile and not nothing_new and len(green_clip_paths) >= max(1, int(args.compile_min_tracks)):
         if not args.json:
             print(f"\n🎬 [auto-compile] 正在組裝 {len(green_clip_paths)} 首綠燈單曲為長合輯：{comp_out_p.name}", flush=True)
         try:
@@ -1120,6 +1158,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         compilation_res is None or compilation_res.get("status") != "error"
     )
 
+    summary_path = write_summary(str(out_dir), results, skipped)
     if args.json:
         _print_json(
             {
@@ -1158,6 +1197,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             print(f"🖼 排片有項目要確認，請看同名的「_排片待確認.txt」：{'、'.join(noted)}")
         if compilation_res and compilation_res.get("output_path"):
             print(f"🎬 合輯已產出：{compilation_res['output_path']}")
+        if summary_path:
+            print(f"📋 總結：{summary_path}")
     return 0 if all_passed else 1
 
 
@@ -1281,6 +1322,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_b.add_argument("--compile-transition-sec", type=float, default=1.0, help="合輯淡黑／交叉淡化秒數（預設 1.0）")
     p_b.add_argument("--compile-min-tracks", type=int, default=2, help="觸發自動合輯的最低綠燈單曲數（預設 2）")
     p_b.add_argument("--allow-ai-lyrics", action="store_true", help="沒有歌詞檔的歌，AI 聽寫的歌詞不必先看過就出片（預設轉待審）")
+    p_b.add_argument("--watch", type=float, nargs="?", const=10, default=None, metavar="秒",
+                     help="做完後繼續監控：放入新歌、換素材，或在工作室修好待審專案時，自動再跑（每 10 秒看一次，Ctrl+C 結束）")
     p_b.add_argument("--ignore-reviews", action="store_true", help="不採用在工作室修好存檔的待審專案，全部重新對時")
     _add_render_opts(p_b, max_unmatched=0)  # 沒有人在旁邊看，有一句紅字就轉待審
     p_b.set_defaults(func=_cmd_batch)
@@ -1318,7 +1361,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         return int(args.func(args))
-    except PresetError as exc:
+    except (PresetError, AlreadyRunning) as exc:
         print(f"❌ {exc}", file=sys.stderr)
         return 2
 
