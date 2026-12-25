@@ -128,10 +128,10 @@ class ArrangeTests(Case):
         self.assertIn("沒用到 封面.png", notes)
         self.assertNotIn("星光", notes)
 
-    def test_numbered_pictures_leave_the_song_as_it_was(self):
+    def test_numbered_pictures_only_give_a_background(self):
         plan = arrange_lyric_pictures([self.picture("1.png"), self.picture("2.png")], SONG, 10)
-        self.assertEqual((plan["items"], plan["background"], plan["placed"]), ([], "", 0))
-        self.assertIn("單一背景", plan["notes"][0])
+        self.assertEqual((plan["items"], self.names([plan["background"]]), plan["placed"]), ([], ["1.png"], 0))
+        self.assertIn("用「1.png」當整首的背景", plan["notes"][0])
 
 
 class PipelineTests(Case):
@@ -139,6 +139,7 @@ class PipelineTests(Case):
         super().setUp()
         self.audio = self.tone("歌.wav")
         self.lyrics = self.write("歌.lrc", LRC)
+        self.words = self.write("歌詞/歌.txt", "\n".join(t for _, _, t in SONG))  # Without times: starts are checked.
         self.files = [self.picture(f"歌_圖片/{t}.png", c) for (_, _, t), c in zip(SONG, ("red", "lime", "blue"))]
         self.renders = []
 
@@ -155,7 +156,7 @@ class PipelineTests(Case):
         with mock.patch("lyrics_aligner.align_lyrics", return_value=result), mock.patch("cli.render_mv_video", render):
             return cli.render_single_song_pipeline(**{**dict(
                 audio_path=self.audio, visual_path="", output_mp4=str(self.dir / "out" / "歌_MV.mp4"),
-                lyrics_path=lyrics or self.lyrics, align=True, vocal_separation=separate, pictures=self.files,
+                lyrics_path=lyrics or self.words, align=True, vocal_separation=separate, pictures=self.files,
                 quiet=True), **kw})
 
     def test_unclear_start_goes_to_review_with_its_pictures(self):
@@ -241,7 +242,9 @@ class PipelineTests(Case):
             return call["output_path"]
 
         batch = ["batch", "--input-dir", str(self.dir), "--output-dir", str(self.dir / "out"), "--align", "--json"]
-        single = ["render", "--audio", self.audio, "--lyrics", self.lyrics, "--out", str(self.dir / "one.mp4"), "--align", "--json"]
+        os.replace(self.words, self.dir / "歌.txt")
+        os.remove(self.lyrics)
+        single = ["render", "--audio", self.audio, "--lyrics", str(self.dir / "歌.txt"), "--out", str(self.dir / "one.mp4"), "--align", "--json"]
         with mock.patch("lyrics_aligner.align_lyrics", return_value=result), mock.patch("cli.render_mv_video", render), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main([*batch, "--max-unmatched", "1"]), 0)

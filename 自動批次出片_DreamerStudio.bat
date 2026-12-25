@@ -1,5 +1,11 @@
 @echo off
+rem cmd misreads Chinese text after a change of code page, so this file starts again in UTF-8.
+if "%~1"=="utf8" goto :start
 chcp 65001 >nul
+cmd /c ""%~f0" utf8"
+exit /b %errorlevel%
+
+:start
 cd /d "%~dp0"
 echo ============================================================
 echo   Dreamer Studio Pro — 純本機全自動批次出片產線
@@ -15,6 +21,7 @@ if exist ".venv\Scripts\python.exe" (
 )
 
 echo 照歌詞排圖片：把用歌詞命名的圖片放進「歌名_圖片」資料夾，或讓每首歌自己一個資料夾。
+echo 沒有歌詞檔的歌會由 AI 聽寫，歌詞要先看過才出片；沒聽到人聲就當成純音樂。
 echo 有歌詞沒對上（紅字），或聽不出從哪裡開始唱的歌不會直接出片，會轉到 needs_review 等你確認。
 echo.
 set "IN_DIR="

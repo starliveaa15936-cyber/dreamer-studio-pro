@@ -126,13 +126,15 @@ GitHub 專案不公開時，第一次執行會要求登入 GitHub，請用有權
 # 2. 本機免費防跑版雙語翻譯（直連 Ollama / LM Studio）
 .venv\Scripts\python.exe cli.py translate --input song.lrc --output song_bi.lrc --model qwen2.5:7b
 
-# 3. 資料夾級無人值守滿血產線（支援斷點續跑帳本、無詞全曲聽寫/掃漏詞、有紅字自動轉存 needs_review/*.dsp.json、完成後自動組裝長合輯）
+# 3. 資料夾級無人值守滿血產線（支援斷點續跑帳本、無詞全曲聽寫、有紅字自動轉存 needs_review/*.dsp.json、完成後自動組裝長合輯）
 .venv\Scripts\python.exe cli.py batch --input-dir D:\Songs --output-dir D:\MV_Out --align --auto-theme --short --srt --thumb --yt-kit --register-review --auto-compile --compile-title "精選歌單合輯"
 
 # 批次對齊預設與工作室相同：中文、large-v3、人聲分離。其他語言加 --language en / ja / ko / auto，不分離人聲加 --no-vocal-sep
 # 同名不同格式的歌（歌.mp3、歌.wav）會分開輸出，第二首檔名為「歌 (wav)_MV.mp4」
 # 「歌名_圖片」資料夾（或每首歌自己一個資料夾）裡以歌詞命名的圖片和影片，會自動排到對應的句子
 # 有 1 句紅字（歌詞沒對上），或有 1 句聽不出從哪裡開始唱，就會轉到 needs_review
+# 沒有歌詞檔的歌由 AI 聽寫，寫出來的歌詞要先看過，所以也會轉過去（加 --allow-ai-lyrics 就直接出片）。沒聽到人聲就當成純音樂出片
+# 每一句都有時間的 .lrc 和 .srt 會照檔案的時間。想讓 AI 重新對時，把歌詞存成 .txt
 # 要放行幾句就加 --max-unmatched 2 或 --max-onset-doubts 2（後者需要人聲分離才會檢查）
 
 # 4. 獨立將資料夾內多支單曲主片組裝為長片歌單合輯（自動排除 *_shorts.mp4，產出合輯 MP4 + 合併總 SRT + 精準章節時間軸文案包）

@@ -629,7 +629,39 @@ def clean_suno_tags_preserve_timestamps(raw_text: str) -> str:
     return "\n".join(out_lines)
 
 
-def anchor_subtitles(result, subtitles):
+def timed_lrc_lines(text: str) -> List[Tuple[float, float, str]]:
+    """The lines of an LRC in which every lyric has a time of its own, or [] if the times cannot be relied on."""
+    rows = parse_any_subtitles(text)
+    starts = [round(start, 2) for start, _, _ in rows]
+    if not rows or len(set(starts)) < len(starts):
+        return []
+    if any(clean_lyrics_for_alignment(line) and not parse_any_subtitles(line) for line in text.splitlines()):
+        return []
+    return rows
+
+
+def lrc_anchors(result, rows):
+    """(subtitles for anchor_subtitles, typical distance in seconds from the times that the model heard).
+
+    An LRC has no end times: each line ends where the voice does, and never runs into the next line.
+    """
+    heard = iter(result.get("lines") or [])
+    out, distance = [], []
+    for i, (start, end, text) in enumerate(rows):
+        found = [line for line in (next(heard, None) for _ in clean_lyrics_for_alignment(text)) if line]
+        if found:
+            sung = found[-1]["end"]
+            if sung < start + 0.3:
+                sung = start + found[-1]["end"] - found[0]["start"]
+            limit = rows[i + 1][0] if i + 1 < len(rows) else sung
+            end = max(start + 0.15, min(sung, limit))
+            if not found[0].get("unmatched"):
+                distance.append(abs(start - found[0]["start"]))
+        out.append((start, end, text))
+    return out, float(np.median(distance)) if distance else 0.0
+
+
+def anchor_subtitles(result, subtitles, check_ends=True):
     """Keep the supplied line times and scale the estimated word positions."""
     from copy import deepcopy
     anchored = deepcopy(result)
@@ -667,7 +699,7 @@ def anchor_subtitles(result, subtitles):
         combined = deepcopy(matched_rows[0])
         if len(matched_rows) > 1:
             combined["words"] = [w for r in matched_rows for w in (r.get("words") or [])]
-        if abs(start - old_start) > 1.5 or abs(end - old_end) > 1.5:
+        if abs(start - old_start) > 1.5 or (check_ends and abs(end - old_end) > 1.5):
             suspect.add(len(out_lines) + 1)
             combined["unmatched"] = True
         scale = (end - start) / (old_end - old_start)

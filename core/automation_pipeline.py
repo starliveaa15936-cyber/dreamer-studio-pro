@@ -52,7 +52,8 @@ from core.config import (
     save_json_atomic,
 )
 from core.logging_utils import get_logger
-from core.lyric_match import arrange, match, natural
+from core.lyric_match import arrange, line_keys, match, name_keys, natural
+from core.lyric_match import key as lyric_key
 from core.lyrics_ops import clean_filename, strip_climax_marker
 from core.preflight import run_export_preflight
 from core.projects import ProjectLibrary
@@ -372,7 +373,7 @@ def build_subtitles_with_line_numbers(
     return out
 
 
-def find_lyric_pictures(audio_path: str, own_folder: bool = False) -> List[str]:
+def find_lyric_pictures(audio_path: str, own_folder: bool = False, title: str = "") -> List[str]:
     """找出這首歌要照歌詞排的圖片與影片。資料夾名稱與電影前奏相同，取第一個有素材的。
 
     own_folder：這首歌自己一個資料夾，素材也可以直接放在音檔旁邊。
@@ -382,7 +383,8 @@ def find_lyric_pictures(audio_path: str, own_folder: bool = False) -> List[str]:
     if own_folder:
         names += ["圖片", "images", "分鏡", "photos", "pictures", ""]
     # 音檔旁的同名檔是背景，「歌名_MV.mp4」這類是產出；「歌名_2.png」仍是第二次唱到的歌詞圖
-    beside = re.compile(re.escape(audio.stem) + r"(?:_(?!\d{1,2}$).*)?", re.IGNORECASE)
+    own = "|".join(re.escape(name) for name in {audio.stem, title or audio.stem})
+    beside = re.compile(rf"(?:{own})(?:_(?!\d{{1,2}}$).*)?", re.IGNORECASE)
     for name in names:
         folder = audio.parent / name
         if not folder.is_dir():
@@ -395,6 +397,9 @@ def find_lyric_pictures(audio_path: str, own_folder: bool = False) -> List[str]:
         if found:
             return sorted(found, key=natural)
     return []
+
+
+_COVER = re.compile(r"封面|背景|底圖|cover|background|artwork|(?<![a-z])bg(?![a-z])", re.IGNORECASE)
 
 
 def _opens(path: str) -> bool:
@@ -416,14 +421,20 @@ def arrange_lyric_pictures(
     subtitles: Sequence[Tuple[float, float, str]],
     duration: float,
     background: str = "",
+    title: str = "",
 ) -> Dict:
     """照檔名把素材放到歌詞上，規則與工作室的「依歌詞檔名排片」相同。沒有人在旁邊確認，所以把不確定的都記下來。
 
+    title：與歌名同名的背景圖，歌名剛好也是一句歌詞時會一併排到那一句。
     回傳 items（分鏡，對不上任何一句時為空）、background、placed 與 notes。
     """
     lines = [(float(s), float(e), str(t)) for s, e, t in subtitles]
     texts = [strip_climax_marker(t)[0] for _, _, t in lines]
     left, broken = list(pictures), []
+    name = lyric_key(title)
+    if (name and background.lower().endswith(clip_track.IMAGES + clip_track.VIDEOS)
+            and any(name in line_keys(t) for t in texts) and not any(name in dict(name_keys(p)) for p in left)):
+        left.append(background)
     while True:
         picks, unused = match(left, texts)
         bad = [p for p in dict.fromkeys(p for p, _ in picks.values()) if not _opens(p)]
@@ -442,9 +453,10 @@ def arrange_lyric_pictures(
         for shot in track:
             if shot.get("fill"):
                 shot["path"] = background
-        if track[0].get("fill") and track[1]["path"] == background and stills:
-            track[1]["start_sec"] = 0.0
-            track = track[1:]
+    if (len(track) > 1 and track[0].get("fill") and track[1]["path"] == background
+            and background.lower().endswith(clip_track.IMAGES)):
+        track[1]["start_sec"] = 0.0
+        track = track[1:]
     clip_track.settle_transitions(track, 0.0, duration)
 
     notes = []
@@ -457,7 +469,15 @@ def arrange_lyric_pictures(
     notes += [f"沒用到 {os.path.basename(p)}：{why}" for p, why in unused]
     notes += [f"沒用到 {os.path.basename(p)}：檔案無法讀取" for p in broken]
     if not shown:
-        notes.insert(0, "圖片檔名都跟歌詞對不上，這支維持單一背景")
+        spare = [] if background else [p for p, _ in unused if _opens(p)]
+        if spare:
+            covers = [p for p in spare if _COVER.search(Path(p).stem)]
+            stills = [p for p in spare if p.lower().endswith(clip_track.IMAGES)]
+            background = (covers or stills or spare)[0]
+            notes = [n for n in notes if not n.startswith(f"沒用到 {os.path.basename(background)}：")]
+        if len(pictures) > 1 or not spare:  # 只放一張圖就是要當背景，不必提醒
+            used = f"，用「{os.path.basename(background)}」當整首的背景" if background else "，這支維持單一背景"
+            notes.insert(0, ("圖片檔名都跟歌詞對不上" if lines else "沒有歌詞可以對照圖片") + used)
     return {"items": clip_track.serialize(track) if shown else [], "background": background,
             "placed": len(picks) - len(left_out), "notes": notes}
 
@@ -479,10 +499,13 @@ def evaluate_headless_qc(
     max_unmatched_ratio: float = 0.25,
     onset_doubts: Sequence[int] = (),
     max_onset_doubts: int = 0,
+    ai_lines: int = 0,
+    allow_ai_lyrics: bool = True,
 ) -> Dict:
     """
     無頭渲染前自動品管閘門（Auto-QC Gate）：
       - onset_doubts：對齊時聽不出人聲從哪裡開始的行號，超過 max_onset_doubts 句就攔截。
+      - ai_lines：AI 聽寫、沒有人看過的句數；allow_ai_lyrics 為 False 時有一句就攔截。
       - 攔截缺檔、對齊崩潰（紅字超過門檻）、無有效時間軸字幕、或歌詞嚴重超出音訊長度。
       - 若 visual_path 留空（代表刻意使用內建極光漸層底板），不將空背景視為缺檔錯誤；但若有指定路徑卻不存在則攔截。
     """
@@ -558,6 +581,10 @@ def evaluate_headless_qc(
         text = f"[unclear_vocal_start] 有 {len(doubts)} 句聽不出從哪裡開始唱，字幕時間可能不準：{'、'.join(named)}。"
         (blocking if len(doubts) > int(max_onset_doubts) else warnings).append(text)
 
+    if ai_lines:
+        text = f"[ai_written_lyrics] 沒有歌詞檔，{ai_lines} 句歌詞都是 AI 聽寫的，還沒有人看過，用字和斷句可能有錯。"
+        (warnings if allow_ai_lyrics else blocking).append(text)
+
     return {
         "passed": len(blocking) == 0,
         "blocking_reasons": blocking,
@@ -565,6 +592,7 @@ def evaluate_headless_qc(
         "issues": serialized_issues,
         "unmatched_count": unmatched_cnt,
         "onset_doubt_count": len(doubts),
+        "ai_line_count": int(ai_lines),
         "total_lines": total_lines,
     }
 
@@ -742,6 +770,27 @@ def export_review_project_dsp(
             logger.warning("同步註冊待審專案至本機專案庫失敗（不影響 needs_review 檔案輸出）", exc_info=True)
 
     return str(dsp_path), str(report_txt_path)
+
+
+def discard_review_project(entry: Optional[Dict]) -> bool:
+    """這首歌後來通過品管時，收掉上次的待審檔。只要有人改過，不論是檔案或專案庫裡的那份，就全部保留。"""
+    path = str((entry or {}).get("review_dsp_path") or "")
+    doc = load_json_safe(path) if path and os.path.isfile(path) else None
+    if not isinstance(doc, dict) or not _review_is_untouched(path):
+        return False
+    library, project = ProjectLibrary(), str(doc.get("id") or "")
+    in_library = library._resolve_project_path(project) if project else ""
+    if in_library and not _review_is_untouched(in_library):
+        return False
+    if in_library and os.path.exists(in_library):
+        library.delete_project(project)
+    for old in (path, str(entry.get("qc_report_path") or "")):
+        try:
+            if old:
+                os.remove(old)
+        except OSError:  # 檔案正開著：留下來不影響出片
+            logger.warning("無法收掉已過關的待審檔：%s", old, exc_info=True)
+    return True
 
 
 def format_youtube_kit_review_text(
@@ -969,11 +1018,16 @@ def can_skip_cached_job(
     return True
 
 
-def qc_still_satisfied(entry: Dict, *, enable_qc: bool, max_unmatched: int, max_onset_doubts: int = 0) -> bool:
+def qc_still_satisfied(entry: Dict, *, enable_qc: bool, max_unmatched: int, max_onset_doubts: int = 0,
+                       allow_ai_lyrics: bool = True, has_lyrics: bool = True) -> bool:
     """之前略過品管、或這次把標準調嚴時，舊成品要重新檢查。"""
     if not enable_qc:
         return True
     qc = entry.get("qc")
+    if isinstance(qc, dict) and not allow_ai_lyrics:
+        # 舊帳本沒有記 AI 句數：沒有歌詞檔卻有字幕，就是聽寫的
+        if qc.get("ai_line_count", 0 if has_lyrics else entry.get("subtitle_count", bool(entry.get("aligned_lrc")))):
+            return False
     return (isinstance(qc, dict) and int(qc.get("unmatched_count") or 0) <= int(max_unmatched)
             and int(qc.get("onset_doubt_count") or 0) <= int(max_onset_doubts))
 
@@ -989,6 +1043,29 @@ def load_preset_doc(path: str) -> Dict:
     return doc
 
 
+def clip_mark(path: str) -> str:
+    """認得出是不是批次當時做的那個檔案；之後由工作室重新輸出的同名影片會不一樣。"""
+    if not path or not os.path.isfile(path):
+        return ""
+    st = os.stat(path)
+    return f"{os.path.basename(path)}|{st.st_size}|{st.st_mtime_ns}"
+
+
+def outdated_clip_mark(entry: Optional[Dict]) -> str:
+    """這首歌這次沒有過關時，之前由批次做的那支影片。"""
+    entry = entry or {}
+    made = clip_mark(str(entry.get("main_mp4") or "")) if entry.get("status") == "ok" else ""
+    return str(entry.get("main_mark") or entry.get("outdated_mark") or made)
+
+
+def held_back_clips(input_dir: str) -> List[str]:
+    """資料夾裡屬於待審或失敗歌曲的舊影片，不該再放進合輯。"""
+    root = Path(input_dir).resolve()
+    items = load_batch_manifest(str(root / "batch_manifest.json"))["items"].values()
+    marks = {e.get("outdated_mark") for e in items if isinstance(e, dict) and e.get("status") != "ok"} - {None, ""}
+    return [str(p) for p in sorted(root.iterdir()) if marks and clip_mark(str(p)) in marks]
+
+
 def discover_compilation_clips(
     input_dir: str,
     *,
@@ -998,6 +1075,7 @@ def discover_compilation_clips(
     從輸出資料夾自動挑選可組裝進 16:9 長合輯的單曲主片：
       1. 嚴格排除 *_shorts.mp4 / *_short.mp4 / *_canvas.mp4 等直式短片
       2. 嚴格排除目標輸出檔與 batch_manifest.json 曾記錄過的既有合輯 MP4（防止把舊合輯疊進新合輯）
+         以及待審或失敗歌曲留下的舊影片
       3. 若資料夾內有標準 `*_MV.mp4` 主片，優先只挑 `*_MV.mp4`；否則挑選所有非直式橫片 MP4。
     """
     root = Path(input_dir).resolve()
@@ -1011,6 +1089,7 @@ def discover_compilation_clips(
         for comp_p in m_doc.get("compilations") or []:
             if comp_p:
                 excluded_abs.add(str(Path(comp_p).resolve()))
+        excluded_abs.update(held_back_clips(str(root)))
 
     candidates: List[Path] = []
     for f in sorted(root.iterdir()):

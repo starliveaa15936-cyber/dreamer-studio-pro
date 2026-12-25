@@ -20,6 +20,7 @@ import gc
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -31,13 +32,17 @@ from core.automation_pipeline import (
     apply_auto_theme_to_style_cfg,
     arrange_lyric_pictures,
     can_skip_cached_job,
+    clip_mark,
     compile_mv_collection,
     compute_job_fingerprint,
+    discard_review_project,
     discover_compilation_clips,
     evaluate_headless_qc,
     export_review_project_dsp,
     find_lyric_pictures,
+    held_back_clips,
     load_batch_manifest,
+    outdated_clip_mark,
     save_batch_manifest,
     short_style_cfg_from_preset_dict,
     style_cfg_from_preset_dict,
@@ -68,6 +73,10 @@ logger = get_logger("cli")
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac"}
 VISUAL_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm"}
 LYRICS_EXTS = (".lrc", ".srt", ".txt")
+LOSSLESS_FIRST = (".wav", ".flac", ".m4a", ".aac", ".ogg", ".mp3")
+# 看不出歌名的音檔名稱，改用資料夾名稱
+PLAIN_NAME = re.compile(
+    r"(?:audio|song|track|music|untitled|output|master|final|mix|音樂|音檔|音訊|歌曲|未命名|無題)?[\s_\-(]*\d{0,3}\)?", re.IGNORECASE)
 
 
 def _release_gpu_vram() -> None:
@@ -271,6 +280,7 @@ def render_single_song_pipeline(
     enable_qc: bool = True,
     max_unmatched: int = 2,
     max_onset_doubts: int = 0,
+    allow_ai_lyrics: bool = True,
     pictures: Sequence[str] = (),
     review_dir: str = "",
     register_review_in_library: bool = False,
@@ -286,10 +296,13 @@ def render_single_song_pipeline(
     title = song_title.strip() or audio_p.stem
     raw_lyrics = _read_lyrics_file(lyrics_path)
     lyrics_expected = bool(raw_lyrics.strip() or align)
+    instrumental = False
     aligned_cache: List[Dict] = []
     unmatched_indices: List[int] = []
     supplemented_indices: List[int] = []
     onset_doubts: List[int] = []
+    onset_checked: Optional[bool] = None  # None：時間由歌詞檔指定，或沒有對時，不需要檢查
+    lrc_distance = 0.0
     review_notes: List[str] = []
     did_align_or_translate = False
 
@@ -304,13 +317,16 @@ def render_single_song_pipeline(
         import lyrics_aligner
 
         anchors = []
+        timed_lrc = []
+        if lyrics_path and Path(lyrics_path).suffix.lower() == ".lrc":
+            timed_lrc = lyrics_aligner.timed_lrc_lines(raw_lyrics)
         if lyrics_path and Path(lyrics_path).suffix.lower() == ".srt" and raw_lyrics.strip():
             anchors = lyrics_aligner.parse_any_subtitles(raw_lyrics)
             if not anchors:
                 raise ValueError("SRT 沒有有效的時間碼，請先檢查檔案。")
         res = lyrics_aligner.align_lyrics(
             media_path=str(audio_p),
-            raw_lyrics="\n".join(t for _, _, t in anchors) if anchors else raw_lyrics,
+            raw_lyrics="\n".join(t for _, _, t in anchors or timed_lrc) or raw_lyrics,
             model_size=whisper_model,
             language=language,
             vocal_separation=bool(vocal_separation),
@@ -318,11 +334,20 @@ def render_single_song_pipeline(
         )
         if anchors:
             res = lyrics_aligner.anchor_subtitles(res, anchors)
-        elif vocal_separation:
-            onset_doubts = [int(x) for x in (res.get("onset_review_indices") or [])]
-        else:
-            review_notes.append("沒有分離人聲，這首沒有檢查起唱時間")
+        elif timed_lrc:
+            anchors, lrc_distance = lyrics_aligner.lrc_anchors(res, timed_lrc)
+            res = lyrics_aligner.anchor_subtitles(res, anchors, check_ends=False)
+        elif raw_lyrics.strip():
+            onset_checked = bool(vocal_separation)
+            if onset_checked:
+                onset_doubts = [int(x) for x in (res.get("onset_review_indices") or [])]
+            else:
+                review_notes.append("沒有分離人聲，這首沒有檢查起唱時間")
         aligned_lines = list(res.get("lines") or [])
+        instrumental = eff_detect_missing and not aligned_lines
+        if instrumental:
+            lyrics_expected = False
+            review_notes.append("沒有歌詞檔，AI 也沒聽到人聲，當成純音樂")
         unmatched_indices = [int(x) for x in (res.get("unmatched_indices") or []) if int(x) > 0]
         supplemented_indices = [int(x) for x in (res.get("supplemented_indices") or []) if int(x) > 0]
         if aligned_lines:
@@ -352,14 +377,15 @@ def render_single_song_pipeline(
     cfg = dict(style_cfg or build_default_style_cfg())
     shots: List[Dict] = []
     picture_notes: List[str] = []
-    if pictures and subtitles:
+    if pictures:
         song_sec = float(probe_media_info(str(audio_p)).get("duration") or 0.0)
         plan = arrange_lyric_pictures(
-            pictures, subtitles, song_sec, visual_path if visual_path and os.path.isfile(visual_path) else "")
+            pictures, subtitles, song_sec, visual_path if visual_path and os.path.isfile(visual_path) else "",
+            title if visual_path and Path(visual_path).stem in (audio_p.stem, title) else "")
         shots, picture_notes = plan["items"], plan["notes"]
         review_notes += picture_notes
+        visual_path = visual_path or plan["background"]
         if shots:
-            visual_path = visual_path or plan["background"]
             cfg["storyboard_items"] = shots
         if not quiet:
             print(f"[pictures] 照歌詞排片：{len(pictures)} 個素材，放入 {plan['placed']} 句", flush=True)
@@ -401,6 +427,8 @@ def render_single_song_pipeline(
         "shot_count": len(shots),
         "picture_notes": picture_notes,
         "picture_report": None,
+        "onset_checked": onset_checked,
+        "instrumental": instrumental,
         "aligned_lrc": None,
         "thumbnail": None,
         "short_thumbnail": None,
@@ -429,7 +457,14 @@ def render_single_song_pipeline(
             max_unmatched=max_unmatched,
             onset_doubts=onset_doubts,
             max_onset_doubts=max_onset_doubts,
+            ai_lines=len(supplemented_indices),
+            allow_ai_lyrics=allow_ai_lyrics,
         )
+        if lrc_distance > 0.5:
+            qc_res["passed"] = False
+            qc_res["blocking_reasons"].append(
+                f"[lrc_times_off] LRC 的時間跟人聲普遍差 {lrc_distance:.1f} 秒，可能是別的版本。"
+                "想讓 AI 重新對時，把 .lrc 改成 .txt 再跑一次。")
         qc_res["warnings"] += review_notes
         outputs["qc"] = qc_res
         if not qc_res["passed"]:
@@ -646,10 +681,11 @@ def render_single_song_pipeline(
     return outputs
 
 
-def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
+def discover_batch_songs(input_dir: str, default_bg: str = "", skipped: Optional[List[str]] = None) -> List[Dict]:
     """掃描資料夾內所有音訊檔，自動依同名配對歌詞檔、背景圖／影片與照歌詞命名的圖片。
 
-    每首歌也可以自己一個子資料夾：裡面剛好一個音檔時就算一首歌。
+    每首歌也可以自己一個子資料夾：裡面剛好一個音檔時就算一首歌，同名的 mp3 和 wav 也算同一首。
+    skipped：收集因為有好幾首歌而略過的資料夾名稱。
     """
     root = Path(input_dir).resolve()
     if not root.is_dir():
@@ -663,15 +699,21 @@ def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
     companions = {n.casefold() for p, _ in songs for n in (p.stem, p.stem + "_圖片")}
     for folder in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
         inside = [] if folder.name.casefold() in companions else _songs_in(folder)
-        if len(inside) == 1:
-            songs.append((inside[0], True))
+        if len({p.stem.casefold() for p in inside}) == 1:  # 同一首的不同格式，取音質最好的
+            songs.append((min(inside, key=lambda p: LOSSLESS_FIRST.index(p.suffix.lower())), True))
         elif inside:
-            print(f"⚠️ 略過資料夾「{folder.name}」：裡面有 {len(inside)} 個音檔，一個資料夾只能放一首歌。", file=sys.stderr)
+            if skipped is not None:
+                skipped.append(folder.name)
+            print(f"⚠️ 略過資料夾「{folder.name}」：裡面有 {len(inside)} 個不同的音檔，一個資料夾只能放一首歌。", file=sys.stderr)
+    stems = [p.stem.casefold() for p, _ in songs]
 
     jobs: List[Dict] = []
     used_names = set()
     for f, own_folder in songs:
         stem, home = f.stem, f.parent
+        # 音檔名稱看不出歌名，或好幾個資料夾都用同一個名稱時，歌名用資料夾的
+        plain = own_folder and (PLAIN_NAME.fullmatch(stem) or stems.count(stem.casefold()) > 1)
+        title = home.name if plain else stem
         # 配對同名歌詞；自己一個資料夾時，唯一的歌詞檔不必同名
         lrc_match = ""
         for ext in LYRICS_EXTS:
@@ -685,24 +727,23 @@ def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
                 lrc_match = str(texts[0])
         # 配對同名背景視覺
         vis_match = default_bg
-        for ext in sorted(VISUAL_EXTS):
-            cand = home / f"{stem}{ext}"
+        for cand in (home / f"{n}{ext}" for n in dict.fromkeys((stem, title)) for ext in sorted(VISUAL_EXTS)):
             if cand.is_file():
                 vis_match = str(cand)
                 break
         # 同名不同格式（歌.mp3、歌.wav）各自輸出，第二首起在檔名加上格式
-        name, number = stem, 1
+        name, number = title, 1
         while clean_filename(name).lower() in used_names:
             number += 1
-            name = f"{stem} ({f.suffix[1:].lower()}{'' if number == 2 else f' {number - 1}'})"
+            name = f"{title} ({f.suffix[1:].lower()}{'' if number == 2 else f' {number - 1}'})"
         used_names.add(clean_filename(name).lower())
         jobs.append({
-            "title": stem,
+            "title": title,
             "name": name,
             "audio": str(f),
             "lyrics": lrc_match,
             "visual": vis_match,
-            "pictures": find_lyric_pictures(str(f), own_folder),
+            "pictures": find_lyric_pictures(str(f), own_folder, title),
         })
     return jobs
 
@@ -780,7 +821,8 @@ def _cmd_translate(args: argparse.Namespace) -> int:
 def _cmd_batch(args: argparse.Namespace) -> int:
     cfg, preset_doc = _build_cli_style_cfg(args)
     align_opts = _align_options(args, preset_doc)
-    jobs = discover_batch_songs(args.input_dir, default_bg=args.default_bg or "")
+    skipped: List[str] = []
+    jobs = discover_batch_songs(args.input_dir, default_bg=args.default_bg or "", skipped=skipped)
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -839,7 +881,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             require_thumb=bool(args.thumb),
             require_yt_kit=bool(args.yt_kit),
         ) and qc_still_satisfied(prev_entry, enable_qc=not args.skip_qc, max_unmatched=args.max_unmatched,
-                               max_onset_doubts=args.max_onset_doubts):
+                               max_onset_doubts=args.max_onset_doubts, allow_ai_lyrics=args.allow_ai_lyrics,
+                               has_lyrics=bool(job["lyrics"])):
             if not args.json:
                 print(f"⏭ 已完成且素材未異動，由斷點帳本秒跳過：{prev_entry.get('main_mp4')}", flush=True)
             cached_res = {**prev_entry, "status": "skipped_cached"}
@@ -875,6 +918,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 enable_qc=not args.skip_qc,
                 max_unmatched=args.max_unmatched,
                 max_onset_doubts=args.max_onset_doubts,
+                allow_ai_lyrics=args.allow_ai_lyrics,
                 pictures=job["pictures"],
                 review_dir=args.review_dir or str(out_dir / "needs_review"),
                 register_review_in_library=args.register_review,
@@ -884,14 +928,22 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 quiet=args.json,
             )
             entry_to_save = {**res, "fingerprint": fp}
+            if res.get("status") == "ok":
+                entry_to_save["main_mark"] = clip_mark(str(res.get("main_mp4") or ""))
+            else:
+                entry_to_save["outdated_mark"] = outdated_clip_mark(prev_entry)
             manifest["items"][name] = entry_to_save
             save_batch_manifest(manifest_path, manifest)
             results.append(res)
+            if res.get("status") == "ok":
+                discard_review_project(prev_entry)
             if res.get("status") == "ok" and res.get("main_mp4"):
                 green_clip_paths.append(str(res["main_mp4"]))
         except Exception as exc:
             logger.exception("批次任務失敗：%s", title)
-            err_entry = {"status": "error", "title": title, "error": str(exc), "fingerprint": fp}
+            err_entry = {"status": "error", "title": title, "error": str(exc), "fingerprint": fp,
+                         "outdated_mark": outdated_clip_mark(prev_entry),
+                         **{k: prev_entry[k] for k in ("review_dsp_path", "qc_report_path") if (prev_entry or {}).get(k)}}
             manifest["items"][name] = err_entry
             save_batch_manifest(manifest_path, manifest)
             results.append(err_entry)
@@ -928,7 +980,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 print(f"❌ 合輯組裝失敗：{exc}", file=sys.stderr)
 
     ok_like = ("ok", "skipped_cached")
-    all_passed = all(r.get("status") in ok_like for r in results) and (
+    all_passed = not skipped and all(r.get("status") in ok_like for r in results) and (
         compilation_res is None or compilation_res.get("status") != "error"
     )
 
@@ -939,6 +991,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                     "total": len(jobs),
                     "manifest_path": manifest_path,
                     "results": results,
+                    "skipped_folders": skipped,
                     "compilation": compilation_res,
                 },
                 ensure_ascii=False,
@@ -950,6 +1003,15 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         rev_cnt = sum(1 for r in results if r.get("status") == "needs_review")
         err_cnt = sum(1 for r in results if r.get("status") == "error")
         print(f"\n🏁 批次產線結束：完成 {ok_cnt}/{len(jobs)}（待審分流 {rev_cnt} 首、錯誤 {err_cnt} 首）")
+        if skipped:
+            print(f"⚠️ 沒有製作的資料夾（裡面有好幾首歌）：{'、'.join(skipped)}")
+        done = [r for r in results if r.get("status") in ok_like]
+        unchecked = [r["title"] for r in done if r.get("onset_checked") is False]
+        if unchecked:
+            print(f"⚠️ 沒有分離人聲，這些歌沒有檢查起唱時間，請自己聽過：{'、'.join(unchecked)}")
+        wordless = [r["title"] for r in done if r.get("instrumental")]
+        if wordless:
+            print(f"🎵 沒有歌詞檔，AI 也沒聽到人聲，當成純音樂出片：{'、'.join(wordless)}")
         if rev_cnt:
             where = args.review_dir or str(out_dir / "needs_review")
             library = "，也可以在工作室的「專案庫」開啟微調" if args.register_review else ""
@@ -969,6 +1031,9 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         clip_paths.extend(str(Path(p).resolve()) for p in args.inputs)
     if args.input_dir:
         discovered = discover_compilation_clips(args.input_dir, exclude_paths=[str(out_p)])
+        held = [os.path.basename(p) for p in held_back_clips(args.input_dir)]
+        if held:
+            print(f"⚠️ 沒有放進合輯（歌曲待審或失敗，這是之前的舊影片）：{'、'.join(held)}", file=sys.stderr)
         for dp in discovered:
             if dp not in clip_paths:
                 clip_paths.append(dp)
@@ -1078,6 +1143,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_b.add_argument("--compile-transition-sec", type=float, default=1.0, help="合輯淡黑／交叉淡化秒數（預設 1.0）")
     p_b.add_argument("--compile-min-tracks", type=int, default=2, help="觸發自動合輯的最低綠燈單曲數（預設 2）")
+    p_b.add_argument("--allow-ai-lyrics", action="store_true", help="沒有歌詞檔的歌，AI 聽寫的歌詞不必先看過就出片（預設轉待審）")
     _add_render_opts(p_b, max_unmatched=0)  # 沒有人在旁邊看，有一句紅字就轉待審
     p_b.set_defaults(func=_cmd_batch)
 
