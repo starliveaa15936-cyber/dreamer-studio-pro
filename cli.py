@@ -251,6 +251,12 @@ def write_srt_file(subtitles: List[Tuple[float, float, str]], out_path: str) -> 
     return str(out_p)
 
 
+def _print_json(data) -> None:
+    """輸出不是 UTF-8 時（例如導到檔案），非英文字寫成 \\uXXXX：任何編碼都讀得回一樣的內容。"""
+    utf8 = (getattr(sys.stdout, "encoding", None) or "utf-8").lower().startswith("utf")
+    print(json.dumps(data, ensure_ascii=not utf8, indent=2))
+
+
 def _read_lyrics_file(path: Optional[str]) -> str:
     if not path or not os.path.isfile(path):
         return ""
@@ -883,7 +889,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         quiet=args.json,
     )
     if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
     else:
         if res.get("status") == "needs_review":
             print(f"⚠️ 品管攔截（已輸出待審專案）：{res.get('review_dsp_path')}", file=sys.stderr)
@@ -911,7 +917,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     out_p.write_text(out_txt, encoding="utf-8")
     payload = {"input": str(Path(args.input).resolve()), "output": str(out_p), "translated_lines": cnt}
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        _print_json(payload)
     else:
         print(f"✅ 本機免費翻譯完成（{cnt} 句）：{out_p}")
     return 0
@@ -1099,18 +1105,14 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     )
 
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "total": len(jobs),
-                    "manifest_path": manifest_path,
-                    "results": results,
-                    "skipped_folders": skipped,
-                    "compilation": compilation_res,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+        _print_json(
+            {
+                "total": len(jobs),
+                "manifest_path": manifest_path,
+                "results": results,
+                "skipped_folders": skipped,
+                "compilation": compilation_res,
+            }
         )
     else:
         ok_cnt = sum(1 for r in results if r.get("status") in ok_like)
@@ -1174,7 +1176,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         quiet=args.json,
     )
     if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
     else:
         print(f"✅ 長合輯組裝完成（共 {res['track_count']} 首）：{res['output_path']}")
         if res.get("youtube_kit_txt"):
@@ -1294,6 +1296,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     setup_logging()
+    if getattr(sys.stdout, "errors", "") in ("strict", "surrogateescape"):  # Python 的預設值；導到檔案時是 Big5，寫不出的表情符號改成「?」，不中斷產線
+        sys.stdout.reconfigure(errors="replace")
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:

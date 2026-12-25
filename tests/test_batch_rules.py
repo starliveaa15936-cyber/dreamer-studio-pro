@@ -250,6 +250,58 @@ class HeldBackTests(BatchCase):
         self.assertEqual(len(self.reviews()), 2)
 
 
+class RedirectedOutputTests(Case):
+    """Python writes redirected text as Big5 on a Chinese Windows, which has no emoji. The error mode is its default there."""
+
+    def run_batch(self, encoding, *flags):
+        self.tone("in/🎵歌.wav")
+        (self.dir / "in/🎵歌.lrc").write_text(LRC, encoding="utf-8")
+        raw = io.BytesIO()
+        with mock.patch("cli.render_mv_video", self.render), redirect_stderr(io.StringIO()), \
+                redirect_stdout(io.TextIOWrapper(raw, encoding=encoding, errors="surrogateescape")) as out:
+            code = cli.main(["batch", "--input-dir", str(self.dir / "in"), "--output-dir", str(self.dir / "out"), *flags])
+            out.flush()
+            return code, raw.getvalue()
+
+    @staticmethod
+    def render(**call):
+        Path(call["output_path"]).write_bytes(os.urandom(64))
+        return call["output_path"]
+
+    def test_json_keeps_every_character(self):
+        code, raw = self.run_batch("cp950", "--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(raw.isascii())  # Reads the same whatever encoding the reader assumes.
+        self.assertEqual(json.loads(raw)["results"][0]["title"], "🎵歌")
+
+    def test_json_stays_readable_in_utf8(self):
+        code, raw = self.run_batch("utf-8", "--json")
+        self.assertEqual(code, 0)
+        self.assertIn("🎵歌", raw.decode("utf-8"))
+        self.assertEqual(json.loads(raw)["results"][0]["title"], "🎵歌")
+
+    def test_plain_messages_do_not_stop_the_batch(self):
+        code, raw = self.run_batch("cp950")
+        self.assertEqual(code, 0)
+        self.assertIn("? 批次產線結束：完成 1/1", raw.decode("cp950"))
+
+    def test_the_other_commands_too(self):
+        found = {"title": "🎵歌", "status": "ok", "main_mp4": "a.mp4", "track_count": 1, "output_path": "a.mp4"}
+        (self.dir / "a.txt").write_text("歌詞", encoding="utf-8")
+        text, song = str(self.dir / "a.txt"), self.tone("a.wav")
+        for args in (["render", "--audio", song, "--out", str(self.dir / "a.mp4")],
+                     ["compile", "--inputs", "a.mp4", "--out", str(self.dir / "b.mp4")],
+                     ["translate", "--input", text, "--output", str(self.dir / "🎵.txt"), "--model", "m"]):
+            with self.subTest(args[0]), mock.patch("cli.render_single_song_pipeline", return_value=found), \
+                    mock.patch("cli.compile_mv_collection", return_value=found), \
+                    mock.patch("cli.translate_lyrics_text", return_value=("詞", 1)):
+                raw = io.BytesIO()
+                with redirect_stdout(io.TextIOWrapper(raw, encoding="cp950", errors="surrogateescape")) as out:
+                    self.assertEqual(cli.main([*args, "--json"]), 0)
+                    out.flush()
+                    self.assertIn("🎵", json.dumps(json.loads(raw.getvalue()), ensure_ascii=False))
+
+
 class LauncherTests(Case):
     @unittest.skipUnless(os.name == "nt", "batch file")
     def test_chinese_text_is_read_right_in_a_fresh_console(self):
