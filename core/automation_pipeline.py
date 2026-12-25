@@ -717,7 +717,7 @@ def export_review_project_dsp(
         "audio_mix": {},
     }
     if review_source:
-        session_payload["review"] = {"source": review_source, "audio": session_payload["audio_path"]}
+        session_payload["review"] = {"source": review_source, "audio": session_payload["audio_path"], "reasons": [str(r) for r in qc_result.get("blocking_reasons") or []]}
 
     if media_paths:
         session_payload["media_paths"] = [str(p) for p in media_paths]

@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from core.automation_pipeline import _review_is_untouched, compute_job_fingerprint
 from core.clip_track import parse_range
 from core.config import load_json_safe
+from core.lyric_match import natural
 from core.lyrics_ops import parse_time_str
 from core.projects import ProjectLibrary
 
@@ -63,6 +64,32 @@ def find_fixed_projects(folders: Sequence[str]) -> Dict[str, Dict]:
             if mark["source"] not in found or saved > found[mark["source"]][0]:
                 found[mark["source"]] = (saved, _read_project(doc, session, mark, str(path)))
     return {source: project for source, (_, project) in found.items()}
+
+
+def waiting_songs(library: ProjectLibrary) -> List[Dict]:
+    """專案庫裡還要人處理的待審歌曲。同一首歌以最新存的那份為準；已經修好的不列。
+
+    own_id：之前修到一半時存的專案，再存就寫回同一份。
+    """
+    songs: Dict[str, Tuple[int, Dict]] = {}
+    for item in library.list_projects():
+        doc = library.load_project(item["id"]) or {}
+        session = doc.get("session")
+        mark = review_mark(session) if isinstance(session, dict) else None
+        if not mark:
+            continue
+        original = _review_is_untouched(item["path"])
+        # 人存過的一定比產線原樣寫出的優先
+        rank = (not original, os.stat(item["path"]).st_mtime_ns)
+        if mark["source"] in songs and songs[mark["source"]][0] > rank:
+            continue
+        red, added = left_to_check(session)
+        songs[mark["source"]] = (rank, {
+            "id": item["id"], "own_id": "" if original else item["id"], "source": mark["source"],
+            "title": str(session.get("song_title") or "") or item["name"].removeprefix("[待審] "),
+            "red": red, "added": added, "reasons": [str(r) for r in mark.get("reasons") or ()], "done": not original and not red and not added,
+        })
+    return sorted((song for _, song in songs.values() if not song["done"]), key=lambda s: natural(s["title"]))
 
 
 def _read_project(doc: Dict, session: Dict, mark: Dict, path: str) -> Dict:

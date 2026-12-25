@@ -772,6 +772,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
 
         group("專案")
         menu.addAction("多歌曲專案庫…", self.open_project_manager_dialog)
+        menu.addAction("待審中心…", self.open_review_center)
         menu.addAction("全新工作區（保留風格）", lambda: self.start_new_workspace(confirm=True, keep_style=True, persist=True))
         menu.addAction("打包專案與素材搬家 (.zip)…", self.export_project_bundle_action)
         menu.addAction("匯入專案搬家包 (.zip)…", self.import_project_bundle_action)

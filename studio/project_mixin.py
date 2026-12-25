@@ -387,31 +387,42 @@ class ProjectMixin:
             self._suppress_ui_events = quiet  # The caller is still filling in fields.
             self._apply_audio_mix_to_preview()
 
+    def save_as_project(self, name: str, project_id: str = "") -> dict:
+        saved = self.project_library.save_project(
+            name=name,
+            session_payload=self._build_session_snapshot_dict(),
+            settings_payload=normalize_config_for_save(self._collect_settings_dict()),
+            project_id=project_id or None,
+        )
+        return dict(saved, note=self._review_note())
+
+    def load_project_doc(self, doc: dict):
+        self._push_undo_snapshot(f"載入專案：{doc.get('name', '')}")
+        if doc.get("settings"):
+            self._apply_settings_dict(doc["settings"])
+        if doc.get("session"):
+            self.load_session_state(preloaded=doc["session"])
+        if self.review and "opened" not in self.review:
+            self.review = dict(self.review, opened=opened_state(
+                self._build_session_snapshot_dict(), normalize_config_for_save(self._collect_settings_dict())))
+        self._set_status(f"已載入專案：{doc.get('name', '')}", theme.OK)
+
+    def open_review_center(self):
+        from studio.review_center import ReviewCenter
+
+        if getattr(self, "review_center", None) is None:
+            self.review_center = ReviewCenter(self)
+        self.review_center.reload()
+        self.review_center.showNormal()
+        self.review_center.raise_()
+        self.review_center.activateWindow()
+
     def open_project_manager_dialog(self):
-        def _save_cur(name: str):
-            saved = self.project_library.save_project(
-                name=name,
-                session_payload=self._build_session_snapshot_dict(),
-                settings_payload=normalize_config_for_save(self._collect_settings_dict()),
-            )
-            return dict(saved, note=self._review_note())
-
-        def _load_proj(doc: dict):
-            self._push_undo_snapshot(f"載入專案：{doc.get('name', '')}")
-            if doc.get("settings"):
-                self._apply_settings_dict(doc["settings"])
-            if doc.get("session"):
-                self.load_session_state(preloaded=doc["session"])
-            if self.review and "opened" not in self.review:
-                self.review = dict(self.review, opened=opened_state(
-                    self._build_session_snapshot_dict(), normalize_config_for_save(self._collect_settings_dict())))
-            self._set_status(f"已載入專案：{doc.get('name', '')}", theme.OK)
-
         dlg = ProjectManagerDialog(
             library=self.project_library,
             current_title=self.ent_song_title.text().strip(),
-            on_save_current=_save_cur,
-            on_load_project=_load_proj,
+            on_save_current=self.save_as_project,
+            on_load_project=self.load_project_doc,
             on_enqueue_project=self._enqueue_project_doc,
             parent=self,
         )
