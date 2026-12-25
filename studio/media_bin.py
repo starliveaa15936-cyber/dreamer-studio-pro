@@ -19,6 +19,8 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
+from core.clip_track import IMAGES, VIDEOS, can_transition
+
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QUrl, pyqtSignal
 from PyQt6.QtGui import QImage, QImageReader, QPixmap
 from PyQt6.QtWidgets import (
@@ -34,8 +36,6 @@ from PyQt6.QtWidgets import (
     QStyle,
 )
 
-IMAGES = (".jpg", ".jpeg", ".png", ".webp")
-VIDEOS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 AUDIO = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac")
 SUPPORTED = IMAGES + VIDEOS + AUDIO
 
@@ -46,12 +46,6 @@ def _video_length(path, modified):
 
     with open_video(path, audio=False, target_resolution=(None, 200)) as clip:
         return round(clip.duration, 2)
-
-
-def can_transition(left, right):
-    return (not left.get("fill") and not right.get("fill")
-            and left["path"].lower().endswith(IMAGES + VIDEOS)
-            and right["path"].lower().endswith(IMAGES + VIDEOS))
 
 
 def restore_legacy_transitions(shots):

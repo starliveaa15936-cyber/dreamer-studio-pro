@@ -18,6 +18,9 @@ from pathlib import Path
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from PIL import Image
+
+from core import clip_track
 from core.color_matcher import suggest_theme_from_image
 from core.compilation import (
     build_compilation_chapters,
@@ -49,7 +52,8 @@ from core.config import (
     save_json_atomic,
 )
 from core.logging_utils import get_logger
-from core.lyrics_ops import clean_filename
+from core.lyric_match import arrange, match, natural
+from core.lyrics_ops import clean_filename, strip_climax_marker
 from core.preflight import run_export_preflight
 from core.projects import ProjectLibrary
 from core.safe_output import PART_MARK, REJECTED_MARK
@@ -368,6 +372,96 @@ def build_subtitles_with_line_numbers(
     return out
 
 
+def find_lyric_pictures(audio_path: str, own_folder: bool = False) -> List[str]:
+    """找出這首歌要照歌詞排的圖片與影片。資料夾名稱與電影前奏相同，取第一個有素材的。
+
+    own_folder：這首歌自己一個資料夾，素材也可以直接放在音檔旁邊。
+    """
+    audio = Path(audio_path)
+    names = [audio.stem + "_圖片", audio.stem]
+    if own_folder:
+        names += ["圖片", "images", "分鏡", "photos", "pictures", ""]
+    # 音檔旁的同名檔是背景，「歌名_MV.mp4」這類是產出；「歌名_2.png」仍是第二次唱到的歌詞圖
+    beside = re.compile(re.escape(audio.stem) + r"(?:_(?!\d{1,2}$).*)?", re.IGNORECASE)
+    for name in names:
+        folder = audio.parent / name
+        if not folder.is_dir():
+            continue
+        found = [
+            str(p) for p in folder.iterdir()
+            if p.is_file() and p.suffix.lower() in clip_track.IMAGES + clip_track.VIDEOS
+            and not p.name.startswith((".", "~")) and (name or not beside.fullmatch(p.stem))
+        ]
+        if found:
+            return sorted(found, key=natural)
+    return []
+
+
+def _opens(path: str) -> bool:
+    try:
+        if path.lower().endswith(clip_track.VIDEOS):
+            from core.render_engine import probe_media_info
+
+            info = probe_media_info(path)
+            return bool(info["has_video"] and info["duration"] > 0)
+        with Image.open(path) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
+
+
+def arrange_lyric_pictures(
+    pictures: Sequence[str],
+    subtitles: Sequence[Tuple[float, float, str]],
+    duration: float,
+    background: str = "",
+) -> Dict:
+    """照檔名把素材放到歌詞上，規則與工作室的「依歌詞檔名排片」相同。沒有人在旁邊確認，所以把不確定的都記下來。
+
+    回傳 items（分鏡，對不上任何一句時為空）、background、placed 與 notes。
+    """
+    lines = [(float(s), float(e), str(t)) for s, e, t in subtitles]
+    texts = [strip_climax_marker(t)[0] for _, _, t in lines]
+    left, broken = list(pictures), []
+    while True:
+        picks, unused = match(left, texts)
+        bad = [p for p in dict.fromkeys(p for p, _ in picks.values()) if not _opens(p)]
+        if not bad:
+            break
+        broken += bad
+        left = [p for p in left if p not in bad]
+
+    chosen = {i: path for i, (path, _) in picks.items()}
+    track, left_out = arrange([], lines, chosen, background, duration) if chosen else ([], {})
+    shown = [s for s in track if not s.get("fill")]
+    if shown and not background:
+        # 沒有指定背景時，第一句之前用第一張圖，不留空底
+        stills = [s["path"] for s in shown if s["path"].lower().endswith(clip_track.IMAGES)]
+        background = (stills or [shown[0]["path"]])[0]
+        for shot in track:
+            if shot.get("fill"):
+                shot["path"] = background
+        if track[0].get("fill") and track[1]["path"] == background and stills:
+            track[1]["start_sec"] = 0.0
+            track = track[1:]
+    clip_track.settle_transitions(track, 0.0, duration)
+
+    notes = []
+    for i, (path, sure) in sorted(picks.items()):
+        where = f"{clip_track.clock_text(lines[i][0])}「{texts[i]}」"
+        if i in left_out:
+            notes.append(f"{where}沒有放入 {os.path.basename(path)}：{left_out[i]}")
+        elif not sure:
+            notes.append(f"{where}用了 {os.path.basename(path)}，檔名不完全相同或有別的檔案也符合，請確認")
+    notes += [f"沒用到 {os.path.basename(p)}：{why}" for p, why in unused]
+    notes += [f"沒用到 {os.path.basename(p)}：檔案無法讀取" for p in broken]
+    if not shown:
+        notes.insert(0, "圖片檔名都跟歌詞對不上，這支維持單一背景")
+    return {"items": clip_track.serialize(track) if shown else [], "background": background,
+            "placed": len(picks) - len(left_out), "notes": notes}
+
+
 def evaluate_headless_qc(
     *,
     audio_path: str,
@@ -383,9 +477,12 @@ def evaluate_headless_qc(
     short_cfg: Optional[Dict] = None,
     max_unmatched: int = 2,
     max_unmatched_ratio: float = 0.25,
+    onset_doubts: Sequence[int] = (),
+    max_onset_doubts: int = 0,
 ) -> Dict:
     """
     無頭渲染前自動品管閘門（Auto-QC Gate）：
+      - onset_doubts：對齊時聽不出人聲從哪裡開始的行號，超過 max_onset_doubts 句就攔截。
       - 攔截缺檔、對齊崩潰（紅字超過門檻）、無有效時間軸字幕、或歌詞嚴重超出音訊長度。
       - 若 visual_path 留空（代表刻意使用內建極光漸層底板），不將空背景視為缺檔錯誤；但若有指定路徑卻不存在則攔截。
     """
@@ -451,12 +548,23 @@ def evaluate_headless_qc(
             f"[high_unmatched_ratio] 未對上紅字比例達 {unmatched_cnt}/{total_lines} ({unmatched_cnt / total_lines:.0%})，超過門檻 {max_unmatched_ratio:.0%}。"
         )
 
+    doubts = sorted({int(x) for x in (onset_doubts or ()) if int(x) > 0})
+    if doubts:
+        rows = {ln: (s_t, txt) for s_t, _e_t, txt, ln in subs_with_ln}
+        named = [
+            f"第 {ln} 行 {clip_track.clock_text(rows[ln][0])}「{strip_climax_marker(rows[ln][1])[0]}」" if ln in rows else f"第 {ln} 行"
+            for ln in doubts
+        ]
+        text = f"[unclear_vocal_start] 有 {len(doubts)} 句聽不出從哪裡開始唱，字幕時間可能不準：{'、'.join(named)}。"
+        (blocking if len(doubts) > int(max_onset_doubts) else warnings).append(text)
+
     return {
         "passed": len(blocking) == 0,
         "blocking_reasons": blocking,
         "warnings": warnings,
         "issues": serialized_issues,
         "unmatched_count": unmatched_cnt,
+        "onset_doubt_count": len(doubts),
         "total_lines": total_lines,
     }
 
@@ -495,6 +603,8 @@ def export_review_project_dsp(
     qc_result: Dict,
     register_in_library: bool = False,
     file_stem: str = "",
+    storyboard_items: Sequence[Dict] = (),
+    media_paths: Sequence[str] = (),
 ) -> Tuple[str, str]:
     """
     將未通過自動品管的歌曲匯出為 100% 相容 GUI 的 `.dsp.json` 待審專案檔與品管報告（絕不浪費 GPU 渲染廢片）。
@@ -549,10 +659,13 @@ def export_review_project_dsp(
         "aligned_lines_cache": [dict(it) for it in (aligned_lines_cache or ())],
         "unmatched_lines": sorted({int(x) for x in (unmatched_indices or ()) if int(x) > 0}),
         "supplemented_lines": sorted({int(x) for x in (supplemented_indices or ()) if int(x) > 0}),
-        "storyboard_paths": [],
-        "storyboard_items": [],
+        "storyboard_paths": [str(it["path"]) for it in storyboard_items],
+        "storyboard_items": [dict(it) for it in storyboard_items],
         "extra_short_clips": [],
     }
+
+    if media_paths:
+        session_payload["media_paths"] = [str(p) for p in media_paths]
 
     # 經 JSON 往返後再算指紋，讀回比對才不會因 tuple / 數值型別不同而誤判
     session_payload = json.loads(json.dumps(session_payload, ensure_ascii=False, default=str))
@@ -583,6 +696,7 @@ def export_review_project_dsp(
             "blocking_reasons": list(qc_result.get("blocking_reasons") or []),
             "warnings": list(qc_result.get("warnings") or []),
             "unmatched_count": int(qc_result.get("unmatched_count") or 0),
+            "onset_doubt_count": int(qc_result.get("onset_doubt_count") or 0),
         },
     }
 
@@ -612,6 +726,8 @@ def export_review_project_dsp(
         "  2. 針對標紅歌詞行聽音微調或刪除多餘行後，直接在介面輸出這首歌。",
         "  3. 重跑批次會重新讀取原始歌詞檔，不會採用這份專案的修正；改過的專案檔會保留，不會被覆寫。",
     ])
+    if storyboard_items:
+        lines.append("  4. 圖片是照目前的歌詞時間排的。改過時間後，請在時間軸按「依歌詞檔名排片」重排一次，再輸出。")
     report_txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if register_in_library:
@@ -777,6 +893,7 @@ def compute_job_fingerprint(
     visual_path: str,
     cd_cover_path: str = "",
     options_signature: Dict,
+    pictures: Sequence[str] = (),
 ) -> str:
     """計算單曲輸入素材與管線參數指紋；任一檔案內容／時間異動或設定變更即自動失效重算。"""
     h = hashlib.sha256()
@@ -790,6 +907,9 @@ def compute_job_fingerprint(
     h.update(_file_stat_token(cd_cover_path).encode("utf-8"))
     h.update(b"\x00")
     h.update(json.dumps(options_signature, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    # 沒有歌詞圖片的歌維持原本的指紋，舊帳本才認得
+    for path in pictures:
+        h.update(b"\x00" + _file_stat_token(path).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -849,12 +969,13 @@ def can_skip_cached_job(
     return True
 
 
-def qc_still_satisfied(entry: Dict, *, enable_qc: bool, max_unmatched: int) -> bool:
+def qc_still_satisfied(entry: Dict, *, enable_qc: bool, max_unmatched: int, max_onset_doubts: int = 0) -> bool:
     """之前略過品管、或這次把標準調嚴時，舊成品要重新檢查。"""
     if not enable_qc:
         return True
     qc = entry.get("qc")
-    return isinstance(qc, dict) and int(qc.get("unmatched_count") or 0) <= int(max_unmatched)
+    return (isinstance(qc, dict) and int(qc.get("unmatched_count") or 0) <= int(max_unmatched)
+            and int(qc.get("onset_doubt_count") or 0) <= int(max_onset_doubts))
 
 
 def load_preset_doc(path: str) -> Dict:

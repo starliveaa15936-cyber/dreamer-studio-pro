@@ -2215,7 +2215,12 @@ def _refine_vocal_starts(rows, vocals, window_start=0.0, confirmed=()):
         onset = _phrase_onset(region, rms, round(start * 100) - lo,
                               int(limit * 100) - lo, bool(words and limit - start >= 1.5))
         if onset is None:
-            review.append(i + 1)
+            # The model often cuts the first word too short, so the entrance lies just behind it.
+            # A clear one this close confirms the line as it is; the time itself is left alone.
+            near = round(start * 100) - lo
+            onset = _phrase_onset(region, rms, near, near + 30, False)
+            if onset is None or abs(onset - near) > 30:
+                review.append(i + 1)
             continue
         chosen = (lo + onset) / 100
         if chosen < prev or chosen > limit or abs(chosen - start) < .03:

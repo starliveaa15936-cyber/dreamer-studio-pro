@@ -29,12 +29,14 @@ from core.automation_pipeline import (
     load_preset_doc,
     qc_still_satisfied,
     apply_auto_theme_to_style_cfg,
+    arrange_lyric_pictures,
     can_skip_cached_job,
     compile_mv_collection,
     compute_job_fingerprint,
     discover_compilation_clips,
     evaluate_headless_qc,
     export_review_project_dsp,
+    find_lyric_pictures,
     load_batch_manifest,
     save_batch_manifest,
     short_style_cfg_from_preset_dict,
@@ -268,6 +270,8 @@ def render_single_song_pipeline(
     yt_kit_base_url: str = "http://localhost:11434/v1",
     enable_qc: bool = True,
     max_unmatched: int = 2,
+    max_onset_doubts: int = 0,
+    pictures: Sequence[str] = (),
     review_dir: str = "",
     register_review_in_library: bool = False,
     review_name: str = "",
@@ -285,6 +289,8 @@ def render_single_song_pipeline(
     aligned_cache: List[Dict] = []
     unmatched_indices: List[int] = []
     supplemented_indices: List[int] = []
+    onset_doubts: List[int] = []
+    review_notes: List[str] = []
     did_align_or_translate = False
 
     # 階段 1：選配 AI 對齊＆掃漏詞（若無歌詞檔且開啟 --align，自動進入全曲 AI 人聲聽寫模式；跑完立即釋放 VRAM）
@@ -312,6 +318,10 @@ def render_single_song_pipeline(
         )
         if anchors:
             res = lyrics_aligner.anchor_subtitles(res, anchors)
+        elif vocal_separation:
+            onset_doubts = [int(x) for x in (res.get("onset_review_indices") or [])]
+        else:
+            review_notes.append("沒有分離人聲，這首沒有檢查起唱時間")
         aligned_lines = list(res.get("lines") or [])
         unmatched_indices = [int(x) for x in (res.get("unmatched_indices") or []) if int(x) > 0]
         supplemented_indices = [int(x) for x in (res.get("supplemented_indices") or []) if int(x) > 0]
@@ -340,6 +350,21 @@ def render_single_song_pipeline(
     # 解析時間軸字幕與音訊時長
     subtitles = parse_lyrics_with_cache(raw_lyrics, aligned_cache) if raw_lyrics.strip() else []
     cfg = dict(style_cfg or build_default_style_cfg())
+    shots: List[Dict] = []
+    picture_notes: List[str] = []
+    if pictures and subtitles:
+        song_sec = float(probe_media_info(str(audio_p)).get("duration") or 0.0)
+        plan = arrange_lyric_pictures(
+            pictures, subtitles, song_sec, visual_path if visual_path and os.path.isfile(visual_path) else "")
+        shots, picture_notes = plan["items"], plan["notes"]
+        review_notes += picture_notes
+        if shots:
+            visual_path = visual_path or plan["background"]
+            cfg["storyboard_items"] = shots
+        if not quiet:
+            print(f"[pictures] 照歌詞排片：{len(pictures)} 個素材，放入 {plan['placed']} 句", flush=True)
+            for note in picture_notes:
+                print(f"   - {note}", flush=True)
     theme_info: Dict = {}
     if auto_theme and visual_path and os.path.isfile(visual_path):
         cfg, theme_info = apply_auto_theme_to_style_cfg(cfg, visual_path)
@@ -373,6 +398,9 @@ def render_single_song_pipeline(
         "short_mp4s": [],
         "srt": None,
         "subtitle_count": len(subtitles),
+        "shot_count": len(shots),
+        "picture_notes": picture_notes,
+        "picture_report": None,
         "aligned_lrc": None,
         "thumbnail": None,
         "short_thumbnail": None,
@@ -399,7 +427,10 @@ def render_single_song_pipeline(
             short_range=primary_short_range,
             short_cfg=short_cfg,
             max_unmatched=max_unmatched,
+            onset_doubts=onset_doubts,
+            max_onset_doubts=max_onset_doubts,
         )
+        qc_res["warnings"] += review_notes
         outputs["qc"] = qc_res
         if not qc_res["passed"]:
             eff_review_dir = review_dir.strip() if review_dir else str(out_mp4_p.parent / "needs_review")
@@ -411,13 +442,15 @@ def render_single_song_pipeline(
                 cd_cover_path=cd_cover_path,
                 lyrics_text=raw_lyrics,
                 aligned_lines_cache=aligned_cache,
-                unmatched_indices=unmatched_indices,
+                unmatched_indices=[*unmatched_indices, *onset_doubts],  # 都標紅，打開後能逐句跳過去聽
                 supplemented_indices=supplemented_indices,
                 style_cfg=cfg,
                 raw_preset_doc=preset_doc,
                 qc_result=qc_res,
                 register_in_library=register_review_in_library,
                 file_stem=review_name,
+                storyboard_items=shots,
+                media_paths=pictures,
             )
             outputs["status"] = "needs_review"
             outputs["review_dsp_path"] = dsp_p
@@ -428,6 +461,14 @@ def render_single_song_pipeline(
                     print(f"   - {r_line}", flush=True)
             _release_gpu_vram()
             return outputs
+
+    # 照歌詞排片有需要人看的地方才留紀錄
+    picture_report = out_mp4_p.with_name(f"{out_mp4_p.stem}_排片待確認.txt")
+    if picture_notes:
+        picture_report.write_text("\n".join([f"{title}：照歌詞排片，請確認以下項目", "", *picture_notes]) + "\n", encoding="utf-8")
+        outputs["picture_report"] = str(picture_report)
+    else:
+        picture_report.unlink(missing_ok=True)
 
     # 保存對齊／翻譯後的時間戳歌詞檔，方便後續留存或人工微調
     if did_align_or_translate and raw_lyrics.strip():
@@ -503,6 +544,8 @@ def render_single_song_pipeline(
         if preset_short_vis and os.path.exists(preset_short_vis)
         else resolved_vis
     )
+    if resolved_short_vis != resolved_vis:
+        short_cfg["storyboard_items"] = []  # 模板指定了短片專用背景
 
     short_mp4_list: List[str] = []
     if make_short and short_ranges:
@@ -604,28 +647,46 @@ def render_single_song_pipeline(
 
 
 def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
-    """掃描資料夾內所有音訊檔，自動依同名配對歌詞檔與背景圖／影片。"""
+    """掃描資料夾內所有音訊檔，自動依同名配對歌詞檔、背景圖／影片與照歌詞命名的圖片。
+
+    每首歌也可以自己一個子資料夾：裡面剛好一個音檔時就算一首歌。
+    """
     root = Path(input_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"找不到輸入資料夾：{root}")
 
+    def _songs_in(folder: Path) -> List[Path]:
+        return [p for p in sorted(folder.iterdir())
+                if p.is_file() and p.suffix.lower() in AUDIO_EXTS and not p.name.startswith((".", "~"))]
+
+    songs = [(p, False) for p in _songs_in(root)]
+    companions = {n.casefold() for p, _ in songs for n in (p.stem, p.stem + "_圖片")}
+    for folder in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        inside = [] if folder.name.casefold() in companions else _songs_in(folder)
+        if len(inside) == 1:
+            songs.append((inside[0], True))
+        elif inside:
+            print(f"⚠️ 略過資料夾「{folder.name}」：裡面有 {len(inside)} 個音檔，一個資料夾只能放一首歌。", file=sys.stderr)
+
     jobs: List[Dict] = []
     used_names = set()
-    for f in sorted(root.iterdir()):
-        if not f.is_file() or f.suffix.lower() not in AUDIO_EXTS:
-            continue
-        stem = f.stem
-        # 配對同名歌詞
+    for f, own_folder in songs:
+        stem, home = f.stem, f.parent
+        # 配對同名歌詞；自己一個資料夾時，唯一的歌詞檔不必同名
         lrc_match = ""
         for ext in LYRICS_EXTS:
-            cand = root / f"{stem}{ext}"
+            cand = home / f"{stem}{ext}"
             if cand.is_file():
                 lrc_match = str(cand)
                 break
+        if own_folder and not lrc_match:
+            texts = [p for p in home.iterdir() if p.is_file() and p.suffix.lower() in LYRICS_EXTS]
+            if len(texts) == 1:
+                lrc_match = str(texts[0])
         # 配對同名背景視覺
         vis_match = default_bg
         for ext in sorted(VISUAL_EXTS):
-            cand = root / f"{stem}{ext}"
+            cand = home / f"{stem}{ext}"
             if cand.is_file():
                 vis_match = str(cand)
                 break
@@ -641,6 +702,7 @@ def discover_batch_songs(input_dir: str, default_bg: str = "") -> List[Dict]:
             "audio": str(f),
             "lyrics": lrc_match,
             "visual": vis_match,
+            "pictures": find_lyric_pictures(str(f), own_folder),
         })
     return jobs
 
@@ -673,6 +735,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         yt_kit_base_url=args.translate_url,
         enable_qc=not args.skip_qc,
         max_unmatched=args.max_unmatched,
+        max_onset_doubts=args.max_onset_doubts,
         review_dir=args.review_dir or "",
         register_review_in_library=args.register_review,
         style_cfg=cfg,
@@ -759,6 +822,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 lyrics_path=job["lyrics"] or "",
                 visual_path=job["visual"] or "",
                 options_signature=signature,
+                pictures=job["pictures"],
             )
 
         fp = _fingerprint(opts_sig)
@@ -774,7 +838,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             require_srt=bool(args.srt),
             require_thumb=bool(args.thumb),
             require_yt_kit=bool(args.yt_kit),
-        ) and qc_still_satisfied(prev_entry, enable_qc=not args.skip_qc, max_unmatched=args.max_unmatched):
+        ) and qc_still_satisfied(prev_entry, enable_qc=not args.skip_qc, max_unmatched=args.max_unmatched,
+                               max_onset_doubts=args.max_onset_doubts):
             if not args.json:
                 print(f"⏭ 已完成且素材未異動，由斷點帳本秒跳過：{prev_entry.get('main_mp4')}", flush=True)
             cached_res = {**prev_entry, "status": "skipped_cached"}
@@ -809,6 +874,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 yt_kit_base_url=args.translate_url,
                 enable_qc=not args.skip_qc,
                 max_unmatched=args.max_unmatched,
+                max_onset_doubts=args.max_onset_doubts,
+                pictures=job["pictures"],
                 review_dir=args.review_dir or str(out_dir / "needs_review"),
                 register_review_in_library=args.register_review,
                 review_name=name,
@@ -887,6 +954,9 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             where = args.review_dir or str(out_dir / "needs_review")
             library = "，也可以在工作室的「專案庫」開啟微調" if args.register_review else ""
             print(f"📝 未通過品管的歌曲已存入：{where}{library}")
+        noted = [r["title"] for r in results if r.get("picture_report")]
+        if noted:
+            print(f"🖼 排片有項目要確認，請看同名的「_排片待確認.txt」：{'、'.join(noted)}")
         if compilation_res and compilation_res.get("output_path"):
             print(f"🎬 合輯已產出：{compilation_res['output_path']}")
     return 0 if all_passed else 1
@@ -932,7 +1002,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dreamer-cli", description="Dreamer Studio Pro 無頭免費自動化 CLI（純本機出片與文案，不自動上傳 YT）")
     sub = p.add_subparsers(dest="command", required=True)
 
-    def _add_render_opts(sp: argparse.ArgumentParser):
+    def _add_render_opts(sp: argparse.ArgumentParser, max_unmatched: int = 2):
         sp.add_argument("--aspect", default=None, choices=["16:9", "9:16"], help="主片畫面比例（預設 16:9，或沿用 --preset）")
         sp.add_argument("--fps", type=int, default=None, help="輸出幀率（預設 30，或沿用 --preset）")
         sp.add_argument("--fast", action="store_true", help="極速品質模式")
@@ -965,7 +1035,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--yt-kit", action="store_true", help="於本機同步產出待人工審核的 YouTube 上架文案包 (_youtube_kit.txt / .json，不自動上傳)")
         sp.add_argument("--yt-kit-model", default="", help="選配本機 Ollama/LM Studio 模型強化標題與簡介文案（留空走零延遲離線規則模板）")
         sp.add_argument("--skip-qc", action="store_true", help="略過渲染前自動品管閘門（預設開啟品管攔截以防算出錯軸廢片）")
-        sp.add_argument("--max-unmatched", type=int, default=2, help="自動品管允許的最大未匹配紅字行數（預設 2，超過即轉存 needs_review/*.dsp.json）")
+        sp.add_argument("--max-unmatched", type=int, default=max_unmatched, help="自動品管允許的最大未匹配紅字行數（預設 %(default)s，超過即轉存 needs_review/*.dsp.json）")
+        sp.add_argument("--max-onset-doubts", type=int, default=0, help="自動品管允許幾句「聽不出從哪裡開始唱」（預設 0，有一句就轉待審；需要人聲分離才會檢查）")
         sp.add_argument("--review-dir", default="", help="未通過品管之 .dsp.json 待審專案存放資料夾（預設 <輸出目錄>/needs_review）")
         sp.add_argument("--register-review", action="store_true", help="將未通過品管的待審專案同步註冊進 GUI「📁 專案庫」以便一鍵開啟微調")
         sp.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果（便於外部腳本或 Agent 串接）")
@@ -993,7 +1064,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_t.set_defaults(func=_cmd_translate)
 
     p_b = sub.add_parser("batch", help="資料夾級無人值守全自動產線（支援斷點續跑帳本、待審分流與自動合輯）")
-    p_b.add_argument("--input-dir", required=True, help="待處理歌曲資料夾（自動同名配對音訊＋歌詞＋背景）")
+    p_b.add_argument("--input-dir", required=True, help="待處理歌曲資料夾（自動同名配對音訊＋歌詞＋背景；「歌名_圖片」資料夾或每首歌自己的資料夾會照歌詞檔名排片）")
     p_b.add_argument("--output-dir", required=True, help="輸出資料夾")
     p_b.add_argument("--default-bg", default="", help="找不到同名背景時的預設背景圖／影片")
     p_b.add_argument("--force", action="store_true", help="忽略 batch_manifest.json 斷點續跑快取，強制全部重新渲染")
@@ -1007,7 +1078,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_b.add_argument("--compile-transition-sec", type=float, default=1.0, help="合輯淡黑／交叉淡化秒數（預設 1.0）")
     p_b.add_argument("--compile-min-tracks", type=int, default=2, help="觸發自動合輯的最低綠燈單曲數（預設 2）")
-    _add_render_opts(p_b)
+    _add_render_opts(p_b, max_unmatched=0)  # 沒有人在旁邊看，有一句紅字就轉待審
     p_b.set_defaults(func=_cmd_batch)
 
     p_c = sub.add_parser("compile", help="將多支已完成單曲 MV 組裝為長片歌單合輯（含合併 SRT、章節與待審 YouTube 文案包）")

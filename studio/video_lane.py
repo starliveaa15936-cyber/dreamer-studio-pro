@@ -536,20 +536,11 @@ class VideoLane(QWidget):
         QToolTip.showText(self.mapToGlobal(self.rect().center()), message, self)
 
     def commit(self, track, label, selected, merge=None, trimmed=None):
-        from studio.media_bin import can_transition
-
         # A transition may appear or disappear below; the trimmed shot keeps its timing either way.
         when = edits.origin(track, trimmed) if trimmed is not None else None
         edits.check(track, self.studio.audio_duration)
-        for i, shot in enumerate(track):
-            if (shot.get("auto_transition") and not shot.get("locked")
-                    and self.floor() <= shot["start_sec"] < self.ceiling()):
-                # Resolve after trims, moves and gap fills, not only at drop time.
-                shot["hard_cut"] = not (
-                    i > 0 and shot["start_sec"] > self.floor()
-                    and can_transition(track[i - 1], shot)
-                    and (track[i - 1]["path"] != shot["path"] or not shot.get("phase"))
-                )
+        edits.settle_transitions(track, self.floor(), self.ceiling())
+        for shot in track:
             if shot.get("fill") and not shot["path"]:
                 shot["path"] = self.studio.track_background()
         if when is not None:

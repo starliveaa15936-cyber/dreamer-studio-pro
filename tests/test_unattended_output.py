@@ -156,6 +156,7 @@ class BatchTests(TempDirTest):
         self.songs.mkdir()
         self.calls = []
         self.subtitles = 1
+        self.unmatched = 0
 
     def song(self, name, lyrics=True):
         (self.songs / name).write_bytes(name.encode())
@@ -171,7 +172,7 @@ class BatchTests(TempDirTest):
             srt.write_text("x", encoding="utf-8")
         return {"status": "ok", "title": kw["song_title"], "main_mp4": str(main),
                 "srt": str(srt) if srt.exists() else None, "subtitle_count": self.subtitles,
-                "qc": {"unmatched_count": 1} if kw["enable_qc"] else None}
+                "qc": {"unmatched_count": self.unmatched} if kw["enable_qc"] else None}
 
     def batch(self, *flags):
         self.calls.clear()
@@ -220,9 +221,11 @@ class BatchTests(TempDirTest):
 
     def test_stricter_qc_is_rechecked_and_looser_is_not(self):
         self.song("歌.mp3")
+        self.unmatched = 1
         self.batch("--max-unmatched", "2")
         self.assertEqual(self.batch("--max-unmatched", "5")[1], 0)
-        self.assertEqual(self.batch("--max-unmatched", "0")[1], 1)
+        self.assertEqual(self.batch()[1], 1)  # By default the batch lets no red line through.
+        self.unmatched = 0
         self.batch("--skip-qc", "--force")
         self.assertEqual(self.batch("--skip-qc")[1], 0)
         self.assertEqual(self.batch()[1], 1)

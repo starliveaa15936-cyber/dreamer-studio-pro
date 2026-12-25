@@ -48,6 +48,13 @@ class VocalStarts(unittest.TestCase):
         self.assertEqual(la._refine_vocal_starts(rows, self.voice, window_start=4), [1])
         self.assertEqual(rows[0]["start"], 4.4)
 
+    def test_short_first_word_is_confirmed_only_by_a_close_entrance(self):
+        self.sing(4.03, 6)
+        for start, doubted in ((4.0, []), (3.8, []), (3.48, [1]), (2.5, [1])):
+            rows = [line(start, 6, start + .04)]
+            self.assertEqual(la._refine_vocal_starts(rows, self.voice), doubted, start)
+            self.assertEqual(rows[0]["start"], start)
+
     def test_collapsed_line_recovered_with_next_line_after_vocalise(self):
         self.sing(4, 6)
         self.sing(11, 16)

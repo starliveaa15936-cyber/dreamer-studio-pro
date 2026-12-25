@@ -14,8 +14,11 @@ if exist ".venv\Scripts\python.exe" (
     set "PY_EXE=python"
 )
 
+echo 照歌詞排圖片：把用歌詞命名的圖片放進「歌名_圖片」資料夾，或讓每首歌自己一個資料夾。
+echo 有歌詞沒對上（紅字），或聽不出從哪裡開始唱的歌不會直接出片，會轉到 needs_review 等你確認。
+echo.
 set "IN_DIR="
-set /p "IN_DIR=請貼上待處理歌曲資料夾路徑（內放音訊＋選配同名歌詞/背景圖）: "
+set /p "IN_DIR=請貼上待處理歌曲資料夾路徑（內放音訊＋選配同名歌詞/背景圖/圖片資料夾）: "
 if not defined IN_DIR goto :missing_input
 rem Explorer pastes quoted paths: drop the quotes and the trailing backslash.
 set "IN_DIR=%IN_DIR:"=%"

@@ -3,6 +3,26 @@
 from uuid import uuid4
 
 MIN = 0.5
+IMAGES = (".jpg", ".jpeg", ".png", ".webp")
+VIDEOS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+
+
+def can_transition(left, right):
+    return (not left.get("fill") and not right.get("fill")
+            and left["path"].lower().endswith(IMAGES + VIDEOS)
+            and right["path"].lower().endswith(IMAGES + VIDEOS))
+
+
+def settle_transitions(track, floor, ceiling):
+    """Give every clip placed with the automatic transition a real transition or a cut."""
+    for i, shot in enumerate(track):
+        if shot.get("auto_transition") and not shot.get("locked") and floor <= shot["start_sec"] < ceiling:
+            # Resolve after trims, moves and gap fills, not only at drop time.
+            shot["hard_cut"] = not (
+                i > 0 and shot["start_sec"] > floor
+                and can_transition(track[i - 1], shot)
+                and (track[i - 1]["path"] != shot["path"] or not shot.get("phase"))
+            )
 
 
 def materialize(items, schedule, duration):
