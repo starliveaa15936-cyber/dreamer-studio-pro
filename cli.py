@@ -16,6 +16,7 @@ Dreamer Studio Pro — 無頭命令列自動化入口（100% 免費離線，零 
 """
 
 import argparse
+from functools import cache
 import gc
 import json
 import os
@@ -419,6 +420,12 @@ def render_single_song_pipeline(
     subtitles = parse_lyrics_with_cache(raw_lyrics, aligned_cache) if raw_lyrics.strip() else []
     shots: List[Dict] = []
     picture_notes: List[str] = []
+
+    @cache
+    def song_rhythm() -> Tuple[Dict, float]:
+        y_mono, seconds = load_audio_mono_ffmpeg(str(audio_p), sr=22050)
+        return analyze_audio_rhythm(y_mono, sr=22050, duration=seconds), seconds
+
     if fixed:
         cfg.update(session_render_cfg(fixed["session"], float(probe_media_info(str(audio_p)).get("duration") or 0.0)))
         cfg["storyboard_items"] = []
@@ -429,14 +436,18 @@ def render_single_song_pipeline(
         song_sec = float(probe_media_info(str(audio_p)).get("duration") or 0.0)
         plan = arrange_lyric_pictures(
             pictures, subtitles, song_sec, visual_path if visual_path and os.path.isfile(visual_path) else "",
-            title if visual_path and Path(visual_path).stem in (audio_p.stem, title) else "")
+            title if visual_path and Path(visual_path).stem in (audio_p.stem, title) else "",
+            lambda: song_rhythm()[0])
         shots, picture_notes = plan["items"], plan["notes"]
         review_notes += picture_notes
         visual_path = visual_path or plan["background"]
         if shots:
             cfg["storyboard_items"] = shots
         if not quiet:
-            print(f"[pictures] 照歌詞排片：{len(pictures)} 個素材，放入 {plan['placed']} 句", flush=True)
+            by = f"照歌詞排片：{len(pictures)} 個素材，放入 {plan['placed']} 句"
+            if shots and not plan["placed"]:
+                by = f"照歌曲段落排片：{len(pictures)} 個素材，{len(shots)} 個鏡頭"
+            print(f"[pictures] {by}", flush=True)
             for note in picture_notes:
                 print(f"   - {note}", flush=True)
     theme_info: Dict = {}
@@ -452,8 +463,7 @@ def render_single_song_pipeline(
     short_cfg["enable_prelude"] = False
     cfg["enable_short_cta"] = False  # Only the shorts have it.
     if make_short:
-        y_mono, dur_sec = load_audio_mono_ffmpeg(str(audio_p), sr=22050)
-        rhythm = analyze_audio_rhythm(y_mono, sr=22050, duration=dur_sec)
+        rhythm, dur_sec = song_rhythm()
         n_shorts = max(1, int(shorts_count or 1))
         if n_shorts == 1:
             s0, s1 = suggest_short_chorus_range(rhythm, duration=dur_sec)

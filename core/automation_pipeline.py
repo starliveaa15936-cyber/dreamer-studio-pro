@@ -16,7 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from PIL import Image
 
@@ -58,6 +58,7 @@ from core.lyrics_ops import clean_filename, format_mmss_short, strip_climax_mark
 from core.preflight import run_export_preflight
 from core.projects import ProjectLibrary
 from core.safe_output import PART_MARK, REJECTED_MARK
+from core.section_shots import spread
 from core.shot_effects import loop_key
 from core.thumbnail import generate_youtube_thumbnail
 from core.youtube_kit import build_offline_youtube_kit, generate_youtube_kit_with_ollama
@@ -422,11 +423,13 @@ def arrange_lyric_pictures(
     duration: float,
     background: str = "",
     title: str = "",
+    rhythm: Optional[Callable[[], Dict]] = None,
 ) -> Dict:
     """照檔名把素材放到歌詞上，規則與工作室的「依歌詞檔名排片」相同。沒有人在旁邊確認，所以把不確定的都記下來。
 
     title：與歌名同名的背景圖，歌名剛好也是一句歌詞時會一併排到那一句。
-    回傳 items（分鏡，對不上任何一句時為空）、background、placed 與 notes。
+    rhythm：取得節拍與副歌分析的函式。有給的話，檔名全都對不上歌詞時，改照歌曲段落輪流放圖。
+    回傳 items（分鏡，沒有可排的素材時為空）、background、placed 與 notes。
     """
     lines = [(float(s), float(e), str(t)) for s, e, t in subtitles]
     texts = [strip_climax_marker(t)[0] for _, _, t in lines]
@@ -468,7 +471,17 @@ def arrange_lyric_pictures(
             notes.append(f"{where}用了 {os.path.basename(path)}，檔名不完全相同或有別的檔案也符合，請確認")
     notes += [f"沒用到 {os.path.basename(p)}：{why}" for p, why in unused]
     notes += [f"沒用到 {os.path.basename(p)}：檔案無法讀取" for p in broken]
-    if not shown:
+    loose = [p for p, _ in unused if not _COVER.search(Path(p).stem) and _opens(p)] if rhythm and not picks and duration >= 4 else []
+    if len(loose) > 1:
+        track = shown = spread(loose, duration, rhythm(), [s for s, _, _ in lines])
+        clip_track.settle_transitions(track, 0.0, duration)
+        used = {s["path"] for s in track}
+        covers = [p for p, _ in unused if _COVER.search(Path(p).stem) and _opens(p)]
+        background = background or (covers or [p for p in loose if p.lower().endswith(clip_track.IMAGES)] or loose)[0]
+        notes = [f"圖片檔名都跟歌詞對不上，改照歌曲段落輪流放 {len(used)} 個素材"]
+        notes += [f"沒用到 {os.path.basename(p)}：這首歌放不下這麼多" for p in loose if p not in used]
+        notes += [f"沒用到 {os.path.basename(p)}：檔案無法讀取" for p in broken]
+    elif not shown:
         spare = [] if background else [p for p, _ in unused if _opens(p)]
         if spare:
             covers = [p for p in spare if _COVER.search(Path(p).stem)]

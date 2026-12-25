@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image
 
 import cli
+from core.section_shots import spread
 from core.automation_pipeline import (
     arrange_lyric_pictures, compute_job_fingerprint, evaluate_headless_qc, find_lyric_pictures, qc_still_satisfied,
 )
@@ -132,6 +133,51 @@ class ArrangeTests(Case):
         plan = arrange_lyric_pictures([self.picture("1.png"), self.picture("2.png")], SONG, 10)
         self.assertEqual((plan["items"], self.names([plan["background"]]), plan["placed"]), ([], ["1.png"], 0))
         self.assertIn("用「1.png」當整首的背景", plan["notes"][0])
+
+
+    def test_numbered_pictures_follow_the_sections(self):
+        files = [self.picture(f"{n}.png") for n in range(1, 5)]
+        cover = self.picture("封面.png")
+        rhythm = dict(beats=[i / 2 for i in range(240)], chorus_ranges=[(40, 60), (90, 110)], section_cuts=[40, 60, 90, 110])
+        lines = [(i * 4.0, i * 4.0 + 3, f"第{i}句") for i in range(30)]
+        plan = arrange_lyric_pictures([*files, cover], lines, 120, rhythm=lambda: rhythm)
+        shots = plan["items"]
+        self.assertEqual([s["path"] for s in shots[:4]], files)
+        self.assertTrue({0.0, 40.0, 60.0, 90.0, 110.0} <= {s["start_sec"] for s in shots})
+        self.assertTrue(all(a["path"] != b["path"] for a, b in zip(shots, shots[1:])))
+        self.assertEqual((plan["background"], plan["placed"]), (cover, 0))
+        self.assertIn("照歌曲段落輪流放 4 個素材", plan["notes"][0])
+        in_chorus = [s["start_sec"] for s in shots if 40 < s["start_sec"] < 60]
+        self.assertTrue(in_chorus and all(s["hard_cut"] for s in shots if s["start_sec"] in in_chorus))
+        self.assertTrue(all(t % 4 == 0 for t in in_chorus), "changes fall on the starts of lines")
+
+    def test_sections_are_not_used_when_a_name_fits(self):
+        files = [self.picture("星光照亮夜空.png"), self.picture("1.png"), self.picture("2.png")]
+        plan = arrange_lyric_pictures(files, SONG, 10, rhythm=lambda: self.fail("not needed"))
+        self.assertEqual((plan["placed"], len(plan["items"])), (1, 1))
+        alone = arrange_lyric_pictures(files[1:2], SONG, 10, rhythm=lambda: self.fail("not needed"))
+        self.assertEqual((alone["items"], alone["background"]), ([], files[1]))
+
+
+class SpreadTests(unittest.TestCase):
+    def test_any_song_is_covered_without_gaps(self):
+        for duration in (4, 7.3, 36, 183.37, 420):
+            for count in (2, 3, 9, 60):
+                for cuts in ([], [2, 5, duration / 2, duration - 1], [duration / 3, duration * .6]):
+                    rhythm = dict(section_cuts=cuts, chorus_ranges=[(duration / 3, duration * .6)], beats=[])
+                    with self.subTest(duration=duration, count=count, cuts=cuts):
+                        paths = [f"{i}.png" for i in range(count)]
+                        track = spread(paths, duration, rhythm, [1.23, duration / 2 + .1])
+                        self.assertEqual((track[0]["start_sec"], track[-1]["end_sec"]), (0, duration))
+                        self.assertTrue(all(a["end_sec"] == b["start_sec"] and a["path"] != b["path"] for a, b in zip(track, track[1:])))
+                        self.assertTrue(all(s["end_sec"] - s["start_sec"] >= 1.99 for s in track))
+
+    def test_the_first_chorus_comes_back(self):
+        rhythm = dict(section_cuts=[30, 50, 80, 100], chorus_ranges=[(30, 50), (80, 100)], beats=[])
+        track = spread([f"{i}.png" for i in range(8)], 130, rhythm)
+        a, b = ([s["path"] for s in track if lo <= s["start_sec"] < lo + 20] for lo in (30, 80))
+        self.assertGreater(len(a), 1)
+        self.assertEqual(a, b)
 
 
 class PipelineTests(Case):
