@@ -90,6 +90,9 @@ SUB_EFFECT_KEY_TO_LABEL: Dict[str, str] = {
     "apple_scroll": "Apple Music 多行滾動",
     "bounce_pop": "💥 彈性跳字 (短影音爆款)",
     "word_highlight": "🔥 逐字高亮跳動 (TikTok爆款)",
+    "vertical_poem": "🖋️ 直書詩句 (由右至左)",
+    "big_type": "🅰️ 滿版大字",
+    "typewriter": "⌨️ 打字機",
 }
 
 BILINGUAL_COLOR_KEY_TO_LABEL: Dict[str, str] = {

@@ -41,6 +41,7 @@ from core.config import (
     normalize_subtitle_effect_key,
     normalize_wave_style_key,
 )
+from core.lyric_layouts import LAYOUTS, draw as draw_lyric_layout
 from core.lyrics_ops import strip_climax_marker as _strip_climax_marker
 from lyrics_aligner import get_ffmpeg_exe, split_bilingual
 
@@ -84,6 +85,10 @@ SUBTITLE_EFFECTS = [
     "逐字打擊跳出",
     "Apple Music 多行滾動",
     "💥 彈性跳字 (短影音爆款)",
+    "🔥 逐字高亮跳動 (TikTok爆款)",
+    "🖋️ 直書詩句 (由右至左)",
+    "🅰️ 滿版大字",
+    "⌨️ 打字機",
 ]
 
 SUBTITLE_BACKDROPS = [
@@ -408,6 +413,130 @@ BUILT_IN_PRESETS: Dict[str, Dict] = {
         "sub_offset_x": "0 (預設)",
         "sub_offset_y": "0 (預設)",
         "short_sub_offset_y_val": 0,
+    },
+    "🖋️ 直書古風詩箋": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "極細紡錘白絲線",
+        "wave_color": "純淨亮白",
+        "font_size": "50 (標準)",
+        "subtitle_effect": "🖋️ 直書詩句 (由右至左)",
+        "sub_backdrop": "無底框 (純淨柔光)",
+        "color_grade": "🎞️ 暖金膠片",
+        "storyboard_transition": "柔和淡入淡出",
+        "enable_glow": True,
+        "enable_cd": False,
+        "cd_size_label": "標準 (200px)",
+        "enable_wave": False,
+        "enable_pb": False,
+        "bg_dim": 30,
+        "bg_blur": 0,
+        "bg_motion": "電影慢搖鏡頭 (循環運鏡)",
+        "enable_scrim": False,
+        "enable_vignette": True,
+        "enable_letterbox": False,
+        "enable_intro_card": True,
+        "enable_kinetic_chorus": False,
+        "use_serif_font": True,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "🅰️ 滿版大字海報": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "極細紡錘白絲線",
+        "wave_color": "烈陽璀璨金",
+        "font_size": "56 (大)",
+        "subtitle_effect": "🅰️ 滿版大字",
+        "sub_backdrop": "無底框 (純淨柔光)",
+        "color_grade": "原色 (無調色)",
+        "storyboard_transition": "⚡ 閃白卡點切鏡",
+        "enable_glow": True,
+        "enable_cd": False,
+        "cd_size_label": "標準 (200px)",
+        "enable_wave": False,
+        "enable_pb": False,
+        "bg_dim": 46,
+        "bg_blur": 4,
+        "bg_motion": "節拍低音律動 (重拍微震)",
+        "enable_scrim": False,
+        "enable_vignette": True,
+        "enable_letterbox": False,
+        "enable_intro_card": True,
+        "enable_kinetic_chorus": False,
+        "use_serif_font": False,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "⌨️ 深夜打字機": {
+        "aspect_ratio": "16:9 橫式 (1920x1080)",
+        "wave_style": "極細紡錘白絲線",
+        "wave_color": "冰川銀藍",
+        "font_size": "50 (標準)",
+        "subtitle_effect": "⌨️ 打字機",
+        "sub_backdrop": "無底框 (純淨柔光)",
+        "color_grade": "🎬 暗黑電影",
+        "storyboard_transition": "柔和淡入淡出",
+        "enable_glow": True,
+        "enable_cd": False,
+        "cd_size_label": "標準 (200px)",
+        "enable_wave": False,
+        "enable_pb": False,
+        "bg_dim": 38,
+        "bg_blur": 0,
+        "bg_motion": "電影慢搖鏡頭 (循環運鏡)",
+        "enable_scrim": False,
+        "enable_vignette": True,
+        "enable_letterbox": True,
+        "enable_intro_card": True,
+        "enable_kinetic_chorus": False,
+        "use_serif_font": False,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
+    },
+    "🔥 逐字高亮短片": {
+        "aspect_ratio": "9:16 直式 (1080x1920)",
+        "wave_style": "底部頻譜柱形圖",
+        "wave_color": "霓虹電光藍",
+        "font_size": "68 (特大)",
+        "subtitle_effect": "🔥 逐字高亮跳動 (TikTok爆款)",
+        "sub_backdrop": "無底框 (純淨柔光)",
+        "color_grade": "原色 (無調色)",
+        "storyboard_transition": "🔍 動感縮放轉場",
+        "enable_glow": True,
+        "enable_cd": False,
+        "cd_size_label": "標準 (200px)",
+        "enable_wave": True,
+        "enable_pb": False,
+        "bg_dim": 26,
+        "bg_blur": 0,
+        "bg_motion": "節拍低音律動 (重拍微震)",
+        "enable_scrim": False,
+        "enable_vignette": True,
+        "enable_letterbox": False,
+        "enable_intro_card": True,
+        "enable_kinetic_chorus": False,
+        "use_serif_font": False,
+        "cd_offset_x": "0 (預設)",
+        "cd_offset_y": "0 (預設)",
+        "wave_offset_y": "0 (預設)",
+        "pb_offset_x": "0 (預設)",
+        "pb_offset_y": "0 (預設)",
+        "sub_offset_x": "0 (預設)",
+        "sub_offset_y": "0 (預設)",
     },
 }
 
@@ -3293,6 +3422,17 @@ def resolve_section_subtitle_style(
     return base_eff_key, "verse", None
 
 
+def _bilingual_rgb(choice: str, accent_rgb: Tuple[int, int, int], plain=(224, 232, 255)) -> Tuple[int, int, int]:
+    key = str(choice or "soft_white").strip().lower()
+    if key == "accent" or "主題" in key:
+        return accent_rgb
+    if key == "warm_gold" or "暖金" in key:
+        return (255, 224, 150)
+    if key == "mint_cyan" or "薄荷" in key:
+        return (165, 243, 252)
+    return plain
+
+
 def draw_subtitle_on_overlay(
     overlay: Image.Image,
     W: int,
@@ -3409,6 +3549,20 @@ def draw_subtitle_on_overlay(
         enable_glow = True
 
     main_text, sub_text = split_bilingual(clean_raw_text)
+    if eff_key in LAYOUTS:
+        whole = is_live_preview and t < sub_start
+        words = word_timing_map.get((round(float(sub_start), 2), raw_text.strip())) if word_timing_map else None
+        # 沒有逐字時間時，前七成時間就出完整句，留時間給人讀
+        early = sub_start + (sub_end - sub_start) * 0.7
+        drawn = draw_lyric_layout(
+            eff_key, overlay, W, H, t, main_text, sub_text, font_main,
+            len(main_text) + 1 if whole else _compute_karaoke_progress(t, sub_start, sub_end if words else early, main_text, words),
+            fade_alpha, sub_offset_x, sub_offset_y, cache,
+            glow_rgb_override or accent_rgb, enable_glow, accent_rgb, _bilingual_rgb(bilingual_sub_color, accent_rgb),
+        )
+        if drawn:
+            return drawn
+        eff_key = "soft_fade"
     # 9:16 直式留出左右安全邊距（避開 Reels/Shorts/TikTok 右側按讚列）；16:9 避開中央聲浪、左下進度條與右下黑膠
     if H > W:
         max_text_w = int(W * 0.78)
@@ -3561,12 +3715,15 @@ def draw_subtitle_on_overlay(
                     full_w = max(1.0, _measure_text_width(draw_tmp, ln_t, font_main))
                     x_s = _measure_text_width(draw_tmp, ln_t[:ov_s], font_main)
                     x_e = _measure_text_width(draw_tmp, ln_t[:ov_e], font_main)
-                    rx1 = max(0, int(rect[0] + (rect[2] - rect[0]) * (x_s / full_w)) - 6)
-                    rx2 = min(lit_p.width, int(rect[0] + (rect[2] - rect[0]) * (x_e / full_w)) + 6)
+                    # 句首句尾留光暈空間；句中只取這個字，不沾到左右的字
+                    edge = max(4, int(getattr(font_main, "size", 42) * 0.3))
+                    rx1 = max(0, int(round(rect[0] + (rect[2] - rect[0]) * (x_s / full_w))) - (edge if ov_s == 0 else 0))
+                    rx2 = min(lit_p.width, int(round(rect[0] + (rect[2] - rect[0]) * (x_e / full_w))) + (edge if ov_e == len(ln_t) else 0))
                     ry1 = max(0, rect[1] - 12)
                     ry2 = min(lit_p.height, rect[3] + 12)
                     if rx2 > rx1 and ry2 > ry1:
                         tok_strip = lit_p.crop((rx1, ry1, rx2, ry2))
+                        comb.paste((0, 0, 0, 0), (rx1, ry1, rx2, ry2))  # 移走原本的字，才不會疊出雙影
                         _safe_alpha_paste(comb, tok_strip, rx1, max(0, ry1 - 4))
             cached_wh = (comb, lpx, lpy, l_rects)
             if cache:
@@ -3593,15 +3750,7 @@ def draw_subtitle_on_overlay(
     if sub_text:
         wrapped_sub = wrap_text_lines(draw_tmp, sub_text, font_sub, max_text_w)
         if wrapped_sub:
-            bi_key = str(bilingual_sub_color or "soft_white").strip().lower()
-            if bi_key == "accent" or "主題" in bi_key:
-                sub_rgb = accent_rgb
-            elif bi_key == "warm_gold" or "暖金" in bi_key:
-                sub_rgb = (255, 224, 150)
-            elif bi_key == "mint_cyan" or "薄荷" in bi_key:
-                sub_rgb = (165, 243, 252)
-            else:
-                sub_rgb = (245, 248, 255) if is_airy_bd else (224, 232, 255)
+            sub_rgb = _bilingual_rgb(bilingual_sub_color, accent_rgb, (245, 248, 255) if is_airy_bd else (224, 232, 255))
             s_key = ("sub", tuple(wrapped_sub), getattr(font_sub, "size", 28), sub_rgb, is_airy_bd)
             scached = cache.get(s_key) if cache else None
             if scached is None:
