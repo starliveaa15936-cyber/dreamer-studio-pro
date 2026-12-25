@@ -1008,6 +1008,49 @@ def save_batch_manifest(manifest_path: str, manifest_doc: Dict) -> bool:
     return save_json_atomic(manifest_path, manifest_doc, compact=False)
 
 
+def referenced_files(*settings) -> List[str]:
+    """設定裡提到的現有檔案（短片背景、浮水印、片頭片尾、字型…）。同檔名換了內容也要認得出來。"""
+    found: set = set()
+
+    def _look(value):
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                _look(item)
+        elif isinstance(value, str) and os.path.splitext(value)[1] and os.path.isfile(value):
+            found.add(os.path.abspath(value))
+
+    _look(settings)
+    return sorted(found)
+
+
+def older_than_video(entry: Dict, files: Sequence[str]) -> bool:
+    """舊帳本沒有記設定裡的檔案：都比成品舊，就當成沒換過，不必整批重做。"""
+    try:
+        made = os.stat(str(entry.get("main_mp4") or "")).st_mtime
+        # Windows 複製檔案會保留修改時間，所以也看建立時間
+        return all(max(st.st_mtime, st.st_ctime) <= made for st in map(os.stat, files))
+    except OSError:
+        return False
+
+
+def clip_is_intact(path: str, marks: Sequence[str] = ()) -> bool:
+    """影片還能從頭播到尾。
+
+    marks：批次做完時記下的識別。檔案沒動過就不必解碼；動過的可能是工作室重新輸出的版本，播得完就保留。
+    """
+    mark = clip_mark(path)
+    if not mark or not os.path.getsize(path):
+        return False
+    if mark in marks:
+        with open(path, "rb") as f:  # 斷電時大小會對，內容卻全是 0
+            return any(f.read(4096))
+    from core.render_engine import plays_to_the_end
+
+    return plays_to_the_end(path)
+
+
 def can_skip_cached_job(
     entry: Optional[Dict],
     *,
@@ -1018,17 +1061,17 @@ def can_skip_cached_job(
     require_yt_kit: bool = False,
     has_lyrics: bool = False,
 ) -> bool:
-    """確認帳本紀錄為已完成、指紋完全一致，且所有應產出的實體檔案皆仍在磁碟上。"""
+    """確認帳本紀錄為已完成、指紋完全一致，且所有應產出的檔案都還在、影片也沒有損壞。"""
     if not isinstance(entry, dict) or entry.get("status") != "ok":
         return False
     if str(entry.get("fingerprint") or "") != expected_fingerprint:
         return False
-    main_mp4 = str(entry.get("main_mp4") or "")
-    if not main_mp4 or not os.path.isfile(main_mp4):
+    marks = [entry.get("main_mark"), *(entry.get("clip_marks") or [])]
+    if not clip_is_intact(str(entry.get("main_mp4") or ""), marks):
         return False
     if require_short:
         sh_mp4 = str(entry.get("short_mp4") or "")
-        if not sh_mp4 or not all(os.path.isfile(p) for p in [sh_mp4, *(entry.get("short_mp4s") or [])]):
+        if not all(clip_is_intact(p, marks) for p in dict.fromkeys([sh_mp4, *(entry.get("short_mp4s") or [])])):
             return False
     if require_srt:
         srt_p = str(entry.get("srt") or "")

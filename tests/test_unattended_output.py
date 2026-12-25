@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import QMessageBox
 
 import cli
 import lyrics_aligner
-from core.automation_pipeline import PresetError, can_skip_cached_job, discover_compilation_clips
+from core.automation_pipeline import PresetError, can_skip_cached_job, clip_mark, discover_compilation_clips
 from core.render_engine import render_mv_video, verify_rendered_mp4
 from core.safe_output import RenderVerifyError, safe_output, writes_safely
 from tests.test_output_integrity import ffmpeg, make_mv, tone
@@ -210,7 +210,7 @@ class BatchTests(TempDirTest):
     def test_old_ledger_entries_without_a_subtitle_count(self):
         main = self.dir / "a.mp4"
         main.write_bytes(b"x")
-        old = {"status": "ok", "fingerprint": "f", "main_mp4": str(main), "srt": None}
+        old = {"status": "ok", "fingerprint": "f", "main_mp4": str(main), "main_mark": clip_mark(str(main)), "srt": None}
 
         def skip(entry, lyrics):
             return can_skip_cached_job(entry, expected_fingerprint="f", require_srt=True, has_lyrics=lyrics)
@@ -279,6 +279,7 @@ class BatchTests(TempDirTest):
         ledger["items"]["歌"]["fingerprint"] = cli.compute_job_fingerprint(
             audio_path=str((self.songs / "歌.mp3").resolve()), lyrics_path=str((self.songs / "歌.lrc").resolve()),
             visual_path="", options_signature=old)
+        del ledger["items"]["歌"]["clip_marks"]
         (self.out / "batch_manifest.json").write_text(json.dumps(ledger, ensure_ascii=False), encoding="utf-8")
         self.assertEqual(self.batch(*flags), (0, 0))
         self.assertEqual(self.batch(*flags, "--language", "ja"), (0, 1))

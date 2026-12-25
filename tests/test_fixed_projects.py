@@ -7,6 +7,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import cli
@@ -111,11 +113,30 @@ class AdoptTests(FixedCase):
         self.again()
         self.assertEqual((self.renders, self.asked), ([], []))
         self.again("--thumb")
-        self.assertEqual((len(self.renders), self.asked), (1, []))
+        self.assertEqual((self.renders, self.asked), ([], []))  # Only the thumbnail is drawn.
+        self.assertTrue(os.path.isfile(self.entry()["thumbnail"]))
         self.move_line(win, 3, 6.5)
         self.save(win)
         self.again("--thumb")
         self.assertEqual(self.renders[0]["full_subtitles"][2][0], 6.5)
+
+    def test_new_content_of_a_file_chosen_in_the_studio(self):
+        self.held()
+        logo = self.dir / "logo.png"
+        Image.new("RGB", (60, 60), "red").save(logo)
+        win = self.studio()
+        self.open_review(win)
+        self.clear_marks(win)
+        settings = win._collect_settings_dict()
+        win._collect_settings_dict = lambda: {**settings, "watermark_path": str(logo)}
+        self.save(win)
+        self.again()
+        self.assertEqual(self.renders[0]["style_cfg"]["watermark_path"], str(logo))
+        self.again()
+        self.assertEqual(self.renders, [])
+        Image.new("RGB", (90, 90), "blue").save(logo)
+        self.again()
+        self.assertEqual((len(self.renders), self.asked), (1, []))
 
     def test_new_lyrics_or_a_new_recording_are_aligned_again(self):
         self.held()

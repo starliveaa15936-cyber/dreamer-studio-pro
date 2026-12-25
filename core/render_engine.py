@@ -243,6 +243,19 @@ def probe_media_info(media_path: str) -> Dict:
     return info
 
 
+def plays_to_the_end(path: str) -> bool:
+    """影片最後幾秒的畫面和聲音都解得出來。寫到一半的檔案，開頭仍可能寫著完整長度，所以要看結尾。"""
+    cmd = [get_ffmpeg_exe(), "-nostdin", "-v", "error", "-sseof", "-3", "-i", path,
+           "-map", "0:v:0", "-map", "0:a:0", "-f", "framecrc", "-"]
+    try:
+        done = subprocess.run(cmd, capture_output=True, timeout=60, creationflags=0x08000000 if os.name == "nt" else 0)
+    except (OSError, subprocess.TimeoutExpired):  # 沒檢查成不等於壞掉，不能因此蓋掉成品
+        logger.warning("無法檢查影片：%s", path, exc_info=True)
+        return True
+    streams = {line.split(b",", 1)[0].strip() for line in done.stdout.splitlines() if not line.startswith(b"#")}
+    return done.returncode == 0 and not done.stderr.strip() and streams >= {b"0", b"1"}
+
+
 def convert_hdr_video_to_sdr(src_path: str, dst_path: str, timeout_sec: float = 180.0) -> str:
     """
     將 HDR 或廣色域影片轉為標準 BT.709 SDR（中間調與膚色維持原亮度，只壓縮高光）。

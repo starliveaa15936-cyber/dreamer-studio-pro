@@ -30,6 +30,7 @@ from core.automation_pipeline import (
     PresetError,
     load_preset_doc,
     qc_still_satisfied,
+    referenced_files,
     apply_auto_theme_to_style_cfg,
     arrange_lyric_pictures,
     can_skip_cached_job,
@@ -43,6 +44,7 @@ from core.automation_pipeline import (
     find_lyric_pictures,
     held_back_clips,
     load_batch_manifest,
+    older_than_video,
     outdated_clip_mark,
     save_batch_manifest,
     short_style_cfg_from_preset_dict,
@@ -740,24 +742,16 @@ def render_single_song_pipeline(
                 if idx_s == 0:
                     outputs["short_srt"] = sh_srt_written
 
+    # 縮圖怎麼畫的也記進帳本，之後少了縮圖或才要縮圖時，不必重做影片
+    look = {"song_title": title, "color_key": str(cfg.get("wave_color", "cyber_blue_pink"))}
+    recipe = {"thumbnail": {**look, "visual_path": resolved_vis,
+                            "output_path": str(out_mp4_p.with_name(f"{out_mp4_p.stem}_thumb.jpg"))}}
+    if outputs.get("short_mp4"):
+        recipe["short_thumbnail"] = {**look, "visual_path": resolved_short_vis, "width": 720, "height": 1280,
+                                     "output_path": str(out_mp4_p.with_name(f"{out_mp4_p.stem}_shorts_cover.jpg"))}
+    outputs["thumbnail_recipe"] = recipe
     if make_thumb:
-        thumb_out = out_mp4_p.with_name(f"{out_mp4_p.stem}_thumb.jpg")
-        outputs["thumbnail"] = generate_youtube_thumbnail(
-            visual_path=resolved_vis,
-            output_path=str(thumb_out),
-            song_title=title,
-            color_key=str(cfg.get("wave_color", "cyber_blue_pink")),
-        )
-        if outputs.get("short_mp4"):
-            short_thumb_out = out_mp4_p.with_name(f"{out_mp4_p.stem}_shorts_cover.jpg")
-            outputs["short_thumbnail"] = generate_youtube_thumbnail(
-                visual_path=resolved_short_vis,
-                output_path=str(short_thumb_out),
-                song_title=title,
-                color_key=str(cfg.get("wave_color", "cyber_blue_pink")),
-                width=720,
-                height=1280,
-            )
+        draw_missing_thumbnails(outputs)
 
     # 階段 6：選配本機待人工審核 YouTube 上架文案包（純檔案輸出，絕不自動連網上傳 YT）
     if make_yt_kit:
@@ -784,6 +778,14 @@ def render_single_song_pipeline(
 
     _release_gpu_vram()
     return outputs
+
+
+def draw_missing_thumbnails(entry: Dict) -> List[str]:
+    """照記下的畫法補上不存在的縮圖，回傳補了哪些。"""
+    missing = [k for k in entry["thumbnail_recipe"] if not os.path.isfile(str(entry.get(k) or ""))]
+    for key in missing:
+        entry[key] = generate_youtube_thumbnail(**entry["thumbnail_recipe"][key])
+    return missing
 
 
 def discover_batch_songs(input_dir: str, default_bg: str = "", skipped: Optional[List[str]] = None) -> List[Dict]:
@@ -968,34 +970,47 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             print(f"\n=== [{idx}/{len(jobs)}] {name} ===", flush=True)
 
         fixed = fixed_projects.get(review_source(job["audio"], job["lyrics"])) if fixed_projects else None
+        style_files = referenced_files(opts_sig, fixed["changed"] if fixed else None)
 
-        def _fingerprint(signature):
+        def _fingerprint(signature, style_files=style_files):
             return compute_job_fingerprint(
                 audio_path=job["audio"],
                 lyrics_path=job["lyrics"] or "",
                 visual_path=job["visual"] or "",
                 options_signature={**signature, "fixed": fixed["digest"]} if fixed else signature,
-                pictures=[*job["pictures"], *(fixed["files"] if fixed else ())],
+                pictures=[*job["pictures"], *(fixed["files"] if fixed else ()), *style_files],
             )
 
         fp = _fingerprint(opts_sig)
         prev_entry = manifest["items"].get(name)
-        if prev_entry and legacy_sig and prev_entry.get("fingerprint") == _fingerprint(legacy_sig):
+        # 舊帳本沒有 clip_marks，指紋也沒有算進設定裡的檔案
+        if prev_entry and "clip_marks" not in prev_entry and older_than_video(prev_entry, style_files) and (
+                prev_entry.get("fingerprint") in [_fingerprint(sig, ()) for sig in (opts_sig, legacy_sig) if sig]):
             prev_entry["fingerprint"] = fp
             save_batch_manifest(manifest_path, manifest)
+        recipe = (prev_entry or {}).get("thumbnail_recipe")
         if not args.force and can_skip_cached_job(
             prev_entry,
             expected_fingerprint=fp,
             has_lyrics=bool(job["lyrics"]),
             require_short=bool(args.short),
             require_srt=bool(args.srt),
-            require_thumb=bool(args.thumb),
+            require_thumb=bool(args.thumb) and not recipe,  # 有畫法的，下面單獨補
             require_yt_kit=bool(args.yt_kit),
         ) and qc_still_satisfied(prev_entry, enable_qc=not args.skip_qc, max_unmatched=args.max_unmatched,
                                max_onset_doubts=args.max_onset_doubts, allow_ai_lyrics=args.allow_ai_lyrics,
                                has_lyrics=bool(job["lyrics"])):
             if not args.json:
                 print(f"⏭ 已完成且素材未異動，由斷點帳本秒跳過：{prev_entry.get('main_mp4')}", flush=True)
+            if args.thumb and recipe:
+                try:
+                    if draw_missing_thumbnails(prev_entry):
+                        save_batch_manifest(manifest_path, manifest)
+                        if not args.json:
+                            print("🖼 只補做縮圖，影片沿用原本的", flush=True)
+                except Exception:  # 影片沒問題，縮圖下次再補
+                    logger.exception("補做縮圖失敗：%s", title)
+                    print(f"⚠️ 縮圖沒有補成功，影片不受影響：{title}", file=sys.stderr)
             cached_res = {**prev_entry, "status": "skipped_cached"}
             results.append(cached_res)
             if prev_entry.get("main_mp4"):
@@ -1044,6 +1059,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 entry_to_save.update({k: prev_entry[k] for k in ("review_dsp_path", "qc_report_path") if (prev_entry or {}).get(k)})
             if res.get("status") == "ok":
                 entry_to_save["main_mark"] = clip_mark(str(res.get("main_mp4") or ""))
+                entry_to_save["clip_marks"] = [clip_mark(str(p)) for p in res.get("short_mp4s") or []]
             else:
                 entry_to_save["outdated_mark"] = outdated_clip_mark(prev_entry)
             manifest["items"][name] = entry_to_save
