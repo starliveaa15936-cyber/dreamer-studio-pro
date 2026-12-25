@@ -30,6 +30,7 @@ from core.config import (
     save_json_atomic,
 )
 from core.logging_utils import get_logger
+from core.review_projects import left_to_check, opened_state, review_mark
 from core.updater import APP_VERSION, check_github_update
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -355,7 +356,19 @@ class ProjectMixin:
             "intro_video_path": self.ent_intro_video.text().strip(),
             "outro_video_path": self.ent_outro_video.text().strip(),
             "audio_mix": deepcopy(self.audio_mix_cfg),
+            **({"review": self.review} if self.review else {}),  # Which song of a batch this repairs.
         }
+
+    def _review_note(self) -> str:
+        """After saving a song the batch held back: whether its next run will use it."""
+        session = self._build_session_snapshot_dict()
+        if not review_mark(session):
+            return ""
+        red, added = left_to_check(session)
+        left = "、".join(f"{n} 句{what}" for n, what in ((red, "紅字"), (added, "AI 補詞")) if n)
+        if left:
+            return f"還有 {left} 沒確認，批次還不會用這份出片。處理完請再存一次。"
+        return "重跑批次就會直接用這份出片。"
 
     def _restore_song_settings(self, data):
         """Projects saved before these moved into the session keep what the settings gave them."""
@@ -376,11 +389,12 @@ class ProjectMixin:
 
     def open_project_manager_dialog(self):
         def _save_cur(name: str):
-            return self.project_library.save_project(
+            saved = self.project_library.save_project(
                 name=name,
                 session_payload=self._build_session_snapshot_dict(),
                 settings_payload=normalize_config_for_save(self._collect_settings_dict()),
             )
+            return dict(saved, note=self._review_note())
 
         def _load_proj(doc: dict):
             self._push_undo_snapshot(f"載入專案：{doc.get('name', '')}")
@@ -388,6 +402,9 @@ class ProjectMixin:
                 self._apply_settings_dict(doc["settings"])
             if doc.get("session"):
                 self.load_session_state(preloaded=doc["session"])
+            if self.review and "opened" not in self.review:
+                self.review = dict(self.review, opened=opened_state(
+                    self._build_session_snapshot_dict(), normalize_config_for_save(self._collect_settings_dict())))
             self._set_status(f"已載入專案：{doc.get('name', '')}", theme.OK)
 
         dlg = ProjectManagerDialog(
@@ -1170,6 +1187,7 @@ class ProjectMixin:
         self._cached_word_map = {}
         self.unmatched_lines = set()
         self.supplemented_lines = set()
+        self.review = None
         self.last_highlighted_line = None
         self.session_rendered = False
         self.session_rendered_at = ""
@@ -1217,6 +1235,7 @@ class ProjectMixin:
                 if "main_range" in data:
                     self._restore_trim(data["main_range"])
                 self._auto_background = bool(data.get("auto_background"))
+                self.review = dict(data["review"]) if isinstance(data.get("review"), dict) else None
                 if data.get("storyboard_transition"):
                     self.cb_storyboard_transition.setCurrentText(data["storyboard_transition"])
                 self.ent_visual.setText(str(data.get("visual_path") or ""))

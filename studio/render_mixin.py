@@ -54,6 +54,7 @@ from core.safe_output import safe_output
 from core.shot_effects import loop_key
 from core.preflight import run_export_preflight
 from core.render_engine import probe_media_info, render_mv_video
+from core.review_projects import session_render_cfg
 from core.thumbnail import generate_youtube_thumbnail
 
 logger = get_logger('studio.render')
@@ -215,21 +216,8 @@ class RenderMixin:
         except (ValueError, TypeError):
             QMessageBox.warning(self, "主片範圍無效", f"專案「{doc.get('name', '')}」的主片起訖時間無法使用，請載入專案修正後再加入佇列。")
             return
-        base_cfg.update(enable_short_cta=False,  # Only the shorts have it.
-                        enable_prelude=bool(sess.get("enable_prelude", False)),
-                        prelude_style=sess.get("prelude_style", "classic"),
-                        prelude_dir=str(sess.get("prelude_dir") or ""),
-                        prelude_gap=float(sess.get("prelude_gap", 1.0)),
-                        prelude_marks=dict(sess.get("prelude_marks") or {}),
-                        prelude_credit=str(sess.get("prelude_credit") or ""),
-                        prelude_colour=str(sess.get("prelude_colour") or "style"),
-                        prelude_weather=str(sess.get("prelude_weather") or "none"))
-        base_cfg["aligned_lines_cache"] = list(sess.get("aligned_lines_cache") or [])
-        base_cfg["storyboard_paths"] = list(sess.get("storyboard_paths") or [])
-        base_cfg["storyboard_items"] = list(sess.get("storyboard_items") or [])
-        base_cfg["overlay_items"] = list(sess.get("overlay_items") or [])
+        base_cfg.update(session_render_cfg(sess, duration))
         base_cfg["audio_mix"] = dict(base_cfg.get("audio_mix") or {}, sfx=list(sess.get("sfx_items") or []))
-        base_cfg["storyboard_duration"] = base_cfg["total_duration_sec"] = duration
         base_cfg["audio_mix_visual"] = v_path
         lrc_txt = str(sess.get("lyrics_text") or "")
         subs = parse_lyrics_with_cache(lrc_txt, base_cfg["aligned_lines_cache"])
@@ -292,33 +280,10 @@ class RenderMixin:
 
     def _render_mix_wav(self, audio_path, mix_cfg, bg_video_path, report, cancel_event=None) -> Optional[str]:
         """依混音設定產生暫存 WAV；沒有任何調整時回傳 None。呼叫端負責刪除。"""
-        from core.audio_mixer import is_mix_active, needs_stems, normalize_audio_mix_config, render_mixed_audio_wav
+        from core.audio_mixer import mix_to_temp_wav
 
-        mix_cfg = normalize_audio_mix_config(mix_cfg)
-        if not is_mix_active(mix_cfg):
-            return None
-        v_stem, i_stem = None, None
-        if needs_stems(mix_cfg):
-            from core.audio_io import separate_stems_demucs
-            report(3.0, "正在以 Demucs 準備人聲／伴奏雙軌進行混音...", theme.INFO)
-            v_stem, i_stem = separate_stems_demucs(
-                audio_path, **self._separation_options(report, cancel_event))
-        report(6.0, "正在渲染 DAW 雙軌混音與時間軸音量曲線...", theme.INFO)
-        fd, out = tempfile.mkstemp(prefix="dreamer_mix_", suffix=".wav")
-        os.close(fd)
-        try:
-            render_mixed_audio_wav(
-                audio_path=audio_path,
-                mix_cfg=mix_cfg,
-                out_wav_path=out,
-                vocals_path=v_stem,
-                inst_path=i_stem,
-                bg_video_path=bg_video_path,
-            )
-        except BaseException:
-            os.remove(out)
-            raise
-        return out
+        return mix_to_temp_wav(audio_path, mix_cfg, bg_video_path, lambda pct, message: report(pct, message, theme.INFO),
+                               cancel_event or self.cancel_render_event)
 
     def open_batch_queue_dialog(self):
         if self.is_rendering or self.is_aligning:
@@ -913,15 +878,8 @@ class RenderMixin:
         )
 
     def _parse_range(self, start, end, duration=None):
-        from core.clip_track import parse_clock
-        a = parse_clock(start or "0")
-        b = parse_clock(end) if end else None
-        duration = self.audio_duration if duration is None else duration
-        if duration > .5 and (a > duration - .5 or (b is not None and b > duration + .005)):
-            raise ValueError("主片時間超出歌曲範圍")
-        if b is not None and b - a < .499:
-            raise ValueError("主片終點須比起點晚至少 0.5 秒")
-        return a, b
+        from core.clip_track import parse_range
+        return parse_range(start, end, self.audio_duration if duration is None else duration)
 
     def _get_main_trim_range(self) -> Tuple[float, Optional[float]]:
         if not hasattr(self, "ent_main_trim_start"):

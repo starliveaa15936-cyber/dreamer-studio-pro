@@ -165,7 +165,7 @@ class PipelineTests(Case):
         self.assertEqual(res["qc"]["onset_doubt_count"], 1)
         report = Path(res["qc_report_path"]).read_text(encoding="utf-8")
         self.assertIn("第 2 行 00:04.00「我們一起往前走」", report)
-        self.assertIn("依歌詞檔名排片", report)
+        self.assertIn("圖片沒動過時，批次會照修好的歌詞重新排", report)
         session = json.loads(Path(res["review_dsp_path"]).read_text(encoding="utf-8"))["session"]
         self.assertEqual(session["unmatched_lines"], [2])
         self.assertEqual([s["path"] for s in session["storyboard_items"]], self.files)

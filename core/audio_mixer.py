@@ -8,6 +8,7 @@ Dreamer Studio Pro — DAW 級音訊雙軌混音與時間軸音量曲線引擎�
 """
 
 import os
+import tempfile
 import wave
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -376,6 +377,30 @@ def write_wav_pcm16(audio: np.ndarray, sr: int, out_wav_path: str) -> str:
         wf.setframerate(int(sr))
         wf.writeframes(pcm16.tobytes())
     return out_wav_path
+
+
+def mix_to_temp_wav(audio_path, mix_cfg, bg_video_path, report, cancel_event=None) -> Optional[str]:
+    """依混音設定產生暫存 WAV；沒有任何調整時回傳 None。呼叫端負責刪除。report(百分比, 訊息)"""
+    mix_cfg = normalize_audio_mix_config(mix_cfg)
+    if not is_mix_active(mix_cfg):
+        return None
+    v_stem, i_stem = None, None
+    if needs_stems(mix_cfg):
+        from core.audio_io import separate_stems_demucs
+        report(3.0, "正在以 Demucs 準備人聲／伴奏雙軌進行混音...")
+        v_stem, i_stem = separate_stems_demucs(
+            audio_path, cancel_event=cancel_event,
+            progress=lambda pct: report(3.0, f"正在分離人聲與伴奏 {pct}%（同一首歌只需一次）"))
+    report(6.0, "正在渲染 DAW 雙軌混音與時間軸音量曲線...")
+    fd, out = tempfile.mkstemp(prefix="dreamer_mix_", suffix=".wav")
+    os.close(fd)
+    try:
+        render_mixed_audio_wav(audio_path=audio_path, mix_cfg=mix_cfg, out_wav_path=out, vocals_path=v_stem,
+                               inst_path=i_stem, bg_video_path=bg_video_path)
+    except BaseException:
+        os.remove(out)
+        raise
+    return out
 
 
 def render_mixed_audio_wav(

@@ -54,7 +54,7 @@ from core.config import (
 from core.logging_utils import get_logger
 from core.lyric_match import arrange, line_keys, match, name_keys, natural
 from core.lyric_match import key as lyric_key
-from core.lyrics_ops import clean_filename, strip_climax_marker
+from core.lyrics_ops import clean_filename, format_mmss_short, strip_climax_marker
 from core.preflight import run_export_preflight
 from core.projects import ProjectLibrary
 from core.safe_output import PART_MARK, REJECTED_MARK
@@ -597,6 +597,55 @@ def evaluate_headless_qc(
     }
 
 
+# 算圖設定裡沒有的項目，算圖時就是用這些值。寫清楚才不會沿用工作室上一首歌的狀態
+_ENGINE_DEFAULTS = {
+    "wave_width_pct": 86, "storyboard_transition": "crossfade", "enable_section_styles": False,
+    "enable_watermark": False, "watermark_path": "", "watermark_size_pct": 12, "watermark_opacity": 75,
+    "watermark_offset_x": 0, "watermark_offset_y": 0, "intro_card_offset_x": 0, "intro_card_offset_y": 0,
+    "enable_poster_overlay": False, "poster_brand_left": "", "poster_brand_right": "", "poster_subtitle": "",
+    "use_serif_font": False, "use_remotion_renderer": False, "enable_ending_sfx": True, "ending_sfx_path": "",
+    "enable_end_black_tail": False, "enable_beat_chroma": False, "intro_video_path": "", "outro_video_path": "",
+}
+_STUDIO_NAMES = {
+    "fps": "output_fps", "custom_font": "custom_font_path",
+    **{key: f"{key}_val" for key in ("watermark_offset_x", "watermark_offset_y", "intro_card_offset_x", "intro_card_offset_y")},
+}
+_STUDIO_LABELS = {"bilingual_sub_color": "柔白 (預設)", "color_grade": "原色 (無調色)", "video_loop_mode": "無縫柔化循環 (Crossfade)"}
+# 屬於歌曲內容、由別的欄位表示，或只在算圖時有意義
+_NOT_SETTINGS = {"aligned_lines_cache", "storyboard_items", "audio_mix", "renderer_mode", "enable_short_cta", "fade_sec", "cd_diameter"}
+_SHORT_OFFSETS = ("cd_offset_x", "cd_offset_y", "pb_offset_x", "pb_offset_y", "sub_offset_x", "sub_offset_y", "wave_offset_y",
+                  "watermark_offset_x", "watermark_offset_y", "intro_card_offset_x", "intro_card_offset_y")
+
+
+def studio_settings(style_cfg: Dict, short_cfg: Optional[Dict] = None, preset_doc: Optional[Dict] = None,
+                    short_ranges: Sequence[Sequence] = ()) -> Dict:
+    """把這次實際算圖的設定寫成工作室的設定，打開專案看到的才會跟同批影片一樣。"""
+    out = {**_STUDIO_LABELS, "short_visual_path": "", **unwrap_preset_settings(preset_doc)}
+    for key, value in {**_ENGINE_DEFAULTS, **style_cfg}.items():
+        if key not in _STUDIO_LABELS and key not in _NOT_SETTINGS and not key.startswith("short_cta"):
+            out[_STUDIO_NAMES.get(key, key)] = value
+    diameter = int(style_cfg.get("cd_diameter") or 200)
+    out["cd_size_label"] = min(_CD_DIAMETER_BY_KEY, key=lambda size: abs(_CD_DIAMETER_BY_KEY[size] - diameter))
+    if short_cfg:
+        wave = short_cfg.get("wave_style")
+        out.update({f"short_{key}_val": int(short_cfg.get(key) or 0) for key in _SHORT_OFFSETS})
+        out.update({
+            "short_font_size": short_cfg.get("font_size"),
+            "short_sub_backdrop": short_cfg.get("sub_backdrop"),
+            "short_wave_style": "follow" if wave == style_cfg.get("wave_style") else wave,
+            "short_enable_cd": bool(short_cfg.get("enable_cd", True)),
+            "short_enable_wave": bool(short_cfg.get("enable_wave", True)),
+            "short_enable_pb": bool(short_cfg.get("enable_pb", True)),
+            "short_enable_fade": float(short_cfg.get("fade_sec") or 0) > 0,
+            "short_enable_cta": bool(short_cfg.get("enable_short_cta")),
+            "short_use_remotion": bool(short_cfg.get("use_remotion_renderer")),
+            "enable_dual_short": bool(short_ranges),
+        })
+        if short_ranges:
+            out["short_start_str"], out["short_end_str"] = (format_mmss_short(sec) for sec in short_ranges[0][:2])
+    return out
+
+
 def _review_digest(session: Dict, settings: Dict) -> str:
     """待審專案內容指紋，用來分辨檔案是產線原樣寫出，還是之後有人改過。"""
     body = {k: v for k, v in session.items() if k != "review_digest"}
@@ -633,6 +682,9 @@ def export_review_project_dsp(
     file_stem: str = "",
     storyboard_items: Sequence[Dict] = (),
     media_paths: Sequence[str] = (),
+    short_cfg: Optional[Dict] = None,
+    short_ranges: Sequence[Sequence] = (),
+    review_source: str = "",
 ) -> Tuple[str, str]:
     """
     將未通過自動品管的歌曲匯出為 100% 相容 GUI 的 `.dsp.json` 待審專案檔與品管報告（絕不浪費 GPU 渲染廢片）。
@@ -643,38 +695,7 @@ def export_review_project_dsp(
     safe_stem = clean_filename(file_stem or song_title) or "Untitled"
     now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    base_settings = unwrap_preset_settings(raw_preset_doc)
-    merged_settings = dict(base_settings)
-    for k in (
-        "aspect_ratio",
-        "wave_style",
-        "wave_color",
-        "subtitle_effect",
-        "sub_backdrop",
-        "bg_motion",
-        "particle_style",
-        "ending_effect",
-        "quality_mode",
-        "enable_glow",
-        "enable_gpu",
-        "enable_loudnorm",
-        "enable_cd",
-        "enable_wave",
-        "enable_pb",
-        "enable_subtitles",
-        "enable_poster_overlay",
-        "use_serif_font",
-        "poster_brand_left",
-        "poster_brand_right",
-        "brand_right_logo_path",
-        "poster_subtitle",
-        "bg_dim",
-        "bg_blur",
-    ):
-        if k not in merged_settings and k in style_cfg:
-            merged_settings[k] = style_cfg[k]
-    if "custom_font_path" not in merged_settings and style_cfg.get("custom_font"):
-        merged_settings["custom_font_path"] = str(style_cfg["custom_font"])
+    merged_settings = studio_settings(style_cfg, short_cfg, raw_preset_doc, short_ranges)
     safe_settings = normalize_config_for_save(merged_settings)
     safe_settings.pop("gemini_api_key", None)
 
@@ -689,8 +710,14 @@ def export_review_project_dsp(
         "supplemented_lines": sorted({int(x) for x in (supplemented_indices or ()) if int(x) > 0}),
         "storyboard_paths": [str(it["path"]) for it in storyboard_items],
         "storyboard_items": [dict(it) for it in storyboard_items],
-        "extra_short_clips": [],
+        "extra_short_clips": [{"start": round(float(s), 1), "end": round(float(e), 1), "label": str(name), "visual_path": ""}
+                              for s, e, name in list(short_ranges)[1:]],
+        # 工作室開著別首歌時，這些不寫就會留著那首的
+        "main_range": ["00:00.0", "", False],
+        "audio_mix": {},
     }
+    if review_source:
+        session_payload["review"] = {"source": review_source, "audio": session_payload["audio_path"]}
 
     if media_paths:
         session_payload["media_paths"] = [str(p) for p in media_paths]
@@ -750,12 +777,14 @@ def export_review_project_dsp(
     lines.extend([
         "",
         "【人工快速修復步驟】",
-        "  1. 啟動 Dreamer Studio Pro 介面，於「📁 專案庫」載入此待審專案（或開啟上方 .dsp.json 內標示之紅字行）。",
-        "  2. 針對標紅歌詞行聽音微調或刪除多餘行後，直接在介面輸出這首歌。",
-        "  3. 重跑批次會重新讀取原始歌詞檔，不會採用這份專案的修正；改過的專案檔會保留，不會被覆寫。",
+        "  1. 啟動 Dreamer Studio Pro 介面，於「📁 專案庫」載入「" + dsp_doc["name"] + "」。"
+        + ("" if register_in_library else "（這次沒有加 --register-review，專案庫裡沒有這首。）"),
+        "  2. 逐句聽標色的歌詞：對的按「標正常」或「保留」，不對的改好或刪掉，直到沒有紅字和青綠字。",
+        "  3. 再到「📁 專案庫」按「將目前歌曲存為專案」，重跑批次就會直接用你存的那份出片，不再重新對時。",
+        "  4. 音檔或歌詞檔換過之後，批次會改用新的檔案重新對時，不採用之前存的專案；你存的專案會保留。",
     ])
     if storyboard_items:
-        lines.append("  4. 圖片是照目前的歌詞時間排的。改過時間後，請在時間軸按「依歌詞檔名排片」重排一次，再輸出。")
+        lines.append("  5. 圖片沒動過時，批次會照修好的歌詞重新排。自己排過圖片，就用你排的。")
     report_txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if register_in_library:

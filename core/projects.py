@@ -337,6 +337,7 @@ def export_project_bundle_zip(project_doc: Dict, output_zip_path: str) -> Dict:
     doc = public_data(project_doc)
     sess = doc.setdefault("session", {})
     cfg = doc.setdefault("settings", {})
+    sess.pop("review", None)  # Only means something to the batch on this computer, and holds its paths.
     packed_map: Dict[str, str] = {}
 
     def _pack_path(raw_p: str) -> str:

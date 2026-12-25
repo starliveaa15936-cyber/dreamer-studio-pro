@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -49,11 +50,13 @@ from core.automation_pipeline import (
     unwrap_preset_settings,
     write_song_youtube_kit_files,
 )
+from core.audio_mixer import mix_to_temp_wav
 from core.beat_analyzer import (
     analyze_audio_rhythm,
     suggest_multi_short_ranges,
     suggest_short_chorus_range,
 )
+from core.clip_track import clock_text
 from core.config import (
     label_to_key,
     normalize_aspect_key,
@@ -65,6 +68,14 @@ from core.local_translator import translate_lyrics_text
 from core.logging_utils import get_logger, setup_logging
 from core.lyrics_ops import clean_filename, parse_lyrics_with_cache, slice_subtitles_and_words
 from core.render_engine import probe_media_info, render_mv_video
+from core.review_projects import (
+    find_fixed_projects,
+    main_range as fixed_main_range,
+    missing_files,
+    review_source,
+    session_render_cfg,
+    short_ranges as fixed_short_ranges,
+)
 from core.thumbnail import generate_youtube_thumbnail
 from lyrics_aligner import format_srt, is_demucs_installed
 
@@ -285,11 +296,15 @@ def render_single_song_pipeline(
     review_dir: str = "",
     register_review_in_library: bool = False,
     review_name: str = "",
+    fixed: Optional[Dict] = None,
     style_cfg: Optional[Dict] = None,
     enable_parallel: bool = True,
     quiet: bool = False,
 ) -> Dict:
-    """無頭單曲全流程管線（串行執行各階段，含渲染前自動品管閘門與 .dsp.json 待審分流，8GB VRAM 安全）。"""
+    """無頭單曲全流程管線（串行執行各階段，含渲染前自動品管閘門與 .dsp.json 待審分流，8GB VRAM 安全）。
+
+    fixed：有人在工作室修好的待審專案（find_fixed_projects）。歌詞、時間與工作室裡改過的項目都照它，不再對時與翻譯。
+    """
     audio_p = Path(audio_path).resolve()
     if not audio_p.is_file():
         raise FileNotFoundError(f"找不到音訊檔：{audio_p}")
@@ -305,6 +320,24 @@ def render_single_song_pipeline(
     lrc_distance = 0.0
     review_notes: List[str] = []
     did_align_or_translate = False
+    cfg = dict(style_cfg or build_default_style_cfg())
+
+    if fixed:
+        song = fixed["session"]
+        if not quiet:
+            print(f"[review] 用你在工作室存的專案「{fixed['name']}」，不重新對時", flush=True)
+        title = str(song.get("song_title") or "").strip() or title
+        raw_lyrics = str(song.get("lyrics_text") or "")
+        lyrics_expected = bool(raw_lyrics.strip())
+        aligned_cache = list(song.get("aligned_lines_cache") or [])
+        unmatched_indices = [int(x) for x in song.get("unmatched_lines") or ()]
+        supplemented_indices = [int(x) for x in song.get("supplemented_lines") or ()]
+        cd_cover_path = str(song.get("cd_cover_path") or "") or cd_cover_path
+        cfg = style_cfg_from_preset_dict({"settings": fixed["changed"]}, cfg)
+        preset_doc = {"settings": {**unwrap_preset_settings(preset_doc), **fixed["changed"]}}
+        auto_theme = auto_theme and "wave_color" not in fixed["changed"]
+        did_align_or_translate = True
+        align, translate_model = False, ""
 
     # 階段 1：選配 AI 對齊＆掃漏詞（若無歌詞檔且開啟 --align，自動進入全曲 AI 人聲聽寫模式；跑完立即釋放 VRAM）
     if align:
@@ -374,9 +407,14 @@ def render_single_song_pipeline(
 
     # 解析時間軸字幕與音訊時長
     subtitles = parse_lyrics_with_cache(raw_lyrics, aligned_cache) if raw_lyrics.strip() else []
-    cfg = dict(style_cfg or build_default_style_cfg())
     shots: List[Dict] = []
     picture_notes: List[str] = []
+    if fixed:
+        cfg.update(session_render_cfg(fixed["session"], float(probe_media_info(str(audio_p)).get("duration") or 0.0)))
+        cfg["storyboard_items"] = []
+        if fixed["own_pictures"]:
+            visual_path, pictures = str(fixed["session"].get("visual_path") or ""), ()
+            shots = cfg["storyboard_items"] = fixed["shots"]
     if pictures:
         song_sec = float(probe_media_info(str(audio_p)).get("duration") or 0.0)
         plan = arrange_lyric_pictures(
@@ -399,7 +437,9 @@ def render_single_song_pipeline(
     cfg["aligned_lines_cache"] = aligned_cache
 
     short_ranges: List[Tuple[float, float, str]] = []
+    short_visuals: Dict[int, str] = {}
     short_cfg = short_style_cfg_from_preset_dict(cfg, preset_doc)
+    short_cfg["enable_prelude"] = False
     cfg["enable_short_cta"] = False  # Only the shorts have it.
     if make_short:
         y_mono, dur_sec = load_audio_mono_ffmpeg(str(audio_p), sr=22050)
@@ -412,6 +452,23 @@ def render_single_song_pipeline(
             short_ranges = suggest_multi_short_ranges(rhythm, duration=dur_sec, count=n_shorts)
     else:
         dur_sec = float(probe_media_info(str(audio_p)).get("duration") or 0.0)
+
+    main_span: Tuple[float, Optional[float]] = (0.0, None)
+    problems: List[str] = []
+    if fixed:
+        own_ranges = fixed_short_ranges(fixed, dur_sec) if make_short else []
+        if own_ranges:
+            short_ranges = [r[:3] for r in own_ranges]
+            short_visuals = {n: r[3] for n, r in enumerate(own_ranges, start=1) if r[3]}
+        try:
+            main_span = fixed_main_range(fixed, dur_sec)
+        except ValueError as exc:
+            problems.append(f"[main_range] {exc}")
+        lost = missing_files(fixed)
+        if lost:
+            problems.append(f"[project_files_missing] 專案用到的檔案不見了：{'、'.join(lost)}")
+        if supplemented_indices and not allow_ai_lyrics:
+            problems.append(f"[ai_lines_unchecked] 還有 {len(supplemented_indices)} 句 AI 補詞（青綠字）沒有確認。")
 
     out_mp4_p = Path(output_mp4).resolve()
     out_mp4_p.parent.mkdir(parents=True, exist_ok=True)
@@ -437,6 +494,7 @@ def render_single_song_pipeline(
         "review_dsp_path": None,
         "qc_report_path": None,
         "qc": None,
+        "fixed_project": fixed["path"] if fixed else None,
     }
 
     # 階段 2.5：渲染前自動品管閘門（未過關自動匯出 .dsp.json 進 needs_review/，不浪費算力渲染錯軸廢片）
@@ -457,7 +515,7 @@ def render_single_song_pipeline(
             max_unmatched=max_unmatched,
             onset_doubts=onset_doubts,
             max_onset_doubts=max_onset_doubts,
-            ai_lines=len(supplemented_indices),
+            ai_lines=0 if fixed else len(supplemented_indices),
             allow_ai_lyrics=allow_ai_lyrics,
         )
         if lrc_distance > 0.5:
@@ -465,8 +523,19 @@ def render_single_song_pipeline(
             qc_res["blocking_reasons"].append(
                 f"[lrc_times_off] LRC 的時間跟人聲普遍差 {lrc_distance:.1f} 秒，可能是別的版本。"
                 "想讓 AI 重新對時，把 .lrc 改成 .txt 再跑一次。")
+        if fixed:
+            qc_res["ai_line_count"] = len(supplemented_indices)
+            qc_res["blocking_reasons"] += problems
+            qc_res["passed"] = not qc_res["blocking_reasons"]
         qc_res["warnings"] += review_notes
         outputs["qc"] = qc_res
+        if not qc_res["passed"] and fixed:
+            outputs["status"] = "needs_review"
+            if not quiet:
+                print(f"⚠️ 《{title}》的專案還不能出片，請在工作室處理完再存一次：", flush=True)
+                for r_line in qc_res["blocking_reasons"]:
+                    print(f"   - {r_line}", flush=True)
+            return outputs
         if not qc_res["passed"]:
             eff_review_dir = review_dir.strip() if review_dir else str(out_mp4_p.parent / "needs_review")
             dsp_p, rep_p = export_review_project_dsp(
@@ -486,6 +555,9 @@ def render_single_song_pipeline(
                 file_stem=review_name,
                 storyboard_items=shots,
                 media_paths=pictures,
+                short_cfg=short_cfg,
+                short_ranges=short_ranges,
+                review_source=review_source(str(audio_p), lyrics_path or ""),
             )
             outputs["status"] = "needs_review"
             outputs["review_dsp_path"] = dsp_p
@@ -504,6 +576,15 @@ def render_single_song_pipeline(
         outputs["picture_report"] = str(picture_report)
     else:
         picture_report.unlink(missing_ok=True)
+
+    span_args: Dict[str, float] = {}
+    out_subtitles, out_sec = subtitles, float(dur_sec)
+    if main_span != (0.0, None):  # 主片裁過頭尾：字幕檔與文案的時間都從裁切後的開頭算起
+        begin, end = main_span[0], main_span[1] or float(dur_sec)
+        span_args = {"start_sec": begin, "end_sec": end}
+        out_subtitles, out_sec = slice_subtitles_and_words(subtitles, {}, begin, end)[0], end - begin
+        raw_lyrics = "\n".join(f"[{clock_text(s)}]{t}" for s, _, t in out_subtitles)
+        outputs["duration"] = round(out_sec, 2)
 
     # 保存對齊／翻譯後的時間戳歌詞檔，方便後續留存或人工微調
     if did_align_or_translate and raw_lyrics.strip():
@@ -543,23 +624,38 @@ def render_single_song_pipeline(
             c.setdefault("height", 1080)
         return c
 
+    mix: Optional[Dict] = None
+    if fixed:
+        mix = {**(fixed["changed"].get("audio_mix") or {}), "sfx": list(fixed["session"].get("sfx_items") or [])}
+        cfg["prelude_source"] = str(audio_p)
+
+    def _make(render, **call) -> str:
+        """算一支影片；專案調過混音或放了音效時，換成混好的聲音。"""
+        mixed = mix_to_temp_wav(str(audio_p), mix, visual_path, _prog) if mix else None
+        try:
+            return render(audio_path=mixed or str(audio_p), **call)
+        finally:
+            if mixed:
+                Path(mixed).unlink(missing_ok=True)
+
     if not quiet:
         print(f"[render] 開始渲染主片：{out_mp4_p.name}", flush=True)
     if _should_use_remotion(cfg):
         from core.remotion_bridge import render_mv_with_remotion
 
-        main_mp4 = render_mv_with_remotion(
-            audio_path=str(audio_p),
+        main_mp4 = _make(
+            render_mv_with_remotion,
             visual_path=resolved_vis,
             song_title=title,
             full_subtitles=subtitles,
             style_cfg=_with_remotion_dims(cfg),
             output_path=str(out_mp4_p),
             progress_callback=lambda msg, pct: _prog(float(pct), msg),
+            **span_args,
         )
     else:
-        main_mp4 = render_mv_video(
-            audio_path=str(audio_p),
+        main_mp4 = _make(
+            render_mv_video,
             visual_path=resolved_vis,
             cd_cover_path=resolved_cd,
             song_title=title,
@@ -568,6 +664,7 @@ def render_single_song_pipeline(
             output_path=str(out_mp4_p),
             progress_callback=_prog,
             enable_parallel=enable_parallel,
+            **span_args,
         )
     outputs["main_mp4"] = str(main_mp4)
 
@@ -587,30 +684,32 @@ def render_single_song_pipeline(
         for idx_s, (s0, s1, _s_lbl) in enumerate(short_ranges, start=1):
             suffix_name = f"{out_mp4_p.stem}_shorts.mp4" if idx_s == 1 else f"{out_mp4_p.stem}_shorts_{idx_s}.mp4"
             short_out = out_mp4_p.with_name(suffix_name)
+            clip_vis = short_visuals.get(idx_s) or resolved_short_vis
+            clip_cfg = {**short_cfg, "storyboard_items": []} if idx_s in short_visuals else short_cfg
             if not quiet:
                 print(f"[short #{idx_s}] 渲染 9:16 副歌短片 ({s0:.1f}s - {s1:.1f}s)：{short_out.name}", flush=True)
-            if _should_use_remotion(short_cfg):
+            if _should_use_remotion(clip_cfg):
                 from core.remotion_bridge import render_mv_with_remotion
 
-                short_mp4 = render_mv_with_remotion(
-                    audio_path=str(audio_p),
-                    visual_path=resolved_short_vis,
+                short_mp4 = _make(
+                    render_mv_with_remotion,
+                    visual_path=clip_vis,
                     song_title=title,
                     full_subtitles=subtitles,
-                    style_cfg=_with_remotion_dims(short_cfg),
+                    style_cfg=_with_remotion_dims(clip_cfg),
                     output_path=str(short_out),
                     start_sec=s0,
                     end_sec=s1,
                     progress_callback=lambda msg, pct: _prog(float(pct), msg),
                 )
             else:
-                short_mp4 = render_mv_video(
-                    audio_path=str(audio_p),
-                    visual_path=resolved_short_vis,
+                short_mp4 = _make(
+                    render_mv_video,
+                    visual_path=clip_vis,
                     cd_cover_path=resolved_cd,
                     song_title=title,
                     full_subtitles=subtitles,
-                    style_cfg=short_cfg,
+                    style_cfg=clip_cfg,
                     output_path=str(short_out),
                     start_sec=s0,
                     end_sec=s1,
@@ -625,7 +724,7 @@ def render_single_song_pipeline(
     # 階段 5：選配 .srt 與 1280×720 YouTube 縮圖
     if make_srt and subtitles:
         srt_out = out_mp4_p.with_suffix(".srt")
-        outputs["srt"] = write_srt_file(subtitles, str(srt_out))
+        outputs["srt"] = write_srt_file(out_subtitles, str(srt_out))
         for idx_s, sh_mp4 in enumerate(short_mp4_list):
             s0, s1, _ = short_ranges[idx_s]
             short_subs, _ = slice_subtitles_and_words(subtitles, {}, s0, s1)
@@ -668,7 +767,7 @@ def render_single_song_pipeline(
             base_output_mp4=str(out_mp4_p),
             song_title=title,
             lyrics_text=raw_lyrics,
-            duration=dur_sec,
+            duration=out_sec,
             short_range=primary_sr,
             llm_model=yt_kit_model,
             llm_base_url=yt_kit_base_url,
@@ -850,6 +949,10 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         opts_sig["short_style"] = {k: v for k, v in short_cfg.items() if k != "aligned_lines_cache"}
         opts_sig["short_visual"] = str(unwrap_preset_settings(preset_doc).get("short_visual_path") or "")
 
+    review_dir = args.review_dir or str(out_dir / "needs_review")
+    fixed_dir = out_dir / "fixed_projects"  # 出片用過的專案留一份：之後在專案庫刪掉，也不必重新修
+    fixed_projects = {} if args.ignore_reviews else find_fixed_projects([review_dir, str(fixed_dir)])
+
     results: List[Dict] = []
     green_clip_paths: List[str] = []
 
@@ -858,13 +961,15 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         if not args.json:
             print(f"\n=== [{idx}/{len(jobs)}] {name} ===", flush=True)
 
+        fixed = fixed_projects.get(review_source(job["audio"], job["lyrics"])) if fixed_projects else None
+
         def _fingerprint(signature):
             return compute_job_fingerprint(
                 audio_path=job["audio"],
                 lyrics_path=job["lyrics"] or "",
                 visual_path=job["visual"] or "",
-                options_signature=signature,
-                pictures=job["pictures"],
+                options_signature={**signature, "fixed": fixed["digest"]} if fixed else signature,
+                pictures=[*job["pictures"], *(fixed["files"] if fixed else ())],
             )
 
         fp = _fingerprint(opts_sig)
@@ -920,14 +1025,17 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 max_onset_doubts=args.max_onset_doubts,
                 allow_ai_lyrics=args.allow_ai_lyrics,
                 pictures=job["pictures"],
-                review_dir=args.review_dir or str(out_dir / "needs_review"),
+                review_dir=review_dir,
                 register_review_in_library=args.register_review,
                 review_name=name,
+                fixed=fixed,
                 style_cfg=cfg,
                 enable_parallel=not args.no_parallel,
                 quiet=args.json,
             )
             entry_to_save = {**res, "fingerprint": fp}
+            if fixed and res.get("status") != "ok":  # 待審檔還是上次那一份
+                entry_to_save.update({k: prev_entry[k] for k in ("review_dsp_path", "qc_report_path") if (prev_entry or {}).get(k)})
             if res.get("status") == "ok":
                 entry_to_save["main_mark"] = clip_mark(str(res.get("main_mp4") or ""))
             else:
@@ -937,6 +1045,12 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             results.append(res)
             if res.get("status") == "ok":
                 discard_review_project(prev_entry)
+                if fixed and Path(fixed["path"]).parent != fixed_dir:
+                    try:
+                        fixed_dir.mkdir(exist_ok=True)
+                        shutil.copy2(fixed["path"], fixed_dir / f"{clean_filename(name)}.dsp.json")
+                    except OSError:  # 影片已經做好，少這一份只影響之後刪掉專案的情況
+                        logger.warning("無法保留出片用的專案：%s", fixed["path"], exc_info=True)
             if res.get("status") == "ok" and res.get("main_mp4"):
                 green_clip_paths.append(str(res["main_mp4"]))
         except Exception as exc:
@@ -1000,6 +1114,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         )
     else:
         ok_cnt = sum(1 for r in results if r.get("status") in ok_like)
+        waiting = [r["title"] for r in results if r.get("status") == "needs_review" and r.get("fixed_project")]
         rev_cnt = sum(1 for r in results if r.get("status") == "needs_review")
         err_cnt = sum(1 for r in results if r.get("status") == "error")
         print(f"\n🏁 批次產線結束：完成 {ok_cnt}/{len(jobs)}（待審分流 {rev_cnt} 首、錯誤 {err_cnt} 首）")
@@ -1012,10 +1127,14 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         wordless = [r["title"] for r in done if r.get("instrumental")]
         if wordless:
             print(f"🎵 沒有歌詞檔，AI 也沒聽到人聲，當成純音樂出片：{'、'.join(wordless)}")
-        if rev_cnt:
-            where = args.review_dir or str(out_dir / "needs_review")
-            library = "，也可以在工作室的「專案庫」開啟微調" if args.register_review else ""
-            print(f"📝 未通過品管的歌曲已存入：{where}{library}")
+        used = [r["title"] for r in done if r.get("fixed_project")]
+        if used:
+            print(f"🛠 用你在工作室修好的專案出片：{'、'.join(used)}")
+        if waiting:
+            print(f"⚠️ 你存的專案還有地方沒處理完，這次沒有出片：{'、'.join(waiting)}")
+        if rev_cnt > len(waiting):
+            library = "。在工作室的「專案庫」修好並存檔，重跑批次就會用它出片" if args.register_review else ""
+            print(f"📝 未通過品管的歌曲已存入：{review_dir}{library}")
         noted = [r["title"] for r in results if r.get("picture_report")]
         if noted:
             print(f"🖼 排片有項目要確認，請看同名的「_排片待確認.txt」：{'、'.join(noted)}")
@@ -1144,6 +1263,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_b.add_argument("--compile-transition-sec", type=float, default=1.0, help="合輯淡黑／交叉淡化秒數（預設 1.0）")
     p_b.add_argument("--compile-min-tracks", type=int, default=2, help="觸發自動合輯的最低綠燈單曲數（預設 2）")
     p_b.add_argument("--allow-ai-lyrics", action="store_true", help="沒有歌詞檔的歌，AI 聽寫的歌詞不必先看過就出片（預設轉待審）")
+    p_b.add_argument("--ignore-reviews", action="store_true", help="不採用在工作室修好存檔的待審專案，全部重新對時")
     _add_render_opts(p_b, max_unmatched=0)  # 沒有人在旁邊看，有一句紅字就轉待審
     p_b.set_defaults(func=_cmd_batch)
 

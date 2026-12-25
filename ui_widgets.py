@@ -3164,7 +3164,7 @@ class ProjectManagerDialog(QDialog):
         res = self._on_save_current(name)
         if res:
             self._refresh()
-            self.lbl_info.setText(f"已儲存專案：{res['name']}")
+            self.lbl_info.setText(f"已儲存專案：{res['name']}　{res.get('note', '')}".rstrip())
 
     def _do_load(self):
         it = self._selected_item()

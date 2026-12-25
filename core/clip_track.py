@@ -204,6 +204,17 @@ def parse_clock(text):
     return round(int(minutes or 0) * 60 + float(seconds), 2)
 
 
+def parse_range(start, end, duration=0.0):
+    """The part of the song the main video covers; without an end it runs to the end of the song."""
+    a = parse_clock(str(start or "0"))
+    b = parse_clock(str(end)) if end else None
+    if duration > .5 and (a > duration - .5 or (b is not None and b > duration + .005)):
+        raise ValueError("主片時間超出歌曲範圍")
+    if b is not None and b - a < .499:
+        raise ValueError("主片終點須比起點晚至少 0.5 秒")
+    return a, b
+
+
 def clock_text(value):
     minutes, centis = divmod(round(value * 100), 6000)
     return f"{minutes:02d}:{centis / 100:05.2f}"

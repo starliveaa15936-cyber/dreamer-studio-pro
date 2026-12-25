@@ -333,6 +333,7 @@ class DreamerStudioWindow(SettingsPanels, ShortPanels, CompilationMixin, Project
         self._cached_word_map: Dict = {}
         self.unmatched_lines: Set[int] = set()
         self.supplemented_lines: Set[int] = set()
+        self.review: Optional[dict] = None  # Set while a song that the batch held back is open.
         self.last_highlighted_line: Optional[int] = None
 
         # 主片與 9:16 短片獨立偏移座標
